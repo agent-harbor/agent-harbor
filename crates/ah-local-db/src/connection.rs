@@ -1145,6 +1145,102 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
     ) -> std::result::Result<(), sqlx::Error>;
 }
 
+/// The org-context provider of the single-owner PostgreSQL mode
+/// ([`Database::open_single_owner_postgres`]): it establishes nothing.
+///
+/// The hosted provider signs an org id into a transaction-local setting that
+/// row-level-security policies read. A single-owner database has no such
+/// policies (its schema is created by the plain migration set, and
+/// [`ensure_no_hosted_security_layer`] refuses one that has them), so there is
+/// no context to establish and the owner's transactions see every row. The type
+/// carries no state on purpose: nothing in it can be configured into a
+/// multi-tenant authority by accident.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SingleOwnerTenantContext;
+
+#[async_trait::async_trait]
+impl TenantTransactionContext for SingleOwnerTenantContext {
+    async fn establish(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Ok(())
+    }
+}
+
+/// Refuse a PostgreSQL database that carries the hosted multi-tenant security
+/// layer: the `ah_security` schema (signed org context) or any row-level
+/// security policy in the connection's current schema.
+///
+/// Run before the single-owner open migrates anything, over a throwaway
+/// connection, so a refused database is left untouched. A database that does
+/// not exist yet fails here with the connection error, which names it.
+async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::Result<()> {
+    use sqlx::Row;
+    let mut connection = options.clone().connect().await.map_err(|e| {
+        crate::Error::generic(format!(
+            "single-owner PostgreSQL mode could not connect to the hub database: {e}"
+        ))
+    })?;
+    let row = sqlx::query(
+        "SELECT \
+           EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'ah_security') AS has_security, \
+           (SELECT count(*) FROM pg_policies WHERE schemaname = current_schema()) AS policies",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .map_err(|e| {
+        crate::Error::generic(format!(
+            "single-owner PostgreSQL mode could not inspect the hub database: {e}"
+        ))
+    })?;
+    let has_security: bool = row.get("has_security");
+    let policies: i64 = row.get("policies");
+    let _ = connection.close().await;
+    if has_security || policies > 0 {
+        return Err(crate::Error::generic(
+            "refusing to open a hosted multi-tenant PostgreSQL database in single-owner mode: it \
+             carries the signed-org-context security layer (the ah_security schema or \
+             row-level-security policies). Point the hub at an empty database of its own",
+        ));
+    }
+    Ok(())
+}
+
+/// Connections in [`Database::read_pool`] of a SQLite file database. A few
+/// suffice: its reads are point lookups that take milliseconds.
+const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
+
+/// How long a read through [`Database::read_pool`] waits for a connection.
+const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The read pool of a SQLite file database ([`Database::read_pool`]): lazily
+/// connected, each connection under the runtime pragmas and `query_only`.
+fn sqlite_read_only_pool(connect_options: AnyConnectOptions) -> AnyPool {
+    use sqlx::Executor;
+    AnyPoolOptions::new()
+        .min_connections(0)
+        .max_connections(SQLITE_READ_POOL_CONNECTIONS)
+        .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        .idle_timeout(Duration::from_secs(600))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                    conn.execute(statement).await.map_err(|error| {
+                        sqlx::Error::Protocol(format!(
+                            "failed to configure SQLite read connection {name}: {error}"
+                        ))
+                    })?;
+                }
+                // <https://www.sqlite.org/pragma.html#pragma_query_only>
+                conn.execute("PRAGMA query_only = ON").await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(connect_options)
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: AnyPool,
@@ -1155,10 +1251,18 @@ pub struct Database {
     /// configured" and every read falls back to the primary — the safe
     /// default that can never serve a stale strong read.
     reader_pool: Option<AnyPool>,
+    /// Read-only connections of a SQLite file database that no writer ever
+    /// holds ([`Database::read_pool`]); `None` on PostgreSQL and in-memory
+    /// SQLite, whose reads use `pool`.
+    sqlite_read_pool: Option<AnyPool>,
     /// Explicit hosted request-context establisher. PostgreSQL tenant stores
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
     tenant_transaction_context: Option<Arc<dyn TenantTransactionContext>>,
+    /// Set only by [`Database::open_single_owner_postgres`]: the database was
+    /// opened in the explicitly selected single-owner PostgreSQL deployment
+    /// mode (specs/One-Click-Cloud-Launchers.md § Single-owner PostgreSQL).
+    single_owner_postgres: bool,
     /// Optional SQLite pool kept alive for shared memory databases.
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
@@ -1563,6 +1667,15 @@ impl Database {
                 });
             }
 
+            // The read pool of a SQLite file database (see `Database::read_pool`),
+            // on the same URL; opened lazily, so a process that never reads
+            // through it opens no extra connection.
+            let sqlite_read_pool = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+                Some(sqlite_read_only_pool(connect_options.clone()))
+            } else {
+                None
+            };
+
             // Create pool
             let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
                 crate::Error::generic(format!("Failed to connect to database: {}", e))
@@ -1572,7 +1685,9 @@ impl Database {
                 pool,
                 backend,
                 reader_pool: None,
+                sqlite_read_pool,
                 tenant_transaction_context: None,
+                single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
             })
@@ -1648,7 +1763,9 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
+            single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
         })
@@ -1686,6 +1803,29 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The pool for short reads that must answer while the database is busy
+    /// writing: authentication and token introspection
+    /// (`specs/REST-Service/API.md` § "Remote LLM Proxy"; Fleet-Session-Archive
+    /// FSA13).
+    ///
+    /// On a SQLite file database these are connections of their own, under
+    /// `PRAGMA query_only`, that no writer ever holds. SQLite allows one
+    /// writer at a time; a writer that waits for another (up to
+    /// `busy_timeout`) keeps its pooled connection meanwhile, so a long write
+    /// transaction can leave [`Database::pool`] with no idle connection, and
+    /// every read through it then waits as well. Under WAL a reader on its
+    /// own connection never waits for a writer
+    /// (<https://www.sqlite.org/wal.html#concurrency>), and a read transaction
+    /// sees every transaction committed before it began, so a read here is as
+    /// fresh as one through the writer pool: it is a strong read.
+    ///
+    /// Nothing written through this pool succeeds (`query_only`). On
+    /// PostgreSQL, whose readers never wait for writers' row locks, and on an
+    /// in-memory SQLite database, it is [`Database::pool`].
+    pub fn read_pool(&self) -> &AnyPool {
+        self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
     }
 
     /// The account limits tables' change notification of this database
@@ -1727,6 +1867,56 @@ impl Database {
     ) -> Self {
         self.tenant_transaction_context = Some(context);
         self
+    }
+
+    /// Open the hub's own database on PostgreSQL in the explicitly selected
+    /// **single-owner PostgreSQL** deployment mode.
+    ///
+    /// The mode exists for the OSS fleet hub whose `database.backend` is
+    /// `postgresql`: one owner principal, the connection's own role, no JWT
+    /// tenancy and no row-level security. It is never inferred from a URL:
+    /// [`Database::open`] on a PostgreSQL URL keeps its multi-tenant meaning,
+    /// and the only way into this mode is to call this function, which the hub
+    /// does when its configuration selects it (`AH_HUB_POSTGRES_URL`).
+    ///
+    /// What it does, in order:
+    ///
+    /// 1. refuses a URL that is not a PostgreSQL URL;
+    /// 2. refuses a database that carries the hosted multi-tenant security
+    ///    layer ([`ensure_no_hosted_security_layer`]): serving it without an
+    ///    org context would see no rows, or, as the table owner, would bypass
+    ///    isolation the hosted plane relies on;
+    /// 3. migrates the database to the current schema exactly as
+    ///    [`Database::open`] does (the PostgreSQL migration set, under the
+    ///    SQLx advisory lock, so concurrent opens serialize and a re-open of a
+    ///    current database is a no-op);
+    /// 4. attaches [`SingleOwnerTenantContext`], which establishes no org
+    ///    context, so tenant-store transactions run as the owner.
+    ///
+    /// Every failure is returned, never swallowed: a hub that cannot reach or
+    /// prepare its database must not start serving from an empty one.
+    pub async fn open_single_owner_postgres(url: &str, config: &PoolConfig) -> crate::Result<Self> {
+        match DatabaseBackend::from_url(url) {
+            Some(DatabaseBackend::Postgres) => {}
+            _ => {
+                return Err(crate::Error::generic(
+                    "single-owner PostgreSQL mode requires a PostgreSQL URL (postgres:// or postgresql://)",
+                ));
+            }
+        }
+        ensure_drivers_installed();
+        let options = PgConnectOptions::from_str(url)
+            .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {e}")))?;
+        ensure_no_hosted_security_layer(&options).await?;
+        let mut db = Self::open(url, config).await?;
+        db.tenant_transaction_context = Some(Arc::new(SingleOwnerTenantContext));
+        db.single_owner_postgres = true;
+        Ok(db)
+    }
+
+    /// Whether this handle was opened by [`Database::open_single_owner_postgres`].
+    pub fn is_single_owner_postgres(&self) -> bool {
+        self.single_owner_postgres
     }
 
     /// Whether hosted request org-context authority is attached.
@@ -1803,8 +1993,36 @@ impl Database {
         self.backend
     }
 
+    /// The file the SQLite `main` database of this handle lives in, or `None`
+    /// when the handle is not a file another process could open (PostgreSQL,
+    /// or an in-memory SQLite database).
+    ///
+    /// The answer comes from SQLite itself (`PRAGMA database_list`,
+    /// <https://www.sqlite.org/pragma.html#pragma_database_list>), not from the
+    /// configuration the handle was built from, so it is the file this handle
+    /// really reads and writes. A launch uses it to hand a child process the
+    /// ledger its obligation was committed to
+    /// (`specs/Agent-Session-Supervision.md` section 3.1, rule 7).
+    pub async fn sqlite_file_path(&self) -> crate::Result<Option<PathBuf>> {
+        if self.backend != DatabaseBackend::Sqlite {
+            return Ok(None);
+        }
+        let rows = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .find(|(_, name, _)| name == "main")
+            .map(|(_, _, file)| file)
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from))
+    }
+
     /// Close the database connection pool.
     pub async fn close(self) {
+        if let Some(read_pool) = &self.sqlite_read_pool {
+            read_pool.close().await;
+        }
         self.pool.close().await;
     }
 
@@ -1970,7 +2188,9 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
+            single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
         })
@@ -2515,6 +2735,21 @@ mod tests {
         .await;
         log.record(format!("result={result:#?}"));
         result.expect("native SQLite persistence failed; inspect unique log");
+    }
+
+    /// `sqlite_file_path` names the file a handle really reads and writes, and
+    /// nothing for a handle no other process can open (in-memory SQLite).
+    #[tokio::test]
+    async fn test_sqlite_file_path_names_the_open_file_and_nothing_for_memory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical tempdir");
+        let path = root.join("ledger.sqlite");
+        let db = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open a file database");
+        assert_eq!(db.sqlite_file_path().await.expect("file path"), Some(path));
+        let memory = Database::open_in_memory().await.expect("open in memory");
+        assert_eq!(memory.sqlite_file_path().await.expect("memory path"), None);
     }
 
     /// `open_sqlite_read_only` (Account Limits AL4's offline reader) opens the
@@ -3518,5 +3753,64 @@ mod tests {
         };
 
         assert!(!unhealthy_result.is_healthy());
+    }
+
+    /// FSA13 (`Database::read_pool`): on a SQLite file, a read through the
+    /// read pool answers while a write transaction holds SQLite's writer and
+    /// every connection of the shared pool is taken, sees exactly what was
+    /// committed, and cannot write.
+    #[tokio::test]
+    async fn the_read_pool_answers_while_writers_hold_the_shared_pool() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = sqlite_url_from_path(&dir.path().join("read-pool.sqlite")).expect("url");
+        let db = Database::open(&url, &PoolConfig::default()).await.expect("db");
+        sqlx::query("CREATE TABLE fsa13_rows (value INTEGER NOT NULL)")
+            .execute(db.pool())
+            .await
+            .expect("table");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (1)")
+            .execute(db.pool())
+            .await
+            .expect("committed row");
+        // A writer mid-transaction, and every other connection of the shared
+        // pool taken, as by writers waiting for it.
+        let mut writer = db.pool().begin().await.expect("writer");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (2)")
+            .execute(writer.as_mut())
+            .await
+            .expect("uncommitted row");
+        let mut held = Vec::new();
+        while let Ok(connection) =
+            tokio::time::timeout(Duration::from_millis(200), db.pool().acquire()).await
+        {
+            held.push(connection.expect("connection"));
+        }
+        assert_eq!(
+            held.len() + 1,
+            PoolConfig::default().max_connections as usize,
+            "the shared pool is exhausted"
+        );
+        let started = Instant::now();
+        let sum: i64 = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows").fetch_one(db.read_pool()),
+        )
+        .await
+        .expect("the read pool never waits for the shared pool")
+        .expect("read");
+        assert_eq!(sum, 1, "the committed row, not the uncommitted one");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let refused = sqlx::query("INSERT INTO fsa13_rows (value) VALUES (3)")
+            .execute(db.read_pool())
+            .await;
+        assert!(refused.is_err(), "the read pool cannot write");
+        writer.commit().await.expect("commit");
+        let sum: i64 = sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows")
+            .fetch_one(db.read_pool())
+            .await
+            .expect("read after commit");
+        assert_eq!(sum, 3, "a read after the commit sees it");
+        drop(held);
+        db.close().await;
     }
 }

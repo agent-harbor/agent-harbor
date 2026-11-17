@@ -1,0 +1,74 @@
+#+TITLE: The loop driver emits no ah.campaign span and tags only its implementation sessions with campaign attributes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= @ 45a1b0231a; code reading
+  :area: crates/loop-driver-poc/src/loop_driver.rs, coordinator.rs, supervisor.rs, review_runner.rs, main.rs
+  :related: [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]] § "Exporter Lifecycle" (The campaign span; Recorder), [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M4, M5]]
+  :END:
+
+* Observed
+
+  Two gaps in how the loop driver feeds a campaign trace:
+
+  1. *No campaign span and no trace context.* =loop-driver-poc= runs no
+     OpenTelemetry exporter and sets no =AH_TRACEPARENT= on the sessions it
+     launches. The crate has no reference to either; =ah-otel= is used only
+     for =LaunchSessionAttributes=. So a loop-driven campaign has no
+     =ah.campaign= root. Each of its sessions starts a trace of its own,
+     unconnected to the others.
+  2. *Campaign attributes on implementation sessions only.* The
+     implementation launch hands =AH_TELEMETRY_SESSION= with the driver's
+     =campaign_id=, the current milestone and the role =implementer=
+     (=crates/loop-driver-poc/src/loop_driver.rs:252-258=, delivered as
+     =agent_env_vars= by =crates/loop-driver-poc/src/session.rs:272=). The
+     coordinator, supervisor and reviewer launches build their
+     =AcpSessionConfig= with =agent_env_vars: Vec::new()=
+     (=crates/loop-driver-poc/src/coordinator.rs:219=,
+     =crates/loop-driver-poc/src/supervisor.rs:592=,
+     =crates/loop-driver-poc/src/review_runner.rs:321=). Their recorders
+     therefore export no =ah.campaign_id=, =ah.milestone_id= or =ah.role=.
+     The single-session CLI path also passes empty attributes
+     (=crates/loop-driver-poc/src/main.rs:626=).
+
+  The spec records both as limitations
+  (=specs/OpenTelemetry-Observability-Export.md:920-922=: "The loop driver
+  emits no campaign span: it neither propagates a trace context to the
+  sessions it launches nor runs an exporter."; and =:933-936=: "its
+  coordinator, reviewer and supervisor launches carry no attributes yet").
+  So does the milestone file (M4 "Known limitations", and M5's =ah.campaign=
+  entry). This issue tracks closing them.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Architecture & Distributed
+  Trace Hierarchy" places every session of a campaign under one
+  =ah.campaign= span carrying =ah.campaign_id= and =ah.milestone_id=. Its
+  attribute table sources =ah.campaign_id= from "Task / campaign ID
+  (=task_id= / =LoopDriver.campaign_id=)". The loop driver is the exception
+  the spec states, quoted above.
+
+  Not specified. Proposed: the loop driver
+  (a) mints a campaign trace context and hands every session it launches an
+  =AH_TRACEPARENT= derived from it;
+  (b) emits an =ah.campaign= span through its own exporter, from the
+  =[telemetry.otel]= table its sessions use, never a host table;
+  (c) hands =AH_TELEMETRY_SESSION= to its coordinator, reviewer and
+  supervisor launches with their roles.
+  Item (b) needs a decision on which process owns the span's lifetime when
+  the driver runs under the REST executor, which already emits one
+  =ah.campaign= per root session.
+
+* Evidence
+
+  #+begin_src sh
+  git grep -n -E 'AH_TRACEPARENT|opentelemetry' -- crates/loop-driver-poc   # nothing
+  git grep -n 'agent_env_vars' -- crates/loop-driver-poc/src
+  #+end_src
+
+* Related
+
+  - =specs/OpenTelemetry-Observability-Export.md= § "Exporter Lifecycle",
+    which links here.

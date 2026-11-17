@@ -13,6 +13,7 @@
 //! ends by checking that no branch snapshot appeared outside the test dataset.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
 
@@ -286,7 +287,7 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     if env.iter().any(|(key, _)| *key == "AH_TEST_ZFS")
         && !membership.split('/').any(|part| part.starts_with("sbx-"))
     {
-        return command.output().unwrap();
+        return command.reliable_output().unwrap();
     }
     let scope = nested_scope();
     let procs = fs::OpenOptions::new().write(true).open(scope.join("cgroup.procs")).unwrap();
@@ -304,7 +305,7 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
             }
         });
     }
-    let output = command.output().unwrap();
+    let output = command.reliable_output().unwrap();
     remove_scope(&scope);
     output
 }
@@ -330,7 +331,7 @@ fn test_log(name: &str) -> (fs::File, PathBuf) {
 }
 
 fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+    let output = Command::new("git").arg("-C").arg(repo).args(args).reliable_output().unwrap();
     writeln!(log, "git {args:?}: {output:?}").unwrap();
     assert!(
         output.status.success(),
@@ -432,7 +433,7 @@ fn external_git_directory(gitfile: bool, alternate: bool, static_mode: bool) {
         .args(["-a", "--reflink=auto"])
         .arg(boundary.root.join("."))
         .arg(snapshot.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(copy.status.success(), "copy fixture view: {copy:?}");
     let output = run_sandboxed(
@@ -938,7 +939,7 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             .args(["-a", "--reflink=auto"])
             .arg(ws.join("."))
             .arg(snapshot.path())
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(output.status.success(), "copy view: {output:?}");
         let view = ah_cli::branch_context::plan_workspace_branch_view(
@@ -1112,7 +1113,7 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
                 "--name",
                 &name,
             ])
-            .output()
+            .reliable_output()
             .unwrap();
         writeln!(log, "create: {created:?}").unwrap();
         assert!(created.status.success(), "create: {}", log_path.display());
@@ -1121,10 +1122,10 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     let output = launch
         .arg(ah)
         .args(["sandbox", "--mode", "static", "--", "sh", "-ec", &script])
-        .output()
+        .reliable_output()
         .unwrap();
     writeln!(log, "exec: {output:?}").unwrap();
-    let deleted = command().args(["branch", "delete", &name]).output().unwrap();
+    let deleted = command().args(["branch", "delete", &name]).reliable_output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
     host_snapshots.assert_none_new(&log_path.display().to_string());
     assert!(
@@ -1210,7 +1211,7 @@ fn w6h_saved_branch_survives_source_changes() {
             "--name",
             &name,
         ])
-        .output()
+        .reliable_output()
         .unwrap();
     writeln!(log, "create: {created:?}").unwrap();
     assert!(created.status.success(), "{}", path.display());
@@ -1222,7 +1223,7 @@ fn w6h_saved_branch_survives_source_changes() {
     );
     let marker = branch_command(&home)
         .args(["branch", "exec", &name, "--", "sh", "-ec", &script])
-        .output()
+        .reliable_output()
         .unwrap();
     writeln!(log, "marker added: {marker:?}").unwrap();
     fs::remove_dir_all(&cwd).unwrap();
@@ -1230,12 +1231,15 @@ fn w6h_saved_branch_survives_source_changes() {
     for verb in ["exec", "enter"] {
         let output = branch_command(&home)
             .args(["branch", verb, &name, "--", "sh", "-ec", &script])
-            .output()
+            .reliable_output()
             .unwrap();
         writeln!(log, "removed source {verb}: {output:?}").unwrap();
         results.push(output);
     }
-    let deleted = branch_command(&home).args(["branch", "delete", &name]).output().unwrap();
+    let deleted = branch_command(&home)
+        .args(["branch", "delete", &name])
+        .reliable_output()
+        .unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
     host_snapshots.assert_none_new(&path.display().to_string());
     for output in results {
@@ -2596,7 +2600,9 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
         let bound = server.bind().await.unwrap();
         let gui_addr = bound.local_addr();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let session_url = format!("http://{}", listener.local_addr().unwrap());
+        // The value a launched session really gets (`SessionCapabilities`).
+        let session_url =
+            ah_rest_server::data_auth::session_listener_url(listener.local_addr().unwrap());
         let bound = bound.with_session_listener(listener);
         tokio::spawn(async move {
             let _ = bound.serve().await;

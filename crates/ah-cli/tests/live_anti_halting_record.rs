@@ -31,9 +31,16 @@
 //!   the way agents spawn them (Node.js `child_process.spawn`);
 //! * commands whose shell does **not** load the shim — `/bin/dash`, which the
 //!   kernel runs with pointer authentication enabled, so the shim is withheld
-//!   from it: the position every system shell is in on a SIP-enabled Mac —
-//!   whose start and end (with its exit code) come from the parent's spawn and
-//!   wait hooks, after `posix_spawn` and after `fork`+`exec`.
+//!   from it: the position every protected system binary without a drop-in
+//!   replacement is in on macOS (`/bin/zsh` among them) — whose start and end
+//!   (with its exit code) come from the parent's spawn and wait hooks, after
+//!   `posix_spawn` and after `fork`+`exec`;
+//! * what the agent runs through `/bin/sh` and `/bin/bash` on macOS: those
+//!   are executed as the drop-in replacements Agent Harbor ships (the
+//!   `sandbox-tools` package), which keep the shim, so a server the agent
+//!   starts with `/bin/bash -c 'exec …'` and an agent launched through
+//!   `/bin/sh -c 'exec …'` are traced
+//!   (specs/Command-Execution-Tracing.md § 7).
 //!
 //! Every process a test starts — the recorder and everything below it,
 //! including what leaves the recorder's process group or outlives its parent
@@ -51,6 +58,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -80,23 +88,106 @@ fn js(path: &Path) -> String {
     serde_json::to_string(&path.to_string_lossy()).expect("a JSON string")
 }
 
+/// `path` as one single-quoted `sh` word.
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// The variable naming the file a [`sleep_pid_shim`] writes its PID to.
+const SLEEP_PID_FILE_VAR: &str = "AH_TEST_SLEEP_PID_FILE";
+
+/// A directory beside `unblock` holding a `sleep` that records its own PID in
+/// the file `$AH_TEST_SLEEP_PID_FILE` names, then `exec`s the real `sleep`
+/// (so the recorded PID *is* the `sleep`).
+///
+/// The stand-in agents end a stalled `{shell} -c 'sleep 600; :'` by killing
+/// that shell's `sleep`, so the shell goes on to finish with exit code 0. The
+/// shell forks the `sleep` itself, so the stand-in never learns its PID; it
+/// used to find it with `pkill -P <shell>`. A test kills only the PIDs it
+/// started, never by name, pattern or parentage, so each stand-in puts this
+/// directory first on its command's `PATH` and kills exactly the PID its
+/// command's `sleep` recorded. The command string the monitor reports is
+/// unchanged.
+fn sleep_pid_shim(unblock: &Path) -> PathBuf {
+    let dir = unblock.with_file_name("sleep-pid-shim");
+    std::fs::create_dir_all(&dir).expect("create the sleep PID shim directory");
+    ah_test_process_tree::write_executable(
+        dir.join("sleep"),
+        format!(
+            "#!{bash}\n\
+             if [ -n \"${{{var}:-}}\" ]; then echo \"$$\" > \"${var}\"; fi\n\
+             exec {sleep} \"$@\"\n",
+            bash = tool_from_path("bash").display(),
+            var = SLEEP_PID_FILE_VAR,
+            sleep = sh_quote(&tool_from_path("sleep")),
+        ),
+    )
+    .expect("write the sleep PID shim");
+    dir
+}
+
+/// Node.js helpers for a stand-in that runs commands through
+/// [`sleep_pid_shim`]: `recordingSleep(name, env)` is the environment that
+/// makes the command's `sleep` record its PID under `name`, and
+/// `endRecordedSleep(name, fallback)` kills exactly that PID once it is
+/// recorded (waiting up to 10 s for it), or calls `fallback` if it never is.
+fn node_sleep_pid_helpers(shim: &Path) -> String {
+    format!(
+        "const SLEEP_SHIM = {shim};\n\
+         const sleepPidFile = (name) => SLEEP_SHIM + '/' + name + '.pid';\n\
+         const recordingSleep = (name, env) => ({{ ...(env || process.env), PATH: SLEEP_SHIM + ':' + (process.env.PATH || ''), {var}: sleepPidFile(name) }});\n\
+         const recordedSleep = (name) => {{ try {{ return Number(require('fs').readFileSync(sleepPidFile(name), 'utf8').trim()) || 0; }} catch {{ return 0; }} }};\n\
+         const endRecordedSleep = (name, fallback) => {{\n\
+         \x20 const deadline = Date.now() + 10000;\n\
+         \x20 const attempt = () => {{\n\
+         \x20   const pid = recordedSleep(name);\n\
+         \x20   if (pid > 0) {{ try {{ process.kill(pid, 'SIGTERM'); }} catch {{}} return; }}\n\
+         \x20   if (Date.now() < deadline) {{ setTimeout(attempt, 50); return; }}\n\
+         \x20   console.error(`no sleep recorded its PID in ${{sleepPidFile(name)}}`);\n\
+         \x20   if (fallback) fallback();\n\
+         \x20 }};\n\
+         \x20 attempt();\n\
+         }};\n",
+        shim = js(shim),
+        var = SLEEP_PID_FILE_VAR,
+    )
+}
+
+/// The `sh` lines that kill exactly the `sleep` a [`sleep_pid_shim`] recorded
+/// in `pid_file` (waiting up to 10 s for it), or, if none is recorded, the
+/// command `$stuck` itself.
+fn sh_end_recorded_sleep(pid_file: &Path, signal: &str) -> String {
+    let pid_file = sh_quote(pid_file);
+    format!(
+        "for _ in $(seq 1 100); do [ -s {pid_file} ] && break; sleep 0.1; done\n\
+         if [ -s {pid_file} ]; then kill -{signal} \"$(cat {pid_file})\"; \
+         else echo 'no sleep recorded its PID' >&2; kill -{signal} \"$stuck\"; fi\n"
+    )
+}
+
 /// The bash stand-in agent: it runs one command, `{shell} -c 'sleep 600; :'`
 /// in the background (`fork`+`exec`), waits until the test has seen the stall
-/// reported, then unblocks it — kills the shell's child (by parent: a
-/// multi-call coreutils `sleep` is not named `sleep`), so the shell goes on to
-/// finish with exit code 0 — and exits.
+/// reported, then unblocks it — kills the shell's `sleep` by the PID it
+/// recorded (see [`sleep_pid_shim`]), so the shell goes on to finish with
+/// exit code 0 — and exits.
 fn write_bash_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
     let path = dir.join("agent.sh");
+    let shim = sleep_pid_shim(unblock);
+    let pid_file = shim.join("stalled.pid");
     std::fs::write(
         &path,
         format!(
             "set -u\n\
-             {shell} -c '{STALLED_SCRIPT}' &\n\
+             PATH={shim}:\"$PATH\" {var}={pid} {shell} -c '{STALLED_SCRIPT}' &\n\
              stuck=$!\n\
              for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
-             pkill -P \"$stuck\"\n\
+             {end}\
              wait \"$stuck\"\n\
              echo agent-done\n",
+            shim = sh_quote(&shim),
+            var = SLEEP_PID_FILE_VAR,
+            pid = sh_quote(&pid_file),
+            end = sh_end_recorded_sleep(&pid_file, "TERM"),
             unblock = unblock.display()
         ),
     )
@@ -210,12 +301,27 @@ fn write_npm_wrapped_native_agent(dir: &Path, unblock: &Path, shell: &str) -> Pa
         &native,
         format!(
             "#!{python}\n\
-             import os, subprocess, sys, time\n\
+             import os, signal, subprocess, sys, time\n\
+             # The command's `sleep` records its PID (the test's sleep PID shim);\n\
+             # it is killed by that PID, never by name or parentage.\n\
+             pid_file = os.path.join({shim}, 'stalled.pid')\n\
+             env = dict(os.environ, PATH={shim} + ':' + os.environ.get('PATH', ''), {var}=pid_file)\n\
              stalled = subprocess.Popen([{shell}, '-c', {script}], stdin=subprocess.DEVNULL,\n\
-             \x20   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\
+             \x20   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)\n\
              while not os.path.exists({unblock}):\n\
              \x20   time.sleep(0.1)\n\
-             subprocess.run(['/usr/bin/pkill', '-P', str(stalled.pid)])\n\
+             def recorded():\n\
+             \x20   try:\n\
+             \x20       with open(pid_file) as f: return int(f.read().strip() or 0)\n\
+             \x20   except (OSError, ValueError): return 0\n\
+             deadline = time.monotonic() + 10\n\
+             while not recorded() and time.monotonic() < deadline:\n\
+             \x20   time.sleep(0.05)\n\
+             if recorded():\n\
+             \x20   os.kill(recorded(), signal.SIGTERM)\n\
+             else:\n\
+             \x20   print('no sleep recorded its PID', file=sys.stderr)\n\
+             \x20   stalled.terminate()\n\
              code = stalled.wait()\n\
              print(f'stalled command exit {{code}}')\n\
              sys.exit(0 if code == 0 else 1)\n",
@@ -223,6 +329,8 @@ fn write_npm_wrapped_native_agent(dir: &Path, unblock: &Path, shell: &str) -> Pa
             shell = serde_json::to_string(shell).expect("JSON"),
             script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
             unblock = js(unblock),
+            shim = js(&sleep_pid_shim(unblock)),
+            var = SLEEP_PID_FILE_VAR,
         ),
     )
     .expect("write the native stand-in");
@@ -262,6 +370,7 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
     format!(
         "const {{ spawn }} = require('child_process');\n\
              const fs = require('fs');\n\
+             {sleep_helpers}\
              if (process.argv.includes('--version')) {{ console.log('2.1.272 (Claude Code)'); process.exit(0); }}\n\
              const UNBLOCK = {unblock};\n\
              const MCP_PROJECT = {mcp_project};\n\
@@ -282,24 +391,34 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              \x20 // Shells the agent runs for itself, idling past every deadline:\n\
              \x20 // Agent Harbor's notification hook, a Claude Code harness hook\n\
              \x20 // and its shell-environment snapshot.\n\
-             \x20 idlers.push(spawn('/bin/sh', ['-c', \"'/nonexistent/ah' agent notification-hook --format codex || sleep 600\"], {{ stdio: 'ignore' }}));\n\
-             \x20 idlers.push(spawn('/bin/sh', ['-c', 'sleep 600'], {{ stdio: 'ignore', env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }} }}));\n\
-             \x20 idlers.push(spawn('/bin/zsh', ['-c', '-l', 'SNAPSHOT_FILE=/dev/null\\nsleep 600'], {{ stdio: 'ignore' }}));\n\
+             \x20 // Each idler's `sleep` records its PID under the idler's name.\n\
+             \x20 idlers.push(['idler-hook', spawn('/bin/sh', ['-c', \"'/nonexistent/ah' agent notification-hook --format codex || sleep 600\"], {{ stdio: 'ignore', env: recordingSleep('idler-hook') }})]);\n\
+             \x20 idlers.push(['idler-harness', spawn('/bin/sh', ['-c', 'sleep 600'], {{ stdio: 'ignore', env: recordingSleep('idler-harness', {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }}) }})]);\n\
+             \x20 idlers.push(['idler-snapshot', spawn('/bin/zsh', ['-c', '-l', 'SNAPSHOT_FILE=/dev/null\\nsleep 600'], {{ stdio: 'ignore', env: recordingSleep('idler-snapshot') }})]);\n\
              }}\n\
-             const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore', env: recordingSleep('stalled') }});\n\
              const timer = setInterval(() => {{\n\
              \x20 if (!fs.existsSync(UNBLOCK)) return;\n\
              \x20 clearInterval(timer);\n\
-             \x20 spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             \x20 endRecordedSleep('stalled', () => stalled.kill());\n\
              }}, 100);\n\
              stalled.on('exit', (code, signal) => {{\n\
              \x20 for (const helper of helpers) {{ helper.stdin.end(); }}\n\
-             \x20 for (const idler of idlers) {{ spawn('/usr/bin/pkill', ['-P', String(idler.pid)], {{ stdio: 'ignore' }}); }}\n\
+             \x20 // Exactly the PIDs this agent started or its idlers' `sleep`s recorded:\n\
+             \x20 // the `sleep` (if its shell forked one), then the shell itself (which\n\
+             \x20 // is the `sleep` when the shell `exec`ed it, or a login profile put the\n\
+             \x20 // system `sleep` ahead of the recording one).\n\
+             \x20 for (const [name, idler] of idlers) {{\n\
+             \x20   const pid = recordedSleep(name);\n\
+             \x20   if (pid > 0) {{ try {{ process.kill(pid, 'SIGTERM'); }} catch {{}} }}\n\
+             \x20   idler.kill('SIGTERM');\n\
+             \x20 }}\n\
              \x20 console.log(`stalled command exit ${{code}} ${{signal}}`);\n\
              \x20 setTimeout(() => process.exit(code === 0 ? 0 : 1), 300);\n\
              }});\n",
         node_js = js(&node),
         npx = js(&npx),
+        sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
         unblock = js(unblock),
         shell = serde_json::to_string(shell).expect("JSON"),
         script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
@@ -413,10 +532,19 @@ async fn records_a_live_monitor(fixture: &mut Fixture, scenario: Scenario<'_>) {
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_RECORDINGS_DIR")
         .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
-        // A recorded agent's environment has no sandbox-tools directory: the
-        // agent runs the system's own tools and shells, which the shim must
-        // leave runnable (and trace where it can load).
+        // The recorder is given no sandbox-tools directory: it finds the
+        // drop-in replacements for the protected system shells itself (as an
+        // installed `ah` does) and hands them to the agent, and the shim
+        // leaves runnable whatever system tool has no replacement (and traces
+        // what it can load into).
         .env_remove("AH_SANDBOX_TOOLS_DIR")
+        // The request-capture wrapper the launcher starts the Claude Code
+        // stand-ins under is this checkout's, built for this run, not one
+        // installed on the host (`build-workspace-bin-llm-api-proxy`).
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_workspace_binary("llm-api-proxy"),
+        )
         .envs(scenario.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(File::create(&stdout).expect("recorder stdout"))
@@ -758,7 +886,7 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 // The launcher marked what it started as the agent's.
                 "an Agent Harbor launcher started the agent",
                 // The `sh -c` npm ran the npx-launched server with.
-                "it is a package runner's script starting a package's program",
+                "a package runner's script starting a package's program",
                 // The server the agent launched through a shell.
                 "it speaks JSON-RPC on its standard output",
                 // The shells the agent runs for itself.
@@ -1007,6 +1135,7 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              const {{ spawn }} = require('child_process');\n\
              const fs = require('fs');\n\
              const UNBLOCK = {unblock};\n\
+             {sleep_helpers}\
              const send = (message) => process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', ...message }}) + '\\n');\n\
              require('readline').createInterface({{ input: process.stdin }}).on('line', (line) => {{\n\
              \x20 let message; try {{ message = JSON.parse(line); }} catch {{ return; }}\n\
@@ -1016,11 +1145,11 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              \x20 }} else if (message.method === 'session/new') {{\n\
              \x20   send({{ id: message.id, result: {{ sessionId: 'acp-stand-in' }} }});\n\
              \x20 }} else if (message.method === 'session/prompt') {{\n\
-             \x20   const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             \x20   const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore', env: recordingSleep('stalled') }});\n\
              \x20   const timer = setInterval(() => {{\n\
              \x20     if (!fs.existsSync(UNBLOCK)) return;\n\
              \x20     clearInterval(timer);\n\
-             \x20     spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             \x20     endRecordedSleep('stalled', () => stalled.kill());\n\
              \x20   }}, 100);\n\
              \x20   stalled.on('exit', () => send({{ id: message.id, result: {{ stopReason: 'end_turn' }} }}));\n\
              \x20 }} else {{\n\
@@ -1029,6 +1158,7 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              }}).on('close', () => process.exit(0));\n",
             node = node.display(),
             unblock = js(unblock),
+            sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
             shell = serde_json::to_string(shell).expect("JSON"),
             script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
         ),
@@ -1171,7 +1301,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
                 ("npm_config_offline", "true".into()),
             ],
             stalled_command: "/bin/zsh -c",
-            monitor_said: &["it is a package runner's script starting a package's program"],
+            monitor_said: &["a package runner's script starting a package's program"],
             abort_mid_flight: false,
         },
     )
@@ -1309,20 +1439,27 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
     )
     .expect("write the configuration");
     // The stand-in agent: one stalled command; once unblocked it kills it
-    // (SIGKILL — no exit code reaches anyone) and then its orphaned `sleep`.
+    // (SIGKILL — no exit code reaches anyone) and then its orphaned `sleep`,
+    // by the PID that `sleep` recorded (see `sleep_pid_shim`).
     let agent = fixture.dir().join("agent.sh");
+    let shim = sleep_pid_shim(&fixture.unblock);
+    let pid_file = shim.join("stalled.pid");
     std::fs::write(
         &agent,
         format!(
             "set -u\n\
-             \"$BASH\" -c '{STALLED_SCRIPT}' &\n\
+             PATH={shim}:\"$PATH\" {var}={pid} \"$BASH\" -c '{STALLED_SCRIPT}' &\n\
              stuck=$!\n\
              for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
-             child=$(pgrep -P \"$stuck\")\n\
+             for _ in $(seq 1 100); do [ -s {pid} ] && break; sleep 0.1; done\n\
+             child=$(cat {pid} 2>/dev/null)\n\
              kill -KILL \"$stuck\"\n\
              wait \"$stuck\"\n\
-             [ -n \"$child\" ] && kill $child\n\
+             [ -n \"$child\" ] && kill \"$child\"\n\
              echo agent-done\n",
+            shim = sh_quote(&shim),
+            var = SLEEP_PID_FILE_VAR,
+            pid = sh_quote(&pid_file),
             unblock = fixture.unblock.display()
         ),
     )
@@ -2231,7 +2368,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
     );
     let session = Command::new("/bin/ps")
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     log.line(format!("its session: {session:?}"));

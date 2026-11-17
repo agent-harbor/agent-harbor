@@ -1516,6 +1516,8 @@ mod tests {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod taken_over_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ah_process_output::ReliableOutput;
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::process::Command;
@@ -1623,8 +1625,11 @@ exit 0;
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let output =
-                Command::new(ps()).args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
+            use ah_process_output::ReliableOutput;
+            let output = Command::new(ps())
+                .args(["-o", field, "-p", &pid.to_string()])
+                .reliable_output()
+                .ok()?;
             let text = String::from_utf8_lossy(&output.stdout);
             text.split_whitespace().next()?.parse().ok()
         }
@@ -1645,8 +1650,11 @@ exit 0;
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let output =
-                Command::new(ps()).args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()?;
+            use ah_process_output::ReliableOutput;
+            let output = Command::new(ps())
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .reliable_output()
+                .ok()?;
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }
     }
@@ -2316,7 +2324,7 @@ exit 0;
     }
 
     /// A `perl` that calls `setsid()`, double-forks and leaves a child
-    /// carrying the session tag with no parent but pid 1: the descendant the
+    /// carrying the session tag with no tagged parent: the descendant the
     /// lease's identity seeds cannot name, and the only thing that still
     /// links it to its session is its **kernel** environment.
     const ORPHAN_SCRIPT: &str = r#"
@@ -2332,12 +2340,20 @@ if ($child == 0) {
     sleep 100000;
     exit 0;
 }
-# The parent exits at once, so the child is reparented to launchd/init.
+# The parent exits at once, so the child is reparented to launchd/init, or
+# to the nearest child subreaper above it (systemd --user, a container init).
 exit 0;
 "#;
 
     /// Spawn an orphan tagged `session_id` and return its pid once it has
-    /// been reparented to pid 1.
+    /// been reparented away from its exited parent.
+    ///
+    /// Where it goes depends on the host: to its nearest living ancestor that
+    /// is a child subreaper (`systemd --user` when the tests run in a
+    /// `systemd-run --user` unit, a container's init), and to pid 1 only when
+    /// there is none (<https://man7.org/linux/man-pages/man2/prctl.2.html>,
+    /// `PR_SET_CHILD_SUBREAPER`). So the wait is for the orphan to leave its
+    /// parent, not for any one new parent.
     fn spawn_tagged_orphan(
         tree: &mut ProcessTree,
         dir: &std::path::Path,
@@ -2362,7 +2378,7 @@ exit 0;
                 .trim()
                 .parse()
                 .unwrap_or(0);
-            pid != 0 && ps_field(pid, "ppid=") == Some(1)
+            pid != 0 && ps_field(pid, "ppid=").is_some_and(|ppid| ppid != parent_pid)
         });
         log.line(format!(
             "{name}: parent {parent_pid} exited; orphan pid {pid} ppid={:?}",
@@ -2370,7 +2386,7 @@ exit 0;
         ));
         assert!(
             reparented,
-            "the {name} orphan must be reparented to pid 1 (pid={pid}): {log}"
+            "the {name} orphan must leave its exited parent {parent_pid} (pid={pid}): {log}"
         );
         pid
     }
@@ -2381,9 +2397,9 @@ exit 0;
     /// The scene is what a `SIGKILL`ed recorder leaves behind: a lease whose
     /// owner `(pid, start_time)` is no longer alive, a taken-over tree still
     /// running (including a `setsid()` grandchild that ignores `SIGTERM`),
-    /// and a descendant that double-forked out of that tree and is now a
-    /// child of pid 1, reachable only through the `AH_SESSION_ID` in its
-    /// kernel environment.
+    /// and a descendant that double-forked out of that tree and was
+    /// reparented (to pid 1, or to a subreaper above the test), reachable
+    /// only through the `AH_SESSION_ID` in its kernel environment.
     ///
     /// `reap_orphaned_leases` must end both — the tree through the lease's
     /// identity seeds, the orphan through the OS-level environment sweep —
@@ -2675,8 +2691,8 @@ exit 0;
     /// The environment tag sweep never reaps a process this one descends
     /// from.
     ///
-    /// After a recorder crash the agent it launched is itself an orphan of
-    /// pid 1 carrying the session's `AH_SESSION_ID`, so the sweep an `ah`
+    /// After a recorder crash the agent it launched is itself an orphan
+    /// carrying the session's `AH_SESSION_ID`, so the sweep an `ah`
     /// **the agent runs** performs would otherwise find and kill its own
     /// parent — the process waiting for that command's output. The tagged
     /// orphan is left running and reported as a survivor, which keeps the
@@ -2698,7 +2714,7 @@ exit 0;
             crate::lease::current_boot_id().as_deref(),
         );
         as_descendant.pretend_ancestor(orphan);
-        let spared = crate::lease::reap_by_session_tag(&session_id, &as_descendant);
+        let spared = crate::lease::reap_by_session_tag(&session_id, &as_descendant, || true);
         log.line(format!("sweep from inside the orphan's tree: {spared:?}"));
         assert_eq!(
             spared.terminated, 0,
@@ -2719,7 +2735,7 @@ exit 0;
             Duration::from_secs(30),
             crate::lease::current_boot_id().as_deref(),
         );
-        let reaped = crate::lease::reap_by_session_tag(&session_id, &outside);
+        let reaped = crate::lease::reap_by_session_tag(&session_id, &outside, || true);
         log.line(format!("sweep from outside the orphan's tree: {reaped:?}"));
         assert!(
             poll_until(Instant::now() + Duration::from_secs(10), || terminated(
@@ -2729,6 +2745,63 @@ exit 0;
              {reaped:?} {log}",
             ps_stat(orphan)
         );
+    }
+
+    /// The tag sweep reaps an orphan that a child subreaper adopted, not
+    /// only one reparented to pid 1 (issue 2026-11-12: under `systemd
+    /// --user`, which is a subreaper, every orphan went to it and the sweep,
+    /// which looked only at pid 1's children, never saw them).
+    ///
+    /// This test process makes itself the subreaper
+    /// (`prctl(PR_SET_CHILD_SUBREAPER)`), so the orphan is adopted by an
+    /// untagged process that is not pid 1 on every Linux host, however the
+    /// suite is run. Nextest runs each test in its own process, so the
+    /// attribute reaches no other test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_tag_sweep_reaps_an_orphan_a_subreaper_adopted() {
+        let mut log = TestLog::new("the_tag_sweep_reaps_an_orphan_a_subreaper_adopted");
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1)` only sets an attribute of
+        // this process; it reads and writes no memory.
+        let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        assert_eq!(
+            set,
+            0,
+            "make this test a subreaper: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut tree = ProcessTree::new("bgproc_tag_subreaper");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let session_id = format!("ses_subreaper_{}", std::process::id());
+        let orphan =
+            spawn_tagged_orphan(&mut tree, scratch.path(), "adopted", &session_id, &mut log);
+        assert_eq!(
+            ps_field(orphan, "ppid="),
+            Some(std::process::id()),
+            "the orphan was adopted by this test, the subreaper: {log}"
+        );
+
+        let sweep = crate::lease::SweepContext::new(
+            Duration::from_secs(30),
+            crate::lease::current_boot_id().as_deref(),
+        );
+        let outcome = crate::lease::reap_by_session_tag(&session_id, &sweep, || true);
+        log.line(format!("sweep: {outcome:?}"));
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "the orphan the subreaper adopted is reaped (pid {orphan}, stat={:?}): \
+             {outcome:?} {log}",
+            ps_stat(orphan)
+        );
+        assert_eq!(
+            outcome.terminated, 1,
+            "the sweep ended the one orphan: {outcome:?} {log}"
+        );
+        // Reap the zombie this test adopted.
+        // SAFETY: `waitpid` on a child of this process, by its pid.
+        unsafe { libc::waitpid(orphan as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
     }
 
     /// The tag sweep's `terminated` count is the number of processes it
@@ -2752,7 +2825,7 @@ exit 0;
             Duration::from_secs(30),
             crate::lease::current_boot_id().as_deref(),
         );
-        let outcome = crate::lease::reap_by_session_tag(&session_id, &sweep);
+        let outcome = crate::lease::reap_by_session_tag(&session_id, &sweep, || true);
         log.line(format!("sweep: {outcome:?}"));
         assert!(
             poll_until(Instant::now() + Duration::from_secs(10), || terminated(
@@ -2769,6 +2842,64 @@ exit 0;
             outcome.survivors.is_empty(),
             "nothing survived: {outcome:?} {log}"
         );
+    }
+
+    /// A tag sweep whose lease was rewritten while it scanned signals
+    /// nothing.
+    ///
+    /// A crashed session can be resumed under its own id. The restarted owner
+    /// rewrites the lease before it launches anything, and its processes are
+    /// tagged with the same id, so a sweep that read the dead owner's lease
+    /// and then found the live incarnation's processes would kill a running
+    /// session. The sweep asks whether the lease is unchanged after the scan
+    /// and before the first signal; here it is told it is not, and the tagged
+    /// orphan must still be running afterwards. A second sweep, told the
+    /// lease is unchanged, reaps it, so the scene is one the sweep acts on.
+    #[test]
+    fn test_the_tag_sweep_signals_nothing_once_its_lease_was_rewritten() {
+        let mut log = TestLog::new("the_tag_sweep_signals_nothing_once_its_lease_was_rewritten");
+        let mut tree = ProcessTree::new("bgproc_tag_superseded");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let session_id = format!("ses_superseded_{}", std::process::id());
+        let orphan =
+            spawn_tagged_orphan(&mut tree, scratch.path(), "resumed", &session_id, &mut log);
+
+        let sweep = crate::lease::SweepContext::new(
+            Duration::from_secs(30),
+            crate::lease::current_boot_id().as_deref(),
+        );
+        let mut asked = false;
+        let superseded = crate::lease::reap_by_session_tag(&session_id, &sweep, || {
+            asked = true;
+            false
+        });
+        log.line(format!("sweep with a rewritten lease: {superseded:?}"));
+        assert!(
+            asked,
+            "the sweep asked about its lease once it found a root: {log}"
+        );
+        assert!(
+            superseded.superseded && superseded.terminated == 0,
+            "a rewritten lease stops the sweep before any signal: {superseded:?} {log}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !terminated(orphan),
+            "the live incarnation's process is still running (pid {orphan}, stat={:?}): {log}",
+            ps_stat(orphan)
+        );
+
+        let reaped = crate::lease::reap_by_session_tag(&session_id, &sweep, || true);
+        log.line(format!("sweep with an unchanged lease: {reaped:?}"));
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "with the lease unchanged the orphan is reaped (pid {orphan}, stat={:?}): \
+             {reaped:?} {log}",
+            ps_stat(orphan)
+        );
+        assert!(!reaped.superseded, "{reaped:?} {log}");
     }
 
     /// A **version 1** lease — written before the format carried a boot id —
@@ -3125,6 +3256,330 @@ exit 0;
             "the lease is released once the tree is proven dead: {log}"
         );
         assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// A process that forks one sleeping child, writes its pid to `$pidfile`,
+    /// and once `$go` exists tries to fork 20 more, writing how many forks
+    /// succeeded and how many failed with `EAGAIN` (the `pids` controller's
+    /// refusal) or anything else to `$result`. Run under a scope with a low
+    /// `TasksMax`, the later forks fail only while the scope's limit still
+    /// applies to it.
+    #[cfg(target_os = "linux")]
+    const CAPPED_SCRIPT: &str = r#"
+my ($go, $result, $pidfile) = @ARGV;
+my $child = fork();
+die "fork: $!" unless defined $child;
+if ($child == 0) { sleep 100000; exit 0; }
+open(my $p, '>', "$pidfile.tmp") or die "pidfile: $!";
+print $p "$$\n";
+close $p;
+rename("$pidfile.tmp", $pidfile) or die "rename: $!";
+until (-e $go) { select(undef, undef, undef, 0.05); }
+my ($forked, $eagain, $other) = (0, 0, 0);
+for (1 .. 20) {
+    my $pid = fork();
+    if (!defined $pid) { if ($!{EAGAIN}) { $eagain++ } else { $other++ } }
+    elsif ($pid == 0) { sleep 100000; exit 0; }
+    else { $forked++ }
+}
+open(my $r, '>', "$result.tmp") or die "result: $!";
+print $r "forked=$forked eagain=$eagain other=$other\n";
+close $r;
+rename("$result.tmp", $result) or die "rename: $!";
+sleep 100000;
+"#;
+
+    /// The cgroup v2 directory `pid` is in, from `/proc/<pid>/cgroup`.
+    #[cfg(target_os = "linux")]
+    fn cgroup_of(pid: u32) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Some(PathBuf::from("/sys/fs/cgroup").join(relative.trim().trim_start_matches('/')))
+    }
+
+    /// Why this host cannot start a transient user scope, if it cannot.
+    #[cfg(target_os = "linux")]
+    fn user_scope_unavailable() -> Option<String> {
+        let Some(systemd_run) = crate::test_tools::on_path("systemd-run") else {
+            return Some("no `systemd-run` on PATH".to_string());
+        };
+        let probe = Command::new(systemd_run)
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .reliable_output();
+        match probe {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(format!(
+                "`systemd-run --user --scope` failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => Some(format!("`systemd-run` cannot be run: {error}")),
+        }
+    }
+
+    /// Where [`assert_takeover_keeps_the_scope_cap`] starts the capped
+    /// process: as the taken-over command itself, or as the child of a shell
+    /// that is the command (`sh -c 'systemd-run --scope … ; …'`, as an agent
+    /// runs it).
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug)]
+    enum CappedAt {
+        Root,
+        Child,
+    }
+
+    /// Issue #684: an agent that runs a command in
+    /// `systemd-run --user --scope -p TasksMax=…` relies on the scope's caps,
+    /// and the takeover must not lift them. The command is started in a
+    /// scope with a low `TasksMax` and taken over; the capped process must
+    /// still be in the scope or a child of it, and forking past the limit
+    /// must still fail with `EAGAIN`.
+    #[cfg(target_os = "linux")]
+    fn assert_takeover_keeps_the_scope_cap(capped_at: CappedAt) {
+        let mut log = TestLog::new(&format!("takeover_keeps_the_scope_cap_{capped_at:?}"));
+        if let Some(reason) = user_scope_unavailable() {
+            ci_skip_tracker::skip_void!(
+                format!(
+                    "no transient user scope can be started on this host, so there is no \
+                     scope cap for the takeover to keep: {reason}"
+                )
+                .as_str()
+            );
+        }
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let go = scratch.path().join("go");
+        let result = scratch.path().join("result");
+        let pidfile = scratch.path().join("pid");
+        // A file, not `perl -e`: `systemd-run` expands `$` references in
+        // the command line it is given, which would rewrite the script.
+        let script = scratch.path().join("capped.pl");
+        std::fs::write(&script, CAPPED_SCRIPT).expect("write the capped script");
+        let systemd_run = crate::test_tools::require_on_path("systemd-run");
+        let perl = perl();
+        let mut scoped: Vec<std::ffi::OsString> = vec![
+            systemd_run.into(),
+            "--user".into(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            "-p".into(),
+            "TasksMax=8".into(),
+            "--".into(),
+            perl.into(),
+            script.into(),
+            go.clone().into(),
+            result.clone().into(),
+            pidfile.clone().into(),
+        ];
+        let mut command = match capped_at {
+            CappedAt::Root => {
+                let mut command = Command::new(scoped.remove(0));
+                command.args(scoped);
+                command
+            }
+            CappedAt::Child => {
+                // `; :` keeps the shell from exec'ing its last command, so
+                // the shell is the taken-over root and the scope is its
+                // child's.
+                let mut command = Command::new(crate::test_tools::require_on_path("sh"));
+                command.arg("-c").arg(r#""$@"; :"#).arg("sh").args(scoped);
+                command
+            }
+        };
+        let mut tree = ProcessTree::new("bgproc_scope_cap");
+        let child = tree.spawn(&mut command).expect("spawn the capped command");
+        let root = child.id();
+        let up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            pidfile.exists()
+        });
+        assert!(up, "the capped process never started: {log}");
+        let text = std::fs::read_to_string(&pidfile).expect("read the pid file");
+        let capped: u32 = text
+            .trim()
+            .parse()
+            .unwrap_or_else(|error| panic!("the pid file holds {text:?}: {error} {log}"));
+        let scope = cgroup_of(capped).expect("the capped process's cgroup");
+        log.line(format!(
+            "root {root} in {:?}; capped {capped} in {}",
+            cgroup_of(root),
+            scope.display()
+        ));
+        assert!(
+            scope.extension().is_some_and(|extension| extension == "scope"),
+            "the capped process runs in its transient scope: {} {log}",
+            scope.display()
+        );
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let in_scope: Vec<u32> = members
+            .iter()
+            .copied()
+            .filter(|pid| cgroup_of(*pid).is_some_and(|cgroup| cgroup == scope))
+            .collect();
+        log.line(format!("members {members:?}, in the scope {in_scope:?}"));
+        assert!(
+            in_scope.contains(&capped),
+            "the capped process is a member of the taken-over tree: {members:?} {log}"
+        );
+        // Whether the takeover can give the tree a cgroup of its own inside
+        // the scope, probed the way it would find out.
+        let probe = scope.join(format!("ah-scope-probe-{}", std::process::id()));
+        let scope_writable = std::fs::create_dir(&probe).is_ok();
+        let _ = std::fs::remove_dir(&probe);
+
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over(
+                root,
+                "systemd-run --scope perl -e <capped>".to_string(),
+                None,
+            )
+            .expect("take over the capped command");
+
+        for pid in &in_scope {
+            let now = cgroup_of(*pid);
+            log.line(format!("after the takeover {pid} is in {now:?}"));
+            assert!(
+                now.as_ref().is_some_and(|cgroup| cgroup.starts_with(&scope)),
+                "the takeover moved {pid} out of the scope it was capped in ({}) to {now:?}: \
+                 {log}",
+                scope.display()
+            );
+        }
+
+        // Where the root itself is in the scope and the scope can be given
+        // children, the cgroup tier was not skipped: the tree is in a
+        // cgroup nested in the scope, so the checks above are not passing
+        // for want of a takeover cgroup.
+        if matches!(capped_at, CappedAt::Root) && scope_writable {
+            let now = cgroup_of(capped);
+            assert!(
+                now.as_ref().is_some_and(|cgroup| cgroup.parent() == Some(scope.as_path())),
+                "the takeover's cgroup is nested in the writable scope {}: {now:?} {log}",
+                scope.display()
+            );
+        }
+
+        std::fs::write(&go, b"").expect("let the capped process fork");
+        let reported = poll_until(Instant::now() + Duration::from_secs(10), || result.exists());
+        assert!(
+            reported,
+            "the capped process never reported its forks: {log}"
+        );
+        let outcome = std::fs::read_to_string(&result).expect("read the result");
+        log.line(format!("forks: {outcome}"));
+        assert!(
+            outcome.contains("other=0") && !outcome.contains("eagain=0"),
+            "forking past the scope's TasksMax must still fail with EAGAIN after the \
+             takeover: {outcome} {log}"
+        );
+
+        let survivors = manager.terminate_all();
+        assert!(
+            survivors.is_empty(),
+            "the tree is dead: {survivors:?} {log}"
+        );
+    }
+
+    /// The taken-over command is the capped process itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_takeover_keeps_a_command_inside_the_capped_scope_it_runs_in() {
+        assert_takeover_keeps_the_scope_cap(CappedAt::Root);
+    }
+
+    /// The taken-over command is a shell, and the capped process its child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_takeover_leaves_a_capped_child_in_its_scope() {
+        assert_takeover_keeps_the_scope_cap(CappedAt::Child);
+    }
+
+    /// A tree that holds the root of a second takeover: the second takes no
+    /// cgroup of its own inside the first's, so session teardown removes the
+    /// first's cgroup too and reports no survivors. Nested, the first's
+    /// `rmdir` would fail on the second's directory whichever ended first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overlapping_takeovers_leave_no_cgroup_behind() {
+        let mut log = TestLog::new("overlapping_takeovers_leave_no_cgroup_behind");
+        let Some(own) = delegated_cgroup() else {
+            ci_skip_tracker::skip_void!(
+                "this host delegates no cgroup of its own, so a takeover makes no cgroup to leave \
+                 behind"
+            );
+        };
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let pidfile = scratch.path().join("inner");
+        let script = scratch.path().join("overlap.pl");
+        // The root forks a child that forks a grandchild; the child's pid is
+        // the second takeover's root.
+        std::fs::write(
+            &script,
+            r#"my ($pidfile) = @ARGV;
+my $child = fork();
+die "fork: $!" unless defined $child;
+if ($child == 0) {
+    my $grandchild = fork();
+    die "fork: $!" unless defined $grandchild;
+    if ($grandchild == 0) { sleep 100000; exit 0; }
+    sleep 100000;
+    exit 0;
+}
+open(my $p, '>', "$pidfile.tmp") or die "pidfile: $!";
+print $p "$child\n";
+close $p;
+rename("$pidfile.tmp", $pidfile) or die "rename: $!";
+sleep 100000;
+"#,
+        )
+        .expect("write the script");
+        let mut command = Command::new(perl());
+        command.arg(&script).arg(&pidfile);
+        let mut tree = ProcessTree::new("bgproc_overlap");
+        let root = tree.spawn(&mut command).expect("spawn the tree").id();
+        let up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            pidfile.exists()
+        });
+        assert!(up, "the tree never reported its child: {log}");
+        let inner: u32 = std::fs::read_to_string(&pidfile)
+            .expect("read the pid file")
+            .trim()
+            .parse()
+            .expect("a pid");
+
+        let mut manager = BackgroundProcessManager::default();
+        manager.take_over(root, "outer".to_string(), None).expect("take over the tree");
+        let outer = cgroup_of(root).expect("the root's cgroup");
+        manager
+            .take_over(inner, "inner".to_string(), None)
+            .expect("take over its child");
+        let after = cgroup_of(inner).expect("the child's cgroup");
+        log.line(format!(
+            "own {} outer {} inner {}",
+            own.display(),
+            outer.display(),
+            after.display()
+        ));
+        assert_eq!(
+            outer.parent(),
+            Some(own.as_path()),
+            "the first takeover made a cgroup in this session's own: {log}"
+        );
+        assert_eq!(
+            after, outer,
+            "the second takeover's root stays in the first's cgroup: {log}"
+        );
+
+        let survivors = manager.terminate_all();
+        let outer_left = outer.exists();
+        // Tidy any litter before asserting, so a failure leaves no directory.
+        let _ = std::fs::remove_dir(&outer);
+        assert!(
+            survivors.is_empty() && !outer_left,
+            "teardown ends both trees and removes the cgroup: survivors={survivors:?} \
+             outer_left={outer_left} {log}"
+        );
     }
 
     /// The id the `[AH-ANTI-HALT]` block printed is the id the `ah agent`

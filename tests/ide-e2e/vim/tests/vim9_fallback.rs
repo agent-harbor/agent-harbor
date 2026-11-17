@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -583,8 +584,10 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
-                        terminal |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
+                        terminal |= matches!(
+                            status,
+                            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+                        );
                     }
                 }
             }
@@ -603,7 +606,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let task_status = task.get("status").and_then(Value::as_str).unwrap_or("");
         let task_terminal = matches!(
             task_status,
-            "completed" | "failed" | "cancelled" | "stopped"
+            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
         );
 
         if terminal && task_terminal && last_counts.as_ref() == Some(&session_event_counts) {
@@ -1086,7 +1089,7 @@ fn vim9_timeout_artifacts_preserve_partial_process_output() -> Result<()> {
 fn ensure_vim9_requirements() -> Result<()> {
     let output = StdCommand::new("vim")
         .arg("--version")
-        .output()
+        .reliable_output()
         .context("running vim --version")?;
     if !output.status.success() {
         bail!(
@@ -1202,7 +1205,7 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
     let output = StdCommand::new("git")
         .args(args)
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if !output.status.success() {
         bail!(

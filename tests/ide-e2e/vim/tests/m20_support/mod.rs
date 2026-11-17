@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -130,7 +131,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<()> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(root)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", root.display()))?;
     if !output.status.success() {
         bail!(
@@ -491,7 +492,7 @@ pub fn nix_vim_plugin_paths(attrs: &[&str]) -> Result<Vec<PathBuf>> {
                 &expr,
             ])
             .current_dir(&repo)
-            .output()
+            .reliable_output()
             .with_context(|| format!("building Neovim plugin {attr} through Nix"))?;
         if !output.status.success() {
             bail!(

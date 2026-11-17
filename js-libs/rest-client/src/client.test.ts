@@ -122,6 +122,28 @@ describe('ApiClient', () => {
     expect(withoutInit?.body).toBeUndefined();
   });
 
+  // specs/REST-Service/API.md § Viewing heartbeat: a PUT to the session's
+  // `viewing` path with no body, answered `204 No Content`.
+  it('sends the viewing heartbeat as a bodiless PUT', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 204,
+      headers: new Headers(),
+      text: async () => '',
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(client.putSessionViewing('sess/1')).resolves.toBeUndefined();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/sessions/sess%2F1/viewing');
+    expect(init?.method).toBe('PUT');
+    expect(init?.body).toBeUndefined();
+  });
+
   it('serializes listTasks filters with REST query names', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -1253,6 +1275,28 @@ describe('ApiClient account limits', () => {
       'http://example.test/api/v1/account-limits?provider=anthropic&agent=claude&sort=provider&changed_since=0',
       'http://example.test/api/v1/account-limits',
       'http://example.test/api/v1/account-limits/claude%3Awork-a',
+    ]);
+  });
+
+  it('reads the account picker items with the REST query names', async () => {
+    const items = { agent: 'claude', pinned: false, strategies: [], accounts: [] };
+    const fetchMock = jsonFetch(items);
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(await client.getAccountPicker({ agent: 'claude' })).toEqual(items);
+    await client.getAccountPicker({
+      agent: 'codex',
+      sessionId: 'sess 1',
+      repo: 'https://github.com/example/repo.git',
+    });
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(urls).toEqual([
+      'http://example.test/api/v1/account-picker?agent=claude',
+      'http://example.test/api/v1/account-picker?agent=codex&sessionId=sess+1&repo=https%3A%2F%2Fgithub.com%2Fexample%2Frepo.git',
     ]);
   });
 

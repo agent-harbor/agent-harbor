@@ -18,6 +18,7 @@ repository.workspace = true
 # an isolated run's Extra writes and publish-audit appends outside its home
 # (and `/tmp` is not a real location on Windows).
 ah-core = { workspace = true }
+ah-process-output = { workspace = true }
 
 # The MCP `type` field reuses the shared transport enum so an Extra's MCP
 # server declaration parses identically to the rest of the codebase.
@@ -62,6 +63,9 @@ ah-vault-crypto = { workspace = true }
 # Hex encoding for publisher public keys + signatures in on-disk artifacts.
 hex = { workspace = true }
 
+# Proposal ids are ULIDs: 80 random bits from a v4 UUID.
+uuid = { workspace = true }
+
 # Timestamps on audit records.
 chrono = { workspace = true }
 
@@ -82,8 +86,20 @@ fs2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The built-in finance connector tests resolve each manifest's
+# `shield_patterns` in the Outbound Secret Shielding registry
+# (`ah_active_proxy::shield`), which this crate does not otherwise link.
+ah-active-proxy = { workspace = true }
 tempfile = { workspace = true }
+
+[features]
+# Fixtures for the Connector Tool Gateway tests (a local stub MCP server and the
+# connector manifests): enabled by the crates whose tests exercise the gateway.
+test-support = []
 
 [target.'cfg(unix)'.dependencies]
 # Nonblocking open allows rejecting FIFOs without hanging before fstat.
 libc = { workspace = true }
+# The connector proposal directory refuses one another user owns: compared with this
+# process's effective uid (the crate forbids `unsafe`, so not raw `libc`).
+nix = { workspace = true, features = ["user"] }

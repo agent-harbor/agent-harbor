@@ -298,9 +298,19 @@ impl MockServerDependencies {
                         as Arc<dyn crate::credentials_provider::CredentialsProvider>,
                 )
             });
+        // A server with a recordings directory writes it through a registry,
+        // which keeps the recording summaries the session list reads
+        // (`crate::recording_summaries`), as `dependencies.rs` wires it.
+        let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
+            Arc::new(crate::ahr_events::AhrEventWriterRegistry::new(
+                recordings_dir.clone(),
+                config.event_storage_policy,
+            ))
+        });
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -333,12 +343,15 @@ impl MockServerDependencies {
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),
             server_port: None,
-            ahr_event_writers: None,
+            ahr_event_writers,
             tray_metrics: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -350,6 +363,7 @@ impl MockServerDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
@@ -527,6 +541,7 @@ impl MockServerDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),
@@ -551,6 +566,9 @@ impl MockServerDependencies {
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
         };
+        // The recording summaries the session list reads, kept as a server
+        // keeps them; the backfill task ends with the test's runtime.
+        crate::recording_summaries::start(&state);
 
         Ok(Self {
             state,
@@ -2194,6 +2212,7 @@ impl RealAgentDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2232,6 +2251,9 @@ impl RealAgentDependencies {
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -2243,6 +2265,7 @@ impl RealAgentDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
@@ -2404,6 +2427,7 @@ impl RealAgentDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),
@@ -2425,6 +2449,9 @@ impl RealAgentDependencies {
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
         };
+        // The recording summaries the session list reads, kept as a server
+        // keeps them; the backfill task ends with the test's runtime.
+        crate::recording_summaries::start(&state);
 
         Ok(Self {
             state,

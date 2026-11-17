@@ -743,7 +743,13 @@ fn test_session_supervision_verification_status_vocabulary() {
 #[test]
 fn test_session_supervision_verification_registry_org_scope() {
     let log = unique_log("test_session_supervision_verification_registry_org_scope");
-    let mapping = REQUIREMENT_TEST_MANIFEST[0];
+    // The fixture registers its owner as `pending`, and validation requires the
+    // manifest status to equal the registry status, so the fixture needs an
+    // owner that the manifest still lists as planned.
+    let mapping = *REQUIREMENT_TEST_MANIFEST
+        .iter()
+        .find(|mapping| mapping.owner.status == RequirementOwnerStatus::Planned)
+        .expect("the manifest keeps at least one planned owner");
     let expected = HashSet::from([mapping.requirement_id.to_string()]);
     let entry = format!(
         "    - test_name: {}\n      status: pending\n",
@@ -867,10 +873,13 @@ fn test_session_supervision_surface_and_agent_inventory_exhaustive() {
     }
     assert_eq!(AGENT_RECOVERY_INVENTORY.len(), AgentSoftware::all().len());
     assert!(
-        AGENT_RECOVERY_INVENTORY
-            .iter()
-            .all(|entry| entry.evidence == CapabilityEvidence::Unproven),
-        "M0 must not claim support before real-agent interruption evidence"
+        AGENT_RECOVERY_INVENTORY.iter().all(|entry| match entry.evidence {
+            CapabilityEvidence::Unproven => true,
+            CapabilityEvidence::Supported { evidence_test, .. } =>
+                evidence_test == "test_session_supervision_native_resume_history_matrix",
+        }),
+        "support is claimed only with the M2 real-agent evidence, the native resume history \
+         matrix"
     );
     for alias in AgentSoftware::canonical_aliases() {
         let spelling = match alias.match_rule {
@@ -1064,7 +1073,7 @@ fn test_session_supervision_current_behavior_characterizations() {
 fn test_session_supervision_capability_output_is_generated() {
     let log = unique_log("test_session_supervision_capability_output_is_generated");
     let output = render_capability_report_markdown();
-    assert!(output.contains("Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`"));
+    assert!(output.contains("Generated from `ah_recovery_capability::registry()`"));
     assert_eq!(
         output.lines().filter(|line| line.starts_with("| ")).count(),
         AgentSoftware::all().len() + 1
@@ -1251,6 +1260,7 @@ fn test_session_supervision_tlc_model_and_negative_controls() {
 #[cfg(windows)]
 #[test]
 fn test_session_supervision_windows_atomic_tool_cache_publication() {
+    use ah_process_output::ReliableOutput;
     let log = unique_log("test_session_supervision_windows_atomic_tool_cache_publication");
     let root = repository_root();
     // Windows PowerShell 5.1 does not populate `$PSScriptRoot` when `-File`
@@ -1287,7 +1297,7 @@ fn test_session_supervision_windows_atomic_tool_cache_publication() {
         .arg(&harness)
         .arg("-LogRoot")
         .arg(&harness_log_root)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!(
                 "launch atomic-cache harness: {error}; log={}",

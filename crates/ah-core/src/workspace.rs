@@ -291,16 +291,22 @@ pub fn write_workspace_config(root: &Path, config: &WorkspaceConfig) -> anyhow::
     } else {
         marker
     };
+    std::fs::write(&path, render_workspace_config(config)?)?;
+    Ok(path)
+}
+
+/// The text [`write_workspace_config`] writes for `config`. Exposed so a writer
+/// that must not go through a path (the descriptor-relative template apply in
+/// `ah-workspace-template`) produces byte-identical files.
+pub fn render_workspace_config(config: &WorkspaceConfig) -> anyhow::Result<String> {
     let rendered = toml::to_string_pretty(config)?;
     // An all-default declaration renders as nothing; a header keeps the file
     // clearly intentional and human-editable.
-    let content = if rendered.trim().is_empty() {
+    Ok(if rendered.trim().is_empty() {
         "# Agent Harbor workspace configuration\n# See: ah workspace show\n".to_string()
     } else {
         rendered
-    };
-    std::fs::write(&path, content)?;
-    Ok(path)
+    })
 }
 
 fn make_workspace(
@@ -476,8 +482,16 @@ fn load_workspace_config(workspace_root: &Path) -> Result<WorkspaceConfig, Strin
         }
         Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
     };
-    toml::from_str(&content)
-        .map_err(|error| format!("{} is invalid: {}", path.display(), error.message()))
+    parse_workspace_config(&content)
+        .map_err(|message| format!("{} is invalid: {message}", path.display()))
+}
+
+/// Parse the text of a `.ah-workspace` declaration. Exposed so a reader that
+/// must not go through a path (the handle-relative template planner in
+/// `ah-workspace-template`) parses exactly what the detector parses. The error
+/// is the parser's message, without a file name.
+pub fn parse_workspace_config(content: &str) -> Result<WorkspaceConfig, String> {
+    toml::from_str(content).map_err(|error| error.message().to_string())
 }
 
 #[cfg(test)]

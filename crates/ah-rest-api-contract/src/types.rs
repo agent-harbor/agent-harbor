@@ -273,6 +273,21 @@ pub enum SessionStatus {
     /// SSZ tag enum, so a variant's position is its wire tag and the existing
     /// variants must keep theirs.
     Interrupted,
+    /// **A hard spend circuit-breaker paused the session.**
+    ///
+    /// A resumable parked state (`specs/Spend-Circuit-Breakers.md`
+    /// § "`SessionStatus::PausedByBudget`"): like an agent waiting for input it
+    /// holds no LLM request and keeps its working tree, snapshots and
+    /// conversation, and unlike `Failed` it is resumed by a budget approval.
+    /// Its structured pause metadata is the [`BudgetPauseState`] carried by the
+    /// session's latest [`SessionEvent::BudgetCircuitBreakerTripped`].
+    ///
+    /// Not terminal: the session's events continue after an approval. Spelled
+    /// `paused_by_budget` on the wire (the enum's `lowercase` rule would give
+    /// `pausedbybudget`). Appended after [`SessionStatus::Interrupted`] so the
+    /// SSZ tags of the existing variants are unchanged.
+    #[serde(rename = "paused_by_budget")]
+    PausedByBudget,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -292,6 +307,7 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Finished => "finished",
             SessionStatus::Reclaimed => "reclaimed",
             SessionStatus::Interrupted => "interrupted",
+            SessionStatus::PausedByBudget => "paused_by_budget",
         };
         write!(f, "{}", status_str)
     }
@@ -324,7 +340,8 @@ impl SessionStatus {
             | SessionStatus::Cancelled
             | SessionStatus::Finished
             | SessionStatus::Reclaimed
-            | SessionStatus::Interrupted => SessionLiveness::Dormant,
+            | SessionStatus::Interrupted
+            | SessionStatus::PausedByBudget => SessionLiveness::Dormant,
         }
     }
 
@@ -402,6 +419,7 @@ impl SessionStatus {
             "finished" => SessionStatus::Finished,
             "reclaimed" => SessionStatus::Reclaimed,
             "interrupted" => SessionStatus::Interrupted,
+            "paused_by_budget" => SessionStatus::PausedByBudget,
             _ => return None,
         })
     }
@@ -426,6 +444,7 @@ impl SessionStatus {
             SessionStatus::Finished,
             SessionStatus::Reclaimed,
             SessionStatus::Interrupted,
+            SessionStatus::PausedByBudget,
         ]
     }
 }
@@ -494,6 +513,9 @@ impl From<SessionStatus> for ah_domain_types::TaskState {
             // while it was written as `stopped`; giving the parent task a
             // meaning of its own is not part of NI-OD5.
             SessionStatus::Interrupted => TaskState::Stopped,
+            // A budget pause is a pause: the task resumes when the budget is
+            // approved.
+            SessionStatus::PausedByBudget => TaskState::Paused,
         }
     }
 }
@@ -3299,7 +3321,10 @@ pub struct SessionActivity {
     /// Last three public events, oldest first, for initial activity rendering.
     #[serde(default)]
     pub recent_events: Vec<serde_json::Value>,
-    /// Provider or execution error for a failed session.
+    /// Provider or execution error for a `failed` session, or the first error
+    /// an `interrupted` session's execution recorded, such as
+    /// `agent exited with status N` for an agent that crashed (exited with a
+    /// non-zero code nobody's stop explains). Absent for every other status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// The `outcome:` the session's own report states — `done`, `partial`,
@@ -3419,6 +3444,17 @@ pub struct SessionActivity {
     // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_upgrade_pending: bool,
+    /// The session is `running` and its runner aborted the preparation of an
+    /// agent upgrade for this reason (a code such as `quit-unknown` or
+    /// `composer-not-cleared`; never `input`, which the runner retries by
+    /// itself). Clients show it as `failed (<reason>)`. The daemon clears it
+    /// when it asks the runner again, which it does only when the pending
+    /// change changed or someone ran `ah upgrade`. Absent otherwise and from
+    /// servers that predate it.
+    // specs/Live-Upgrades.md § Stop and resume ("What the daemon does with the
+    // runner's frames"), § Display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade_failed: Option<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -3537,8 +3573,42 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent waits on a person's approval of an irreversible outward
+    /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
+    ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
+    /// A hard spend circuit-breaker paused the session (or a campaign's
+    /// sessions) and a person with `spend.approve` authority must top the
+    /// budget up (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox
+    /// Escalation & Notification Routing"). Its details are
+    /// [`InboxItem::budget`].
+    BudgetApprovalRequired,
+}
+
+/// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
+/// on (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+/// Notification Routing"). One item stands for every session paused on the
+/// same tripped cap: a campaign's (or a higher scope's) pause is approved
+/// once, not once per sub-session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBudgetApproval {
+    /// The tripped cap, as the earliest paused session recorded it.
+    pub pause: BudgetPauseState,
+    /// The campaign (task) the paused sessions belong to, when the item is
+    /// one campaign's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<String>,
+    /// Every session paused on this cap, earliest first; the item's
+    /// `session` is the first.
+    pub paused_sessions: Vec<String>,
+    /// Seconds left, at the response's `generatedAt`, before the item
+    /// session's prompt cache is expected to expire; absent when no warm
+    /// cache is known. Resuming before then avoids re-writing the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_in_secs: Option<u64>,
 }
 
 /// Why an inbox item is boosted one priority level
@@ -3662,6 +3732,9 @@ pub struct InboxItem {
     /// The session's warmth estimate, as on the session list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The budget approval, for a `budget_approval_required` item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<InboxBudgetApproval>,
     /// The connected server the item lives on, on a daemon that merges its
     /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
@@ -3690,6 +3763,11 @@ pub struct InboxResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<InboxDegradedServer>,
 }
+
+/// How often a surface showing a session sends its viewing heartbeat
+/// (`PUT /api/v1/sessions/{id}/viewing`), against the server's 60 s hold
+/// (operator decision, 2026-11-11). Every surface sends at this cadence.
+pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `POST /api/v1/inbox/items/{itemId}/claim`: the Manager about to decide
 /// the item (`specs/REST-Service/API.md` § Claim an inbox item).
@@ -3769,6 +3847,15 @@ pub struct SessionView {
     /// origin; `None` for every other session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<DirectSessionOrigin>,
+    /// Whether the session's durable row already holds the terminal status
+    /// `status` reports. While a row is not terminal the API reports the latest
+    /// status event, and a session's end reaches its event log before the
+    /// server has torn the session down and written the row
+    /// ([Session-Lifecycle.md](specs/Session-Lifecycle.md)). A client that keeps
+    /// a record of the finished session (its conversation export, say) waits
+    /// for this. Only `GET /api/v1/sessions/{id}` resolves it; `false` elsewhere.
+    #[serde(default, rename = "terminalStatusPersisted")]
+    pub terminal_status_persisted: bool,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -3852,7 +3939,15 @@ impl SessionView {
             liveness,
             account_affinity: None,
             origin: None,
+            terminal_status_persisted: false,
         }
+    }
+
+    /// Record whether the durable row holds the terminal status reported.
+    #[must_use]
+    pub fn with_terminal_status_persisted(mut self, persisted: bool) -> Self {
+        self.terminal_status_persisted = persisted;
+        self
     }
 
     /// Record the session's account affinity (`RAR6`).
@@ -5247,6 +5342,17 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, in tokens, as the component
+    /// that held the request decided (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ1, "The effective context window"); `None` when it did not say.
+    ///
+    /// **JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`
+    /// § Wire compatibility of the SSZ union, rule 2), so the field is left
+    /// out of the SSZ encoding and decodes as `None` there. Its JSON form is an
+    /// optional key, which a reader of an older build ignores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5281,6 +5387,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             completed_at_ms: record.completed_at_ms,
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
+            context_window_tokens: record.context_window_tokens,
         }
     }
 }
@@ -5305,6 +5412,7 @@ impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
             started_at_ms: event.started_at_ms,
             completed_at_ms: event.completed_at_ms,
             first_usage_at_ms: event.first_usage_at_ms,
+            context_window_tokens: event.context_window_tokens,
         }
     }
 }
@@ -6408,6 +6516,235 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: a limit of the session's hierarchy reached its soft
+/// threshold for the first time in its window
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3). Emitted once per
+/// crossing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionSpendWarningEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The soft threshold that was crossed, 0-100.
+    pub soft_warn_percent: u8,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The structured pause metadata of a session in
+/// [`SessionStatus::PausedByBudget`] (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`"): which cap tripped, by how much, and
+/// the top-up the approval surfaces offer first.
+///
+/// Amounts are the unit's integer, as in the ledger: microdollars for `usd`,
+/// tokens for `tokens`, basis points of the window for
+/// `subscription_window_percent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetPauseState {
+    /// When the cap tripped (ms since the Unix epoch).
+    pub tripped_at_ms: u64,
+    /// `branch`, `campaign`, `role:<id>`, `department:<id>` or `org`.
+    pub scope: String,
+    /// `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    pub window: String,
+    /// `usd`, `tokens` or `subscription_window_percent`.
+    pub unit: String,
+    /// The cap in force when it tripped, approved top-ups in the window
+    /// included.
+    pub limit_value: u64,
+    /// The spend in the window that tripped it.
+    pub spent_value: u64,
+    /// The top-up offered first ([`BudgetPauseState::suggested_top_up_for`]).
+    pub suggested_top_up: u64,
+}
+
+impl BudgetPauseState {
+    /// The default top-up for a cap of `limit` that tripped at `spent`: a
+    /// quarter of the cap (rounded up, at least one unit) above what has been
+    /// spent, so that approving it leaves the window a quarter of its cap of
+    /// headroom rather than re-tripping on the next turn
+    /// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+    #[must_use]
+    pub fn suggested_top_up_for(limit: u64, spent: u64) -> u64 {
+        let quarter = limit.div_ceil(4).max(1);
+        spent.saturating_sub(limit).saturating_add(quarter)
+    }
+}
+
+/// Spend circuit-breaker: a hard cap of the session's hierarchy tripped and the
+/// session is paused (`specs/Spend-Circuit-Breakers.md` § "Boundary 1" and
+/// § "Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
+///
+/// The session's recorder writes it from the proxy's breaker signal: when a
+/// settled turn takes a limit to its hard threshold, and when the turn gate
+/// refuses a turn because a limit already stands there (the sibling of a
+/// campaign whose cap another session tripped). The server answers it by
+/// moving the session to [`SessionStatus::PausedByBudget`]. Its fields are the
+/// session's [`BudgetPauseState`] ([`Self::budget_pause`]).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetCircuitBreakerTrippedEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or
+    /// `monthly`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that tripped: `usd`, `tokens` or
+    /// `subscription_window_percent`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The limit's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+    /// [`BudgetPauseState::suggested_top_up`].
+    pub suggested_top_up: u64,
+    /// When the cap tripped (ms since the Unix epoch).
+    pub tripped_at_ms: u64,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
+impl SessionBudgetCircuitBreakerTrippedEvent {
+    /// The trip of `limit` in `unit` on `scope`'s `window` at `spent`, at
+    /// `tripped_at_ms`; the suggested top-up is
+    /// [`BudgetPauseState::suggested_top_up_for`].
+    #[must_use]
+    pub fn new(
+        scope: &str,
+        window: &str,
+        unit: &str,
+        limit: u64,
+        spent: u64,
+        hard_limit_percent: u8,
+        tripped_at_ms: u64,
+    ) -> Self {
+        Self {
+            scope: scope.as_bytes().to_vec(),
+            window: window.as_bytes().to_vec(),
+            unit: unit.as_bytes().to_vec(),
+            limit,
+            spent,
+            hard_limit_percent,
+            suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
+            tripped_at_ms,
+            timestamp: tripped_at_ms / 1_000,
+        }
+    }
+
+    /// The pause metadata this trip gives the session.
+    #[must_use]
+    pub fn budget_pause(&self) -> BudgetPauseState {
+        BudgetPauseState {
+            tripped_at_ms: self.tripped_at_ms,
+            scope: String::from_utf8_lossy(&self.scope).into_owned(),
+            window: String::from_utf8_lossy(&self.window).into_owned(),
+            unit: String::from_utf8_lossy(&self.unit).into_owned(),
+            limit_value: self.limit,
+            spent_value: self.spent,
+            suggested_top_up: self.suggested_top_up,
+        }
+    }
+}
+
+/// Spend circuit-breaker: a person with `spend.approve` authority raised the
+/// tripped ceiling, and the session is resumed
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// The audit row is the `spend_budget_overrides` row named by
+/// `override_id`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetOverrideApprovedEvent {
+    /// The `spend_budget_overrides` row. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub override_id: Vec<u8>,
+    /// The scope whose ceiling was raised, spelled as in
+    /// [`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window of the raised ceiling. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit of the top-up. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The top-up, in the unit's integer.
+    pub delta: u64,
+    /// The effective ceiling after the top-up, in the unit's integer.
+    pub new_limit: u64,
+    /// The approving person (`[[org.people]]` id), or the approving account
+    /// when the workspace has no organization context. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub approved_by: Vec<u8>,
+    /// The approver's note, empty when none was given. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub reason: Vec<u8>,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -6769,6 +7106,48 @@ pub struct SessionLoginRequiredEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session parked because an **irreversible
+/// outward step** it prepared waits on a person's approval
+/// (`specs/Interactive-Login-Requests.md` § Approval requests, APR-AREQ1).
+///
+/// The sibling of [`SessionLoginRequiredEvent`] and handled the same way: it is
+/// emitted **alongside** [`SessionEvent::SessionAwaitingInput`] (see
+/// [`crate::SessionEvent::approval_required`]) and released **only** by
+/// delivering the decision through `Session::deliver` (which emits
+/// `SessionResumed{deliverer = system}`). The inbox card keys off it,
+/// correlated to the approval request by `request`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionApprovalRequiredEvent {
+    /// The approval request id that opened the wait; correlates with the
+    /// [`SessionAwaitingInputEvent::request`] emitted for the same park.
+    /// UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The Organizational-Context category a decider must hold
+    /// (`publication.approve`, `spend.approve`, `legal.approve`). UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub category: Vec<u8>,
+    /// One line saying what will happen if the step is approved. UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub summary: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// SSZ has no signed integer type, so a signed field is carried as the
 /// two's-complement bit pattern of a fixed 8-byte `u64` (the same width and
 /// layout as the `u64` fields beside it). JSON keeps the natural signed
@@ -7045,6 +7424,62 @@ pub struct SessionGitCommitPatchIdEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub patch_id_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
+/// Badge attribution: the private digest of the message of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitMessageDigest`].
+///
+/// Emitted right after the commit event it refines (and after its
+/// [`SessionGitCommitPatchIdEvent`], when the commit has one), for every
+/// commit whose message is not empty. The per-user ledger uses it to count
+/// once a commit it cannot match by patch id — one recorded before patch ids
+/// existed, a merge, an empty commit — when another form of the same commit
+/// carrying the same message was recorded close in time
+/// (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). The message itself never leaves the executor; the digest is
+/// private like the fingerprints, because a short or common message can be
+/// confirmed by hashing a guess. A reader that does not know this event
+/// still counts the commit, without that deduplication.
+//
+// A variant of its own for the reason `SessionGitCommitPatchIdEvent` is one:
+// the commit event keeps the layout the previous fleet pin decodes
+// (specs/Live-Upgrades.md LU-AREQ7).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitMessageDigestEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// 64 lowercase hex chars:
+    /// `SHA256("ah-badge-msg-v1:" || canonical message)`, where the canonical
+    /// message is the commit's subject and body with line endings, trailing
+    /// whitespace and surrounding blank lines normalized
+    /// (`ah_badge_attribution::identity::canonical_commit_message`).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub message_digest_sha256: Vec<u8>,
     /// The commit event's `timestamp`.
     pub timestamp: u64,
 }
@@ -7376,6 +7811,34 @@ pub enum SessionEvent {
     /// ([`UsageTimingFold`]). Appended last so every earlier SSZ union index
     /// is unchanged.
     LlmUsageTiming(SessionLlmUsageTimingEvent),
+    /// Session-lifecycle: the session parked because an **irreversible outward
+    /// step** it prepared waits on a person's approval, awaiting the decision
+    /// via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,
+    /// mirroring `LoginRequired`. Appended last so every earlier SSZ union
+    /// index is unchanged. See `specs/Interactive-Login-Requests.md`
+    /// § Approval requests.
+    ApprovalRequired(SessionApprovalRequiredEvent),
+    /// Badge attribution: the private message digest of the commit the
+    /// preceding `SessionGitCommitAttributed` named
+    /// (`specs/Public-Telemetry-Badges.md`). Appended last so every earlier
+    /// SSZ union index is unchanged; a reader that does not know it drops it
+    /// and keeps the commit.
+    SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    /// Appended last so every earlier SSZ union index is unchanged: it was
+    /// first declared between `ProxyRateLimitAbsorbed` and
+    /// `DispatcherRestarted`, which moved the selector of every variant from
+    /// `DispatcherRestarted` on by one against the fleet's pin.
+    SpendWarning(SessionSpendWarningEvent),
+    /// Spend circuit-breaker: a hard cap tripped and the session is paused
+    /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). Appended last
+    /// so every earlier SSZ union index is unchanged.
+    BudgetCircuitBreakerTripped(SessionBudgetCircuitBreakerTrippedEvent),
+    /// Spend circuit-breaker: a budget approval raised the tripped ceiling
+    /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
+    /// Trail"). Appended last so every earlier SSZ union index is unchanged.
+    BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7563,6 +8026,9 @@ impl SessionEvent {
             SessionEvent::SessionEnded(event) => event.timestamp,
             SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
+            SessionEvent::SpendWarning(event) => event.timestamp,
+            SessionEvent::BudgetCircuitBreakerTripped(event) => event.timestamp,
+            SessionEvent::BudgetOverrideApproved(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
@@ -7570,6 +8036,7 @@ impl SessionEvent {
             SessionEvent::Participant(event) => event.timestamp,
             SessionEvent::ContextInjection(event) => event.timestamp,
             SessionEvent::LoginRequired(event) => event.timestamp,
+            SessionEvent::ApprovalRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
@@ -7590,6 +8057,7 @@ impl SessionEvent {
             SessionEvent::LlmUsage(event) => event.timestamp,
             SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
+            SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
         }
     }
 
@@ -8548,6 +9016,26 @@ impl SessionEvent {
             request: request.into().into_bytes(),
             provider: provider.into().into_bytes(),
             surface: surface.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create an `ApprovalRequired` lifecycle event: the session parked
+    /// because the step summarized by `summary` waits on a person holding
+    /// `category`, correlated with the `request` (the approval request id,
+    /// the same id carried by the `SessionAwaitingInput` emitted for the same
+    /// park). Mirrors [`Self::login_required`]. See
+    /// `specs/Interactive-Login-Requests.md` § Approval requests.
+    pub fn approval_required(
+        request: impl Into<String>,
+        category: impl Into<String>,
+        summary: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::ApprovalRequired(SessionApprovalRequiredEvent {
+            request: request.into().into_bytes(),
+            category: category.into().into_bytes(),
+            summary: summary.into().into_bytes(),
             timestamp,
         })
     }
@@ -16112,6 +16600,12 @@ pub struct UserPreferences {
     /// Persisted WebUI voice settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_preferences: Option<UserVoicePreferences>,
+    /// The WebUI's **Show real cost** choice: the cost and spending-rate chips
+    /// show the real figure when `true` and the API-equivalent one when
+    /// `false`. Absent until set; a client reads absent as `true`
+    /// (`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_real_cost: Option<bool>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.

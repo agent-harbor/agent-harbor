@@ -94,6 +94,15 @@ pub struct RemoteLlmProxyLaunch {
     /// hint (decision Q34): a fork's inherited account, a resumed or migrated
     /// session's.
     associated_account: Option<String>,
+    /// The agent conversation the operator's passthrough arguments continue
+    /// (`--resume <id>`, with or without `--fork-session`; `codex exec
+    /// resume|fork <id>`), sent as `continues_native_session` so the proxy
+    /// keeps the conversation on the account that holds its prompt cache
+    /// (RAR-AREQ6, decision Q119).
+    continues_native_session: Option<String>,
+    /// The Manager's feed stage for this launch (`ah agent start
+    /// --manager-feed`), sent as `manager_feed`.
+    manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -121,6 +130,23 @@ impl RemoteLlmProxyLaunch {
     ) -> Self {
         self.llm_policy = llm_policy;
         self.associated_account = associated_account;
+        self
+    }
+
+    /// Name the agent conversation the launch continues (decision Q119),
+    /// read from its passthrough arguments
+    /// ([`continued_native_session`]).
+    pub fn with_continued_native_session(mut self, conversation: Option<String>) -> Self {
+        self.continues_native_session = conversation;
+        self
+    }
+
+    /// Name the Manager feed stage the session's proxy runs (FM-AREQ36).
+    pub fn with_manager_feed(
+        mut self,
+        spec: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    ) -> Self {
+        self.manager_feed = spec;
         self
     }
 
@@ -697,6 +723,8 @@ pub fn resolve_for_launch(
         opened: None,
         llm_policy: None,
         associated_account: None,
+        continues_native_session: None,
+        manager_feed: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
@@ -758,6 +786,22 @@ pub async fn open_capture_session(
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4())),
         account,
     );
+    // FM-AREQ36: a launch that joins its recorder's capture session needs the
+    // Manager's feed stage in that session's request; one opened without it
+    // would run the baseline with no stage.
+    let unfed_join = match (launch.manager_feed.as_ref(), joined_capture_session()) {
+        (Some(spec), Some(joined)) => {
+            joined.url == launch.proxy.url.origin()
+                && !joined_session_carries_manager_feed(&joined, spec)
+        }
+        _ => false,
+    };
+    if unfed_join {
+        anyhow::bail!(
+            "--manager-feed: the capture session this launch joins was opened without the \
+             Manager's feed stage, and a baseline without its stage would make model turns"
+        );
+    }
     if launch.opened.is_some()
         || joined_capture_session().is_some_and(|joined| joined.url == launch.proxy.url.origin())
     {
@@ -766,10 +810,59 @@ pub async fn open_capture_session(
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
         .context("prepare the remote LLM proxy client")?
         .with_connect_retry(launch.connect_retry.clone());
-    match client.prepare(&params).await {
+    let mut params = params;
+    let mut prepared = client.prepare(&params).await;
+    // Decision Q119: a proxy host that predates `continues_native_session`
+    // refuses it as an unknown field, and opened nothing. The continuation
+    // is then opened without it, on whatever account that proxy selects:
+    // the launch loses the conversation's prompt cache, not its start.
+    if prepared
+        .as_ref()
+        .is_err_and(|error| retries_without_continuation(&params, error))
+    {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "remote_llm_proxy_capture_session",
+            proxy = %launch.proxy.url.origin(),
+            "the remote LLM proxy refused the capture-session request as invalid; it may \
+             predate decision Q119 and not take the conversation this launch continues, so the \
+             request is sent once more without it, and the launch may get another account \
+             than the one that holds the conversation's prompt cache"
+        );
+        params.continues_native_session = None;
+        // The relay's capture-session request (`prepare_relay`, its
+        // re-registration) is built from the launch again: it must be the
+        // request this proxy accepted.
+        launch.continues_native_session = None;
+        prepared = client.prepare(&params).await;
+    }
+    match prepared {
         Ok(prepared) => {
             let issued = prepared.capture_session;
             log_capture_session_opened(launch.proxy.url.origin(), &issued);
+            // The issue's "say that it changes the account": a continuation
+            // the proxy did not bind by its conversation (no record yet, or
+            // the record's account is limited or no longer permitted) may
+            // start without the conversation's prompt cache.
+            if let Some(conversation) = params.continues_native_session.as_deref() {
+                let kept = matches!(
+                    issued.selection_reason.as_deref(),
+                    Some("native_session_affinity" | "session_affinity" | "named" | "only_account")
+                );
+                if !kept {
+                    tracing::warn!(
+                        component = "ah-cli",
+                        operation = "remote_llm_proxy_capture_session",
+                        native_session_id = %conversation,
+                        account = issued.account.as_deref().unwrap_or(""),
+                        selection_reason = issued.selection_reason.as_deref().unwrap_or(""),
+                        "the launch continues an agent conversation, but the remote LLM proxy \
+                         did not bind it to the account that served the conversation (none is \
+                         recorded, or that account cannot be used now): its prompt cache may \
+                         not be reused"
+                    );
+                }
+            }
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -800,6 +893,39 @@ pub async fn open_capture_session(
              fallback to direct provider access for this failure): {error}",
             launch.proxy.url
         )),
+    }
+}
+
+/// Refuses a remote-mode launch that chose an automatic strategy the proxy
+/// host does not serve.
+///
+/// The proxy host chooses the account of a remote-mode launch, and today it
+/// serves only the scored selection (`balanced`, with `auto` as its alias): the
+/// capture-session request has no `selection_strategy` and a host advertises no
+/// `selection_strategies` (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// ASTR-AREQ1, "How a strategy name travels"; the gap is recorded in
+/// `issues/2026-11-12-remote-proxy-hosts-serve-no-selection-strategies-so-a-launch-choice-of-highest-limit-or-round-robin-never-reaches-the-proxy.org`).
+/// `--accounts-strategy highest-limit` or `round-robin` would otherwise run on
+/// the scored selection's account without saying so, so the launch is refused
+/// naming the strategy and what the host serves, like the host's own
+/// `remote_proxy_unknown_strategy`. A named account (`--account`) is step 1 of
+/// the selection and takes no strategy, and `default` is the device's own
+/// prompting rule, which remote mode never runs.
+pub(crate) fn refuse_unserved_strategy(
+    strategy: Option<ah_credentials::SelectionStrategy>,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    use ah_credentials::SelectionStrategy;
+    match strategy {
+        Some(unserved @ (SelectionStrategy::HighestLimit | SelectionStrategy::RoundRobin))
+            if account.is_none() =>
+        {
+            anyhow::bail!(
+                "remote_proxy_unknown_strategy: --accounts-strategy {} cannot be served by the                  remote LLM proxy host, which serves only: balanced (auto is its alias); name an                  account with --account or choose balanced",
+                unserved.as_cli_str()
+            )
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1365,14 +1491,78 @@ fn capture_params(
     session_id: &str,
     account: Option<&str>,
 ) -> CaptureSessionParams {
-    session_params(
-        agent,
-        session_id,
-        account,
-        launch.associated_account.as_deref(),
-        launch.llm_policy.as_ref(),
+    CaptureSessionParams {
+        continues_native_session: launch.continues_native_session.clone(),
+        manager_feed: launch.manager_feed.clone(),
+        ..session_params(
+            agent,
+            session_id,
+            account,
+            launch.associated_account.as_deref(),
+            launch.llm_policy.as_ref(),
+        )
+    }
+}
+
+/// The agent conversation a launch of `agent` with the operator's
+/// passthrough arguments `args` continues, for `continues_native_session`
+/// (decision Q119): Claude Code's `--resume <id>` (in place or with
+/// `--fork-session`), Codex's `resume|fork <id>` (also under `exec`). `None`
+/// for every other launch and agent.
+pub fn continued_native_session(agent: AgentSoftware, args: &[String]) -> Option<String> {
+    match agent {
+        AgentSoftware::Claude => ah_agents::passthrough_args::claude_continued_session_id(args),
+        AgentSoftware::Codex => ah_agents::passthrough_args::codex_continued_session_id(args),
+        _ => None,
+    }
+}
+
+/// Whether `error` is the proxy refusing a capture-session request as
+/// invalid: what a proxy host older than decision Q119 answers a request
+/// that carries `continues_native_session`, a field it does not know.
+fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
+    matches!(
+        error,
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code, .. }
+            if code == INVALID_CAPTURE_SESSION_REQUEST_CODE
     )
 }
+
+/// Whether the capture session a recorder opened (and this launch joins) was
+/// opened with exactly the Manager feed spec `spec`.
+fn joined_session_carries_manager_feed(
+    joined: &RecordedLlmProxy,
+    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> bool {
+    joined
+        .capture_request
+        .as_ref()
+        .and_then(|request| request.get("manager_feed"))
+        .and_then(|feed| {
+            serde_json::from_value::<ah_domain_types::manager_feed::ManagerFeedSpec>(feed.clone())
+                .ok()
+        })
+        .is_some_and(|carried| &carried == spec)
+}
+
+/// Whether the capture-session request is sent once more without the
+/// conversation it continues, after the proxy refused it as invalid
+/// (decision Q119). Never for a launch that carries the Manager's feed spec:
+/// a fork opened on another account than its baseline's loses the cache the
+/// stage keeps, and a proxy that does not take the spec must fail the launch,
+/// not run a baseline that makes model turns.
+fn retries_without_continuation(
+    params: &CaptureSessionParams,
+    error: &crate::llm_proxy_client::RemoteProxyClientError,
+) -> bool {
+    params.continues_native_session.is_some()
+        && params.manager_feed.is_none()
+        && refused_as_invalid_request(error)
+}
+
+/// The proxy's refusal code for a capture-session request it cannot read
+/// (`llm_api_proxy::remote::CaptureSessionError::InvalidRequest`).
+const INVALID_CAPTURE_SESSION_REQUEST_CODE: &str = "remote_proxy_invalid_capture_session_request";
 
 /// The JSON body of the capture-session request `params`, as the proxy
 /// receives it.
@@ -1398,6 +1588,9 @@ fn session_params(
         account: trimmed(account),
         associated_account: trimmed(associated_account),
         llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
+        // Set by [`capture_params`] from the launch's arguments.
+        continues_native_session: None,
+        manager_feed: None,
     }
 }
 
@@ -1408,6 +1601,17 @@ fn joined_capture_session() -> Option<RecordedLlmProxy> {
         .ok()
         .as_deref()
         .and_then(RecordedLlmProxy::parse)
+}
+
+/// What a recorded launch's capture session carries about the conversation the
+/// launch belongs to.
+#[derive(Debug, Default)]
+pub struct RecordedContinuation {
+    /// The agent conversation the passthrough arguments continue
+    /// ([`continued_native_session`]; decision Q119).
+    pub continues_native_session: Option<String>,
+    /// The Manager's feed stage for the launch (FM-AREQ36).
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 }
 
 /// For a recorded launch: when remote mode applies, open the capture session
@@ -1423,6 +1627,7 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
+    continuation: RecordedContinuation,
 ) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here. The recorded launchers are
@@ -1443,7 +1648,15 @@ pub async fn prepare_recorded_launch(
         &crate::agent::repo_llm_policy::process_credentials_config()?,
     )
     .await?;
-    let launch = launch.with_session_context(llm_policy, None);
+    // RAR-AREQ6, decision Q119: the conversation the operator's passthrough
+    // arguments continue goes with the capture session the inner launch
+    // joins, so the joined session is bound to that conversation's account.
+    let launch = launch
+        .with_session_context(llm_policy, None)
+        .with_continued_native_session(continuation.continues_native_session)
+        // FM-AREQ36: the inner launch joins this session, so the Manager's
+        // feed stage is named here or nowhere.
+        .with_manager_feed(continuation.manager_feed);
     let Some(launch) = open_capture_session(launch, Some(session_id), account, false).await? else {
         return Ok(None);
     };
@@ -2312,12 +2525,21 @@ fn wrap_in_relay(
     // specs/LLM-Traffic-Sources.md: the relay reports the session's traffic
     // sources (the proxy's request records, its own tunnel records) to the
     // recorder over the same notification endpoint a capture wrapper uses.
+    // The relay never runs under Seatbelt (decision Q93 refuses remote mode
+    // there), so it is unsandboxed or in the Linux namespace sandbox.
+    let sandbox = if inside_local_sandbox {
+        crate::agent_launchers::WrapperSandbox::LinuxNamespace
+    } else {
+        crate::agent_launchers::WrapperSandbox::None
+    };
     if let Some((socket, sink)) = crate::agent_launchers::request_capture_notification_endpoint(
         &relay.capture_session_id,
-        inside_local_sandbox,
+        sandbox,
     ) {
-        args.push("--notification-socket".into());
-        args.push(socket.into());
+        if let Some(socket) = socket {
+            args.push("--notification-socket".into());
+            args.push(socket.into());
+        }
         if let Some(sink) = sink {
             args.push("--notification-sink".into());
             args.push(sink.into());
@@ -2362,8 +2584,23 @@ fn wrap_in_relay(
     // linked `hooks.json` / `config.toml` are new paths to Codex's hook
     // trust: the user's trust is carried there (decision Q101). An ACP
     // client's arguments are the client's own, never Codex's.
+    // Codex on a held login with its WebSocket transport off: the HTTP-only
+    // provider `prepare_launch` bound to the prepared directory's login (none,
+    // or the device's own) is bound to the placeholder login instead, which
+    // only now exists.
+    let mut codex_provider_env = Vec::new();
     let agent_args = match placeholder_home {
         Some(home) if agent == AgentSoftware::Codex && !bridged => {
+            let agent_args =
+                match ah_agents::codex::bind_http_provider_to_login(&agent_args, &home.dir)
+                    .context("bind Codex's HTTP-only provider to the held login")?
+                {
+                    Some(bound) => {
+                        codex_provider_env = bound.env;
+                        bound.args
+                    }
+                    None => agent_args,
+                };
             held_placeholder::codex_args_with_carried_hook_trust(std_prepared, home, agent_args)
         }
         _ => agent_args,
@@ -2421,6 +2658,9 @@ fn wrap_in_relay(
         }
     }
     for (var, value) in placeholder_env {
+        relay_command.env(var, value);
+    }
+    for (var, value) in codex_provider_env {
         relay_command.env(var, value);
     }
     for (var, value) in agent_env {
@@ -2527,6 +2767,41 @@ mod tests {
 
     use super::*;
     use ah_config_types::llm_proxy::LlmProxyConfig;
+
+    /// ASTR-AREQ1: a strategy the proxy host does not serve is refused, never
+    /// run as `balanced`; a named account, `balanced`, its alias `auto` and no
+    /// strategy at all pass.
+    #[test]
+    fn a_strategy_the_proxy_host_does_not_serve_is_refused() {
+        use ah_credentials::SelectionStrategy as S;
+        for (strategy, name) in [
+            (S::HighestLimit, "highest-limit"),
+            (S::RoundRobin, "round-robin"),
+        ] {
+            let error = refuse_unserved_strategy(Some(strategy), None)
+                .expect_err("an unserved strategy must be refused")
+                .to_string();
+            assert!(
+                error.starts_with("remote_proxy_unknown_strategy:"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("--accounts-strategy {name}")),
+                "{error}"
+            );
+            assert!(error.contains("balanced"), "{error}");
+            // A named account is step 1 and takes no strategy.
+            refuse_unserved_strategy(Some(strategy), Some("work")).unwrap();
+        }
+        for served in [
+            None,
+            Some(S::Balanced),
+            Some(S::Default),
+            "auto".parse::<S>().ok(),
+        ] {
+            refuse_unserved_strategy(served, None).unwrap();
+        }
+    }
 
     fn section(url: &str) -> LlmProxyConfig {
         LlmProxyConfig {
@@ -2958,6 +3233,7 @@ mod tests {
         let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
             status: 502,
             code: code.to_string(),
+            message: None,
         };
         assert!(falls_back_when_unserved(&refused(NO_ACCOUNT_CODE)));
         for code in [
@@ -3683,6 +3959,67 @@ mod tests {
         );
     }
 
+    /// Decision Q119: a launch whose passthrough arguments continue an agent
+    /// conversation names it; any other launch, and an agent the proxy has
+    /// no conversation header for, sends no field (the request an older
+    /// proxy accepts). Only the proxy's invalid-request refusal is taken for
+    /// an older proxy.
+    #[test]
+    fn a_continuation_names_its_native_conversation() {
+        use crate::llm_proxy_client::RemoteProxyClientError;
+        const ID: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["--resume", ID, "--fork-session"])
+            )
+            .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Codex, &args(&["exec", "fork", ID, "q"]))
+                .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["-p", "q", "--session-id", ID])
+            ),
+            None
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Opencode, &args(&["--resume", ID])),
+            None
+        );
+
+        let body = |conversation: Option<&str>| {
+            let params = CaptureSessionParams {
+                continues_native_session: conversation.map(str::to_string),
+                ..session_params(AgentSoftware::Claude, "s", None, None, None)
+            };
+            serde_json::to_value(&params).expect("json")
+        };
+        assert_eq!(body(Some(ID))["continues_native_session"], ID);
+        assert!(body(None).get("continues_native_session").is_none());
+
+        let refused = |status: u16, code: &str| RemoteProxyClientError::ProxyRefused {
+            status,
+            code: code.to_string(),
+            message: None,
+        };
+        assert!(refused_as_invalid_request(&refused(
+            400,
+            "remote_proxy_invalid_capture_session_request"
+        )));
+        assert!(!refused_as_invalid_request(&refused(400, "Bad Request")));
+        assert!(!refused_as_invalid_request(&refused(
+            502,
+            "remote_proxy_no_account"
+        )));
+    }
+
     /// ACS-AREQ1 phase 2: which remote-mode launches run a credential shim
     /// beside the agent, and why the others substitute.
     mod credential_shim {
@@ -4119,5 +4456,79 @@ mod tests {
             );
             assert!(shim_login(AgentSoftware::Goose, None, Some(&home), None).is_none());
         }
+    }
+
+    /// The Manager feed spec rides the capture-session request, and the Q119
+    /// retry without the conversation is never taken for a launch that carries
+    /// it: a fork on another account than its baseline's would lose the cache
+    /// the feed stage exists to keep, and a proxy that refuses the spec fails
+    /// the launch.
+    #[test]
+    fn a_manager_feed_is_sent_and_never_retried_away() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+            r#"{"role":"fork","baseline_conversation":"4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11","state_dir":"/var/lib/ah/feed/c"}"#,
+        )
+        .expect("spec");
+        let params = CaptureSessionParams {
+            manager_feed: Some(spec.clone()),
+            continues_native_session: Some("4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11".into()),
+            ..session_params(AgentSoftware::Claude, "s", None, None, None)
+        };
+        let body = serde_json::to_value(&params).expect("json");
+        assert_eq!(body["manager_feed"]["role"], "fork");
+        assert!(
+            serde_json::to_value(session_params(AgentSoftware::Claude, "s", None, None, None))
+                .expect("json")
+                .get("manager_feed")
+                .is_none()
+        );
+        let refused = crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused {
+            status: 400,
+            code: INVALID_CAPTURE_SESSION_REQUEST_CODE.to_string(),
+            message: None,
+        };
+        assert!(!retries_without_continuation(&params, &refused));
+        let plain = CaptureSessionParams {
+            manager_feed: None,
+            ..params
+        };
+        assert!(retries_without_continuation(&plain, &refused));
+    }
+
+    /// A launch that joins a capture session its recorder opened must find the
+    /// Manager's feed spec in that session's request: a session opened
+    /// without it would run the baseline with no stage.
+    #[test]
+    fn a_joined_capture_session_must_carry_the_manager_feed() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+            r#"{"role":"baseline","baseline_conversation":"4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11","state_dir":"/var/lib/ah/feed/c"}"#,
+        )
+        .expect("spec");
+        let other = ah_domain_types::manager_feed::ManagerFeedSpec {
+            role: ah_domain_types::manager_feed::ManagerFeedRole::Fork,
+            ..spec.clone()
+        };
+        let joined = |request: Option<serde_json::Value>| RecordedLlmProxy {
+            url: "https://proxy.example".into(),
+            capture_session_id: "cs_1".into(),
+            placeholder: None,
+            capture_request: request,
+        };
+        let with = |feed: &ah_domain_types::manager_feed::ManagerFeedSpec| {
+            Some(serde_json::json!({ "agent": "claude", "manager_feed": feed }))
+        };
+        assert!(joined_session_carries_manager_feed(
+            &joined(with(&spec)),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(
+            &joined(with(&other)),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(
+            &joined(Some(serde_json::json!({ "agent": "claude" }))),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(&joined(None), &spec));
     }
 }

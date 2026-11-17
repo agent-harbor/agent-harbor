@@ -106,6 +106,7 @@ fn execute_test_scenario(
     command: &str,
     args: &[&str],
 ) -> std::process::ExitStatus {
+    use ah_process_output::ReliableOutput;
     let helper = find_helper_binary();
 
     // Make sure the main test process doesn't try to handshake
@@ -130,7 +131,9 @@ fn execute_test_scenario(
         cmd.arg(arg);
     }
 
-    let output = cmd.output().unwrap_or_else(|_| panic!("failed to run {} test", command));
+    let output = cmd
+        .reliable_output()
+        .unwrap_or_else(|_| panic!("failed to run {} test", command));
 
     let _ = writeln!(
         io::stdout(),
@@ -178,6 +181,7 @@ fn run_scenario_capture(
     args: &[&str],
     remote: bool,
 ) -> std::process::Output {
+    use ah_process_output::ReliableOutput;
     let helper = find_helper_binary();
 
     let mut cmd = Command::new(&helper);
@@ -195,7 +199,8 @@ fn run_scenario_capture(
         cmd.arg(arg);
     }
 
-    cmd.output().unwrap_or_else(|_| panic!("failed to run {} scenario", command))
+    cmd.reliable_output()
+        .unwrap_or_else(|_| panic!("failed to run {} scenario", command))
 }
 
 /// Query daemon state for verification (structured SSZ-based)
@@ -515,6 +520,7 @@ mod tests {
     /// Verifies that the shim performs a handshake with the daemon when the process is in the allowlist.
     #[test]
     fn shim_performs_handshake_when_allowed() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -597,7 +603,7 @@ mod tests {
                 "agentharborfs-e2e-test-helper",
             )
             .env("AGENTHARBORFS_INTERPOSE_LOG", "1")
-            .output()
+            .reliable_output()
             .expect("failed to launch helper");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1239,6 +1245,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn interpose_end_to_end_persistent_store_and_branch_view() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => poisoned.into_inner(),
@@ -1324,7 +1331,7 @@ cat lower.txt
             .env("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", &branch_dir)
             .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
             .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1")
-            .output()
+            .reliable_output()
             .expect("run a shell under the shim");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -1372,6 +1379,7 @@ cat lower.txt
     /// branch view; no mocks.
     #[test]
     fn interpose_persistent_store_survives_sigkill_and_has_one_owner() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => poisoned.into_inner(),
@@ -1446,7 +1454,7 @@ cat lower.txt
             .env("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", &branch1)
             .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
             .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1")
-            .output()
+            .reliable_output()
             .expect("run a shell under the shim");
         assert!(
             output.status.success(),
@@ -1564,6 +1572,7 @@ cat lower.txt
     /// Assert: Returns `EBADF` (invalid file descriptor)
     #[test]
     fn test_t25_1_basic_dirfd_mapping() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1602,7 +1611,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-1")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.1 test");
 
         info!(
@@ -1641,6 +1650,7 @@ cat lower.txt
     /// Assert: Now opens `/tmp/dir1/file.txt` (current working directory changed)
     #[test]
     fn test_t25_2_at_fdcwd_special_case() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1682,7 +1692,7 @@ cat lower.txt
             .arg("--test-t25-2")
             .arg(test_base.to_str().unwrap())
             .arg(temp_dir.path().to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.2 test");
 
         info!(
@@ -1719,6 +1729,7 @@ cat lower.txt
     /// Assert: Still works because fd2 maintains the mapping
     #[test]
     fn test_t25_3_file_descriptor_duplication() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1756,7 +1767,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-3")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.3 test");
 
         info!(
@@ -1793,6 +1804,7 @@ cat lower.txt
     /// Assert: Opens `/tmp/test/dir1/file.txt` (`..` resolved correctly)
     #[test]
     fn test_t25_4_path_resolution_edge_cases() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1839,7 +1851,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-4")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.4 test");
 
         info!(
@@ -1875,6 +1887,7 @@ cat lower.txt
     /// Assert: Creates `/tmp/test/newdir/file.txt`
     #[test]
     fn test_t25_5_directory_operations_with_dirfd() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1909,7 +1922,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-5")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.5 test");
 
         info!(
@@ -1953,6 +1966,7 @@ cat lower.txt
     /// Assert: File moved from `/tmp/test/src/file.txt` to `/tmp/test/dst/renamed.txt`
     #[test]
     fn test_t25_6_rename_operations_with_dirfd() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1991,7 +2005,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-6")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.6 test");
 
         info!(
@@ -2034,6 +2048,7 @@ cat lower.txt
     /// Assert: Creates symlink `/tmp/test/symlink.txt` → "target"
     #[test]
     fn test_t25_7_link_operations_with_dirfd() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2071,7 +2086,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-7")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.7 test");
 
         info!(
@@ -2108,6 +2123,7 @@ cat lower.txt
     /// Assert: Returns `EBADF`
     #[test]
     fn test_t25_9_invalid_dirfd_handling() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2145,7 +2161,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-9")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.9 test");
 
         info!(
@@ -2180,6 +2196,7 @@ cat lower.txt
     /// Assert: All operations complete successfully with correct results
     #[test]
     fn test_t25_8_concurrent_access_thread_safety() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2229,7 +2246,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-8")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.8 test");
 
         info!(
@@ -2265,6 +2282,7 @@ cat lower.txt
     /// Assert: No performance regressions or bottlenecks
     #[test]
     fn test_t25_10_performance_regression_tests() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2309,7 +2327,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-10")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.10 performance test");
 
         let duration = start_time.elapsed();
@@ -2389,6 +2407,7 @@ cat lower.txt
                 (the overlay is only visible to processes inside an AgentHarborFS sandbox; \
                 a regular test process can't access it). See doc comment for design."]
     fn test_t25_11_overlay_filesystem_semantics() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2434,7 +2453,7 @@ cat lower.txt
         let helper = find_helper_binary();
         let output = Command::new(&helper)
             .arg("--test-t25-11")
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.11 overlay test");
 
         info!(
@@ -2470,6 +2489,7 @@ cat lower.txt
     /// Assert: Each process sees its own branch context
     #[test]
     fn test_t25_12_process_isolation() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2512,7 +2532,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-12")
             .arg("/tmp/agentharborfs_test") // Pass the hardcoded path
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.12 process isolation test");
 
         info!(
@@ -2548,6 +2568,7 @@ cat lower.txt
     /// Note: This tests edge case of fd sharing across processes
     #[test]
     fn test_t25_13_cross_process_fd_sharing() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2589,7 +2610,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-13")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.13 cross-process FD sharing test");
 
         info!(
@@ -2625,6 +2646,7 @@ cat lower.txt
     /// Assert: No memory leaks in dirfd tracking
     #[test]
     fn test_t25_14_memory_leak_prevention() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2668,7 +2690,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-14")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.14 memory leak test");
 
         info!(
@@ -2703,6 +2725,7 @@ cat lower.txt
     /// Assert: Error codes match POSIX specifications (`ENOENT`, `EACCES`, `EBADF`, etc.)
     #[test]
     fn test_t25_15_error_code_consistency() {
+        use ah_process_output::ReliableOutput;
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -2737,7 +2760,7 @@ cat lower.txt
         let output = Command::new(&helper)
             .arg("--test-t25-15")
             .arg(test_base.to_str().unwrap())
-            .output()
+            .reliable_output()
             .expect("Failed to execute T25.15 test");
 
         info!(
@@ -4098,6 +4121,7 @@ cat lower.txt
 
     #[cfg(target_os = "macos")]
     fn get_process_stack_trace(pid: u32) -> String {
+        use ah_process_output::ReliableOutput;
         tracing::info!("🔍 Getting stack trace for PID {}", pid);
 
         // Try to get a stack trace using the macOS `sample` command
@@ -4105,7 +4129,7 @@ cat lower.txt
             .arg(pid.to_string())
             .arg("1") // Sample once
             .arg("-wait") // Wait for sample to complete
-            .output()
+            .reliable_output()
         {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4138,7 +4162,7 @@ cat lower.txt
                     .arg("bt")
                     .arg("-o")
                     .arg("quit")
-                    .output()
+                    .reliable_output()
                 {
                     Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);

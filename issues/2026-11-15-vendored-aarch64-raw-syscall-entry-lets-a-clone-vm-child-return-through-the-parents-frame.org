@@ -1,0 +1,21 @@
+#+TITLE: The vendored AArch64 raw-syscall entry lets a =CLONE_VM= child return through its parent's stack frame
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ origin/agents 6f27c3b6; upstream fix in nim-stackable-hooks c34e3252 (agents)
+  :area: crates/ah-static-inject/csrc/stackable_linux_bodypatch_aarch64.c (=stackable_linux_aarch64_raw_syscall6=), its callers in h3_backstop_aarch64.c and h1_installer_aarch64.c, VENDORED.md
+  :END:
+
+* Observed
+
+  =stackable_linux_bodypatch_aarch64.c= vendors =stackable_linux_aarch64_raw_syscall6= from nim-stackable-hooks at =171980881b=. It is a C function whose body is register variables around an inline =svc #0=. The compiler owns its frame, so the code after =svc= may reload state (including the return address) from the stack. When the call is =clone= with =CLONE_VM= and a new child stack, the child runs that epilogue with the new stack pointer and the parent's frame layout, and can read its return address from memory it does not own or write into the parent's stack.
+
+  The same shape on x86-64 was measured in nim-stackable-hooks and io-mon: at =-O0= the entry stored =rax= to the stack right after =syscall=, a =CLONE_VM= child overwrote the parent's frame, and the parent returned to address 0 (io-mon tree ledger case 15 crashed in about 90% of 200 runs with an unoptimised shim). nim-stackable-hooks fixed all three architectures in =c34e3252= by making each entry a hand-written assembly function with nothing between the syscall instruction and the return. On AArch64 the entry now returns through =x30=, as glibc's =syscall= does.
+
+  =h3_backstop_aarch64.c= forwards arbitrary syscalls through this entry (line 170), so a =clone= with =CLONE_VM= reaching the backstop takes this route. Not run on an AArch64 host; inferred from the upstream analysis and the vendored body.
+
+* Expected
+
+  The vendored entry matches the fixed upstream entry: no stack access between =svc #0= and the return, at any optimisation level. Re-vendor from nim-stackable-hooks =c34e3252= (=src/stackable_hooks/platform/linux_raw_syscalls_aarch64.nim=) and update VENDORED.md's provenance. Upstream's regression test (=tests/test_linux_raw_syscall_clone_vm.nim=) checks the bytes after the syscall instruction in the executable file; an equivalent check here would keep the copy from drifting back.

@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -756,8 +757,10 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
                         if !session_statuses.iter().any(|existing| existing == status) {
                             session_statuses.push(status.to_owned());
                         }
-                        terminal |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
+                        terminal |= matches!(
+                            status,
+                            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+                        );
                     }
                 }
             }
@@ -810,7 +813,10 @@ async fn task_status(
 }
 
 fn is_terminal_task_status(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+    )
 }
 
 /// The statuses a task can never leave.
@@ -818,7 +824,9 @@ fn is_terminal_task_status(status: &str) -> bool {
 /// `stopped` is deliberately absent even though [`is_terminal_task_status`]
 /// counts it: the specified lifecycle is `stopping -> stopped -> completed |
 /// failed | cancelled` (`specs/REST-Service/API.md:544`), so a
-/// `stopped` task is still on its way somewhere.
+/// `stopped` task is still on its way somewhere. `interrupted` is absent for
+/// the same reason: it is dormant and resumable, as `stopped` is
+/// (`specs/Session-Activity-States.md` § How an execution ends).
 fn is_final_task_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
@@ -929,7 +937,10 @@ pub async fn task_history_settled(
             .await
             .with_context(|| format!("parsing task {task_id} status"))?;
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-        if matches!(status, "completed" | "failed" | "cancelled" | "stopped") {
+        if matches!(
+            status,
+            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+        ) {
             break;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -1044,8 +1055,10 @@ pub async fn task_history_observing(
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
-                        session_reached_terminal_status |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
+                        session_reached_terminal_status |= matches!(
+                            status,
+                            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+                        );
                     }
                 }
             }
@@ -2583,7 +2596,7 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
     let output = StdCommand::new("git")
         .args(args)
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if !output.status.success() {
         bail!(

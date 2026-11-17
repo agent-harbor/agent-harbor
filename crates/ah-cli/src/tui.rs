@@ -14,6 +14,8 @@ use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::task::{TaskExecution, TaskInfo};
 use ah_mux::detection;
 use ah_mux_core::{Multiplexer, WindowOptions};
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use ah_rest_client::AuthConfig;
@@ -1303,7 +1305,7 @@ impl TuiArgs {
                             "Failed to attach to tmux session"
                         }
                     })?
-                    .wait_with_output()
+                    .reliable_wait_with_output()
                     .with_context(|| {
                         if inside_tmux {
                             "Failed to wait for tmux switch"
@@ -1682,7 +1684,7 @@ controlling TTY is available for tmux.",
 
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "#{session_name}:#{window_index}"])
-            .output()
+            .reliable_output()
             .context("Failed to query current tmux window target")?;
         if !output.status.success() {
             anyhow::bail!("tmux display-message failed while discovering dashboard window");
@@ -1756,7 +1758,7 @@ controlling TTY is available for tmux.",
         // when `show-options -v` is called from that session's context.
         if let Ok(output) = ah_mux::tmux::tmux_command()
             .args(["list-sessions", "-F", "#{session_name}"])
-            .output()
+            .reliable_output()
         {
             let sessions = String::from_utf8_lossy(&output.stdout);
             for session in sessions.lines() {
@@ -1766,7 +1768,7 @@ controlling TTY is available for tmux.",
                 }
                 let _ = ah_mux::tmux::tmux_command()
                     .args(["set-option", "-u", "-t", session, "@ah_dashboard_window"])
-                    .output();
+                    .reliable_output();
             }
         }
 
@@ -1936,7 +1938,7 @@ controlling TTY is available for tmux.",
 
         let output = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
-            .output()
+            .reliable_output()
             .context("Failed to read tmux terminal-features")?;
         if output.status.success() {
             let current = String::from_utf8_lossy(&output.stdout);
@@ -1990,7 +1992,7 @@ controlling TTY is available for tmux.",
 
         let current = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| {
                 if o.status.success() {
@@ -2037,7 +2039,7 @@ controlling TTY is available for tmux.",
                 session_name,
                 "#{session_name}:#{window_index}",
             ])
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!("Failed to query tmux current window target for session {session_name}")
             })?;
@@ -2093,7 +2095,7 @@ controlling TTY is available for tmux.",
 
         let output = std::process::Command::new("tmux")
             .args(["display-message", "-p", "#{client_termname}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -2126,7 +2128,7 @@ controlling TTY is available for tmux.",
     fn tmux_server_version(target: &str) -> Option<String> {
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{version}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -2143,7 +2145,7 @@ controlling TTY is available for tmux.",
     fn tmux_server_pid(target: &str) -> Option<u32> {
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{pid}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -2607,6 +2609,9 @@ controlling TTY is available for tmux.",
                 // The remote server's inbox, over the dashboard's own client.
                 inbox: Some(Arc::new(rest_client.clone())
                     as ah_tui::view_model::dashboard_inbox::InboxSource),
+                // The remote server's account picker, over the same client.
+                account_picker: Some(Arc::new(rest_client.clone())
+                    as ah_tui::view_model::account_picker::AccountPickerSource),
             })
         } else {
             // Local mode
@@ -2728,7 +2733,7 @@ controlling TTY is available for tmux.",
                 std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
                     std::env::current_exe().context("locating current executable for daemon spawn")
                 })?;
-            let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+            let log_file = ah_logging::daemon_log_path();
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -2798,6 +2803,7 @@ controlling TTY is available for tmux.",
                 terminal_config: None,
                 account_limits: account_limits_source(),
                 inbox: local_daemon_inbox_source(),
+                account_picker: Some(Arc::new(LocalDaemonAccountPicker::default())),
             })
         };
         deps
@@ -2897,6 +2903,7 @@ controlling TTY is available for tmux.",
             // Headless recording shows no dashboard.
             account_limits: None,
             inbox: None,
+            account_picker: None,
         })
     }
 
@@ -2947,6 +2954,106 @@ fn local_daemon_inbox_source() -> Option<ah_tui::view_model::dashboard_inbox::In
             tracing::warn!(error = %error, "the dashboard shows no inbox order");
             None
         }
+    }
+}
+
+/// The account picker's source in local mode (ACCP-AREQ1): the local
+/// daemon's `GET /api/v1/account-picker`.
+///
+/// The picker lists account names, plans and usage, which is the
+/// `account-limits` source's data, so the daemon serves it only to a data
+/// credential (SDS5: never the unauthenticated single-user fallback the inbox
+/// takes). The credential is the connection-bound GUI token the CLI's other
+/// daemon-backed reads use ([`crate::data_access_cmd::DaemonUiClient`]): minted
+/// on the first use, valid while the control connection that minted it is
+/// open, and kept for the rest of the dashboard's run so every open of the
+/// picker reuses it.
+#[derive(Default)]
+struct LocalDaemonAccountPicker {
+    connection: tokio::sync::Mutex<Option<DaemonDataConnection>>,
+}
+
+/// What [`LocalDaemonAccountPicker`] holds once it has a credential.
+struct DaemonDataConnection {
+    base: String,
+    token: zeroize::Zeroizing<String>,
+    http: reqwest::Client,
+    /// Keeps the credential alive; never read.
+    _control: ah_ipc::BoxedIpcStream,
+}
+
+#[async_trait::async_trait]
+impl ah_tui::view_model::account_picker::AccountPickerApi for LocalDaemonAccountPicker {
+    async fn items(
+        &self,
+        agent: &str,
+        session_id: Option<&str>,
+        repo: Option<&str>,
+    ) -> Result<ah_rest_api_contract::AccountPickerItems, String> {
+        // Connect on the first use; the request itself needs only the base
+        // URL, the token and the HTTP client, copied out so the control
+        // stream (which is not `Sync`) is not borrowed across the request.
+        let (base, token, http) = {
+            let mut connection = self.connection.lock().await;
+            if connection.is_none() {
+                let (base, token, control) = crate::webui::cli_ui_credential(
+                    ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+                )
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|error| format!("building the HTTP client: {error}"))?;
+                *connection = Some(DaemonDataConnection {
+                    base,
+                    token: zeroize::Zeroizing::new(token),
+                    http,
+                    _control: control,
+                });
+            }
+            let connected = connection.as_ref().expect("connected above");
+            (
+                connected.base.clone(),
+                connected.token.clone(),
+                connected.http.clone(),
+            )
+        };
+        let mut path =
+            url::Url::parse("http://localhost/api/v1/account-picker").expect("static path parses");
+        {
+            let mut pairs = path.query_pairs_mut();
+            pairs.append_pair("agent", agent);
+            if let Some(session_id) = session_id {
+                pairs.append_pair("sessionId", session_id);
+            }
+            if let Some(repo) = repo {
+                pairs.append_pair("repo", repo);
+            }
+        }
+        let url = format!(
+            "{base}{}?{}",
+            path.path().trim_start_matches('/'),
+            path.query().unwrap_or_default()
+        );
+        let response = http
+            .get(&url)
+            .header("Authorization", format!("AhUiToken {}", token.as_str()))
+            .send()
+            .await
+            .map_err(|error| format!("calling the daemon: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|body| body.get("detail").and_then(|d| d.as_str().map(str::to_string)));
+            return Err(match detail {
+                Some(detail) => format!("the daemon answered {status}: {detail}"),
+                None => format!("the daemon answered {status}"),
+            });
+        }
+        serde_json::from_str(&text).map_err(|error| format!("unreadable answer: {error}"))
     }
 }
 

@@ -14,7 +14,13 @@ root-dir := justfile_directory()
 
 # Ensure flake-related experimental features are available regardless of how
 # Nix was installed (classic vs Determinate installer).
-nix := "nix --extra-experimental-features 'nix-command flakes'"
+#
+# AH_NIX_ARGS adds global nix options. The Linux arm64 release jobs set it to
+# `--max-jobs 1 --cores 1` (see their `env:` in release.yml): their guests have
+# 4 vCPUs and ~12 GB of RAM, and the release Rust build peaks at 15.7 GiB with
+# four rustc at once (one crate alone needs 10.1 GiB), so the kernel OOM killer
+# took `nix` in release dry run 43771904139 (exit 137).
+nix := "nix --extra-experimental-features 'nix-command flakes' " + env("AH_NIX_ARGS", "")
 
 set shell := ["./scripts/nix-env.sh", "-c"]
 # Windows recipes run inside the Reprobuild dev environment, which provisions
@@ -195,6 +201,14 @@ CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-poin
 # ah-cli` failed with "ah-sudo-broker binary not found ... build it first" while
 # a `--workspace` run passed by accident. Unix-only, like the tests.
 CARGO_BUILD_AH_SUDO_BROKER := "-p ah-sudo-broker"
+# `llm-api-proxy`'s M20 broker-process test
+# (`t_m20_credential_broker_process.rs`) runs `ah-credential-broker`'s
+# `ah-credential-broker-isolation-probe` binary from `target/debug`.
+# `llm-api-proxy` uses that crate only as a library, which does not produce
+# the binary, so `just test-rust-package llm-api-proxy` failed with "the M18
+# isolation probe must be built alongside this test". Same gap and fix as
+# `ah-sudo-broker` above; Unix-only, like the crate and the test.
+CARGO_BUILD_AH_CREDENTIAL_BROKER := "-p ah-credential-broker"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
@@ -294,6 +308,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_SUDO_BROKER + " " + \
+  CARGO_BUILD_AH_CREDENTIAL_BROKER + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentHarborFS test surface that applies there: the WinFSP
@@ -578,7 +593,7 @@ ci-backstore-macos:
     just fmt-rust-check
     just lint-rust
     just check
-    cargo nextest run -p agentharborfs-backstore-macos
+    just test-rust-package-focused agentharborfs-backstore-macos
 
 # ============================================================================
 # Nix Package Installation Testing
@@ -620,9 +635,18 @@ test-nix-home-manager-switch:
 
 # The Home Manager module's activation step hands the user's daemon over on
 # macOS as on Linux: it evaluates the module per platform and runs the
-# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+# generated step with stub `ah` and `nix-store`. Its declared enrollment
+# (Self-Hosted-Fleet.md §3.2.1) writes the managed file and names it to the
+# daemon and the session. No VM, no Docker.
 test-nix-home-manager-module:
     {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+    {{root-dir}}/tests/nix-home-manager-module/managed-config-declares-enrollment.sh
+
+# Evaluation test of the NixOS user-daemon module's per-account declared
+# enrollment (Self-Hosted-Fleet.md §3.2.1): managed files, lingering, the
+# per-account environment file and the secret-path assertions. No VM.
+test-user-daemon-module-nix:
+    nix eval --impure --raw -f nix-shell-tests/user-daemon-accounts-module.nix
 
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
@@ -632,6 +656,11 @@ test-nixos-system-switch:
 # executor enrollment, against the locally built `ah` (build it first).
 test-nixos-fleet-hub:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
+
+# The fleet hub's appliance mode (separate /var/lib/ah volume, first-boot
+# bootstrap token, SQLite snapshots) booted in a NixOS VM against the local `ah`.
+test-nixos-fleet-hub-volume:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
@@ -849,7 +878,7 @@ refresh-cargo-locks *args:
     python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units
+check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units check-darwin-user-activation
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -888,6 +917,12 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
 
+# The Manager fork measurement script's tests: what its production-stage
+# mechanism (`proxy-fed-baseline-prod`) hands the proxy and reads back
+# (specs/Manager-Agent.md FM-AREQ36).
+test-measure-manager-fork-live:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
+
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
 test-app-icon:
@@ -909,6 +944,12 @@ dev-env-tools:
 # the socket is the machine-wide path clients resolve. See the script header.
 check-snapshot-daemon-units:
     "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
+
+# The macOS per-user daemon handoff is a LaunchAgent, not a root activation
+# call: evaluates the nix-darwin modules with the locked nix-darwin
+# (specs/Packaging.md "Activation Procedure").
+check-darwin-user-activation:
+    "{{root-dir}}/scripts/check-darwin-user-activation.sh"
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
@@ -1113,6 +1154,21 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
       exec just test-platform-package "{{pkg}}" "${@:2}"; \
     fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
+
+# NSP10: `packer validate` on the AWS session base image template, offline,
+# and the tags it applies (tests/packer-session-image/). Builds Packer and its
+# Amazon plugin from pinned sources through Nix on first use.
+test-packer-session-image:
+    ./tests/packer-session-image/run.sh
+
+# NSP10: the AWS session base image's provisioning scripts on a real local
+# VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
+# local `ah server start` and runs a session (tests/nsp10-session-guest/).
+# Needs /dev/kvm; downloads the cloud image (~600 MB) into NSP10_VM_DIR or a
+# fresh temporary directory.
+test-nsp10-session-guest:
+    cargo build -p ah-cli --bin ah
+    AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
@@ -2267,15 +2323,22 @@ voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
 
 # Get a Gemini API key for the voice PoC's cloud talker (VMP-M8), verify it
-# and seal it in the macOS login Keychain, where
-# PoC/voice-mode/keys/with-gemini-key reads it for the bench. Two routes:
-# `gcloud services api-keys create` (shows the account and project and asks
-# first) or Google AI Studio's key page; see PoC/voice-mode/keys/README.md.
-# The operator runs it from a terminal: the key is read with hidden input.
+# and seal it into metacraft-labs/infra's dev-credentials set
+# agent-harbor-voice with infra's sealing script ($MCL_INFRA_DIR, default
+# ~/m/dev/infra; FORCE=1 replaces an existing seal). The .age file it writes
+# must then be committed to infra by a pull request into live; once that and
+# ~/dotfiles have landed, home-switch deploys it to
+# ~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key,
+# where PoC/voice-mode/keys/with-gemini-key reads it for the bench.
+# `--store local-file` writes that file directly instead. Two routes: gcloud
+# (reuses the key it made before, or creates one after showing the account
+# and project and asking) or Google AI Studio's key page; see
+# PoC/voice-mode/keys/README.md and `--help` for the exit statuses. Run it
+# from a terminal: a pasted key is read with hidden input.
 #
 # A shebang recipe, so it bypasses `set shell` (scripts/nix-env.sh) on
-# purpose: it needs only bash, curl, /usr/bin/security and the operator's
-# own gcloud, and entering the repository's dev shell could start a long
+# purpose: it needs only bash, curl, the operator's own gcloud and infra's
+# sealing script with its tools (age, jq, nix-instantiate), and entering the repository's dev shell could start a long
 # Nix build before the operator is even asked anything.
 [doc("Get, verify and seal the voice PoC's Gemini API key (VMP-M8)")]
 [positional-arguments]
@@ -2308,13 +2371,13 @@ test-voice-local-models *args:
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
 [positional-arguments]
 test-tui-harness *args: build-rust-test-binaries
-    cargo nextest run --test event_loop_harness_tests -p ah-tui "$@"
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test event_loop_harness_tests -p ah-tui "$@"
 
 # Run TUI PTY-level integration tests (slow, spawns real processes)
 # The mock-tui-dashboard binary is built as part of build-rust-test-binaries.
 [positional-arguments]
 test-tui-integration *args: build-rust-test-binaries
-    cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
 # Run Rust tests with verbose output
 [positional-arguments]
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
@@ -2372,17 +2435,17 @@ test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
-    cargo nextest run -p ah-agents -E 'test(acp_client)'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-agents -E 'test(acp_client)'
 
 # Run anti-halting v1 acceptance tests (M37)
 # This is the final gate for enabling anti-halting by default.
 test-anti-halting-v1-acceptance:
-    cargo nextest run -p anti-halting-v1-acceptance --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p anti-halting-v1-acceptance --verbose
 
 # Run LLM API Proxy E2E integration tests (M21-M26)
 # These tests verify OpenCode (ACP agent) works correctly with the LLM API Proxy
 test-llm-proxy-e2e:
-    cargo nextest run -p acp-client-runs-scenario -E 'test(/^e2e_live_/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario -E 'test(/^e2e_live_/)'
 
 # Run the Linux-local installed-version activation proof with real ACP adapters
 test-installed-version-real-adapter-activation:
@@ -2390,7 +2453,7 @@ test-installed-version-real-adapter-activation:
 
 # Run all LLM API Proxy integration tests (unit tests + E2E)
 test-llm-proxy-all:
-    cargo nextest run -p acp-client-runs-scenario
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario
 
 # Refresh the canonical agent-request fixtures (agent-requests/{agent}/{version}/tools.json).
 #
@@ -2472,22 +2535,22 @@ capture-agent-archive agent *versions: clean-ci-skipped-tests
 # Tier 1: Windows sandbox smoke tests (fast: launch, hooks, basic isolation)
 # Covers: Job Objects, DLL injection, FS path rewriting, basic net/proc hooks
 test-windows-sandbox-smoke:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
 
 # Tier 2: Windows sandbox integration tests (comprehensive: all milestones)
 # Covers: smoke + approval, network, resource, cache, token, residue, regression tests
 test-windows-sandbox-integration:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
 
 # Tier 3: Windows sandbox stress tests (extended: repeated launch/teardown)
 # Covers: integration + stress scenarios for race conditions and resource leaks
 test-windows-sandbox-stress:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
 
 # Cloud automation mock pipeline (headless, provider streaming)
 test-cloud-automation-mock:
-    cargo test -p cloud-automation-core -- driver_mock_provider_streams_events -- --nocapture
-    cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode -- --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-automation-core -- driver_mock_provider_streams_events --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode --nocapture
 
 test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
@@ -2824,7 +2887,7 @@ insta-reject:
 # This verifies that current snapshots match expected state. Use this in CI
 # or when you want to ensure no unexpected snapshot changes occurred.
 insta-test:
-    cargo insta test
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test
 
 # Show all pending snapshots that need to be reviewed
 # Useful for getting an overview of what snapshots have changed without
@@ -2835,7 +2898,7 @@ insta-pending:
 # Run snapshot tests for specific packages (useful for focused testing)
 # Example: just insta-test-pkg ah-mux
 insta-test-pkg pkg:
-    cargo insta test -p {{pkg}}
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test -p {{pkg}}
 
 # Accept snapshots for specific packages (useful when only one package changed)
 # Example: just insta-accept-pkg ah-mux
@@ -2847,7 +2910,7 @@ insta-accept-pkg pkg:
 # Note: Some snapshots (like tmux golden snapshots) capture dynamic terminal output
 # and may need periodic acceptance due to timing/environment differences.
 insta-check:
-    ./scripts/insta-test.sh
+    "{{root-dir}}/scripts/run-test-suite.sh" ./scripts/insta-test.sh
 
 # The commercial platform workspace gets its own clippy pass: this workspace
 # COMPILES its crates as path dependencies but `cargo clippy --workspace` only
@@ -3120,13 +3183,21 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
-    # calls, which match by binary name and so killed every sibling worktree's
-    # daemon too -- the daemon is per worktree, not per host.
-    # The - prefix means errors from the command are ignored.
-    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
+    # Sweep only THIS worktree's leftovers, and only processes a recorded
+    # launch started. This used to be two `sudo killall` calls, which match by
+    # binary name and so killed every sibling worktree's daemon too -- the
+    # daemon is per worktree, not per host. The sweep exits 1 when a daemon no
+    # record accounts for is still running, which stops the clean restart
+    # before it recreates the filesystems under it.
+    ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
+
+# Contract test: the daemon start/stop/sweep scripts stop only the daemon they
+# recorded (PID + start time), never one found by name or pattern. Uses
+# stand-in processes; needs no sudo and touches no running daemon.
+test-ah-fs-snapshots-daemon-records:
+    ./scripts/test-ah-fs-snapshots-daemon-records.sh
 
 # ===== Development Workflow Commands =====
 
@@ -3156,15 +3227,15 @@ logs-daemon-dev:
 
 # Run comprehensive daemon integration tests (requires test filesystems)
 test-daemon-integration: build-daemon-tests
-    cargo test --package ah-fs-snapshots-daemon -- --nocapture integration
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots-daemon -- --nocapture integration
 
 # Run filesystem snapshot provider integration tests (requires root for ZFS/Btrfs operations)
 test-fs-snapshots: build-daemon-tests
-    cargo test --package ah-fs-snapshots -- --nocapture integration
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots -- --nocapture integration
 
 # Run filesystem snapshot provider unit tests only (no root required)
 test-fs-snapshots-unit:
-    cargo test --package ah-fs-snapshots
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots
 
 # Verify that test-residue cleanup stays within the configured ZFS scope and
 # never widens an exact destroy into a recursive operation.
@@ -3651,7 +3722,7 @@ test-agentharborfs-cli-failure-injection:
 # CLI SSZ schema validation tests (F15/T15.3)
 # Validates CLI request builders against agentharborfs-control.request.logical.json
 test-agentharborfs-cli-schema:
-    cargo test -p ah-cli --test cli_request_builders_test
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-cli --test cli_request_builders_test
 
 # Run all F15 CLI control plane tests
 test-agentharborfs-cli-all: test-agentharborfs-cli-parity test-agentharborfs-cli-failure-injection test-agentharborfs-cli-schema
@@ -3678,7 +3749,7 @@ test-agentharborfs-sandbox-all: test-agentharborfs-sandbox
 # This runs the provider matrix test in FUSE mode instead of interpose mode.
 # Prerequisites: macFUSE installed (macOS), or libfuse (Linux)
 test-agentharborfs-fuse: build-fuse-test-binaries
-    AGENTHARBORFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
 # Run shared AgentHarborFS integration tests against both Interpose and FUSE backends
 # These tests execute filesystem-agnostic test commands (basic-open, directory-ops, etc.)
@@ -3687,17 +3758,17 @@ test-agentharborfs-fuse: build-fuse-test-binaries
 #   - Interpose mode (macOS): agentharborfs-daemon and libagentharborfs_interpose_shim.dylib built
 #   - FUSE mode: macFUSE installed and agentharborfs-fuse-host built with --features fuse
 test-agentharborfs-shared: build-interpose-test-binaries build-fuse-test-binaries
-    cargo nextest run -p agentharborfs --test shared_fs_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p agentharborfs --test shared_fs_tests
 
 # Run AgentHarborFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
 # FSKit tests don't need build-fuse-test-binaries or build-interpose-test-binaries
 # because FSKit uses in-process mounting with no daemon or shim
 test-agentharborfs-fskit:
-    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
 
 # Run AgentHarborFS provider tests with FSKit transport (macOS 15.4+ only)
 test-agentharborfs-fskit-provider:
-    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
 # Run all AgentHarborFS transport-specific tests
 test-agentharborfs-all-transports: test-agentharborfs-fuse test-agentharborfs-shared
@@ -4686,6 +4757,19 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that Nix bundler packages never reach the APT/YUM input and that a
+# repository is only built from the release's own package files.
+test-release-linux-repo-packages:
+    @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
+# Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
+test-install-script-intel-macos:
+    @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
+test-stage-homebrew-cask:
+    @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
@@ -4715,9 +4799,56 @@ test-linux-background-package:
 test-background-process-gui:
     cd electron-app && yarn exec playwright test --project=unit src/main/__tests__/background-process.test.ts
 
+# The runtime teardown test (specs/Agent-Harbor-GUI.md § "Our own AppImage
+# runtime (design D)", Tests): our type2-runtime must leave no dead FUSE mount
+# in 200 rounds of each kind of SIGTERM round, and the same derivation built
+# without the patch must leave at least one (exit 2 when it leaves none:
+# inconclusive). Runs on the host: the runtime is static, and needs /dev/fuse
+# and a setuid fusermount3 (/run/wrappers/bin on NixOS).
+test-appimage-runtime-teardown rounds="200":
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    PATH="/run/wrappers/bin:$PATH" python3 "{{root-dir}}/tests/appimage_runtime_teardown_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs" --rounds "{{rounds}}"
+
+# The extract-and-run cleanup test (specs/Agent-Harbor-GUI.md § "Our own
+# AppImage runtime (design D)", Tests): started with
+# --appimage-extract-and-run or APPIMAGE_EXTRACT_AND_RUN=1, our type2-runtime
+# must remove $TMPDIR/appimage_extracted_<md5> when its program exits (also a
+# nested tree with links, and a non-zero exit), keep it with NO_CLEANUP, and
+# report a removal that fails; the upstream commit without the fix must leave
+# the extraction behind (exit 2 when it does not: inconclusive). Needs no FUSE.
+test-appimage-runtime-extract-cleanup:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    python3 "{{root-dir}}/tests/appimage_runtime_extract_cleanup_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs"
+
+# The toolset check: the Nix toolset's runtimes, beforePack.cjs's refusals and
+# the post-build check of the image's runtime (tests/appimage_toolset_test.py).
+test-appimage-toolset:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-toolset.stockAsset" --out-link "{{root-dir}}/.result/appimage-toolset-stock-asset"
+    python3 "{{root-dir}}/tests/appimage_toolset_test.py" --toolset "$(readlink -f "{{appimage-toolset-link}}")" \
+      --stock-asset "$(readlink -f "{{root-dir}}/.result/appimage-toolset-stock-asset")"
+
 # Actual AppImage, isolated headless desktop/session bus and real Waybar tray host.
 test-linux-appimage-background image:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
+
+# The AppImage through its own type-2 runtime against a real systemd --user, in an
+# ephemeral Incus Ubuntu container this recipe creates and deletes (FUSE and
+# extract-and-run login starts; specs/Agent-Harbor-GUI.md, "Real runtime").
+# The image's runtime must be our toolset's (`just build-appimage-toolset`).
+# `previous`: an image of the previous build, to test the migration of its unit.
+# `control-runtime`: run the negative control instead, with the image behind
+# this runtime (`nix build .#appimage-runtime-x86_64.unpatched`).
+test-linux-appimage-runtime-incus image previous="" control-runtime="":
+    @python3 "{{root-dir}}/tests/linux_appimage_runtime_incus.py" "{{image}}" {{ if previous == "" { "" } else { "--previous-image " + quote(previous) } }} {{ if control-runtime == "" { "" } else { "--negative-control-runtime " + quote(control-runtime) } }}
 
 # The actual portable helper registers its tray with no Nix store or host libs.
 test-linux-background-runtime package:
@@ -4731,6 +4862,52 @@ test-linux-background-artifacts package appimage deb rpm:
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Validate the release gate's retrying probe loop (lagging, converging,
+# unreadable, bounded retries) against recorded channel responses.
+test-public-channels-gate:
+    @"{{root-dir}}/tests/public-channels-gate-test"
+
+# Validate the daily check's issue handling (open, no-op, update, close, no
+# duplicates, gh failures) against a recording fake `gh`.
+test-sync-public-channels-issue:
+    @"{{root-dir}}/tests/sync-public-channels-issue-test"
+
+# Validate the structure of the release gate job, the reusable gate workflow
+# and the daily check workflow (needs, timeout, concurrency, if, permissions).
+test-public-channels-workflow-contract:
+    @bash "{{root-dir}}/tests/public-channels-workflow-contract-test"
+
+# Validate the nixpkgs fork package bump: the edit of the real package.nix
+# (idempotent, fails on an unexpected shape) and the pull-request driver
+# (hashes of the published tarballs, checks awaited, merge) against a fake `gh`.
+test-bump-nixpkgs-package:
+    @"{{root-dir}}/tests/bump-nixpkgs-package-test"
+
+# Pin the safety properties of the one-shot aarch64-darwin verification
+# workflow for the nixpkgs fork package (read-only, no secrets, own runners,
+# timeout, platform and version checks).
+test-verify-fork-package-darwin-contract:
+    @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
+# Evaluate every package the aarch64 portable release job builds, and pin each
+# musl package's Rust target to its own architecture (evaluation only).
+test-portable-linux-aarch64-eval:
+    @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
+test-arm64-release-parallelism-contract:
+    @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
@@ -4794,6 +4971,20 @@ test-ah-lint-gate:
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
 
+# The landing queue for `agents` (scripts/land_queue.py): real git
+# repositories, two concurrent queue instances, races, R1-R3, conflicts, red
+# attribution, timeouts and restarts with a recording gate; then the real
+# clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
+# change linted, a crate broken through a dependency it never touched, a lost
+# race that reuses the passed tree).
+test-land-queue:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# What the landing queue did with your registered branch: its last landing
+# and recent bounces, read from the workspace record store.
+land-status *args:
+    cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
+
 # DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
 # pull requests into dev and stable and in the merge queue, directly (no SKIP),
 # with full history; executes the step and rejects its regressions.
@@ -4820,11 +5011,15 @@ test-reap-orphan-test-binaries:
 # pruning inside one target dir, on a real two-crate fixture that two
 # revisions build into: within its cap, the current revision rebuilds
 # nothing, and held artifacts, a live session's units and everything outside
-# the root survive.
+# the root survive. Both deleting sweeps also run through the lsof holder
+# backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Last, the scheduled entry point over a whole root, and its flake package
+# outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -5263,49 +5458,51 @@ test-fskit-test-host:
     @echo "🧪 Testing AgentHarborFSKitTestHost macOS app..."
     just build-fskit-test-host-xcode || (echo "⚠️  Xcode build failed (likely environment issue), checking for existing app..." && find ~/Library/Developer/Xcode/DerivedData/AgentHarbor-*/Build/Products/Debug -name "AgentHarborFSKitTestHost.app" -type d -exec echo "📱 Using existing built app at {}" \;)
 
-# Launch the debug build of AgentHarbor
+# Launch the debug build of AgentHarbor (its PID is recorded, so a later
+# recipe can stop exactly this instance; see scripts/macos-app-instances.sh)
 launch-fskit-test-host-debug:
     @echo "🚀 Launching AgentHarbor (debug build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
 
-# Launch the release build of AgentHarbor
+# Launch the release build of AgentHarbor (its PID is recorded)
 launch-fskit-test-host-release:
     @echo "🚀 Launching AgentHarbor (release build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
 
 # Install AgentHarbor to /Applications (required for FSKit extensions)
 install-fskit-test-host: build-fskit-test-host
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarbor installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Install AgentHarbor release build to /Applications
 install-fskit-test-host-release: build-fskit-test-host-release
     @echo "📦 Installing AgentHarborFSKitTestHost (release) to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarborFSKitTestHost (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Deploy latest FSKit extension with development signing and provisioning profile
 deploy-fskit-extension-dev:
     @echo "🔨 Building and deploying AgentHarbor with development signing (Apple Development + provisioning profile)..."
     @just build-fskit-test-host-release-dev
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
-    @# Both recipes install over /Applications/Agent Harbor.app, so this one has
-    @# to be able to stop an Electron build sitting there too. See the note in
-    @# deploy-fskit-extension for why the process name is not agent-harbor-gui.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Both recipes install over /Applications/Agent Harbor.app, which may be
+    @# the user's own running app (Electron or this build). Nothing here started
+    @# it, so it is never killed: the recipe refuses until the user quits it.
+    @# A test host an install recipe launched is stopped by its recorded PID.
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -5331,14 +5528,15 @@ deploy-fskit-extension:
     just build-electron-macos
     @echo ""
     @echo "📦 Installing Agent Harbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    @# Match the bundle path, not a process name. `productName` is "Agent Harbor",
-    @# so no process is ever called `agent-harbor-gui` (that is the npm package
-    @# name) and killing it was a silent no-op that left a running app to be
-    @# deleted underneath itself. The path also reaches the Electron helpers under
-    @# Contents/Frameworks and any copy running from the build directory.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Refuse, rather than kill, while anything runs from the bundles about to
+    @# be deleted: the Electron app there is the user's, and this recipe did
+    @# not start it. The check is by executable path inside each bundle
+    @# (including Electron's helpers under Contents/Frameworks), never by
+    @# process name or command-line pattern: `pkill -f "Agent Harbor.app/Contents/"`
+    @# used to kill the user's app and any process that merely mentioned it.
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -5776,7 +5974,7 @@ repomix-agentharborfs-fuse *args:
 # Run overlay tests with E2E enforcement verification
 test-overlays:
     just build-overlay-tests
-    cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
 
 test-mock-agent-simple:
     cd tests/tools/mock-agent && python3 tests/test_agent_simple.py
@@ -5820,13 +6018,13 @@ run-mock-agent-acp-smoke: build-mock-agent-acp-example
 # Run network tests with E2E enforcement verification
 test-networks:
     just build-network-tests
-    cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
 
 # Run debugging enforcement tests with E2E verification
 test-debugging:
     just build-debugging-tests
-    cargo test -p sandbox-integration-tests --verbose
-    {{target_dir}}/debug/debugging_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/debugging_test_orchestrator"
 
 # Build VM enforcement test binaries (qemu_vm_tester, kvm_device_tester, vm_test_orchestrator)
 build-vm-test-binaries:
@@ -5838,7 +6036,7 @@ build-vm-tests: build-sbx-helper build-vm-test-binaries
 # Run VM tests with E2E enforcement verification
 test-vms:
     just build-vm-tests
-    {{target_dir}}/debug/vm_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/vm_test_orchestrator"
 
 # ==========================================
 # macOS VM Testing (Multi-OS Fleet Infrastructure)
@@ -5931,9 +6129,14 @@ build-container-tests: build-sbx-helper build-container-test-binaries
 # Run container tests with E2E enforcement verification
 test-containers:
     just build-container-tests
-    {{target_dir}}/debug/container_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/container_test_orchestrator"
 
 # Run simple mount test to verify CAP_SYS_ADMIN availability in user namespaces
+# Not routed through scripts/run-test-suite.sh: `mount_test` is a one-shot host
+# capability probe, not a test suite. It drives no tmux, starts no daemons and
+# writes no build output, and its job is to answer quickly whether this host can
+# run the debugging-enforcement suite at all -- which the runner's disk pre-flight
+# would otherwise refuse to report on a low-disk host.
 test-mount-capability:
     just build-debugging-test-binaries
     {{target_dir}}/debug/mount_test
@@ -6019,7 +6222,7 @@ test-mitm-agy mode="ah":
 #     AH_SHIELD_BAKEOFF_MODEL=my-model AH_SHIELD_BAKEOFF_API_KEY=sk-... \
 #     just test-shield-bakeoff
 test-shield-bakeoff:
-    cargo test -p llm-api-proxy --test shield_placeholder_bakeoff -- --ignored --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p llm-api-proxy --test shield_placeholder_bakeoff -- --ignored --nocapture
 
 # Manual no-cost third-party agent credential reload probe.
 # Usage: just probe-agent-credential-reload codex
@@ -6816,8 +7019,8 @@ test-tpwi-m29-c3:
 # recipe; the filterset stays the selection of record.
 [positional-arguments]
 test-durable-ha-pg *args:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-local-db -p ah-cli \
             $(cd "{{root-dir}}" && for f in \
@@ -6835,8 +7038,8 @@ test-durable-ha-pg *args:
 # server, so this target always provisions one. Runs before the broader hosted
 # boot tests so those cannot mask a migration regression.
 test-migration-policy-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-local-db --profile single --no-tests fail \
             --test migration_policy --test legacy_database_recreation
@@ -6854,8 +7057,8 @@ test-migration-policy-pg:
 # version, pass having run nothing). All four legs still run against the ONE
 # ephemeral server this recipe provisions.
 test-hosted-serving-split-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
@@ -6883,8 +7086,8 @@ test-hosted-serving-split-pg:
 # PostgreSQL — a gate named for the one-shot that no longer exercises it.
 # Both run against the one ephemeral server this recipe provisions.
 test-ahpr-m01-bridge-phase-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
@@ -6980,7 +7183,7 @@ identity-spire-info:
 test-vault-pki: identity-services-start
     @echo "Running Vault PKI integration tests..."
     @source ./scripts/dev-identity-setup.sh && \
-        AH_VAULT_TESTS=1 cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
+        AH_VAULT_TESTS=1 "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
     @echo "Vault PKI tests completed."
 
 # ============================================================================
@@ -8102,44 +8305,72 @@ compare-portable-sizes:
 #   - On Linux: Build runs natively
 #   - On macOS/Windows: Cross-compilation to Linux (requires Docker for some targets)
 
+# The electron-builder AppImage toolset that carries our type2-runtime, the one
+# with the teardown fix (nix/appimage-runtime.nix; specs/Packaging.md § "The
+# AppImage runtime and the electron-builder toolset"). Built and kept as a GC
+# root at .result/appimage-toolset by `build-appimage-toolset`; every Linux
+# electron-builder recipe passes its store path as APPIMAGE_TOOLS_PATH, and
+# beforePack.cjs refuses a Linux build without it.
+appimage-toolset-link := root-dir / ".result/appimage-toolset"
+
+# The environment of every Linux electron-builder run:
+#   APPIMAGE_TOOLS_PATH        - our AppImage toolset (runtime, mksquashfs, lib/)
+#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
+#   ELECTRON_BUILDER_7ZIP_PATH - system 7za (pkgs.p7zip), should a target need it
+electron-builder-linux-env := 'APPIMAGE_TOOLS_PATH="$(readlink -f "' + appimage-toolset-link + '")" USE_SYSTEM_FPM=true ELECTRON_BUILDER_7ZIP_PATH="$(command -v 7za)"'
+
+# electron-builder's name for the build host's architecture.
+host-electron-arch := if arch() == "aarch64" { "arm64" } else { "x64" }
+
+# Build our AppImage toolset and keep it as a GC root (see above).
+build-appimage-toolset:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    python3 "{{root-dir}}/scripts/appimage-toolset.py" verify-toolset "$(readlink -f "{{appimage-toolset-link}}")"
+
+# The post-build check: the AppImage of <arch> that electron-builder wrote
+# starts with exactly our toolset's runtime (refuses the stock runtime).
+verify-electron-linux-appimage-runtime arch:
+    python3 "{{root-dir}}/scripts/appimage-toolset.py" verify-release \
+      "{{root-dir}}/electron-app/release/$(node -p "require('{{root-dir}}/electron-app/package.json').version")" \
+      --toolset "$(readlink -f "{{appimage-toolset-link}}")" --arch "{{arch}}"
+
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux: electron-build-webui build-cli-linux
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
+    just verify-electron-linux-appimage-runtime x64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
-build-electron-linux-deb: electron-build-webui build-cli-linux
+build-electron-linux-deb: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron .deb package..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux deb
     @echo ".deb package built in electron-app/release/"
 
 # Build Electron .rpm package only (includes CLI binary build)
-build-electron-linux-rpm: electron-build-webui build-cli-linux
+build-electron-linux-rpm: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron .rpm package..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux rpm
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
-build-electron-linux-appimage: electron-build-webui build-cli-linux
+build-electron-linux-appimage: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron AppImage..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage
+    just verify-electron-linux-appimage-runtime {{host-electron-arch}}
     @echo "AppImage built in electron-app/release/"
 
 # Build Electron for Linux x64 (AppImage, .deb, .rpm)
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux-x64: electron-build-webui build-cli-linux-x64
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimage-toolset
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
     # electron-builder bundles target/x86_64-unknown-linux-gnu/release/{ah,...} into
     # the app's resources/cli/. Those are raw `cargo build` outputs linked against the
@@ -8155,7 +8386,8 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    just verify-electron-linux-appimage-runtime x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Inspect or stage the exact portable outputs consumed by the x64 installer.
@@ -8164,29 +8396,30 @@ stage-electron-linux-portable-cli-x64 *args:
     @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64 build-appimage-toolset
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
     cd electron-app && yarn generate-build-info && yarn build:dev
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
 # Use this if you've already built CLI binaries separately
-build-electron-linux-skip-cli: electron-build-webui
+build-electron-linux-skip-cli: electron-build-webui build-appimage-toolset
     @echo "Checking for pre-built CLI binaries..."
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
+    just verify-electron-linux-appimage-runtime x64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
@@ -8433,46 +8666,50 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
+# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# scripts/electron-builder-windows-toolsets.sh sets from the realized
+# electron-builder-* packages of repro.nim (see the script for the mapping).
+
 # Build Electron app for Windows x64 (NSIS + MSI)
 build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron app for Windows arm64 (NSIS + MSI)
 build-electron-windows-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows x64
 build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win nsis --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows arm64
 build-electron-windows-nsis-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win nsis --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win msi --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows arm64
 build-electron-windows-msi-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win msi --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --arm64
     @echo "MSI installer built in electron-app/release/"
 
 # Build portable sandbox-tools for macOS Electron bundle.
@@ -9280,11 +9517,12 @@ sweep-cargo-target *args:
 # Keep the shared Cargo target root under its size cap and /home above its
 # free-space floor by evicting whole per-workspace target dirs, least recently
 # built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
-# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`), a dir whose checkout is
+# in use (a process in it, or a git change within 72h), or this shell's own.
 # The dev shell already runs it detached on entry, at most hourly; this recipe
 # runs it in the foreground. Start with `--dry-run`, which writes nothing.
-# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
-# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# Defaults: cap 40% of the volume; floor 5% of the volume up to 100 GiB, at
+# least the disk guard's + 10 GiB; minimum idle 6h above the floor, 1h below. See scripts/sweep-cargo-target-lru.sh --help and
 # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:
@@ -9302,6 +9540,20 @@ sweep-cargo-target-lru *args:
 [doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
 prune-cargo-target-units *args:
     "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
+
+# The scheduled entry point for the whole cargo-target root (#692): evict every
+# target dir nobody has built in 3 days (--max-idle-days), then prune every
+# Cargo unit nobody has used in 3 days (--max-unused-days) inside the dirs that
+# remain, and print what went and how much it freed. Held dirs and units, a
+# running suite's units and anything used within the hour stay. Linux reads
+# holders from /proc, macOS from lsof and ps. A timer runs the same script
+# through the flake package: `nix build .#cargo-target-prune` and
+# `ah-cargo-target-prune`. Start with `--dry-run`, which writes nothing. See
+# scripts/prune-cargo-target-root.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 8.
+[doc('Scheduled cleanup of the cargo-target root: evict dirs idle 3 days, prune units unused 3 days (see --help)')]
+prune-cargo-target-root *args:
+    "{{root-dir}}/scripts/prune-cargo-target-root.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

@@ -7,11 +7,13 @@
 //! dismissal behavior, and explicit measurement modes. Later M12 milestones add
 //! the form, tray, and Tier-2 RPC integration.
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use std::{
     env,
     ffi::{OsStr, OsString},
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Command,
     sync::{
@@ -66,10 +68,12 @@ pub use audio::{
 pub use autostart::{
     APP_ID, APP_NAME, APPIMAGE_BACKGROUND_PROCESS_ARG, AutostartAction, AutostartError,
     AutostartOutcome, AutostartPaths, AutostartState, AutostartStatus, BACKGROUND_APP,
-    CommandOutput, CommandRunner, CommandSpec, LingerState, SYSTEMD_UNIT_NAME, StartScope,
-    SystemCommandRunner, WINDOWS_RUN_KEY_PATH, WINDOWS_RUN_VALUE_NAME, appimage_background_spec,
-    background_spec, background_spec_for_current_exe, install_for_current_platform, install_linux,
-    install_macos, install_windows, render_linux_systemd_unit, render_macos_launchd_plist,
+    CommandOutput, CommandRunner, CommandSpec, LingerState, LinuxStartTarget, PruneReport,
+    SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
+    WINDOWS_RUN_VALUE_NAME, appimage_background_spec, appimage_extraction_dir, background_spec,
+    background_spec_for_current_exe, install_for_current_platform, install_linux, install_macos,
+    install_report_line, install_windows, prepare_appimage_extract_base,
+    prune_appimage_extractions, render_linux_systemd_unit, render_macos_launchd_plist,
     render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
     uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
     windows_uninstall_command,
@@ -241,9 +245,12 @@ pub enum Tier1Mode {
     /// Install per-user login autostart: for `binary_path` (default: this
     /// executable), or for a packaged AppImage, `appimage`
     /// ([`autostart::appimage_background_spec`]). At most one is set.
+    /// `extract_base`, only with `appimage`, is the private extraction base
+    /// of a GUI the AppImage runtime extracted (rule 6).
     Install {
         binary_path: Option<PathBuf>,
         appimage: Option<PathBuf>,
+        extract_base: Option<PathBuf>,
     },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
@@ -358,8 +365,13 @@ Usage:
   ah-background [OPTIONS] <DIAGNOSTIC>     Run one diagnostic mode instead
   ah-background install [--binary <PATH>]  Register per-user login autostart
                                            (default: this executable)
-  ah-background install --appimage <PATH>  Register <PATH> --background-process
-                                           for a packaged AppImage
+  ah-background install --appimage <PATH> [--extract-base <DIR>]
+                                           Register <PATH> --background-process
+                                           for a packaged AppImage; with
+                                           --extract-base, one the runtime
+                                           extracts under <DIR>
+  install prints \"running: yes\" on stdout when the login supervisor runs
+  the registration afterwards, and \"running: no\" otherwise.
   ah-background uninstall                  Remove per-user login autostart
   ah-background -h | --help                Print this help and exit
 
@@ -404,9 +416,9 @@ Tray options:
       Target rate for activity grading; 0 turns grading off. Env:
       AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC. Default: the daemon's.
 
-The shortcut, voice and tray options, --capture-visuals, install --binary and
-install --appimage also accept --option=<VALUE>. The other diagnostic options
-take their value as the next argument only.
+The shortcut, voice and tray options, --capture-visuals, install --binary,
+install --appimage and install --extract-base also accept --option=<VALUE>.
+The other diagnostic options take their value as the next argument only.
 
 Diagnostic modes (at most one):
   --verify-hotkey-x11 [--verify-hotkey-x11-timeout-ms <MS>]
@@ -715,10 +727,11 @@ impl Tier1Config {
                     output_dir: PathBuf::from(value),
                 })?;
             } else if arg == "install" {
-                let (binary_path, appimage) = parse_install_args(&mut args)?;
+                let (binary_path, appimage, extract_base) = parse_install_args(&mut args)?;
                 config.set_mode(Tier1Mode::Install {
                     binary_path,
                     appimage,
+                    extract_base,
                 })?;
                 return Ok(config);
             } else if arg == "uninstall" {
@@ -2205,9 +2218,10 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Install {
             binary_path,
             appimage,
+            extract_base,
         } => {
             record_full_app_binary();
-            install_autostart(binary_path, appimage)
+            install_autostart(binary_path, appimage, extract_base)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
         Tier1Mode::Help => print_usage(),
@@ -2914,24 +2928,72 @@ fn visual_capture_backend_label() -> &'static str {
 fn install_autostart(
     binary_path: Option<PathBuf>,
     appimage: Option<PathBuf>,
+    extract_base: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let spec = match (binary_path, appimage) {
-        // The GUI passes its own environment: a GUI started with
-        // APPIMAGE_EXTRACT_AND_RUN has it set (the runtime reads any value).
-        (_, Some(image)) => autostart::appimage_background_spec(
-            image,
-            env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some_and(|value| !value.is_empty()),
-        ),
+    let spec = match (binary_path, &appimage) {
+        // The GUI says whether the runtime extracted it (rule 6): a runtime
+        // started with --appimage-extract-and-run leaves no variable to read.
+        (_, Some(image)) => autostart::appimage_background_spec(image, extract_base.as_deref()),
         (Some(path), None) => autostart::background_spec(path),
         (None, None) => autostart::background_spec_for_current_exe()?,
     };
+    if let (Some(image), Some(base)) = (&appimage, &extract_base) {
+        // Before the unit starts, so a prune never races the start it makes.
+        prepare_appimage_extractions(image, base);
+    }
     let outcome = install_for_current_platform(&spec)?;
     write_diagnostic(format_args!(
         "ah-background install: {} — {}",
         outcome.action.as_str(),
         outcome.status.summary()
     ));
+    // Rule 3: the GUI starts Tier 1 itself only when this says "no". It
+    // reads stdout; the diagnostics above go to stderr.
+    {
+        use std::io::Write;
+
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", install_report_line(&outcome.status))
+            .and_then(|()| stdout.flush())
+            .context("failed to write the install report to stdout")?;
+    }
     Ok(())
+}
+
+/// Rule 6: make the private extraction base and prune the extractions in it
+/// that nothing uses, keeping the registered image's. Only logged on failure:
+/// the registration does not depend on it.
+fn prepare_appimage_extractions(image: &Path, base: &Path) {
+    if let Err(error) = prepare_appimage_extract_base(base) {
+        write_diagnostic(format_args!(
+            "ah-background install: could not prepare {}: {error}",
+            base.display()
+        ));
+    }
+    let keep = match appimage_extraction_dir(base, image) {
+        Ok(keep) => keep,
+        Err(error) => {
+            write_diagnostic(format_args!(
+                "ah-background install: not pruning {}: cannot read {}: {error}",
+                base.display(),
+                image.display()
+            ));
+            return;
+        }
+    };
+    let report = prune_appimage_extractions(base, &keep);
+    for removed in &report.removed {
+        write_diagnostic(format_args!(
+            "ah-background install: removed the unused extraction {}",
+            removed.display()
+        ));
+    }
+    for (path, error) in &report.failed {
+        write_diagnostic(format_args!(
+            "ah-background install: could not prune {}: {error}",
+            path.display()
+        ));
+    }
 }
 
 fn uninstall_autostart() -> anyhow::Result<()> {
@@ -3201,12 +3263,13 @@ fn app_handles_url(url: &str) -> bool {
     };
     Command::new("xdg-mime")
         .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
 }
 
 #[cfg(windows)]
 fn app_handles_url(url: &str) -> bool {
+    use ah_process_output::ReliableOutput;
     let Some((scheme, _)) = url.split_once(':') else {
         return false;
     };
@@ -3215,7 +3278,7 @@ fn app_handles_url(url: &str) -> bool {
     Command::new("reg")
         .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 
@@ -4821,7 +4884,10 @@ fn command_status_ok(command: &mut Command) -> bool {
 
 #[cfg(target_os = "linux")]
 fn run_qdbus<const N: usize>(args: [&str; N]) -> anyhow::Result<()> {
-    let output = Command::new("qdbus").args(args).output().context("failed to execute qdbus")?;
+    let output = Command::new("qdbus")
+        .args(args)
+        .reliable_output()
+        .context("failed to execute qdbus")?;
     if output.status.success() {
         return Ok(());
     }
@@ -4900,14 +4966,18 @@ fn ensure_distinct_hotkeys(
     Ok(())
 }
 
-/// `install [--binary <PATH> | --appimage <PATH>]`: the binary to register,
-/// or the AppImage whose `--background-process` start is registered.
-fn parse_install_args<I>(args: &mut I) -> anyhow::Result<(Option<PathBuf>, Option<PathBuf>)>
+/// `install [--binary <PATH> | --appimage <PATH> [--extract-base <DIR>]]`: the
+/// binary to register, or the AppImage whose `--background-process` start is
+/// registered, and for an extracted one its private extraction base (rule 6).
+type InstallArgs = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+fn parse_install_args<I>(args: &mut I) -> anyhow::Result<InstallArgs>
 where
     I: Iterator<Item = OsString>,
 {
     let mut binary_path = None;
     let mut appimage = None;
+    let mut extract_base = None;
     while let Some(arg) = args.next() {
         let arg = arg
             .into_string()
@@ -4919,6 +4989,7 @@ where
         let slot = match option.as_str() {
             "--binary" => &mut binary_path,
             "--appimage" => &mut appimage,
+            "--extract-base" => &mut extract_base,
             _ => return Err(anyhow!("unsupported install argument: {arg}")),
         };
         let value = match inline {
@@ -4940,8 +5011,23 @@ where
     if appimage.as_ref().is_some_and(|image| !image.is_absolute()) {
         return Err(anyhow!("install --appimage requires an absolute path"));
     }
+    if let Some(base) = &extract_base {
+        if appimage.is_none() {
+            return Err(anyhow!("install --extract-base requires --appimage"));
+        }
+        if !base.is_absolute() {
+            return Err(anyhow!("install --extract-base requires an absolute path"));
+        }
+        // It becomes a quoted Environment= value of the unit, which cannot
+        // hold a line break (systemd.syntax(7)).
+        if base.to_string_lossy().chars().any(char::is_control) {
+            return Err(anyhow!(
+                "install --extract-base must not contain a control character"
+            ));
+        }
+    }
 
-    Ok((binary_path, appimage))
+    Ok((binary_path, appimage, extract_base))
 }
 
 fn ensure_no_command_args<I>(command: &str, args: &mut I) -> anyhow::Result<()>
@@ -5946,6 +6032,7 @@ mod tests {
             "install",
             "--binary",
             "--appimage",
+            "--extract-base",
             "uninstall",
         ];
         for arg in accepted {

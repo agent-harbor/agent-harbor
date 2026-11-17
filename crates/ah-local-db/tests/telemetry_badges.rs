@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Public telemetry badge storage (`specs/Public-Telemetry-Badges.md`;
-//! migrations `20261105000100_telemetry_badges` and
-//! `20261107000400_telemetry_badge_orgs`): the settings store, the per-user
-//! deduplication ledger, the materialized rollup, the organization opt-out,
-//! the organization each ledger row is counted under, and the sessions a
-//! badge owner owns (the local owner of a single-user installation included).
+//! migrations `20261105000100_telemetry_badges`,
+//! `20261107000400_telemetry_badge_orgs` and
+//! `20261113000300_telemetry_badge_message_digest`): the settings store, the
+//! per-user deduplication ledger, the materialized rollup, the organization
+//! opt-out, the organization each ledger row is counted under, each row's
+//! message digest (and the message rule read over the stored rows), and the
+//! sessions a badge owner owns (the local owner of a single-user
+//! installation included) and the owner of one session, which the ledger
+//! write at recording ingest reads.
 //!
 //! # Mocks
 //!
@@ -23,14 +27,14 @@ mod test_log;
 use std::path::Path;
 
 use ah_domain_types::telemetry_badge::{
-    BadgeCommitObservation, BadgeOrgExclusions, BadgePullRequestAction,
-    BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme, BadgeWindow,
-    TelemetryBadgeConfig,
+    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeForgeMerge, BadgeOrgExclusions,
+    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
+    BadgeWindow, TelemetryBadgeConfig, fold_message_duplicates,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database, Error,
-    MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database,
+    Error, MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
     TelemetryBadgeConfigStore,
 };
 use test_log::TestLog;
@@ -106,10 +110,19 @@ fn commit(
         project_fingerprint: hex('f'),
         commit_sha: sha(commit_sha),
         patch_id_sha256: patch.map(hex),
+        message_digest_sha256: None,
         lines_added: lines.0,
         lines_removed: lines.1,
         doc_lines_delta: -2,
         observed_at: at,
+    }
+}
+
+/// `observation` carrying the message digest `seed` stands for.
+fn with_message(observation: BadgeCommitObservation, seed: char) -> BadgeCommitObservation {
+    BadgeCommitObservation {
+        message_digest_sha256: Some(hex(seed)),
+        ..observation
     }
 }
 
@@ -395,6 +408,122 @@ async fn late_patch_id(log: &mut TestLog, db: &Database) {
     assert_eq!(ledger.commits(&alice).await.unwrap().len(), 2);
 }
 
+/// Message digests in the ledger (§ "Commit & PR Deduplication Ledger",
+/// "Commits without a patch id"): a row stores the digest it was first
+/// observed with, and a legacy row without one gains it when a later session
+/// re-observes the commit with one, through each of the ledger's paths (the
+/// same id, the same patch id, a merge into the patch holder); a known digest
+/// is never replaced. Over the stored rows, the message rule then counts a
+/// row without a patch id once with the row of the same message.
+async fn message_digests(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let day = 86_400;
+
+    // A legacy merge commit: no patch id, and no digest (recorded before
+    // either existed). Its re-creation by a rebase (`git rebase
+    // --rebase-merges`) has another id, no patch id either, and the digest of
+    // the same message. Until the legacy row learns its digest the two count
+    // twice.
+    let legacy = commit("s1", 'a', '1', None, (0, 0), 10 * day);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &legacy).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    let rebased = with_message(commit("s2", 'a', '2', None, (0, 0), 12 * day), 'm');
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &rebased).await.unwrap(),
+        CommitLedgerOutcome::Counted,
+        "no patch id: the ledger itself never matches it by change"
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].message_digest_sha256, None,
+        "the legacy row has none"
+    );
+    assert_eq!(rows[1].message_digest_sha256, Some(hex('m')));
+    assert_eq!(
+        fold_message_duplicates(&rows).len(),
+        2,
+        "a row without a digest counts on its own"
+    );
+
+    // A later session re-observes the legacy commit with its digest (same
+    // user, repository and id): the row gains it, and the rule now counts the
+    // two once, at the earliest observation, with the earliest form's lines.
+    let reobserved = with_message(commit("s3", 'a', '1', None, (0, 0), 30 * day), 'm');
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &reobserved).await.unwrap(),
+        CommitLedgerOutcome::SameCommit
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("message digest ledger: {rows:#?}"));
+    assert_eq!(rows.len(), 2, "the ledger keeps both rows");
+    assert!(rows.iter().all(|row| row.message_digest_sha256 == Some(hex('m'))));
+    let counted = fold_message_duplicates(&rows);
+    assert_eq!(counted.len(), 1, "one commit: {counted:#?}");
+    assert_eq!(
+        counted[0].commit_sha,
+        sha('1'),
+        "the earlier row absorbs the later"
+    );
+    assert_eq!(counted[0].first_observed_at, 10 * day);
+    assert_eq!(counted[0].last_observed_at, 30 * day);
+
+    // A known digest is never replaced by a later observation's.
+    let reworded = with_message(commit("s4", 'a', '1', None, (0, 0), 31 * day), 'x');
+    ledger.record_commit(&by(&alice), &reworded).await.unwrap();
+    let rows = ledger.commits(&alice).await.unwrap();
+    assert!(rows.iter().all(|row| row.message_digest_sha256 == Some(hex('m'))));
+
+    // The same patch id under a new id fills in the holder's missing digest.
+    let bob = user();
+    let first = commit("s5", 'b', '5', Some('p'), (4, 1), 100);
+    ledger.record_commit(&by(&bob), &first).await.unwrap();
+    let rebase = with_message(commit("s6", 'b', '6', Some('p'), (4, 1), 200), 'n');
+    assert_eq!(
+        ledger.record_commit(&by(&bob), &rebase).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    let rows = ledger.commits(&bob).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message_digest_sha256, Some(hex('n')));
+
+    // A merge into the patch holder keeps the holder's digest, or takes the
+    // merged row's when the holder has none.
+    let carol = user();
+    let holder = commit("s7", 'c', '7', Some('q'), (2, 2), 300);
+    ledger.record_commit(&by(&carol), &holder).await.unwrap();
+    let unpatched = with_message(commit("s8", 'c', '8', None, (2, 2), 250), 'o');
+    ledger.record_commit(&by(&carol), &unpatched).await.unwrap();
+    let reobserved = commit("s9", 'c', '8', Some('q'), (2, 2), 400);
+    assert_eq!(
+        ledger.record_commit(&by(&carol), &reobserved).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    let rows = ledger.commits(&carol).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message_digest_sha256, Some(hex('o')));
+
+    // Outside the window, the same message in the same repository is two
+    // commits; in another repository it is another commit.
+    let dave = user();
+    let window = BADGE_MESSAGE_MATCH_WINDOW_SECS;
+    for observation in [
+        with_message(commit("t1", 'd', '1', None, (1, 0), 1_000), 'w'),
+        with_message(
+            commit("t2", 'd', '2', None, (1, 0), 1_000 + window + 1),
+            'w',
+        ),
+        with_message(commit("t3", 'e', '3', None, (1, 0), 1_000), 'w'),
+    ] {
+        ledger.record_commit(&by(&dave), &observation).await.unwrap();
+    }
+    let rows = ledger.commits(&dave).await.unwrap();
+    assert_eq!(fold_message_duplicates(&rows).len(), 3);
+}
+
 /// The request ledger: opened then merged folds into one row; an update of a
 /// request no session opened is not admitted; heads move to the newest.
 async fn request_ledger(log: &mut TestLog, db: &Database) {
@@ -447,6 +576,149 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
     assert_eq!(
         (eight.status, eight.opened_at, eight.merged_at),
         (BadgePullRequestStatus::Merged, None, Some(500))
+    );
+}
+
+/// A forge's signed merge confirmation (§ "Optional Forge Webhook
+/// Verification", `BadgeLedgerStore::confirm_forge_merge`): it confirms a
+/// request row whose user produced or last saw the merged head (the row's
+/// latest head, or a commit of that user's ledger in the repository), keeps
+/// the earliest merge time, drops the confirmed users' rollups, never
+/// inserts a row, and changes nothing on a repeat. The scenario's repository
+/// is fresh, because a confirmation speaks for every user's row of a request
+/// and scenarios share the PostgreSQL database.
+async fn forge_merge_confirmation(log: &mut TestLog, db: &Database) {
+    use BadgePullRequestAction::{Merged, Opened};
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let rollups = BadgeUserRollupStore::new(db.pool());
+    let repo = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (alice, bob, carol) = (user(), user(), user());
+    let observe = |session: &str, action, head: Option<char>, at| BadgePullRequestObservation {
+        repo_fingerprint: repo.clone(),
+        ..request(session, 7, action, head, at)
+    };
+    // alice saw head '1' and merged it in a session at 300; bob opened the
+    // request without a head but committed '2' in the repository; carol
+    // saw only head '3'.
+    for (who, observation) in [
+        (&alice, observe("a1", Opened, Some('1'), 100)),
+        (&alice, observe("a2", Merged, None, 300)),
+        (&bob, observe("b1", Opened, None, 100)),
+        (&carol, observe("c1", Opened, Some('3'), 100)),
+    ] {
+        ledger.record_pull_request(&by(who), &observation).await.unwrap();
+    }
+    let bobs_commit = BadgeCommitObservation {
+        repo_fingerprint: repo.clone(),
+        ..commit("b1", 'a', '2', None, (1, 0), 150)
+    };
+    ledger.record_commit(&by(&bob), &bobs_commit).await.unwrap();
+    for who in [&alice, &bob, &carol] {
+        rollups
+            .put(
+                who,
+                &MaterializedBadgeRollup {
+                    bucket_start: 0,
+                    config_revision: 0,
+                    rollup: "{}".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let merge = |number: u64, head: char, at: u64| BadgeForgeMerge {
+        repo_fingerprint: repo.clone(),
+        forge_kind: "github".into(),
+        pr_number: number,
+        head_sha: sha(head),
+        merged_at: at,
+    };
+
+    // Matches nothing: another number, another head, another forge.
+    let gitlab = BadgeForgeMerge {
+        forge_kind: "gitlab".into(),
+        ..merge(7, '1', 2_000)
+    };
+    for unmatched in [merge(9, '1', 2_000), merge(7, '9', 2_000), gitlab] {
+        assert_eq!(
+            ledger.confirm_forge_merge(&unmatched).await.unwrap(),
+            Vec::<String>::new(),
+            "{unmatched:?}"
+        );
+    }
+    // Head '1' is alice's latest head: her row alone; the session merge time
+    // (300) is earlier than the forge's and stays.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 2_000)).await.unwrap(),
+        vec![alice.clone()]
+    );
+    // Head '2' is a commit of bob's ledger: his row alone.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '2', 2_000)).await.unwrap(),
+        vec![bob.clone()]
+    );
+    // Repeats change nothing.
+    for head in ['1', '2'] {
+        assert!(
+            ledger.confirm_forge_merge(&merge(7, head, 2_000)).await.unwrap().is_empty(),
+            "repeat of head {head}"
+        );
+    }
+    // An earlier forge time than the stored one moves the merge time back.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 200)).await.unwrap(),
+        vec![alice.clone()]
+    );
+
+    let (alices, bobs, carols) = (
+        ledger.pull_requests(&alice).await.unwrap(),
+        ledger.pull_requests(&bob).await.unwrap(),
+        ledger.pull_requests(&carol).await.unwrap(),
+    );
+    log.record(format!(
+        "alice: {alices:#?}\nbob: {bobs:#?}\ncarol: {carols:#?}"
+    ));
+    for rows in [&alices, &bobs, &carols] {
+        assert_eq!(rows.len(), 1, "a confirmation never inserts: {rows:?}");
+    }
+    assert_eq!(
+        (
+            alices[0].status,
+            alices[0].forge_verified,
+            alices[0].merged_at
+        ),
+        (BadgePullRequestStatus::Merged, true, Some(200))
+    );
+    assert_eq!(
+        (bobs[0].status, bobs[0].forge_verified, bobs[0].merged_at),
+        (BadgePullRequestStatus::Merged, true, Some(2_000))
+    );
+    assert_eq!(
+        (
+            carols[0].status,
+            carols[0].forge_verified,
+            carols[0].merged_at
+        ),
+        (BadgePullRequestStatus::Opened, false, None),
+        "carol never saw a merged head"
+    );
+    assert_eq!(
+        rollups.get(&alice).await.unwrap(),
+        None,
+        "alice's rollup dropped"
+    );
+    assert_eq!(
+        rollups.get(&bob).await.unwrap(),
+        None,
+        "bob's rollup dropped"
+    );
+    assert!(
+        rollups.get(&carol).await.unwrap().is_some(),
+        "carol's rollup kept"
     );
 }
 
@@ -560,6 +832,31 @@ async fn owned_sessions(db: &Database) {
     let mut wanted = vec![DEFAULT_TENANT_ID.to_string(), other_org.clone()];
     wanted.sort();
     assert_eq!(orgs, wanted, "every organization alice's sessions ran in");
+
+    // One session's owner, as the ledger write at recording ingest reads it:
+    // its organization and its task's creator (none recorded for t2), and
+    // nothing for a session without a row.
+    let owned = |org: &str, creator: Option<&str>| {
+        Some(BadgeSessionOwnership {
+            org_id: org.to_string(),
+            created_by_user_id: creator.map(str::to_string),
+        })
+    };
+    let mut conn = db.pool().acquire().await.unwrap();
+    for (task, expected) in [
+        ("t1", owned(DEFAULT_TENANT_ID, Some(&alice))),
+        ("t2", owned(DEFAULT_TENANT_ID, None)),
+        ("t3", owned(&other_org, Some(&alice))),
+        // No session row, no owner.
+        ("no-such-task", None),
+    ] {
+        let session = format!("{task}-{suffix}-s1");
+        assert_eq!(
+            BadgeLedgerStore::session_owner_on(&mut conn, &session).await.unwrap(),
+            expected,
+            "{task}"
+        );
+    }
 }
 
 /// Each ledger row records the organization it is counted under. A row
@@ -736,6 +1033,77 @@ async fn ledger_organizations(log: &mut TestLog, db: &Database) {
     assert_eq!(requests[0].status, BadgePullRequestStatus::Merged);
     assert_eq!(requests[1].org_id, Some(org_a.clone()));
     assert_eq!(requests[1].latest_head_sha, Some(sha('2')));
+
+    // An observation of an excluded organization (a hidden organization's
+    // session recorded at ingest) records a new commit or request under that
+    // organization, and takes no row over: not one counted under another
+    // excluded organization, not one without an organization.
+    let org_c = uuid::Uuid::new_v4().to_string();
+    let a_and_c_excluded = BadgeOrgExclusions::new([org_a.as_str()], [org_c.as_str()]);
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'c', '6', Some('6'), (1, 0), 500),
+    )
+    .await;
+    // Commit 2 of repository a is back under no organization.
+    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '2', Some('2'), (1, 0), 500),
+    )
+    .await;
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '3', Some('3'), (1, 0), 500),
+    )
+    .await;
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("excluded observer: {rows:#?}"));
+    let org_of = |repo: char, id: char| {
+        rows.iter()
+            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
+            .unwrap_or_else(|| panic!("row {repo}/{id}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(org_of('c', '6'), Some(org_c.clone()), "new: under C");
+    assert_eq!(org_of('a', '2'), None, "no organization: not taken by C");
+    assert_eq!(
+        org_of('a', '3'),
+        Some(org_a.clone()),
+        "under excluded A: not moved to excluded C"
+    );
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 2, Merged, Some('3'), 500),
+    )
+    .await;
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 3, Opened, Some('3'), 500),
+    )
+    .await;
+    let requests = ledger.pull_requests(&alice).await.unwrap();
+    log.record(format!("excluded observer requests: {requests:#?}"));
+    let request_org = |number: u64| {
+        requests
+            .iter()
+            .find(|row| row.pr_number == number)
+            .unwrap_or_else(|| panic!("request {number}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(
+        request_org(2),
+        Some(org_a.clone()),
+        "not moved to excluded C"
+    );
+    assert_eq!(request_org(3), Some(org_c.clone()), "new: under C");
 }
 
 /// An organization's opt-out defaults off, round-trips, lists the
@@ -834,8 +1202,10 @@ async fn all(log: &mut TestLog, db: &Database) {
     settings(log, db).await;
     commit_ledger(log, db).await;
     late_patch_id(log, db).await;
+    message_digests(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
+    forge_merge_confirmation(log, db).await;
     owned_sessions(db).await;
     ledger_organizations(log, db).await;
     organization_settings(db).await;

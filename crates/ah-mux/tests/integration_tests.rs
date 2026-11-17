@@ -16,6 +16,7 @@
 //! - Comprehensive test functions per multiplexer (combine helpers into workflows)
 //! - Each test logs to unique file, minimal console output on success
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -930,7 +931,7 @@ where
     {
         let binary_found = std::process::Command::new("which")
             .arg(mux_name)
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false);
 

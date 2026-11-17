@@ -1,0 +1,89 @@
+#+TITLE: Three ah-rest-server tests that assert an exact child environment see the command-trace shim's variables (LD_PRELOAD, AH_CMDTRACE_SOCKET, POSIX_SPAWN_USEVFORK)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab2 (clean =origin/agents=), Linux x86_64, run from an agent session whose own environment carries the command-trace shim
+  :area: crates/ah-rest-server/tests/gw_script_action_wait.rs, tests/workspace_feed_credentials.rs, tests/complete_rest_m19_sdk.rs
+  :END:
+
+* Observed
+
+  Run by name on a clean worktree of =origin/agents=
+  (=just test-rust-package-focused ah-rest-server -E '<name>'=); each fails:
+
+  - =gw_script_action_wait e2e_gw_script_action_and_wait_recovery=:
+    "the script saw variables it was never given: ["LD_PRELOAD",
+    "AH_CMDTRACE_SOCKET", "POSIX_SPAWN_USEVFORK"]" (=gw_script_action_wait.rs:1539=).
+  - =workspace_feed_credentials a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=:
+    "unexpected variable AH_CMDTRACE_SOCKET in [\"-C\", ...]"
+    (=workspace_feed_credentials.rs:484=).
+  - =complete_rest_m19_sdk e2e_complete_rest_m19_sdk_token_inside_manager_agent=:
+    =ahEnvKeys= is =[AH_CMDTRACE_SOCKET, AH_SDK_BASE_URL, AH_SDK_TOKEN]= where
+    the test expects =[AH_SDK_BASE_URL, AH_SDK_TOKEN]= (=complete_rest_m19_sdk.rs:994=).
+
+  The shell that ran them had =LD_PRELOAD= and =AH_CMDTRACE_SOCKET= set
+  (=env | grep -c 'LD_PRELOAD\|AH_CMDTRACE'= prints 3). That the shim is the
+  source is inferred from the variable names; a run in an environment without
+  it was not made.
+
+* Expected
+
+  Not specified by a spec beyond the tests' own intent: each asserts that a
+  child process gets only the variables the runner gave it. Proposed: the tests
+  either clear the harness's tracing variables from the server process they
+  start, or accept the shim's variables explicitly, so that they still catch a
+  variable the runner forgot to scrub without failing in every traced session.
+  If the manager-agent environment really inherits =AH_CMDTRACE_SOCKET= from the
+  server (third test), that is a product leak and the fix belongs in the
+  executor's environment scrub, not in the test.
+
+* Evidence
+
+  Found while checking an ah-rest-server change for regressions: the full
+  package run on the changed tree and the by-name run on clean =origin/agents=
+  fail the same 52 tests, these three among them.
+
+* Related
+
+  - =issues/2026-10-18-gw-script-env-allowlist-test-fails-on-macos-over-cf-user-text-encoding.org=
+    (same assertion, a different platform-added variable).
+
+* Findings (2026-11-16)
+
+  Re-checked against agent-harbor @ =45a1b0231a= (=origin/agents=), on
+  nixos-ci-bare-002 from an agent session running the installed
+  agent-harbor-cli 0.6.17. The three tests were reported failing again with
+  the same three variables. This finding comes from reading the code and from
+  the measurement below; the tests themselves were not re-run.
+
+  - The source is now confirmed, not only inferred from the names. The shim
+    sets =POSIX_SPAWN_USEVFORK=0= in every process where its trace hooks are
+    on (=crates/ah-command-trace-shim/src/platform/linux.rs:220=). Its
+    propagation then restores =LD_PRELOAD= and the latched =AH_CMDTRACE_*=
+    values in every child's environment, whatever the caller passed
+    (=crates/stackable-hooks/src/auto_propagation.rs=, the child-environment
+    builder; =specs/Command-Execution-Tracing.md= § "Propagation Cannot Be
+    Escaped"). Measured: from this host's agent shell,
+    =env -u AH_CMDTRACE_SOCKET -u POSIX_SPAWN_USEVFORK -u LD_PRELOAD sh -c 'echo …'=
+    prints all three, and so does =bash -c 'unset …; sh -c …'=.
+  - Consequently both "clear the harness's tracing variables" options in the
+    Expected section above cannot work. The =unset= of =scripts/run-test-suite.sh=
+    (=_session_ah_vars=, which lists =AH_CMDTRACE_SOCKET=) has no effect on a
+    child, and neither would an =env_remove= or =env_clear= in a test or in the
+    executor. The leave marker =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= is
+    ignored in an armed process (=LEAVE_MARKER= / =HONOUR_LEAVE_MARKER= in the
+    same file), and an agent session with the exec veto is armed. The
+    remaining options are for each assertion to accept the session's own shim
+    variables, or for the suite to run outside an agent session.
+  - The executor is not leaking =AH_CMDTRACE_SOCKET= in the third test (the
+    question the Expected section leaves open): the shim adds the variable at the child's
+    exec, below any scrub the executor makes.
+
+  Reproduce (from an agent session that has the command-trace shim loaded):
+  =env -u LD_PRELOAD nix develop .#default --command just test-rust-package-focused ah-rest-server -E 'test(e2e_gw_script_action_and_wait_recovery) | test(a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials) | test(e2e_complete_rest_m19_sdk_token_inside_manager_agent)'=.
+
+  A related ah-cli failure has the same precondition (the session's shim is
+  inherited) but a different cause, the shim's version. It is recorded in
+  =issues/2026-11-06-direct-fm1-activity-test-fails-on-agents-recorded-command-reaches-ah-command-relay-without-exec.org=.

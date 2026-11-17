@@ -850,7 +850,7 @@ fn render_status_bar(
     theme: &Theme,
 ) {
     let indicators = view_model.status_bar_indicators();
-    let inset = view_model.status_row_inset();
+    let gutter = view_model.status_row_gutter();
 
     // Special state: the exit-confirmation prompt replaces the row with its
     // left group and the "ESC again" message (in error color)
@@ -867,7 +867,7 @@ fn render_status_bar(
         .as_ref()
         .and_then(|live| live.leader_followers.as_deref())
     {
-        render_leader_followers(frame, area, followers, theme, inset);
+        render_leader_followers(frame, area, followers, theme, gutter);
         return;
     }
 
@@ -876,9 +876,17 @@ fn render_status_bar(
     // does the dropped-moment notice after a jump landed on the oldest held
     // line (§7.7). When both are up they are joined with ` · `, as the relay
     // joins its own two notices.
+    // A rejected status row template is said once in the same place
+    // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    let (template, template_notice) = view_model.status_template().resolve(
+        view_model.status_view(),
+        view_model.contributed_widgets(),
+        std::time::Instant::now(),
+    );
     let notices: Vec<&str> = [
         view_model.relay_notice.as_deref(),
         view_model.moment_notice(),
+        template_notice.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -886,65 +894,71 @@ fn render_status_bar(
     let mut area = area;
     if !notices.is_empty() {
         let notice = notices.join(" \u{b7} ");
-        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme, inset);
+        area =
+            crate::view::status_bar::render_relay_notice(frame, area, &notice, theme, gutter.left);
     }
 
-    let row = native_status_row(view_model, &indicators, theme);
+    let row = native_status_row(view_model, &indicators, theme, &template);
     let hits = crate::view::status_bar::render_status_row(frame, area, theme, &row);
     for (action, rect) in hits {
         hit_registry.register(rect, action);
     }
 }
 
-/// The native views' status row in its default template
-/// (`specs/Session-Viewer-Status-Bar.md` § Layout):
+/// The native views' status row, laid out from `template`
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Layout), with the
+/// configured drop order. The view supplies the widgets it shows at the
+/// moment; the template places them:
 ///
-/// - the native live recorder: `{inbox} {halts} {changes} {cost} {cost-rate}
-///   {spacer} {context} {leader}`. It has no switch affordance (SVSB-AREQ4): the leader followed
-///   by `keys:toggle-agent-activity-ui` and the command palette reach the
-///   switch. The inbox segment `‹ N ›` is shown while an inbox source is
-///   attached (LRK-AREQ7), the leader caption names the leader and a click on
-///   it enters leader mode (LRK-AREQ5);
-/// - the native post-record viewer: `{halts} {changes} {cost} {cost-rate}
-///   {spacer} {context} {switch}`.
+/// - the native live recorder: the inbox segment `‹ N ›` while an inbox
+///   source is attached (LRK-AREQ7) and the leader caption, whose click
+///   enters leader mode (LRK-AREQ5). It has no switch affordance
+///   (SVSB-AREQ4): the leader followed by `keys:toggle-agent-activity-ui` and
+///   the command palette reach the switch;
+/// - the native post-record viewer: the switch affordance.
 ///
-/// The cost and spending-rate segments follow the changes segment while a
-/// usage source is attached (SVSB-AREQ6, SVSB-AREQ10). The changes segment
-/// is shown only when the session takes snapshots (SVSB-AREQ1). The runway
-/// and shared widgets of the templates are not built yet.
+/// Both supply the halts, the changes segment when the session takes
+/// snapshots (SVSB-AREQ1), the cost and spending-rate segments while a usage
+/// source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
+/// contributed widgets the template names (SVSB-AREQ9). The runway and
+/// shared widgets are not built yet, so a template naming them shows
+/// nothing in their place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
     theme: &Theme,
+    template: &crate::view::status_bar::StatusTemplate,
 ) -> crate::view::status_bar::StatusRow<SessionViewerMouseAction> {
-    use crate::view::status_bar::{StatusRow, StatusWidget};
+    use crate::view::status_bar::{StatusRow, StatusWidget, contributed_status_widgets};
 
-    let inset = view_model.status_row_inset();
-    let halts = Some(StatusWidget::halts(indicators, theme));
-    let changes = StatusWidget::changes(indicators, theme);
-    let cost = view_model
-        .footer_cost()
-        .map(|segment| StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup));
-    let cost_rate = view_model.footer_cost().map(|segment| {
-        StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
-    });
-    let context = view_model.footer_context_percent().map(|percent| {
-        StatusWidget::context(
-            percent,
-            theme,
-            SessionViewerMouseAction::OpenContextBreakdown,
-        )
-    });
+    let gutter = view_model.status_row_gutter();
+    let mut available = vec![
+        Some(StatusWidget::halts(indicators, theme)),
+        StatusWidget::changes(indicators, theme),
+        view_model.footer_cost().map(|segment| {
+            StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
+        view_model.footer_cost().map(|segment| {
+            StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
+        view_model.footer_context_percent().map(|percent| {
+            StatusWidget::context(
+                percent,
+                theme,
+                SessionViewerMouseAction::OpenContextBreakdown,
+            )
+        }),
+    ];
     match &view_model.live_status {
         Some(live) => {
-            let inbox = live.inbox_count.map(|count| {
+            available.push(live.inbox_count.map(|count| {
                 StatusWidget::inbox(
                     count,
                     theme,
                     SessionViewerMouseAction::InboxPrev,
                     SessionViewerMouseAction::InboxNext,
                 )
-            });
+            }));
             let captions: Vec<&str> = [
                 &live.leader_caption,
                 &live.leader_caption_short,
@@ -953,32 +967,39 @@ fn native_status_row(
             .into_iter()
             .filter_map(|form| form.as_deref())
             .collect();
-            let leader =
-                StatusWidget::leader(&captions, theme, SessionViewerMouseAction::EnterLeader);
-            StatusRow::new(
-                inset,
-                [inbox, halts, changes, cost, cost_rate],
-                [context, leader],
-            )
+            available.push(StatusWidget::leader(
+                &captions,
+                theme,
+                SessionViewerMouseAction::EnterLeader,
+            ));
         }
         None => {
             // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
             // clickable switch segment docked at the right of the row. Native
             // sessions never carry a passive ACP label.
-            let switch = view_model
-                .show_switch_affordance
-                .then(|| {
-                    StatusWidget::switch(
-                        &view_model.switch_affordance_label,
-                        &view_model.switch_affordance_short,
-                        theme,
-                        SessionViewerMouseAction::SwitchUi,
-                    )
-                })
-                .flatten();
-            StatusRow::new(inset, [halts, changes, cost, cost_rate], [context, switch])
+            available.push(
+                view_model
+                    .show_switch_affordance
+                    .then(|| {
+                        StatusWidget::switch(
+                            &view_model.switch_affordance_label,
+                            &view_model.switch_affordance_short,
+                            theme,
+                            SessionViewerMouseAction::SwitchUi,
+                        )
+                    })
+                    .flatten(),
+            );
         }
     }
+    available.extend(contributed_status_widgets(
+        template,
+        view_model.contributed_widgets(),
+        theme,
+        SessionViewerMouseAction::ContributedWidget,
+    ));
+    StatusRow::from_template(gutter, template, available)
+        .with_drop_order(view_model.status_template().layout().drop_order().as_deref())
 }
 
 /// The live recorder's leader-mode status row: the followers in order,
@@ -989,12 +1010,12 @@ fn render_leader_followers(
     area: Rect,
     followers: &[String],
     theme: &Theme,
-    inset: u16,
+    gutter: crate::view::status_bar::Gutter,
 ) {
-    let margin = usize::from(inset);
     let separator = "   ";
-    let room = (area.width as usize).saturating_sub(2 * margin);
-    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let room =
+        (area.width as usize).saturating_sub(usize::from(gutter.left) + usize::from(gutter.right));
+    let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     let mut used = 0;
     for (index, item) in followers.iter().enumerate() {
         let sep = if index == 0 { "" } else { separator };
@@ -1042,7 +1063,7 @@ fn render_exit_confirmation_footer(
 ) {
     use crate::view::status_bar::StatusWidget;
 
-    let margin = usize::from(view_model.status_row_inset());
+    let gutter = view_model.status_row_gutter();
     let msg = view_model
         .status_bar
         .exit_confirmation_message
@@ -1050,8 +1071,11 @@ fn render_exit_confirmation_footer(
         .unwrap_or("Press ESC again to exit");
     let prompt = format!(" \u{2022} {msg}");
     // Both gutters and the prompt (with its separator) come off the row first.
-    let health_budget = (area.width as usize)
-        .saturating_sub(2 * margin + unicode_width::UnicodeWidthStr::width(prompt.as_str()));
+    let health_budget = (area.width as usize).saturating_sub(
+        usize::from(gutter.left)
+            + usize::from(gutter.right)
+            + unicode_width::UnicodeWidthStr::width(prompt.as_str()),
+    );
     let left: Vec<StatusWidget<()>> = [
         Some(StatusWidget::halts(indicators, theme)),
         StatusWidget::changes(indicators, theme),
@@ -1066,7 +1090,7 @@ fn render_exit_confirmation_footer(
     } else {
         prompt
     };
-    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     spans.extend(health);
     spans.push(Span::styled(prompt, Style::default().fg(theme.error)));
     frame.render_widget(

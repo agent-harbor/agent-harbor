@@ -12,9 +12,10 @@
  * records (../provider-probe.ts `describePage`).
  *
  * What runs for real: the filesystem (profile trees under a temporary base
- * directory, symbolic links included), Chromium (Playwright's cached build,
- * headless) with the fake microphone and the in-page audio tap, the local
- * voice test page, the driver's `main()`.
+ * directory, symbolic links included), Chromium (Playwright's full build, in
+ * the `end-user` posture of provider runs: headed, its window minimized,
+ * without automation tells; ../voice-browser.ts) with the fake microphone and
+ * the in-page audio tap, the local voice test page, the driver's `main()`.
  *
  * Stand-ins, and why: the provider pages are a small page served by
  * Playwright's router at an https origin (nothing leaves the machine). It
@@ -50,7 +51,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -67,6 +70,7 @@ import {
   resolveManagedProfile,
 } from '../managed-profile.js';
 import { chooseManagedSessionStore } from '../../managed-session-store.js';
+import { profileRootOfManagedChromiumDir } from '../../site-modes.js';
 import { main, parseArgs } from '../turn-cli.js';
 import { launchVoiceBrowser, loginRefusal, runVoiceTurn } from '../voice-browser.js';
 import { LOCAL_TEST_PAGE_CONTROLS, startVoiceTestPage } from '../local-test-page/server.js';
@@ -267,6 +271,76 @@ test.describe('managed browser profile for a provider voice run', () => {
       else process.env.AGENT_BROWSER_PROFILES_DIR = saved;
     }
   });
+
+  // BRW-AREQ3: a voice turn is agent-driven, and the real Chromium it
+  // launches cannot enforce site modes, so a profile that restricts any site
+  // is refused before a browser starts, however its directory is named: by
+  // --browser-profile, by --profile-dir, through a symbolic link to its
+  // Chromium directory, or in another case on a case-insensitive file system.
+  test('a profile that restricts a site is refused before any browser, however it is named', async () => {
+    const baseDir = join(dir, 'base-site-modes');
+    const root = makeProfile(baseDir, 'restricted', ['https://grok.com'], {
+      authenticatedOrigins: ['https://grok.com'],
+    });
+    const metadataPath = join(root, 'metadata.json');
+    const metadata = JSON.parse(readFileSync(metadataPath, 'utf8')) as Record<string, unknown>;
+    metadata.siteModes = { sites: [{ site: 'grok.com', mode: 'operator-only' }] };
+    writeFileSync(metadataPath, JSON.stringify(metadata));
+    const env = { AGENT_BROWSER_PROFILES_DIR: baseDir, HOME: dir };
+    expect(() => resolveManagedProfile('grok', 'restricted', env)).toThrow(/^SITE_MODE_REFUSED: /);
+
+    const chromiumDir = join(root, 'browsers', 'chromium');
+    const link = join(dir, 'restricted-chromium-link');
+    symlinkSync(chromiumDir, link);
+    const otherCase = join(root, 'Browsers', 'Chromium');
+    const spellings = [chromiumDir, link, ...(existsSync(otherCase) ? [otherCase] : [])];
+    const saved = process.env.AGENT_BROWSER_PROFILES_DIR;
+    process.env.AGENT_BROWSER_PROFILES_DIR = baseDir;
+    try {
+      const common = (svc: string) => [
+        '--service',
+        svc,
+        '--wav',
+        join(dir, 'none.wav'),
+        '--report-json',
+        join(dir, `r-site-modes-${svc}.json`),
+        '--out-dir',
+        join(dir, 'o-site-modes'),
+      ];
+      // The exit status alone would not say why: the refusal is on stderr.
+      const refusedRun = async (extra: string[]): Promise<string> => {
+        const written: string[] = [];
+        const original = process.stderr.write.bind(process.stderr);
+        process.stderr.write = ((chunk: string | Uint8Array) => {
+          written.push(String(chunk));
+          return true;
+        }) as typeof process.stderr.write;
+        let status: number;
+        try {
+          status = await main([...common('grok'), ...extra]);
+        } finally {
+          process.stderr.write = original;
+        }
+        expect(status, `${extra.join(' ')}: ${written.join('')}`).toBe(2);
+        return written.join('');
+      };
+      expect(await refusedRun(['--browser-profile', 'restricted'])).toContain(
+        'SITE_MODE_REFUSED: ',
+      );
+      for (const spelling of spellings) {
+        expect(await refusedRun(['--profile-dir', spelling]), spelling).toContain(
+          'SITE_MODE_REFUSED: ',
+        );
+        // The host's real-Chromium launches and the setup window find the
+        // profile the same way.
+        const found = profileRootOfManagedChromiumDir(spelling);
+        expect(found && realpathSync.native(found), spelling).toBe(realpathSync.native(root));
+      }
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_BROWSER_PROFILES_DIR;
+      else process.env.AGENT_BROWSER_PROFILES_DIR = saved;
+    }
+  });
 });
 
 /** The provider stand-in page (module documentation); the query chooses its behaviour. */
@@ -356,18 +430,19 @@ test.describe('provider voice session steps', () => {
     return { browser, frame, session };
   }
 
-  test('a signed-out page is never driven: no voice control clicked, no microphone', async () => {
-    test.setTimeout(120_000);
-    const page = await startVoiceTestPage(replyWav);
-    try {
-      const statuses: VoiceLoginStatus[] = [
-        'not_authenticated',
-        'unknown',
-        'challenge',
-        'terms_gate',
-        'consent_required',
-      ];
-      for (const status of statuses) {
+  // One test per login status: each is one provider-posture launch (headed,
+  // minimized before use), 15-40 s on a loaded m4.
+  for (const status of [
+    'not_authenticated',
+    'unknown',
+    'challenge',
+    'terms_gate',
+    'consent_required',
+  ] as const satisfies readonly VoiceLoginStatus[]) {
+    test(`a signed-out page is never driven: no voice control clicked, no microphone (${status})`, async () => {
+      test.setTimeout(90_000);
+      const page = await startVoiceTestPage(replyWav);
+      try {
         const report = await runVoiceTurn({
           controls: LOCAL_TEST_PAGE_CONTROLS,
           url: page.url({}),
@@ -384,11 +459,11 @@ test.describe('provider voice session steps', () => {
         expect(report.problems[0]).toMatch(/voice mode was not started$/);
         expect(report.stages.voice_control_clicked).toBeNull();
         expect(report.stages.mic_opened).toBeNull();
+      } finally {
+        await page.close();
       }
-    } finally {
-      await page.close();
-    }
-  });
+    });
+  }
 
   test('overlays are dismissed once, only when shown', async () => {
     const browser = await launchVoiceBrowser({ wavPath: wav });
@@ -466,7 +541,8 @@ test.describe('provider voice session steps', () => {
       await frame.locator(SIDE_CONTROLS.composer![0]).fill('a private draft');
       const state = await describePage(frame, SIDE_CONTROLS);
       expect(state.location).toBe('https://voice-side.invalid/');
-      expect(state.webdriver).toBe(true);
+      // The provider posture: the page cannot tell it is automated.
+      expect(state.webdriver).toBe(false);
       expect(state.stopCandidatesVisible).toEqual(SIDE_CONTROLS.stop);
       expect(state.controls.map(c => c.ariaLabel)).toContain('Exit voice mode');
       expect(state.textInputs).toContainEqual(
@@ -748,56 +824,64 @@ test.describe('the voice path answers no login, terms, consent or challenge cont
     expect(report.stages.mic_opened).toBeNull();
   });
 
-  test('the probe clicks only on a signed-in page without a challenge', async () => {
-    test.setTimeout(120_000);
-    const controls: VoiceModeControls = {
-      ...SIDE_CONTROLS,
-      start: ['button[aria-label^="Enter voice mode"]'],
-    };
-    const page = (title: string) =>
-      `data:text/html,${encodeURIComponent(
-        `<!doctype html><title>${title}</title><button aria-label="Enter voice mode">v</button>`,
-      )}`;
-    const cases: Array<[string, VoiceLoginStatus | undefined, RegExp]> = [
-      [
-        'Grok',
-        'unknown',
-        /^not_authenticated: side-test login check reported unknown; nothing was clicked$/,
-      ],
-      ['Grok', 'not_authenticated', /^not_authenticated: /],
-      ['Grok', 'terms_gate', /^terms_gate: side-test .*nothing was clicked$/],
-      ['Grok', 'consent_required', /^consent_required: /],
-      ['Grok', undefined, /^not_authenticated: side-test login check reported nothing; /],
-      [
-        'Just a moment...',
-        'authenticated',
-        /^challenge: side-test shows a bot-challenge page; .*nothing was clicked$/,
-      ],
-    ];
-    for (const [title, login, expected] of cases) {
+  // The probe clicks only on a signed-in page without a challenge: one test
+  // per case, each one provider-posture probe launch (headed, minimized).
+  const probeControls: VoiceModeControls = {
+    ...SIDE_CONTROLS,
+    start: ['button[aria-label^="Enter voice mode"]'],
+  };
+  const probePage = (title: string) =>
+    `data:text/html,${encodeURIComponent(
+      `<!doctype html><title>${title}</title><button aria-label="Enter voice mode">v</button>`,
+    )}`;
+  const refusedProbeCases: Array<[string, VoiceLoginStatus | undefined, RegExp]> = [
+    [
+      'Grok',
+      'unknown',
+      /^not_authenticated: side-test login check reported unknown; nothing was clicked$/,
+    ],
+    ['Grok', 'not_authenticated', /^not_authenticated: /],
+    ['Grok', 'terms_gate', /^terms_gate: side-test .*nothing was clicked$/],
+    ['Grok', 'consent_required', /^consent_required: /],
+    ['Grok', undefined, /^not_authenticated: side-test login check reported nothing; /],
+    [
+      'Just a moment...',
+      'authenticated',
+      /^challenge: side-test shows a bot-challenge page; .*nothing was clicked$/,
+    ],
+  ];
+  for (const [title, login, expected] of refusedProbeCases) {
+    test(`the probe does not click: ${title} / ${login ?? 'no login check'}`, async () => {
+      test.setTimeout(90_000);
       const r = await probeProviderPage({
-        controls,
-        url: page(title),
+        controls: probeControls,
+        url: probePage(title),
         loginCheck: login === undefined ? undefined : async () => login,
         click: true,
         settleMs: 300,
       });
-      const label = `${title} / ${login}`;
       // The control was there to click, and was not clicked.
-      expect(r.before?.startCandidatesVisible, label).toEqual(controls.start);
-      expect(r.clicked, label).toBeNull();
-      expect(r.after, label).toBeNull();
-      expect(r.errors[0], label).toMatch(expected);
-    }
-    // Signed in, no challenge: the same control is clicked.
+      expect(r.before?.startCandidatesVisible).toEqual(probeControls.start);
+      expect(r.clicked).toBeNull();
+      expect(r.after).toBeNull();
+      expect(r.errors[0]).toMatch(expected);
+    });
+  }
+
+  test('the probe clicks on a signed-in page without a challenge', async () => {
+    test.setTimeout(90_000);
+    // The same control as the refused cases, which shows they could have clicked it.
     const ok = await probeProviderPage({
-      controls,
-      url: page('Grok'),
+      controls: probeControls,
+      url: probePage('Grok'),
       loginCheck: async () => 'authenticated',
       click: true,
       settleMs: 300,
     });
-    expect(ok.clicked).toBe(controls.start[0]);
+    expect(ok.clicked).toBe(probeControls.start[0]);
+    // A probe is a provider run: headed, offscreen, the end-user posture.
+    expect(ok.window).toBe('offscreen');
+    expect(ok.headless).toBe(false);
   });
 
   test('overlays with gate wording are never dismissed, whatever the selector', async () => {

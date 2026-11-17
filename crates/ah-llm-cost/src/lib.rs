@@ -19,6 +19,9 @@
 //!   each miss, per-prefix last write/read and predicted expiry;
 //! - [`prices`]: the versioned price table and per-request cost;
 //! - [`quota`]: the plan-quota line of a subscription report;
+//! - [`spend`]: the spend circuit-breaker's pre-turn admission decision
+//!   (`specs/Spend-Circuit-Breakers.md`), over committed spend and live
+//!   subscription window utilization the caller reads;
 //! - [`surfaces`]: the versioned prompt-cache surface catalog (one row per
 //!   row of the lifetime table in `specs/3rd-Party-Agents/Prompt-Caching.md`);
 //! - [`live_usage`]: the live usage records of every request, their roles and
@@ -27,9 +30,18 @@
 //!   spending rate (LRC-AREQ2), priced with every multiplier of § Pricing
 //!   parity;
 //! - [`warmth`]: a stopped session's cache-warmth estimate
-//!   (`specs/Inbox-Prioritization.md` § "Cache Warmth").
+//!   (`specs/Inbox-Prioritization.md` § "Cache Warmth");
+//! - [`context_breakdown`], [`context_files`], [`context_request`] and
+//!   [`shell_words`]: the on-demand context breakdown of a request, which files
+//!   and line ranges are still in it, and the offline counting it reconciles
+//!   to the provider's total (`specs/LLM-Request-Capture.md` LRC-AREQ4);
+//! - [`tokenizer_data`]: the vendored tokenizer vocabulary and the record of
+//!   where each tokenizer comes from.
 
 pub mod classify;
+pub mod context_breakdown;
+pub mod context_files;
+pub mod context_request;
 pub mod live_usage;
 pub mod observation;
 pub mod occupancy;
@@ -37,7 +49,14 @@ pub mod prices;
 pub mod prompt;
 pub mod quota;
 pub mod session_cost;
+pub mod shell_words;
+pub mod side_calls;
+pub mod spend;
 pub mod surfaces;
+pub mod tokenizer_data;
+
+#[cfg(test)]
+mod test_log;
 pub mod usage;
 pub mod warmth;
 
@@ -49,6 +68,11 @@ pub use observation::{
 pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, reported_cost_usd};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
+pub use spend::{
+    DispatchAdmission, DispatchRefusal, DispatchScope, RoleReservation, ScopeSpend, SpendCrossing,
+    SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal, SpendUtilization,
+    SubscriptionWindowReading, TurnAdmission, TurnRequest, TurnSettlement,
+};
 pub use surfaces::{
     AuthMode, DEFAULT_ACTIVITY_MARGIN_SECS, Expiry, ForkKeepWarm, Mechanism, PlanState,
     RequestCaching, SurfaceCatalog, SurfaceCatalogError, SurfaceCost, SurfaceId, SurfaceKey,

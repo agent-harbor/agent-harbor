@@ -235,6 +235,7 @@
     - [X] Add a container-backed Home Manager switch test.
     - [X] Add NixOS VM or Incus system-container switch tests.
     - [X] Add an executable nix-darwin switch-flow runtime proof target for prepared macOS guests or dedicated Darwin hosts.
+    - [X] Move the nix-darwin per-user handoff out of the root activation into a run-once LaunchAgent in the user's GUI session (`darwinModules.ah-user-daemon`, `services.agent-harbor.user-daemon`); a root activation cannot reach a user's daemon (2026-11-14, for the one Agent Harbor pin owned by infra).
 
 *** Verification
     - test_name: home_manager_module_orchestrates_nix_activate_installed_version
@@ -253,6 +254,11 @@
       description: Verifies nix-darwin activation calls the generic command and LaunchAgent wiring without adding Nix-specific Rust behavior.
       status: completed
       file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+    - test_name: scripts/check-darwin-user-activation.sh (`just check-darwin-user-activation`)
+      description: Evaluates `darwinModules.agent-harbor` and `darwinModules.ah-user-daemon` with the real nix-darwin the flake locks (aarch64-darwin, from any host) and verifies the root activation does not run `activate-installed-version`, that `com.agent-harbor.activate-installed-version` is a run-at-load, non-restarting, process-group-abandoning user agent with a 4096 open-file limit running the generic command for the package root, that a new package root changes its plist (nix-darwin then reloads it, which runs the handoff) and the same root does not, and that the daemon agent's plist does not change with the pin.
+      status: completed
+      file: scripts/check-darwin-user-activation.sh
+      evidence: Failed against the previous module (the root activation ran the command, no agent existed) and passes with the new one (2026-11-14). The real run on a Mac, including `launchctl asuser` loading and the successor daemon surviving the job's exit, is pending: m4 is the first host.
     - test_name: container_nix_home_manager_switch_preserves_live_sessions
       description: Runs Home Manager switch from version N to N+1 inside a Docker or Incus Linux container and verifies live runners survive while new sessions use N+1.
       status: completed
@@ -307,11 +313,15 @@
     changed package store path alone does not stop a live daemon generation.
 
     The in-repo flake now exports a nix-darwin module through
-    `darwinModules.agent-harbor` and `darwinModules.default`. The module runs
-    `ah daemon activate-installed-version --storage-mode external-immutable`
-    during Darwin activation, creates the daemon indirect GC root under the
-    managed user's Application Support directory, exports runtime metadata to
-    the LaunchAgent, and starts the stable system-profile `ah` launcher with
+    `darwinModules.agent-harbor` and `darwinModules.default`. Since 2026-11-14
+    the handoff is not run from the root activation (root can reach neither the
+    user's daemon nor their GUI session): the module delegates to
+    `darwinModules.ah-user-daemon`, which creates the daemon indirect GC root
+    under the managed user's Application Support directory as root and installs
+    a run-once LaunchAgent that runs
+    `ah server activate-installed-version --storage-mode external-immutable`
+    as the user when nix-darwin loads it after a package change. The module
+    exports runtime metadata to the daemon LaunchAgent and starts the stable system-profile `ah` launcher with
     `RunAtLoad` plus restart-on-failed-exit semantics. Keeping the LaunchAgent
     plist on stable paths avoids nix-darwin unloading the live daemon merely
     because the package store path changed; the package wrapper supplies the

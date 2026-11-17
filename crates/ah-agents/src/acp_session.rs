@@ -4086,6 +4086,8 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableWaitWithOutput;
     use serde_json::json;
     use std::io::Write as _;
     // `StdCommand` (line 4242) and `Instant` (line 3725) are only used
@@ -5202,7 +5204,7 @@ done
                 .write_all(hook_input.as_bytes())
                 .expect("write hook input");
         }
-        let output = child.wait_with_output().expect("hook output");
+        let output = child.reliable_wait_with_output().expect("hook output");
         assert!(
             output.status.success(),
             "hook should exit successfully ({:?}): {}",

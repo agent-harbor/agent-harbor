@@ -3103,8 +3103,12 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn test_wizard_browser_confirm_with_selection_advances_to_complete() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The migration creates its destination under the browser-profiles
+        // base directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
 
@@ -3808,8 +3812,10 @@ mod tests {
     //   all detection asks of an installed agent.
 
     /// Restores every environment variable a test changed, whatever it asserts.
+    #[cfg(unix)]
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
+    #[cfg(unix)]
     impl EnvGuard {
         fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
             let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
@@ -3820,6 +3826,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (key, value) in &self.0 {
@@ -3950,6 +3957,7 @@ mod tests {
     }
 
     /// A persistent session cookie for `domain`, valid far into the future.
+    #[cfg(unix)]
     fn session_cookie(domain: &str, name: &str) -> browser_credentials_migration::Cookie {
         use browser_credentials_migration::{Cookie, CookieExpiry, CookieValue, SameSite};
         Cookie {

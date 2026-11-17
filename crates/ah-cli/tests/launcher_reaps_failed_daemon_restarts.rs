@@ -52,15 +52,20 @@
 //!
 //! Every process the launch starts is torn down by an
 //! [`ah_test_process_tree::ProcessTree`] (environment marker, process group
-//! and parent links), the daemon by [`private_daemon::PrivateDaemon`] (and
-//! its owner watchdog if this test is killed), and the test's root by a
-//! `pkill -f` of its path, on success and on panic alike.
+//! and parent links), the daemon by [`private_daemon::PrivateDaemon`] (by the
+//! PID in its PID file, and by its owner watchdog if this test is killed),
+//! and the stand-in agent by the PID it recorded, on success and on panic
+//! alike. Nothing is killed by name or command-line pattern: the test kills
+//! only the PIDs it started (a `pkill -f` of the test's root used to sweep
+//! up after these, and would also have hit any unrelated process whose
+//! command line happened to name that path).
 //!
 //! @tag daemon
 //! @tag recorder
 //! @tag launcher
 //! @spec specs/Auto-Daemonization.md
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,6 +78,10 @@ use failure_log::FailureLog;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 use private_daemon::PrivateDaemon;
+
+#[path = "common/recorded_process.rs"]
+mod recorded_process;
+use recorded_process::RecordedProcess;
 
 const SUITE: &str = "launcher-reaps-failed-daemon-restarts";
 
@@ -108,7 +117,11 @@ fn ah_bin() -> PathBuf {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -187,28 +200,22 @@ fn zombies_in_tree(root: u32) -> Vec<(u32, u32, String)> {
         .collect()
 }
 
-/// Kills, however the test ends, every process whose command line names the
-/// test's root (the wrapper, the daemon and its attempts) and the stand-in
-/// agent by the pid it recorded. Runs after the process tree's own teardown.
-struct RootSweep {
-    root: PathBuf,
-    agent_pid_file: PathBuf,
+/// Kills, however the test ends, the stand-in agent by the PID it recorded
+/// (and the start time read when the test saw it start, so a reused PID is
+/// never signalled). Runs after the process tree's own teardown, which
+/// reaches the agent as well; this keeps the agent from outliving a test
+/// whose tree could not prove it. The failed daemon attempts exit by
+/// themselves, and the daemon is [`PrivateDaemon`]'s.
+#[derive(Default)]
+struct AgentStop {
+    agent: Option<RecordedProcess>,
 }
 
-impl Drop for RootSweep {
+impl Drop for AgentStop {
     fn drop(&mut self) {
-        if let Some(pid) = std::fs::read_to_string(&self.agent_pid_file)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        if let Some(agent) = self.agent {
+            agent.kill();
         }
-        let _ = Command::new("pkill")
-            .arg("-KILL")
-            .arg("-f")
-            .arg(self.root.display().to_string())
-            .status();
     }
 }
 
@@ -253,10 +260,7 @@ fn a_long_lived_launcher_does_not_accumulate_zombies_while_its_daemon_cannot_sta
     let agent_pid_file = base.join("agent.pid");
     let failed_starts = base.join("failed-daemon-starts");
     let fail_flag = base.join("daemon-cannot-start");
-    let _sweep = RootSweep {
-        root: base.clone(),
-        agent_pid_file: agent_pid_file.clone(),
-    };
+    let mut agent_stop = AgentStop::default();
     let daemon = PrivateDaemon::new(&ah_home);
 
     // The stand-in agent stays alive and, every second, runs the turn hooks
@@ -395,6 +399,7 @@ fn a_long_lived_launcher_does_not_accumulate_zombies_while_its_daemon_cannot_sta
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    agent_stop.agent = RecordedProcess::capture(&agent_pid_file);
     log.note(&format!("agent started after {:?}", started.elapsed()));
 
     // 3. The daemon goes away and can never start again.

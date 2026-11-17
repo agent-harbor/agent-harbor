@@ -1,0 +1,52 @@
+#+TITLE: The oq CLI package builds outside the workspace Cargo.lock policy, so the Cargo registry contract fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: =agents= at 1b900fed609 and origin/agents at the time of recording; introduced by 1529d9e108c ("feat(milestones-file): parse milestone plans through the oq CLI")
+  :area: =nix/packages.nix= (=oq=), =tests/cargo_registry_contract.py= (=just test-cargo-registry-contract=, ci.yml step "Verify Cargo registry policy")
+  :END:
+
+* Observed
+
+  =python3 tests/cargo_registry_contract.py= fails on a clean checkout of
+  =agents=:
+
+  #+begin_example
+  ContractError: native builder count changed
+  #+end_example
+
+  1529d9e108c added the =oq= package to =nix/packages.nix= as
+  =workspaceRustPlatform.buildRustPackage { ... cargoHash = "sha256-..."; }=.
+  The file now has 18 =workspaceRustPlatform.buildRustPackage= calls; the
+  contract's reviewed inventory expects 17 (and 24 workspace Rust packages in
+  all, now 25). Its parent, 1529d9e108c~1, has 17 and passes this check.
+
+* Expected
+
+  =tests/cargo_registry_contract.py= is the executable contract for the
+  workspace Rust archive-fetching policy (=nix/workspace-rust-platform.nix=):
+  every Rust package in =nix/packages.nix= is built by the shared workspace
+  builder with =cargoLock = workspaceCargoLock;=, so crates.io archives come
+  from the static CDN and every git dependency is pinned by a reviewed hash.
+  A new Rust consumer is added to the inventory by review, not around it.
+  ci.yml runs this contract (step "Verify Cargo registry policy"), so the
+  next =agents= to =dev= promotion pull request will be red on it.
+
+* Why this is not just a count
+
+  =oq= is not a workspace crate: it vendors its own repository's Cargo.lock
+  through =cargoHash= (fetchCargoVendor), not =workspaceCargoLock=. Bumping
+  the counts to 18 and 25 would still fail the "all 24 Rust packages must use
+  only the shared Cargo.lock policy" check, and would admit a package whose
+  crates.io downloads may not go through the static-CDN =fetchurl= override
+  that =workspace-rust-platform.nix= installs for =importCargoLock=. Whether
+  =oq= should be brought under the policy, or reviewed into the contract as a
+  documented exemption (with a check of which endpoint its vendoring uses),
+  is a decision for the owner of the oq integration.
+
+* Found during
+
+  Review of the bg-packaging release dry-run fix (2026-11-16); unrelated to
+  that change.

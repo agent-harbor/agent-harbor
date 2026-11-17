@@ -121,6 +121,7 @@ fn push_unique(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
 }
 
 fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) -> bool {
+    use ah_process_output::ReliableOutput;
     if !path.is_file() {
         return false;
     }
@@ -129,7 +130,7 @@ fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) ->
         .args(probe_args)
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG")
-        .output()
+        .reliable_output()
     {
         Ok(output) => output,
         Err(_) => return false,

@@ -1,0 +1,55 @@
+{
+  "schema": "ah-llm-cost.side-call-catalogue.v1",
+  "entries": [
+    {
+      "agent": "claude-code",
+      "versions": { "from": "2.1.322", "to": "2.1.322" },
+      "place": "system",
+      "text": "You are naming a coding session so the user can pick it out of a long list of sessions.",
+      "max_tokens": 32000,
+      "tools": false,
+      "purpose": "title",
+      "captured": "tests/fixtures/side-calls/claude-code/2.1.322/title.json"
+    },
+    {
+      "agent": "claude-code",
+      "versions": { "from": "2.1.322", "to": "2.1.322" },
+      "place": "last_user",
+      "text": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]",
+      "max_tokens": 32000,
+      "tools": true,
+      "purpose": "suggestion",
+      "captured": "tests/fixtures/side-calls/claude-code/2.1.322/suggestion.json"
+    },
+    {
+      "agent": "codex",
+      "versions": { "from": "0.167.1", "to": "0.167.1" },
+      "place": "last_user",
+      "text": "Generate a concise, single-line task title of at most",
+      "max_tokens": null,
+      "tools": false,
+      "purpose": "title",
+      "captured": "tests/fixtures/side-calls/codex/0.167.1/title.json"
+    },
+    {
+      "agent": "opencode",
+      "versions": { "from": "1.19.5", "to": "1.19.5" },
+      "place": "system",
+      "text": "You are a title generator. You output ONLY a thread title. Nothing else.",
+      "max_tokens": 32000,
+      "tools": false,
+      "purpose": "title",
+      "captured": "tests/fixtures/side-calls/opencode/1.19.5/title.json"
+    },
+    {
+      "agent": "gemini-cli",
+      "versions": { "from": "0.68.0", "to": "0.68.0" },
+      "place": "system",
+      "text": "You are a specialized Task Routing AI.",
+      "max_tokens": null,
+      "tools": false,
+      "purpose": "complexity routing",
+      "captured": "tests/fixtures/side-calls/gemini-cli/0.68.0/router.json"
+    }
+  ]
+}

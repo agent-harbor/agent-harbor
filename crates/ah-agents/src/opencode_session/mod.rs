@@ -51,7 +51,10 @@
 //! - OpenCode project: https://github.com/sst/opencode
 
 pub mod identifier;
+mod schema_template;
 mod session_writer;
+
+pub use schema_template::{SCHEMA_TEMPLATE_TIMEOUT, schema_template_from_binary};
 
 pub use session_writer::{
     OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,

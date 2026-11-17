@@ -46,8 +46,8 @@ pub use error::{ParseError, ScheduleError};
 pub use jitter::apply_jitter;
 pub use natural::parse_natural;
 pub use next_fire::{
-    DEFAULT_JITTER_CAP_SECS, FireOwner, base_next_fire, check_jitter, next_fire,
-    next_fire_for_owner, next_fire_for_task, preview_fires, preview_fires_for_task,
-    preview_fires_for_task_until, preview_fires_until, preview_fires_until_cap,
-    scheduled_next_fire_at,
+    DEFAULT_JITTER_CAP_SECS, FireOwner, MAX_AT_HORIZON_DAYS, base_next_fire, check_jitter,
+    check_one_shot, next_fire, next_fire_for_owner, next_fire_for_task, preview_fires,
+    preview_fires_for_task, preview_fires_for_task_until, preview_fires_until,
+    preview_fires_until_cap, scheduled_next_fire_at,
 };

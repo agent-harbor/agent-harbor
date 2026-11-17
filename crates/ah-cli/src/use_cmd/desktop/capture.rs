@@ -24,6 +24,7 @@ use ah_core::desktop_input::DesktopOp;
 use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
 #[cfg(target_os = "linux")]
 use ah_domain_types::desktop_session::DesktopSession;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -336,7 +337,7 @@ fn detect_screen_dimensions(capture_env: &DesktopCaptureEnv) -> Option<[u32; 2]>
     // Try swaymsg first
     let mut command = std::process::Command::new("swaymsg");
     capture_env.apply_to_command(&mut command);
-    if let Ok(output) = command.args(["-t", "get_outputs", "--raw"]).output() {
+    if let Ok(output) = command.args(["-t", "get_outputs", "--raw"]).reliable_output() {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 if let Some(arr) = val.as_array() {
@@ -1972,7 +1973,7 @@ fn run_desktop_verb(argv: &[String]) -> Result<()> {
     let output = std::process::Command::new(&exe)
         .args(argv)
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", argv.join(" ")))?;
     if output.status.success() {
         return Ok(());
@@ -2090,7 +2091,7 @@ impl CaptureDriver for LiveCaptureDriver {
                 .is_some_and(|isolated| !isolated.running_inside());
             let manager = std::process::Command::new("/bin/launchctl")
                 .arg("managername")
-                .output()
+                .reliable_output()
                 .ok()
                 .filter(|output| output.status.success())
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());

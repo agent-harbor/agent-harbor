@@ -271,7 +271,7 @@ fn build_option_overrides(
 
 /// Render a stored option JSON scalar (`string`/`bool`/`int`) as the string form
 /// `${options.<key>}` interpolation substitutes.
-fn json_scalar_to_string(value: &Json) -> Option<String> {
+pub(crate) fn json_scalar_to_string(value: &Json) -> Option<String> {
     match value {
         Json::String(s) => Some(s.clone()),
         Json::Bool(b) => Some(b.to_string()),
@@ -315,7 +315,20 @@ fn translate_and_materialize(
     root: &Path,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
     for_launch: bool,
+    session_id: Option<&str>,
 ) -> Result<(Vec<MaterializedArtifact>, Vec<McpServerConfig>)> {
+    // Department SaaS Connectors operator decision C (2026-11-08): refuse a
+    // write-gated connector whose credential would reach the sandbox in
+    // cleartext, before anything is translated or written (as the CLI does).
+    ah_extras::gateway_launch::refuse_cleartext_write_gated_credentials(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?;
+    // Operator decision B: a write-gated call is held only for a session the
+    // daemon knows (the task's own session, which this path always has).
+    ah_extras::gateway_launch::require_session_for_write_gated(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        session_id,
+    )?;
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
@@ -325,6 +338,24 @@ fn translate_and_materialize(
             .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
     if for_launch {
         outcome = outcome.for_launch();
+    }
+    // Department SaaS Connectors M3: a connector's MCP server runs behind the
+    // Connector Tool Gateway on this path too, so its `[connector_policy]` tiers
+    // are enforced whoever launched the task. Fail closed (before anything is
+    // written) when a connector server cannot be proxied or no `ah` can run the
+    // gateway.
+    let connectors = ah_extras::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extras::gateway_launch::gateway_executable()?;
+        ah_extras::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            session_id,
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        )?;
     }
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
@@ -359,7 +390,7 @@ fn translate_and_materialize(
 ///    deny; `Unknown` or a transport `Err` ⇒ recorded `Unknown` (still refused).
 ///    The returned source's lookups are then instant + non-blocking when
 ///    `resolve_enablement` consults it inline.
-async fn preresolve_paid_entitlements<F>(
+pub(crate) async fn preresolve_paid_entitlements<F>(
     merged: &Json,
     with_refs: &[String],
     org_id: &str,
@@ -465,6 +496,7 @@ pub async fn consume_task_extras(
         workspace_root,
         entitlement,
         secret_ref_resolver,
+        None,
     )
     .await
 }
@@ -484,6 +516,9 @@ pub async fn consume_task_extras_with_builtins(
     workspace_root: &Path,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+    // The task's session, recorded on every proposal a connector's gateway
+    // holds (`--session`).
+    session_id: Option<&str>,
 ) -> Result<Option<ConsumedExtras>> {
     consume_task_extras_in(
         db,
@@ -496,6 +531,7 @@ pub async fn consume_task_extras_with_builtins(
         workspace_root,
         entitlement,
         secret_ref_resolver,
+        session_id,
     )
     .await
 }
@@ -717,6 +753,7 @@ async fn consume_task_extras_in(
     // credential store — secret-refs are then left as references, deferred to
     // launch-time injection on the executor.
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+    session_id: Option<&str>,
 ) -> Result<Option<ConsumedExtras>> {
     let ResolvedSessionSet {
         merged, enablement, ..
@@ -738,7 +775,15 @@ async fn consume_task_extras_in(
     let (artifacts, launch_mcp_servers) = if resolved.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        translate_and_materialize(&resolved, agent, version, &root, &option_overrides, true)?
+        translate_and_materialize(
+            &resolved,
+            agent,
+            version,
+            &root,
+            &option_overrides,
+            true,
+            session_id,
+        )?
     };
 
     // EX14: resolve + materialize each per-role effective set against the task's
@@ -780,6 +825,7 @@ async fn consume_task_extras_in(
                 &role_root,
                 &role_option_overrides,
                 false,
+                session_id,
             )?
             .0
         };

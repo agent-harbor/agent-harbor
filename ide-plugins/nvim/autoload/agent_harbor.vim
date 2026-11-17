@@ -695,11 +695,65 @@ function! s:ChannelRoutingIndicator() abort
   return l:route is v:null ? v:null : 'Notifications routed to: ' .. toupper(l:route[0]) .. l:route[1:]
 endfunction
 
-function! s:TaskStatus(task) abort
-  let l:id = s:TaskId(a:task)
+function! s:IsFailureStatus(status) abort
+  return index(['failed', 'cancelled'], a:status) >= 0
+endfunction
+
+" `stopped` and `interrupted` (a lost execution) are dormant: the execution
+" ended and the session did not, and it can be resumed. Neither is a failure
+" (operator decision 2026-11-12, specs/Session-Activity-States.md § How an
+" execution ends, decision 5).
+function! s:IsDormantStatus(status) abort
+  return index(['stopped', 'interrupted'], a:status) >= 0
+endfunction
+
+" Every status of an execution that has not settled: one still starting,
+" running, waiting or changing state. A resume beside it would start a second
+" execution. `SessionStatus` plus the task-level spellings; the VS Code, Emacs
+" and Neovim clients keep the same list.
+let s:live_statuses = ['queued', 'pending', 'provisioning', 'running',
+      \ 'in_progress', 'pausing', 'paused', 'resuming', 'stopping',
+      \ 'needs_input', 'waiting_for_input', 'blocked']
+
+function! s:IsLiveStatus(status) abort
+  return index(s:live_statuses, a:status) >= 0
+endfunction
+
+" A session's start time as an ISO-8601 string, or '' when unknown.
+function! s:SessionStart(session) abort
+  for l:key in ['started_at', 'startedAt', 'created_at', 'createdAt']
+    let l:value = s:Get(a:session, l:key)
+    if type(l:value) == v:t_string
+      return l:value
+    endif
+  endfor
+  return ''
+endfunction
+
+function! s:CompareNewestFirst(left, right) abort
+  let l:left_start = s:SessionStart(a:left)
+  let l:right_start = s:SessionStart(a:right)
+  if l:left_start !=# l:right_start
+    return l:left_start <# l:right_start ? 1 : -1
+  endif
+  let l:left_id = string(s:SessionId(a:left))
+  let l:right_id = string(s:SessionId(a:right))
+  return l:left_id ==# l:right_id ? 0 : (l:left_id <# l:right_id ? 1 : -1)
+endfunction
+
+" The sessions newest first: by start time (ISO-8601 strings from one server
+" compare as text), a session with none counting as oldest, ties broken by id.
+" The order the daemon lists a task's sessions in means nothing:
+" `GET /tasks/{id}/sessions` builds it from a hash map.
+function! s:SessionsNewestFirst(sessions) abort
+  return sort(copy(a:sessions), function('s:CompareNewestFirst'))
+endfunction
+
+" The status of the task's latest status event, or v:null.
+function! s:LatestEventStatus(task_id) abort
   let l:latest = v:null
   let l:latest_ts = -1
-  for l:session in s:TaskSessions(l:id)
+  for l:session in s:TaskSessions(a:task_id)
     let l:sid = s:SessionId(l:session)
     for l:event in get(s:state.session_events, l:sid, [])
       " Intentionally DO NOT unwrap sub_agent envelopes here. The task's
@@ -719,12 +773,52 @@ function! s:TaskStatus(task) abort
       endif
     endfor
   endfor
+  return l:latest
+endfunction
+
+" The highlight group for a status word, or '' for a plain one.
+function! agent_harbor#status_highlight(status) abort
+  if s:IsFailureStatus(a:status)
+    return 'AgentHarborStatusFailed'
+  elseif a:status ==# 'stopped'
+    return 'AgentHarborStatusStopped'
+  elseif a:status ==# 'interrupted'
+    return 'AgentHarborStatusInterrupted'
+  endif
+  return ''
+endfunction
+
+" Whether a session can be resumed. An explicit boolean `resumable` field
+" decides, as the `session.finished` event carries one
+" (specs/Agent-Notification-Channel.md § Event shape); otherwise exactly the
+" dormant statuses `stopped` and `interrupted` are resumable.
+function! agent_harbor#session_resumable(session) abort
+  let l:flag = s:Get(a:session, 'resumable')
+  if type(l:flag) == v:t_bool
+    return l:flag == v:true
+  endif
+  return s:IsDormantStatus(s:SessionStatus(a:session))
+endfunction
+
+function! s:TaskStatus(task) abort
+  let l:id = s:TaskId(a:task)
+  " A resumable task shows the status of the session a resume continues, so
+  " '(resumable)' never stands beside a failure, however its other sessions
+  " ended. The VS Code, Emacs and Neovim clients apply the same rule.
+  let l:resume = s:TaskResumeSession(a:task)
+  if l:resume isnot v:null
+    return s:SessionStatus(l:resume)
+  endif
+  let l:latest = s:LatestEventStatus(l:id)
   if l:latest isnot v:null
     return l:latest
   endif
-  let l:statuses = map(copy(s:TaskSessions(l:id)), 's:SessionStatus(v:val)')
+  let l:statuses = map(s:SessionsNewestFirst(s:TaskSessions(l:id)), 's:SessionStatus(v:val)')
+  " A failure or a dormant status (`stopped`, `interrupted`) decides the task's
+  " status over a sibling session's progress. The dormant ones are shown as
+  " themselves, not as a failure (see s:IsDormantStatus).
   for l:status in l:statuses
-    if index(['failed', 'cancelled', 'stopped', 'interrupted'], l:status) >= 0
+    if s:IsFailureStatus(l:status) || s:IsDormantStatus(l:status)
       return l:status
     endif
   endfor
@@ -741,6 +835,37 @@ function! s:TaskStatus(task) abort
     return 'completed'
   endif
   return s:Get(a:task, 'status', 'unknown')
+endfunction
+
+" The session of a task that a resume continues: its newest resumable
+" session, and none while the task or any of its sessions is still live
+" (resuming beside a running execution would start a second one).
+function! s:TaskResumeSession(task) abort
+  let l:id = s:TaskId(a:task)
+  let l:sessions = s:SessionsNewestFirst(s:TaskSessions(l:id))
+  if s:IsLiveStatus(s:LatestEventStatus(l:id))
+    return v:null
+  endif
+  for l:session in l:sessions
+    if s:IsLiveStatus(s:SessionStatus(l:session))
+      return v:null
+    endif
+  endfor
+  for l:session in l:sessions
+    if agent_harbor#session_resumable(l:session)
+      return l:session
+    endif
+  endfor
+  return v:null
+endfunction
+
+" A task's status word as the panel shows it, marked when resumable.
+function! s:TaskStatusText(task) abort
+  let l:resuming = get(s:resuming, s:TaskId(a:task), v:null)
+  if l:resuming isnot v:null
+    return s:TaskStatus(a:task) .. ' (resuming ' .. l:resuming .. '…)'
+  endif
+  return s:TaskStatus(a:task) .. (s:TaskResumeSession(a:task) is v:null ? '' : ' (resumable)')
 endfunction
 
 function! s:DiffFiles(diff) abort
@@ -802,7 +927,7 @@ function! s:RenderLines() abort
   else
     for l:task in s:state.tasks
       let l:id = s:TaskId(l:task)
-      call add(l:lines, (l:id ==# s:SelectedTaskId() ? '* ' : '  ') .. s:TaskStatus(l:task) .. '  ' .. s:TaskTitle(l:task))
+      call add(l:lines, (l:id ==# s:SelectedTaskId() ? '* ' : '  ') .. s:TaskStatusText(l:task) .. '  ' .. s:TaskTitle(l:task))
       call add(l:lines, '    task: ' .. l:id)
       let l:sessions = s:SessionIdsForTask(l:id)
       if !empty(l:sessions)
@@ -814,7 +939,7 @@ function! s:RenderLines() abort
   let l:task = s:SelectedTask()
   if l:task isnot v:null
     call add(l:lines, 'Focused: ' .. s:TaskTitle(l:task))
-    call add(l:lines, 'Status: ' .. s:TaskStatus(l:task))
+    call add(l:lines, 'Status: ' .. s:TaskStatusText(l:task))
     call add(l:lines, 'Task: ' .. s:TaskId(l:task))
     if s:SelectedSessionId() isnot v:null
       call add(l:lines, 'Session: ' .. s:SelectedSessionId())
@@ -822,7 +947,8 @@ function! s:RenderLines() abort
     if s:SelectedBranchId() isnot v:null
       call add(l:lines, 'Branch: ' .. s:SelectedBranchId())
     endif
-    call add(l:lines, 'Actions: [Share Task] [Reply] [New Task]')
+    call add(l:lines, 'Actions: [Share Task] [Reply] [New Task]'
+          \ .. (s:TaskResumeSession(l:task) is v:null ? '' : ' [Resume] (:AgentHarborResume)'))
   else
     call add(l:lines, 'Focused: none')
   endif
@@ -847,6 +973,52 @@ function! s:RenderLines() abort
   return l:lines
 endfunction
 
+highlight default link AgentHarborStatusFailed ErrorMsg
+highlight default link AgentHarborStatusStopped Comment
+highlight default link AgentHarborStatusInterrupted WarningMsg
+
+" The ids of the status matches this plugin added, per window, with the
+" buffer the window showed, so a render replaces its own matches and leaves
+" other plugins' alone.
+let s:status_match_ids = {}
+
+" Delete the status matches of every window that no longer shows the buffer
+" they were added for (or is gone), so a window reused for another buffer
+" keeps none of them. EXCEPT_WINID, when given, is left to the caller.
+function! s:PruneStatusMatches(...) abort
+  let l:except = a:0 ? a:1 : -1
+  for [l:winid, l:entry] in items(copy(s:status_match_ids))
+    let l:winid = str2nr(l:winid)
+    if l:winid == l:except
+      continue
+    endif
+    if winbufnr(l:winid) != l:entry.bufnr
+      for l:id in l:entry.ids
+        silent! call matchdelete(l:id, l:winid)
+      endfor
+      call remove(s:status_match_ids, l:winid)
+    endif
+  endfor
+endfunction
+
+" Highlight the status words of the panel shown in window WINID, each in its
+" own group, so a stopped or interrupted task does not read as a failure.
+function! s:ApplyStatusMatches(winid) abort
+  if a:winid <= 0
+    return
+  endif
+  call s:PruneStatusMatches(a:winid)
+  for l:id in get(get(s:status_match_ids, a:winid, {}), 'ids', [])
+    silent! call matchdelete(l:id, a:winid)
+  endfor
+  let l:ids = []
+  for l:status in ['failed', 'cancelled', 'stopped', 'interrupted']
+    call add(l:ids, matchadd(agent_harbor#status_highlight(l:status),
+          \ '\v^(\* |  |Status: )\zs' .. l:status .. '\ze( |$)', 10, -1, {'window': a:winid}))
+  endfor
+  let s:status_match_ids[a:winid] = {'bufnr': winbufnr(a:winid), 'ids': l:ids}
+endfunction
+
 function! s:Render() abort
   let s:state.timeline_cards = s:TimelineCards()
   let s:state.modified_files = s:ModifiedFiles()
@@ -857,6 +1029,11 @@ function! s:Render() abort
       let s:state.panel_bufnr = bufnr('%')
       file Agent\ Harbor
       setlocal buftype=nofile bufhidden=hide noswapfile nowrap
+      " A window that stops showing the panel drops its status matches.
+      augroup AgentHarborPanelMatches
+        autocmd! * <buffer>
+        autocmd BufWinLeave <buffer> call timer_start(0, {-> s:PruneStatusMatches()})
+      augroup END
     endif
     let l:current = bufnr('%')
     execute 'buffer' s:state.panel_bufnr
@@ -867,6 +1044,7 @@ function! s:Render() abort
     endif
     setlocal nomodifiable readonly
     execute 'buffer' l:current
+    call s:ApplyStatusMatches(bufwinid(s:state.panel_bufnr))
   elseif exists('*popup_create')
     if s:state.panel_popup <= 0
       let s:state.panel_popup = popup_create(l:lines, {
@@ -880,6 +1058,7 @@ function! s:Render() abort
     else
       call popup_settext(s:state.panel_popup, l:lines)
     endif
+    call s:ApplyStatusMatches(s:state.panel_popup)
   endif
 endfunction
 
@@ -1112,7 +1291,10 @@ function! agent_harbor#open() abort
   return s:state.panel_popup > 0 ? s:state.panel_popup : s:state.panel_bufnr
 endfunction
 
+let s:refresh_count = 0
+
 function! agent_harbor#refresh() abort
+  let s:refresh_count += 1
   call s:DaemonRefresh()
   if s:state.daemon.state ==# 'connected'
     try
@@ -1177,6 +1359,120 @@ function! agent_harbor#share_task(...) abort
         \ }
   echom 'Agent Harbor share URL copied'
   return l:url
+endfunction
+
+" Resume the stopped or interrupted session of the given task (default: the
+" focused task) through `POST /api/v1/sessions/{id}/resume`. A task with no
+" resumable session is refused with a message and no request. Returns the
+" resumed session's id, or v:null when refused.
+" How long a resume may take, in milliseconds: `POST .../resume` answers only
+" once the session is forked and launched.
+let s:resume_timeout_ms = 90000
+
+" Task id -> id of the session whose resume request is in flight.
+let s:resuming = {}
+
+function! agent_harbor#resume_session(...) abort
+  let l:task_id = a:0 && a:1 isnot v:null && a:1 !=# '' ? a:1 : s:SelectedTaskId()
+  if l:task_id is v:null || l:task_id ==# ''
+    echohl WarningMsg | echom 'No Agent Harbor task is selected' | echohl None
+    return v:null
+  endif
+  let l:task = v:null
+  for l:candidate in s:state.tasks
+    if s:TaskId(l:candidate) ==# l:task_id
+      let l:task = l:candidate
+    endif
+  endfor
+  if has_key(s:resuming, l:task_id)
+    echohl WarningMsg
+    echom printf('Agent Harbor is already resuming session %s of task %s', s:resuming[l:task_id], l:task_id)
+    echohl None
+    return v:null
+  endif
+  let l:session = l:task is v:null ? v:null : s:TaskResumeSession(l:task)
+  if l:session is v:null
+    echohl WarningMsg
+    echom printf('Agent Harbor task %s (%s) is not resumable', l:task_id,
+          \ l:task is v:null ? 'unknown' : s:TaskStatus(l:task))
+    echohl None
+    return v:null
+  endif
+  let l:session_id = s:SessionId(l:session)
+  if s:state.daemon.endpoint is v:null
+    echohl ErrorMsg | echom 'Agent Harbor daemon is not connected' | echohl None
+    return v:null
+  endif
+  " The request runs asynchronously: the daemon answers only once the session
+  " is forked and launched, which can take a long time. Until it answers the
+  " task shows as resuming and a second resume of it is refused. Every outcome
+  " is followed by a refresh.
+  let l:context = {'task_id': l:task_id, 'session_id': l:session_id, 'output': []}
+  let l:job = job_start([
+        \ 'curl', '--noproxy', '*', '--fail-with-body', '--silent', '--show-error',
+        \ '--location', '--max-time', printf('%.3f', s:resume_timeout_ms / 1000.0),
+        \ '--request', 'POST', '--header', 'Accept: application/json',
+        \ s:ApiBase() .. '/sessions/' .. s:PathEscape(l:session_id) .. '/resume',
+        \ ], {
+        \ 'in_io': 'null',
+        \ 'out_cb': {_, line -> add(l:context.output, line)},
+        \ 'err_cb': {_, line -> add(l:context.output, line)},
+        \ 'exit_cb': function('s:ResumeJobExited', [l:context]),
+        \ 'close_cb': function('s:ResumeChannelClosed', [l:context]),
+        \ })
+  " On Unix job_start() forks and reports a failed exec through exit_cb, so
+  " this branch is only for platforms where it fails synchronously (Windows,
+  " or a missing curl there).
+  if job_status(l:job) ==# 'fail'
+    echohl ErrorMsg
+    echom printf('Agent Harbor could not resume session %s: curl did not start', l:session_id)
+    echohl None
+    return v:null
+  endif
+  let s:resuming[l:task_id] = l:session_id
+  echom 'Agent Harbor: resuming ' .. l:session_id .. '…'
+  call s:Render()
+  return l:session_id
+endfunction
+
+" The resume request's process exited, or its output channel closed. Vim may
+" report the exit before it has read all of the output, so the outcome is
+" reported once both have happened and the error text is complete.
+function! s:ResumeJobExited(context, job, status) abort
+  let a:context.status = a:status
+  if get(a:context, 'closed', v:false)
+    call s:ResumeExited(a:context, a:job, a:status)
+  endif
+endfunction
+
+function! s:ResumeChannelClosed(context, channel) abort
+  let a:context.closed = v:true
+  if has_key(a:context, 'status')
+    call s:ResumeExited(a:context, v:null, a:context.status)
+  endif
+endfunction
+
+" The resume request of CONTEXT exited with STATUS (curl's exit code). Exit 28
+" is curl's own timeout (`--max-time`), read from the code, never from the
+" output: a 500 whose body says "timed out" is a failure. A timeout does not
+" say the resume will happen: the daemon runs it inside the request, and a
+" client that stops waiting may stop it partway.
+function! s:ResumeExited(context, job, status) abort
+  call remove(s:resuming, a:context.task_id)
+  if a:status == 0
+    echom 'Agent Harbor resumed session ' .. a:context.session_id
+  elseif a:status == 28
+    echohl WarningMsg
+    echom printf('Agent Harbor stopped waiting for the resume of session %s after %ds; the server may not have finished it; refresh to see its state',
+          \ a:context.session_id, s:resume_timeout_ms / 1000)
+    echohl None
+  else
+    echohl ErrorMsg
+    echom printf('Agent Harbor could not resume session %s: %s', a:context.session_id,
+          \ join(a:context.output, ' '))
+    echohl None
+  endif
+  call agent_harbor#refresh()
 endfunction
 
 function! agent_harbor#toggle_accordion() abort
@@ -1275,6 +1571,7 @@ function! agent_harbor#side_panel_state() abort
     call add(l:tasks, {
           \ 'id': l:id,
           \ 'status': s:TaskStatus(l:task),
+          \ 'resumable': s:TaskResumeSession(l:task) isnot v:null ? v:true : v:false,
           \ 'title': s:TaskTitle(l:task),
           \ 'sessionIds': s:SessionIdsForTask(l:id),
           \ 'branchIds': l:branches,
@@ -1310,6 +1607,8 @@ function! agent_harbor#side_panel_state() abort
         \ 'lastShare': deepcopy(s:state.last_share),
         \ 'focusedTitle': l:task is v:null ? v:null : s:TaskTitle(l:task),
         \ 'focusedStatus': l:task is v:null ? v:null : s:TaskStatus(l:task),
+        \ 'focusedResumable': l:task isnot v:null && s:TaskResumeSession(l:task) isnot v:null ? v:true : v:false,
+        \ 'focusedResuming': l:task is v:null ? v:null : get(s:resuming, s:TaskId(l:task), v:null),
         \ 'replyRows': 0,
         \ 'quickActionIds': [],
         \ 'replyOverlay': {'visible': v:false, 'popupVisible': v:false},
@@ -1325,6 +1624,19 @@ function! agent_harbor#side_panel_state() abort
         \ 'daemonDiffModifiedFiles': l:diff_files,
         \ 'daemonDiff': {'ok': s:Get(l:diff_status, 'ok') == v:true, 'error': s:Get(l:diff_status, 'error'), 'modifiedFiles': l:diff_files},
         \ }
+endfunction
+
+" Test hooks: the panel state, by reference, and its rendered lines.
+function! agent_harbor#_test_state() abort
+  return s:state
+endfunction
+
+function! agent_harbor#_test_render_lines() abort
+  return s:RenderLines()
+endfunction
+
+function! agent_harbor#_test_refresh_count() abort
+  return s:refresh_count
 endfunction
 
 function! agent_harbor#workspace_state() abort

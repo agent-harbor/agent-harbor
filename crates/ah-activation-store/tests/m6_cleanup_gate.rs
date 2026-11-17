@@ -495,13 +495,14 @@ fn make_directory_redirect(link: &Path, target: &Path, log: &mut TestLog) {
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         // Directory junctions need no symlink privilege. Only fixed arguments
         // and paths below our fresh TempDir reach the system command.
         let output = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .unwrap();
         writeln!(
             log.file,

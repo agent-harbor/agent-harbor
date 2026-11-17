@@ -45,6 +45,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // test diagnostics go to the console
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -180,7 +181,7 @@ impl Env {
     }
 
     fn run(&mut self, label: &str, mut cmd: Command) -> Output {
-        let output = cmd.output().expect("spawn");
+        let output = cmd.reliable_output().expect("spawn");
         let _ = writeln!(
             self.log,
             "== {label}: {cmd:?}\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",
@@ -232,7 +233,7 @@ impl Drop for Env {
             .env("AH_GUIASSERT_STATE_DIR", self.state_dir())
             .env("GUIASSERT_BACKEND", "fixture")
             .args(["desktop", "session", "kill", "--all"])
-            .output();
+            .reliable_output();
         if std::thread::panicking() {
             let size = fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
             eprintln!("test log: {} ({size} bytes)", self.log_path.display());

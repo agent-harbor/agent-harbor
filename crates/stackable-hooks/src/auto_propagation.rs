@@ -347,7 +347,9 @@ unsafe fn disabled_injection_replacement(entry: &[u8]) -> Option<Option<CString>
     let separator = if cfg!(unix) { b':' } else { b';' };
     let mut removed_registered_library = false;
     let mut kept = Vec::new();
-    for part in value.split(|byte| *byte == separator) {
+    // glibc's and musl's loaders also split the variable on spaces.
+    let splits_on_space = cfg!(target_os = "linux");
+    for part in value.split(|byte| *byte == separator || (splits_on_space && *byte == b' ')) {
         let part_realpath = realpath_bytes(part);
         let is_registered = registered.iter().any(|path| {
             path.as_slice() == part
@@ -465,6 +467,47 @@ unsafe fn source_entries<'a>(envp: *const *mut libc::c_char) -> &'a [*const libc
     crate::latched_env::entries(envp)
 }
 
+/// The variable that marks a child as leaving the session: a hooked exec or
+/// spawn whose environment carries it (with any value) starts the child
+/// without this process's registered libraries, whatever the caller inherited
+/// or listed in the injection variable, and without adding them. Other
+/// entries of the variable are kept. A process that carries the marker itself
+/// propagates nothing (the ah shim reads the same variable at load), so the
+/// whole subtree below the marked child stays outside the session.
+///
+/// It is ignored unless the process opted in ([`honour_leave_marker`]) and in
+/// an *armed* process ([`crate::latched_env::armed`]): there the hooks are an
+/// enforcement, and a child that could name its way out of them would escape
+/// it. Hooks, tests and fixtures that must not run under
+/// the hooks use it in sessions that only trace.
+///
+/// The name is the ah shim's `ENV_DISABLE_AUTO_PROPAGATION`; a test in the
+/// shim crate keeps the two equal.
+pub const LEAVE_MARKER: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
+
+/// Whether this process honours [`LEAVE_MARKER`]. Off until the library that
+/// owns the hooks turns it on, once it knows no enforcement is configured: a
+/// process nobody has vouched for keeps propagating, which is the safe side.
+/// (The armed check alone is not enough: not every platform declares the
+/// pinned group that makes a process armed.)
+static HONOUR_LEAVE_MARKER: AtomicBool = AtomicBool::new(false);
+
+/// Honour [`LEAVE_MARKER`] in this process's children. Call it from the
+/// library's constructor only when no exec veto (or other enforcement that
+/// the children must meet) is configured.
+pub fn honour_leave_marker() {
+    HONOUR_LEAVE_MARKER.store(true, Ordering::Release);
+}
+
+/// Whether `source` carries [`LEAVE_MARKER`]. Allocates nothing.
+fn marks_child_as_leaving(source: &[*const libc::c_char]) -> bool {
+    source.iter().any(|&raw| {
+        // SAFETY: entries come from a NULL-terminated array of C strings.
+        let entry = unsafe { CStr::from_ptr(raw) }.to_bytes();
+        entry.starts_with(LEAVE_MARKER.as_bytes()) && entry.get(LEAVE_MARKER.len()) == Some(&b'=')
+    })
+}
+
 /// Build the child environment for a hooked exec or spawn.
 ///
 /// The child receives the caller's environment rebuilt from this library's
@@ -493,6 +536,15 @@ unsafe fn source_entries<'a>(envp: *const *mut libc::c_char) -> &'a [*const libc
 /// environment unchanged otherwise.
 pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
     let source = source_entries(envp);
+    // A child that says it leaves the session gets none of the libraries,
+    // and loses the ones its caller inherited. Armed processes ignore the
+    // marker: their children must meet the hooks (see [`LEAVE_MARKER`]).
+    if HONOUR_LEAVE_MARKER.load(Ordering::Acquire)
+        && !crate::latched_env::armed()
+        && marks_child_as_leaving(source)
+    {
+        return strip_from(source);
+    }
     let mut buffer = [0u8; LIBRARY_LIST_CAPACITY];
     match libraries_to_propagate(&mut buffer) {
         Some(len) => crate::latched_env::EnvBuilder {
@@ -757,6 +809,180 @@ mod tests {
             modified.is_null(),
             "disabled auto-propagation must not allocate an envp that strips {INJECT_VAR_NAME}"
         );
+    }
+
+    /// `envp` for the entries, kept alive by the returned strings.
+    fn env_block(entries: &[&str]) -> (Vec<CString>, Vec<*mut libc::c_char>) {
+        let owned: Vec<CString> =
+            entries.iter().map(|entry| CString::new(*entry).unwrap()).collect();
+        let mut block: Vec<*mut libc::c_char> =
+            owned.iter().map(|entry| entry.as_ptr() as *mut libc::c_char).collect();
+        block.push(std::ptr::null_mut());
+        (owned, block)
+    }
+
+    /// Runs `with` after registering `/tmp/registered-stackable-shim` as this
+    /// process's library, with propagation enabled, and restores both.
+    fn with_registered_library(with: impl FnOnce()) {
+        honour_leave_marker();
+        enable_auto_propagation();
+        unsafe {
+            let node_ptr = core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_NODE);
+            let original_path = (*node_ptr).library_path;
+            let registered_path = CString::new("/tmp/registered-stackable-shim").unwrap();
+            (*node_ptr).library_path = registered_path.as_ptr();
+            with();
+            (*node_ptr).library_path = original_path;
+        }
+        disable_auto_propagation();
+    }
+
+    fn injected_value(block: *mut *mut libc::c_char) -> Option<String> {
+        let prefix = format!("{INJECT_VAR_NAME}=");
+        unsafe { crate::latched_env::entries(block as *const *mut libc::c_char) }
+            .iter()
+            .map(|&raw| unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_owned))
+    }
+
+    /// A child marked as leaving the session gets no registered library: the
+    /// one its caller inherited is removed, the others stay, and none is added
+    /// when the caller listed no injection variable.
+    #[test]
+    fn a_marked_child_is_started_without_the_registered_library() {
+        with_registered_library(|| {
+            let marker = format!("{LEAVE_MARKER}=1");
+            let inherited =
+                format!("{INJECT_VAR_NAME}=/tmp/kept.so:/tmp/registered-stackable-shim");
+            let (_owned, envp) = env_block(&[&inherited, &marker, "UNRELATED=1"]);
+            let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+            assert!(
+                !rebuilt.is_null(),
+                "the inherited registered library must be stripped"
+            );
+            assert_eq!(injected_value(rebuilt).as_deref(), Some("/tmp/kept.so"));
+            unsafe { free_modified_envp(rebuilt) };
+
+            let only = format!("{INJECT_VAR_NAME}=/tmp/registered-stackable-shim");
+            let (_owned, envp) = env_block(&[&only, &marker]);
+            let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+            assert!(!rebuilt.is_null());
+            assert_eq!(
+                injected_value(rebuilt),
+                None,
+                "an emptied variable is dropped"
+            );
+            unsafe { free_modified_envp(rebuilt) };
+
+            let (_owned, envp) = env_block(&[&marker, "UNRELATED=1"]);
+            let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+            assert!(
+                rebuilt.is_null(),
+                "nothing to add, nothing to strip: the caller's block is used"
+            );
+        });
+    }
+
+    /// Without the marker the same environments propagate, and a name that
+    /// only starts like the marker is not it.
+    #[test]
+    fn an_unmarked_child_still_gets_the_registered_library() {
+        with_registered_library(|| {
+            for entries in [
+                vec!["UNRELATED=1"],
+                vec!["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION_X=1"],
+                vec!["XAH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1"],
+            ] {
+                let (_owned, envp) = env_block(&entries);
+                let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+                assert!(!rebuilt.is_null(), "{entries:?}");
+                assert_eq!(
+                    injected_value(rebuilt).as_deref(),
+                    Some("/tmp/registered-stackable-shim"),
+                    "{entries:?}"
+                );
+                unsafe { free_modified_envp(rebuilt) };
+            }
+        });
+    }
+
+    /// An armed process ignores the marker: its children must meet the hooks,
+    /// so the registered library is propagated whatever the child's
+    /// environment says. Arming is process-wide and permanent, so this runs
+    /// in a process of its own under nextest (the repository's runner).
+    #[test]
+    fn an_armed_process_ignores_the_marker() {
+        crate::latched_env::declare_pinned_group(&["AH_MARKER_TEST_PINNED"], true);
+        with_registered_library(|| {
+            let marker = format!("{LEAVE_MARKER}=1");
+            let (_owned, envp) = env_block(&[&marker, "UNRELATED=1"]);
+            let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+            assert!(!rebuilt.is_null());
+            assert_eq!(
+                injected_value(rebuilt).as_deref(),
+                Some("/tmp/registered-stackable-shim"),
+                "an armed process propagates to a marked child"
+            );
+            unsafe { free_modified_envp(rebuilt) };
+        });
+    }
+
+    /// glibc splits the injection variable on spaces too: a space-separated
+    /// value naming the library loses it, and keeps the rest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_marked_child_loses_a_space_separated_registered_library() {
+        with_registered_library(|| {
+            let marker = format!("{LEAVE_MARKER}=1");
+            for (inherited, kept) in [
+                (
+                    "/tmp/kept.so /tmp/registered-stackable-shim",
+                    Some("/tmp/kept.so"),
+                ),
+                (
+                    "/tmp/registered-stackable-shim /tmp/kept.so",
+                    Some("/tmp/kept.so"),
+                ),
+                (
+                    "/tmp/a.so /tmp/registered-stackable-shim:/tmp/b.so",
+                    Some("/tmp/a.so:/tmp/b.so"),
+                ),
+                ("/tmp/registered-stackable-shim", None),
+            ] {
+                let entry = format!("{INJECT_VAR_NAME}={inherited}");
+                let (_owned, envp) = env_block(&[&entry, &marker]);
+                let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+                assert!(!rebuilt.is_null(), "{inherited}");
+                assert_eq!(injected_value(rebuilt).as_deref(), kept, "{inherited}");
+                unsafe { free_modified_envp(rebuilt) };
+            }
+        });
+    }
+
+    /// A process that never opted in propagates to a marked child: the
+    /// marker is honoured only where the owner of the hooks vouched for it.
+    /// Opting in is process-wide and permanent, so this runs in a process of
+    /// its own under nextest, like the armed case.
+    #[test]
+    fn a_process_that_did_not_opt_in_ignores_the_marker() {
+        enable_auto_propagation();
+        unsafe {
+            let node_ptr = core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_NODE);
+            let original = (*node_ptr).library_path;
+            let registered = CString::new("/tmp/registered-stackable-shim").unwrap();
+            (*node_ptr).library_path = registered.as_ptr();
+            let marker = format!("{LEAVE_MARKER}=1");
+            let (_owned, envp) = env_block(&[&marker]);
+            let rebuilt = modify_envp_with_injection(envp.as_ptr());
+            (*node_ptr).library_path = original;
+            assert!(!rebuilt.is_null());
+            assert_eq!(
+                injected_value(rebuilt).as_deref(),
+                Some("/tmp/registered-stackable-shim")
+            );
+            free_modified_envp(rebuilt);
+        }
+        disable_auto_propagation();
     }
 
     #[test]

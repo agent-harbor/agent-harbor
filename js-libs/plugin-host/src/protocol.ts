@@ -24,12 +24,13 @@ const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
 /** The protocol version this host build implements. */
 export const PROTOCOL_MAJOR = 1;
 /**
- * The highest minor of {@link PROTOCOL_MAJOR} this host understands. Minor 1 is
- * the additive minor of the 2026-11-11 additions (specs/Plugin-Framework.md
- * § Plugin Protocol): the optional `span` on `panels[]` and `panel/web/frame`
- * first, then plugin options and `plugin/options` as they land.
+ * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 2. Minor 1
+ * is the `slot/upsert` method and the manifest's slot `location`; minor 2 is the
+ * 2026-11-11 additions (specs/Plugin-Framework.md § Plugin Protocol), the
+ * optional `span` on `panels[]` and `panel/web/frame` first, then plugin
+ * options and `plugin/options` as they land.
  */
-export const PROTOCOL_MINOR = 1;
+export const PROTOCOL_MINOR = 2;
 
 /** Absolute path to the shared JSON Schema (single source of truth). */
 export const SHARED_SCHEMA_PATH = fileURLToPath(

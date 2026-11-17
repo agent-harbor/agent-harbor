@@ -27,6 +27,7 @@ use ah_local_db::{
     Database, ResourceIntent, ResourceIntentStore, ResourceProvider as LedgerProvider,
     StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
 };
+use ah_process_output::ReliableOutput;
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
@@ -400,7 +401,33 @@ pub(crate) fn owner_death_teardown_decision_for(
     }
 }
 
-/// Read the ledger and apply [`owner_death_teardown_decision_for`].
+/// [`owner_death_teardown_decision_for`] with the session supervision ledger's
+/// answer: while an open session obligation names the branch, the death of the
+/// process that owned the workspace is not authority to destroy it.
+///
+/// A session-owned workspace is bound to the launcher (or the daemon that ran
+/// `ah branch create`), but the session it belongs to is bound to its
+/// obligation, which outlives any process: supervision recovers the session
+/// into this very workspace (`specs/Agent-Session-Supervision.md` SS-2 and
+/// section 3.1, rule 7). Only the obligation becoming terminal returns the
+/// workspace to the ordinary owner-death rule.
+pub(crate) fn owner_death_teardown_decision_with_obligation(
+    branch_id: &str,
+    intents: &[ResourceIntent],
+    open_obligation: bool,
+) -> OwnerDeathTeardown {
+    if open_obligation {
+        return OwnerDeathTeardown::Preserve {
+            reason: format!(
+                "an open session obligation names branch {branch_id}; the session is \
+                 recoverable, so the death of the workspace's owner process does not release it"
+            ),
+        };
+    }
+    owner_death_teardown_decision_for(branch_id, intents)
+}
+
+/// Read the ledger and apply [`owner_death_teardown_decision_with_obligation`].
 ///
 /// An unreadable ledger preserves. That is not timidity: destroying a workspace
 /// is irreversible and may take the only copy of someone's work with it, while
@@ -418,8 +445,25 @@ async fn owner_death_teardown_decision(branch_id: &str) -> OwnerDeathTeardown {
         }
     };
     let store = ResourceIntentStore::new(db.pool());
+    let open_obligation = match ah_local_db::SessionObligationStore::open_obligation_names_branch(
+        db.pool(),
+        branch_id,
+    )
+    .await
+    {
+        Ok(open) => open,
+        Err(error) => {
+            return OwnerDeathTeardown::Preserve {
+                reason: format!(
+                    "the session obligations naming this branch could not be read ({error})"
+                ),
+            };
+        }
+    };
     match store.list_for_branch(branch_id).await {
-        Ok(intents) => owner_death_teardown_decision_for(branch_id, &intents),
+        Ok(intents) => {
+            owner_death_teardown_decision_with_obligation(branch_id, &intents, open_obligation)
+        }
         Err(error) => OwnerDeathTeardown::Preserve {
             reason: format!("this branch's resource intents could not be read ({error})"),
         },
@@ -1684,7 +1728,7 @@ fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("Failed to resolve HEAD in {}", repo_path.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -2008,7 +2052,7 @@ impl SnapshotDaemonController for RealSnapshotDaemonController {
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
         let output = Command::new(script)
             .arg("--skip-mount")
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to run {}", script.display()))?;
         Ok(SnapshotDaemonStartOutput {
             status: output.status.code(),
@@ -2336,7 +2380,7 @@ fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathB
     let root = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
@@ -2666,7 +2710,7 @@ pub fn ensure_task_branch(
     let git_check = Command::new("git")
         .args(["rev-parse", "--git-dir"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git rev-parse")?;
 
     if !git_check.status.success() {
@@ -2678,7 +2722,7 @@ pub fn ensure_task_branch(
         let base_exists = Command::new("git")
             .args(["rev-parse", "--verify", &format!("refs/heads/{}", base)])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to check if base branch exists")?;
 
         if !base_exists.status.success() {
@@ -2690,7 +2734,7 @@ pub fn ensure_task_branch(
                     &format!("refs/remotes/origin/{}", base),
                 ])
                 .current_dir(working_dir)
-                .output()
+                .reliable_output()
                 .context("Failed to check if remote base branch exists")?;
 
             if !remote_base_exists.status.success() {
@@ -2708,7 +2752,7 @@ pub fn ensure_task_branch(
     let status_check = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check git status")?;
 
     // Filter out untracked files (lines starting with "??")
@@ -2730,7 +2774,7 @@ pub fn ensure_task_branch(
     let branch_exists = Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{}", task_id)])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check if branch exists")?;
 
     if branch_exists.status.success() {
@@ -2739,7 +2783,7 @@ pub fn ensure_task_branch(
         let checkout = Command::new("git")
             .args(["checkout", task_id])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to checkout existing branch")?;
 
         if !checkout.status.success() {
@@ -2765,7 +2809,7 @@ pub fn ensure_task_branch(
         let create = Command::new("git")
             .args(&create_args)
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to create new branch")?;
 
         if !create.status.success() {
@@ -2796,6 +2840,7 @@ mod tests {
     //! and §"Provider Selection (Auto)".
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
+    use ah_process_output::ReliableOutput;
     use clap::{CommandFactory, Parser};
     // Only consumed by the unix-gated `FakeSnapshotDaemonController` below.
     #[cfg(unix)]
@@ -3003,6 +3048,37 @@ mod tests {
             owner_death_teardown_decision_for("b1", &[]),
             OwnerDeathTeardown::Release,
             "no durable intent at all is the pre-existing behaviour"
+        );
+    }
+
+    /// A session-owned workspace whose session still has an open obligation is
+    /// kept when its owner dies; once the obligation is closed the ordinary
+    /// rule releases it again (specs/Agent-Session-Supervision.md section 3.1,
+    /// rule 7).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_session_supervision_owner_death_keeps_a_workspace_while_obligation_open() {
+        use ah_local_db::ResourceIntentState::Running;
+        let intents = [zfs_intent("b1", "workspace-closure", Running)];
+
+        assert!(
+            matches!(
+                owner_death_teardown_decision_with_obligation("b1", &intents, true),
+                OwnerDeathTeardown::Preserve { .. }
+            ),
+            "an open obligation must outlive the launcher that owned the workspace"
+        );
+        assert_eq!(
+            owner_death_teardown_decision_with_obligation("b1", &intents, false),
+            OwnerDeathTeardown::Release,
+            "with no open obligation the session-owned workspace is released as before"
+        );
+        assert!(
+            matches!(
+                owner_death_teardown_decision_with_obligation("b1", &[], true),
+                OwnerDeathTeardown::Preserve { .. }
+            ),
+            "the obligation protects the branch even before any resource intent exists"
         );
     }
 
@@ -3310,7 +3386,7 @@ mod tests {
         let output = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
         assert!(
             output.status.success(),

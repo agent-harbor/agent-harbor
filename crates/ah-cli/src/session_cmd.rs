@@ -2011,7 +2011,8 @@ fn session_id_slots(
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
-        // `cost` reads an AHR recording named by path, not a session id.
+        // `cost` resolves a bare session id to a local recording itself
+        // (`session_cost::resolve_recording`), so it needs no server.
         | SessionCommands::Cost(_) => {}
         SessionCommands::Show(a) | SessionCommands::Get(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
@@ -2413,6 +2414,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             "attached through the local daemon to a session on a connected server"
         );
         let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+        let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
             args.read_only,
@@ -2454,6 +2456,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+            let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
             // A viewer of the runner's own socket upgrades in place (LU-M4);
             // the other routes reach the session through a daemon or a server,
             // which a new build would have to resolve again.
@@ -2504,6 +2507,10 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     .ok()
                     .map(|target| target.rest_client().clone()),
             };
+            // The heartbeat goes where the snapshot question does: to the
+            // server that holds the session, whose scheduler holds its item.
+            let _viewing =
+                attach_viewing_heartbeat(&args.rest, snapshot_client.clone(), &session_id);
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
@@ -2578,8 +2585,17 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
         }
         crate::session_attach_terminal::AttachExit::Detached => None,
     };
+    let replacement_lost = matches!(
+        exit,
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. }
+    );
     report_attach_exit(&session_id, exit);
     if launched {
+        exit_as_the_agent_did(status);
+    } else if replacement_lost {
+        // A viewer that gave up waiting through a runner replacement ends with
+        // `EX_TEMPFAIL` launched or not (the operator's decision of
+        // 2026-11-12); the other ends of a plain attach exit 0, as before.
         exit_as_the_agent_did(status);
     }
     Ok(())
@@ -3647,14 +3663,7 @@ fn spawn_attach_fs_snapshot_mode(
     session_id: &str,
 ) -> crate::session_attach_terminal::SnapshotModeCell {
     let cell = crate::session_attach_terminal::SnapshotModeCell::default();
-    let client = client.or_else(|| {
-        let pid_file = crate::daemon::resolve_active_pid_file_path();
-        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
-        rest.client_for_base_url(&base_url)
-            .ok()
-            .map(|target| target.rest_client().clone())
-    });
-    let Some(client) = client else {
+    let Some(client) = attach_rest_client(rest, client) else {
         tracing::debug!("session attach: no server to ask for the snapshot mode");
         return cell;
     };
@@ -3674,6 +3683,39 @@ fn spawn_attach_fs_snapshot_mode(
         }
     });
     cell
+}
+
+/// The server an attach asks about its session: `client` when the route
+/// names the session's own server, else the local daemon, found from its pid
+/// file and never started for this. `None` when there is neither.
+fn attach_rest_client(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+) -> Option<ah_rest_client::RestClient> {
+    client.or_else(|| {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
+        rest.client_for_base_url(&base_url)
+            .ok()
+            .map(|target| target.rest_client().clone())
+    })
+}
+
+/// `ah session attach`'s viewing heartbeat (`crate::viewing_heartbeat`): sent
+/// for as long as the returned guard lives, which is as long as the terminal
+/// is attached. Without a server to send it to there is none, and the attach
+/// is unaffected.
+fn attach_viewing_heartbeat(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> Option<crate::viewing_heartbeat::ViewingHeartbeat> {
+    let client = attach_rest_client(rest, client)?;
+    Some(crate::viewing_heartbeat::spawn_viewing_heartbeat(
+        client,
+        session_id,
+        crate::viewing_heartbeat::VIEWING_HEARTBEAT_INTERVAL,
+    ))
 }
 
 /// Feed `ah session view`'s Agent Activity view: the session's event stream
@@ -5816,9 +5858,13 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
 /// § Display), empty when there is nothing to say: `pending agent
 /// <reported>→?` when an agent upgrade is pending (the daemon judges it
 /// without running anything, so it has no new version; `ah upgrade status`
-/// probes it), else `runner behind`. The states of an upgrade under way come
-/// with the version transitions.
+/// probes it), else `runner behind`. An aborted preparation reads `failed
+/// (<reason>)` first. The other states of an upgrade under way (`waiting for
+/// checkpoint`, `upgrading`) are not shown yet.
 fn format_upgrade_column(session: &Session) -> Option<String> {
+    if let Some(reason) = &session.activity.agent_upgrade_failed {
+        return Some(format!("failed ({reason})"));
+    }
     if session.activity.agent_upgrade_pending {
         let from = ah_rest_api_contract::reported_agent_detail(&session.agent.agent.version)
             .unwrap_or("?");
@@ -7439,6 +7485,25 @@ pub(crate) mod tests {
             !format_session_list_row(&session, &[], HandleForm::Short).contains("reconnecting")
         );
         assert!(!format_session_detail(&session).contains("Recorder:"));
+    }
+
+    /// A session whose runner aborted the preparation of an upgrade reads
+    /// `failed (<reason>)` in the `UPGRADE` column, in front of the pending
+    /// upgrade it did not carry out (`specs/Live-Upgrades.md` § Display).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_a_failed_preparation_before_the_pending_upgrade() {
+        let mut failed = sample_session();
+        failed.id = "failed".to_string();
+        failed.status = SessionStatus::Running;
+        failed.activity.agent_upgrade_pending = true;
+        failed.activity.runner_behind = true;
+        failed.activity.agent_upgrade_failed = Some("quit-unknown".to_string());
+        let row = format_session_list_row(&failed, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[2], "failed (quit-unknown)", "{row}");
+        failed.activity.agent_upgrade_failed = None;
+        assert!(format_session_list_row(&failed, &[], HandleForm::Short).contains("pending agent"));
     }
 
     /// A running session with an agent upgrade pending reads `pending agent

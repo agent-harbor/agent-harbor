@@ -27,8 +27,13 @@
 //! a private server (`common/private_tmux.rs`) with `TMUX` unset, and the
 //! launch gets an isolated `AH_HOME`, database and socket directory, so the
 //! host's daemon, its database and its sessions are never touched. Only
-//! processes whose command line names this test's private root are signalled.
+//! processes this test started are signalled: everything the warm-up and the
+//! launch start carries an [`ah_test_process_tree::ProcessTree`]'s marker and
+//! is torn down with it, the daemon is stopped by the PID in its PID file
+//! ([`private_daemon::PrivateDaemon`]), and the stand-in agent by the PID it
+//! recorded. Nothing is killed by name or command-line pattern.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -43,6 +48,14 @@ use failure_log::FailureLog;
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
 use private_tmux::{PrivateTmux, shell_quote, tmux_available};
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+use private_daemon::PrivateDaemon;
+
+#[path = "common/recorded_process.rs"]
+mod recorded_process;
+use recorded_process::RecordedProcess;
 
 const SUITE: &str = "launch-held-migration-lock";
 
@@ -60,7 +73,11 @@ fn write_script(path: &Path, body: &str) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -69,7 +86,7 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
+    let out = tmux.command().args(args).reliable_output().expect("run tmux");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -131,39 +148,32 @@ fn processes_under(root: &Path) -> String {
     out
 }
 
-/// Stops everything the launch started, however the test ends: the stand-in
-/// agent, the runner unit named after its session, then every process whose
-/// command line names the private root (the launch's daemon and recorder).
+/// Stops what the launch started outside the test's process tree, however
+/// the test ends: the stand-in agent by the PID it recorded (checked against
+/// the start time read when the test saw it start, so a reused PID is never
+/// signalled), and the runner unit named after its session. Runs before the
+/// daemon's stop and the tree's teardown (everything carrying its marker: the
+/// warm-up, the launch, its recorder).
 struct Cleanup {
-    root: PathBuf,
-    pid_file: PathBuf,
+    agent: Option<RecordedProcess>,
     session_file: PathBuf,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let read = |path: &Path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        // The stand-in agent's command line does not name the root
-        // (`exec sleep`), so it is killed by the pid it recorded.
-        if let Some(pid) = read(&self.pid_file) {
-            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        if let Some(agent) = self.agent {
+            agent.kill();
         }
-        if let Some(session) = read(&self.session_file) {
+        let session = std::fs::read_to_string(&self.session_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(session) = session {
             let _ = Command::new("systemctl")
                 .args(["--user", "stop", "--quiet"])
                 .arg(format!("ah-runner-{session}.service"))
                 .status();
         }
-        let _ = Command::new("pkill")
-            .arg("-KILL")
-            .arg("-f")
-            .arg(self.root.display().to_string())
-            .status();
     }
 }
 
@@ -219,9 +229,13 @@ fn launch_starts_the_agent_while_the_database_migration_lock_is_held() {
             session = session_file.display(),
         ),
     );
-    let _cleanup = Cleanup {
-        root: base.clone(),
-        pid_file: pid_file.clone(),
+    // Declared in this order so they are dropped in reverse: the agent and
+    // the runner unit first, then the daemon (by its PID file, while it still
+    // runs), then every process carrying the tree's marker.
+    let mut tree = ah_test_process_tree::ProcessTree::new("launch_with_held_migration_lock");
+    let _daemon = PrivateDaemon::new(&ah_home);
+    let mut cleanup = Cleanup {
+        agent: None,
         session_file,
     };
 
@@ -229,6 +243,10 @@ fn launch_starts_the_agent_while_the_database_migration_lock_is_held() {
     for name in ambient_names() {
         prelude.push_str(&format!("unset {name}\n"));
     }
+    // Everything the warm-up and the launch start inherits the tree's marker,
+    // including what the launch runs in the private tmux server's pane, which
+    // the tree did not spawn.
+    prelude.push_str(&format!("export {}=1\n", tree.marker()));
     for (name, value) in [
         ("HOME", home.display().to_string()),
         ("AH_HOME", ah_home.display().to_string()),
@@ -258,7 +276,7 @@ fn launch_starts_the_agent_while_the_database_migration_lock_is_held() {
             ah = shell_quote(&ah_bin().display().to_string()),
         ),
     );
-    let warm = Command::new("sh").arg(&warm_up).output().expect("run the warm-up");
+    let warm = tree.output(Command::new("sh").arg(&warm_up)).expect("run the warm-up");
     log.note(&format!(
         "warm-up: {} {}",
         warm.status,
@@ -306,6 +324,7 @@ fn launch_starts_the_agent_while_the_database_migration_lock_is_held() {
     while started.elapsed() < AGENT_START_BUDGET {
         if std::fs::read_to_string(&pid_file).is_ok_and(|pid| !pid.trim().is_empty()) {
             agent_started = true;
+            cleanup.agent = RecordedProcess::capture(&pid_file);
             break;
         }
         std::thread::sleep(Duration::from_millis(200));

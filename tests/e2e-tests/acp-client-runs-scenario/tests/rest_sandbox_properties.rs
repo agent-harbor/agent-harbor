@@ -55,6 +55,7 @@
 //! - `AH_TEST_BTRFS_PATH`: Btrfs filesystem path for snapshot testing
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip;
 // `skip_in_ci_result!` is used only by the `#[cfg(target_os = "linux")]`
@@ -143,7 +144,7 @@ impl Drop for TestLog {
 fn is_git_repo(path: &Path) -> bool {
     Command::new("git")
         .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -156,7 +157,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
     let status = Command::new("git")
         .args(["init"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
 
     if !status.status.success() {
@@ -170,20 +171,20 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["config", "user.email", "test@test.local"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to configure git email")?;
 
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to configure git name")?;
 
     // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to disable GPG signing")?;
 
     // Create initial commit with README
@@ -191,13 +192,13 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["add", "."])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to stage files")?;
 
     Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to create initial commit")?;
 
     Ok(())
@@ -230,7 +231,7 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
 fn is_zfs_tooling_available() -> bool {
     if !Command::new("which")
         .arg("zfs")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -264,7 +265,7 @@ fn zfs_test_pool() -> String {
     if zfs_dataset_exists("AH_test_zfs") {
         return "AH_test_zfs".to_string();
     }
-    let output = Command::new("zpool").args(["list", "-H", "-o", "name"]).output();
+    let output = Command::new("zpool").args(["list", "-H", "-o", "name"]).reliable_output();
     if let Ok(out) = output {
         if out.status.success() {
             for pool in String::from_utf8_lossy(&out.stdout).lines() {
@@ -300,7 +301,7 @@ fn is_btrfs_path(path: &Path) -> bool {
     // Try using stat --file-system to get filesystem type (works without root)
     if let Ok(output) = Command::new("stat")
         .args(["--file-system", "--format=%T", &path.to_string_lossy()])
-        .output()
+        .reliable_output()
     {
         if output.status.success() {
             let fs_type = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
@@ -649,11 +650,14 @@ async fn test_git_worktree_isolation() -> Result<()> {
     // Create a protected file in source
     let protected_content = "This content must NOT be modified";
     std::fs::write(source_dir.path().join("protected.txt"), protected_content)?;
-    Command::new("git").args(["add", "."]).current_dir(source_dir.path()).output()?;
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(source_dir.path())
+        .reliable_output()?;
     Command::new("git")
         .args(["commit", "-m", "Add protected file"])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     // Create worktree directory
     let worktree_dir = TempDir::new()?;
@@ -669,7 +673,7 @@ async fn test_git_worktree_isolation() -> Result<()> {
             "HEAD",
         ])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     assert!(
         status.status.success(),
@@ -713,7 +717,7 @@ async fn test_git_worktree_isolation() -> Result<()> {
             &worktree_path.to_string_lossy(),
         ])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     info!("Git worktree isolation test passed");
     Ok(())
@@ -839,7 +843,7 @@ async fn test_detect_available_sandbox_modes() {
     // Git worktree
     if Command::new("git")
         .args(["--version"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -867,7 +871,7 @@ async fn test_detect_available_sandbox_modes() {
     // Btrfs
     if Command::new("which")
         .arg("btrfs")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -939,7 +943,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         info!("Using ZFS pool: {}", pool);
 
         // Check if test pool exists
-        let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
+        let pool_check = Command::new("zfs").args(["list", "-H", &pool]).reliable_output()?;
         log.record(format!(
             "pool_check_status={:?}\npool_check_stdout={}\npool_check_stderr={}",
             pool_check.status.code(),
@@ -1069,7 +1073,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
                 "name",
                 &parent_dataset,
             ])
-            .output()
+            .reliable_output()
             .context("failed to inventory ZFS test parent after cleanup")?;
         log.record(format!(
             "stage=cleanup-complete\ninventory_status={:?}\ninventory_stdout={}\ninventory_stderr={}",
@@ -1130,7 +1134,7 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
     // Check for btrfs command
     if !Command::new("which")
         .arg("btrfs")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -1179,12 +1183,12 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
     // Cleanup any existing test subvolume
     let _ = Command::new("btrfs")
         .args(["subvolume", "delete", &subvol_path.to_string_lossy()])
-        .output();
+        .reliable_output();
 
     // Create subvolume
     let create_result = Command::new("btrfs")
         .args(["subvolume", "create", &subvol_path.to_string_lossy()])
-        .output()?;
+        .reliable_output()?;
 
     if !create_result.status.success() {
         skip!(&format!(
@@ -1205,7 +1209,7 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
             &subvol_path.to_string_lossy(),
             &snapshot_path.to_string_lossy(),
         ])
-        .output()?;
+        .reliable_output()?;
 
     assert!(
         snap_result.status.success(),
@@ -1237,10 +1241,10 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
     // Cleanup
     let _ = Command::new("btrfs")
         .args(["subvolume", "delete", &snapshot_path.to_string_lossy()])
-        .output();
+        .reliable_output();
     let _ = Command::new("btrfs")
         .args(["subvolume", "delete", &subvol_path.to_string_lossy()])
-        .output();
+        .reliable_output();
 
     info!("Btrfs snapshot isolation test passed");
     Ok(())

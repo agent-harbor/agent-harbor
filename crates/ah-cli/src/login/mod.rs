@@ -26,6 +26,7 @@
 //! from it.
 
 pub mod api_key;
+pub mod bootstrap_token;
 pub mod browser_flow;
 pub mod device_flow;
 pub mod enrollment;
@@ -131,17 +132,7 @@ pub struct LoginArgs {
     /// file for a session (Self-Hosted-Fleet §3.1). Use with `--server <URL>`
     /// when no `[servers.<name>]` catalog entry exists yet; the CLI then offers
     /// to add one. Ignored when the resolved server already carries an API key.
-    ///
-    /// In the unattended form (with `--unless-enrolled`, `--fleet-url`,
-    /// `--enrollment`, an identity option, …) the key instead mints a
-    /// bootstrap token for this host at `--server` and installs an operator
-    /// enrollment with it (Self-Hosted-Fleet §3.2). Not combinable with
-    /// `--bootstrap-token[-file]`.
-    #[arg(
-        long = "api-key-file",
-        value_name = "PATH",
-        conflicts_with_all = ["bootstrap_token", "bootstrap_token_file"]
-    )]
+    #[arg(long = "api-key-file", value_name = "PATH")]
     pub api_key_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON instead of human text.
@@ -287,6 +278,13 @@ impl LoginArgs {
             enrollment::validate_subcommand(&self)?;
             return enrollment::run_command(command, &self.location, self.json, config).await;
         }
+        // One-Click-Cloud-Launchers: `--bootstrap-token bootstrap_v1_...` claims
+        // a freshly booted hub for its owner. It shares the flag with the
+        // unattended executor form below and is told apart by the token's
+        // prefix, so it is decided first.
+        if let Some(token) = bootstrap_token::select(&self)? {
+            return self.run_hub_claim(&token, config).await;
+        }
         if enrollment::is_unattended(&self) {
             return enrollment::run_unattended(&self, config).await;
         }
@@ -420,6 +418,54 @@ impl LoginArgs {
         Ok(())
     }
 
+    /// `ah login --server <url> --bootstrap-token bootstrap_v1_...`: redeem the
+    /// hub's first-boot token, save the hub in the catalog, store the session
+    /// and let the daemon self-enroll this workstation
+    /// ([`bootstrap_token`]).
+    async fn run_hub_claim(&self, token: &str, config: &ConfigResult) -> Result<()> {
+        let target = bootstrap_token::resolve_target(self.server.as_deref())?;
+        let credentials_dir = credentials_dir(config)?;
+        let claimed = bootstrap_token::claim(
+            target,
+            token,
+            self.resolved_device_name(),
+            &credentials_dir,
+            config,
+        )
+        .await?;
+        let SignInOutcome {
+            session_path,
+            fleet_summary,
+            ..
+        } = claimed.outcome;
+        if self.json {
+            crate::rest_cli::print_json(&serde_json::json!({
+                "status": "logged_in",
+                "server": claimed.target.url,
+                "server_name": claimed.target.name,
+                "auth": "bootstrap_token",
+                "api_key_file": claimed.key_file,
+                "session_path": session_path,
+                "fleet": fleet_summary
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+            }))?;
+        } else {
+            print_line(&format!(
+                "Claimed {} as its owner and saved it as server '{}'.",
+                claimed.target.url, claimed.target.name
+            ));
+            print_line(&format!(
+                "The owner API key is stored in {} (readable only by you).",
+                claimed.key_file.display()
+            ));
+            if fleet_summary.is_some() {
+                print_line("This computer is joining your fleet; run `ah login status` to check.");
+            }
+        }
+        Ok(())
+    }
+
     /// The human-facing device name for this login: `--device-name` when
     /// given, this host's hostname otherwise (Executor-Enrollment.md §2.4.3).
     ///
@@ -532,7 +578,39 @@ fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<Res
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-    resolve_server_entry_in(candidate, &config.paths.user)
+    let mut catalog = crate::server_catalog::load_user_catalog(&config.paths.user)
+        .context("read the [servers] catalog")?;
+    // Entries the other host layers carry — the managed file a deployment
+    // tool writes for a headless host (Configuration.md §"The managed layer",
+    // Self-Hosted-Fleet.md §3.2.1) — resolve too, merged with the user file's,
+    // so `ah logout --server <name>` names the server the daemon enrolled with
+    // rather than failing to resolve and clearing every session. Only the
+    // system, managed and user layers: a repository layer must not be able to
+    // point a name at another server.
+    catalog.extend(host_catalog(config));
+    resolve_server_entry_from(candidate, &catalog)
+}
+
+/// The `[servers.<name>]` catalog of the host layers
+/// ([`crate::fleet::declared::host_servers_document`]), or an empty one when it
+/// does not parse; the user file's catalog is then the answer, as before.
+fn host_catalog(
+    config: &ConfigResult,
+) -> std::collections::BTreeMap<String, ah_config_types::server::ServerEntry> {
+    let document = crate::fleet::declared::host_servers_document(config);
+    if document.get("servers").is_none() {
+        return Default::default();
+    }
+    match serde_json::from_value::<ah_config_types::server::ServersFile>(document) {
+        Ok(file) => file.servers,
+        Err(_) => {
+            // No serde text: it can quote a value, and a value can be a key.
+            tracing::warn!(
+                "the merged [servers] catalog does not parse; resolving against the user file's"
+            );
+            Default::default()
+        }
+    }
 }
 
 /// [`resolve_server_entry`] for an already-chosen candidate, against the
@@ -543,6 +621,14 @@ fn resolve_server_entry_in(
 ) -> Result<ResolvedServer> {
     let catalog = crate::server_catalog::load_user_catalog(user_config_path)
         .context("read the [servers] catalog")?;
+    resolve_server_entry_from(candidate, &catalog)
+}
+
+/// [`resolve_server_entry`] for an already-chosen candidate, against `catalog`.
+fn resolve_server_entry_from(
+    candidate: Option<String>,
+    catalog: &std::collections::BTreeMap<String, ah_config_types::server::ServerEntry>,
+) -> Result<ResolvedServer> {
     let Some(server) = candidate else {
         let mut enabled = catalog.iter().filter(|(_, entry)| entry.enabled);
         if let (Some((name, entry)), None) = (enabled.next(), enabled.next()) {

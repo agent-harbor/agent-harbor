@@ -127,12 +127,69 @@ test('--background-process first runs the bundled ah-background, not Electron', 
   });
 });
 
+// Rule 3 and A15: the licence check is skipped only for the login start; the
+// GUI Tier 1 opens runs it like every other start. Rule 6: the extraction
+// variables stay, so the app Tier 1 opens extracts too and removes no
+// directory another start runs from.
+test('--background-process removes APPIMAGE_SILENT_INSTALL and keeps the extraction variables', async () => {
+  await withLayout(async layout => {
+    await runDispatcher(layout, layout.dispatcher, ['--background-process'], {
+      APPIMAGE: '/home/user/Agent Harbor.AppImage',
+      APPIMAGELAUNCHER_DISABLE: '1',
+      APPIMAGE_SILENT_INSTALL: '1',
+      APPIMAGE_EXTRACT_AND_RUN: '1',
+      NO_CLEANUP: '1',
+    });
+
+    const helper = await readRecord(layout, 'helper');
+    expect(helper?.env).not.toHaveProperty('APPIMAGE_SILENT_INSTALL');
+    expect(helper?.env).not.toHaveProperty('APPIMAGELAUNCHER_DISABLE');
+    expect(helper?.env['APPIMAGE_EXTRACT_AND_RUN']).toBe('1');
+    expect(helper?.env['NO_CLEANUP']).toBe('1');
+  });
+});
+
+// Rule 6: the runtime extracted under the private base; Tier 1 and what it
+// starts get the TMPDIR they would have had back.
+test('--background-process restores the outer TMPDIR', async () => {
+  await withLayout(async layout => {
+    const privateBase = '/home/user/.cache/agent-harbor/appimage-extract';
+    // The GUI's fallback spawn: its own TMPDIR is restored.
+    await runDispatcher(layout, layout.dispatcher, ['--background-process'], {
+      TMPDIR: privateBase,
+      AH_BACKGROUND_OUTER_TMPDIR: '/run/user/1000/outer tmp',
+    });
+    let helper = await readRecord(layout, 'helper');
+    expect(helper?.env['TMPDIR']).toBe('/run/user/1000/outer tmp');
+    expect(helper?.env).not.toHaveProperty('AH_BACKGROUND_OUTER_TMPDIR');
+
+    // The unit: empty means "there was none", so TMPDIR is removed.
+    await runDispatcher(layout, layout.dispatcher, ['--background-process'], {
+      TMPDIR: privateBase,
+      AH_BACKGROUND_OUTER_TMPDIR: '',
+    });
+    helper = await readRecord(layout, 'helper');
+    expect(helper?.env).not.toHaveProperty('TMPDIR');
+    expect(helper?.env).not.toHaveProperty('AH_BACKGROUND_OUTER_TMPDIR');
+
+    // A mount start carries no marker, and TMPDIR is left alone.
+    await runDispatcher(layout, layout.dispatcher, ['--background-process'], {
+      TMPDIR: '/var/tmp/mine',
+    });
+    helper = await readRecord(layout, 'helper');
+    expect(helper?.env['TMPDIR']).toBe('/var/tmp/mine');
+  });
+});
+
 test('every other start reaches Electron with its arguments unchanged', async () => {
   await withLayout(async layout => {
     const args = ['--no-sandbox', 'agent-harbor://open?session=1&x=y', 'two words', ''];
     await runDispatcher(layout, layout.dispatcher, args, {
       APPIMAGE: '/tmp/Agent Harbor.AppImage',
       APPIMAGELAUNCHER_DISABLE: '1',
+      APPIMAGE_SILENT_INSTALL: '1',
+      TMPDIR: '/somewhere',
+      AH_BACKGROUND_OUTER_TMPDIR: '/outer',
     });
 
     expect(await readRecord(layout, 'helper')).toBeNull();
@@ -140,21 +197,68 @@ test('every other start reaches Electron with its arguments unchanged', async ()
     expect(electron?.args).toEqual(args);
     // Nothing is added to or removed from Electron's environment.
     expect(electron?.env['APPIMAGELAUNCHER_DISABLE']).toBe('1');
+    expect(electron?.env['APPIMAGE_SILENT_INSTALL']).toBe('1');
+    expect(electron?.env['TMPDIR']).toBe('/somewhere');
+    expect(electron?.env['AH_BACKGROUND_OUTER_TMPDIR']).toBe('/outer');
     expect(electron?.env).not.toHaveProperty('AH_BACKGROUND_AH_BIN');
     expect(electron?.env).not.toHaveProperty('AH_BACKGROUND_APP_BIN');
   });
 });
 
-test('the flag in a later position is not dispatched', async () => {
+// electron-builder 26's AppRun puts --no-sandbox before the arguments where
+// unprivileged user namespaces are restricted (spec D6, change 5), so the
+// login start reaches the dispatcher as `--no-sandbox --background-process`.
+test('--no-sandbox then --background-process runs ah-background without --no-sandbox', async () => {
   await withLayout(async layout => {
-    await runDispatcher(layout, layout.dispatcher, ['--no-sandbox', '--background-process']);
+    const image = '/home/user/Applications/Agent Harbor-0.6.17.AppImage';
+    await runDispatcher(
+      layout,
+      layout.dispatcher,
+      ['--no-sandbox', '--background-process', 'install', 'a b', '--no-sandbox'],
+      { APPIMAGE: image, APPIMAGELAUNCHER_DISABLE: '1', APPIMAGE_SILENT_INSTALL: '1' },
+    );
 
-    expect(await readRecord(layout, 'helper')).toBeNull();
-    expect((await readRecord(layout, 'electron'))?.args).toEqual([
-      '--no-sandbox',
-      '--background-process',
-    ]);
+    expect(await readRecord(layout, 'electron')).toBeNull();
+    const helper = await readRecord(layout, 'helper');
+    // Both leading flags go; a later --no-sandbox is the helper's argument.
+    expect(helper?.args).toEqual(['install', 'a b', '--no-sandbox']);
+    expect(helper?.env['AH_BACKGROUND_APP_BIN']).toBe(image);
+    expect(helper?.env['AH_BACKGROUND_AH_BIN']).toBe(join(layout.root, 'resources', 'cli', 'ah'));
+    expect(helper?.env).not.toHaveProperty('APPIMAGELAUNCHER_DISABLE');
+    expect(helper?.env).not.toHaveProperty('APPIMAGE_SILENT_INSTALL');
   });
+});
+
+test('--no-sandbox followed by anything else reaches Electron unchanged', async () => {
+  for (const args of [
+    ['--no-sandbox'],
+    ['--no-sandbox', 'agent-harbor://open?session=1'],
+    ['--no-sandbox', '--background-processes'],
+    ['--no-sandbox', ''],
+    ['--no-sandbox', '--no-sandbox', '--background-process'],
+  ]) {
+    await withLayout(async layout => {
+      await runDispatcher(layout, layout.dispatcher, args);
+
+      expect(await readRecord(layout, 'helper')).toBeNull();
+      expect((await readRecord(layout, 'electron'))?.args).toEqual(args);
+    });
+  }
+});
+
+test('the flag in any other position is not dispatched', async () => {
+  for (const args of [
+    ['agent-harbor://open', '--background-process'],
+    ['--no-sandbox', 'agent-harbor://open', '--background-process'],
+    ['--disable-gpu', '--no-sandbox', '--background-process'],
+  ]) {
+    await withLayout(async layout => {
+      await runDispatcher(layout, layout.dispatcher, args);
+
+      expect(await readRecord(layout, 'helper')).toBeNull();
+      expect((await readRecord(layout, 'electron'))?.args).toEqual(args);
+    });
+  }
 });
 
 test('no arguments start Electron with no arguments', async () => {

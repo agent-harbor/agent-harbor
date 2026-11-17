@@ -11,9 +11,7 @@
 //! - the **unattended form** — `ah login --bootstrap-token[-file]`, the
 //!   identity-provider options, `--fleet-url`, `--unless-enrolled` — which
 //!   writes (or promotes) an operator enrollment row and never signs a person
-//!   in. In this form `--api-key-file`, which otherwise signs in to an OSS
-//!   server, mints the bootstrap token instead (Self-Hosted-Fleet.md §3.2);
-//!   on its own it does not select the form;
+//!   in;
 //! - the **enrollment subcommands** — `ah login list | status | pause |
 //!   resume | set-default | reload | share --team | service …`.
 //!
@@ -119,11 +117,13 @@ pub async fn run_command(
 /// `(flag, given)`. An operator enrollment signs nobody in, so a flag that
 /// steers a sign-in would be silently ignored; refusing it says so.
 ///
-/// `--api-key-file` is not among them: the unattended form takes it as the
-/// credential that mints its bootstrap token (CLI/login.md § Unattended
-/// enrollment and enrollment management).
+/// `--api-key-file` is among them: it signs in to an OSS server
+/// (Self-Hosted-Fleet.md §3.1). A headless host that holds a long-lived API
+/// key enrolls through the per-user daemon, not through this form
+/// (Self-Hosted-Fleet.md §3.2).
 pub(crate) fn interactive_flags_given(args: &super::LoginArgs) -> Vec<&'static str> {
     [
+        ("--api-key-file", args.api_key_file.is_some()),
         ("--browser", args.browser),
         ("--device-code", args.device_code),
         ("--no-sync", args.no_sync),
@@ -138,10 +138,6 @@ pub(crate) fn interactive_flags_given(args: &super::LoginArgs) -> Vec<&'static s
 }
 
 /// Whether `args` asks for the unattended (operator) form of `ah login`.
-///
-/// `--api-key-file` alone does not: `ah login --server <URL> --api-key-file
-/// <PATH>` is the OSS sign-in (Self-Hosted-Fleet.md §3.1). Only alongside one
-/// of these options does it mint an enrollment's bootstrap token.
 pub(crate) fn is_unattended(args: &super::LoginArgs) -> bool {
     args.operator.is_requested() || args.enrollment.is_some() || args.default_enrollment
 }
@@ -157,16 +153,11 @@ pub(crate) fn validate_unattended(args: &super::LoginArgs) -> Result<()> {
             interactive.join(", ")
         );
     }
-    if args.api_key_file.is_some()
-        && (args.operator.bootstrap_token.is_some() || args.operator.bootstrap_token_file.is_some())
-    {
-        bail!("use only one of --api-key-file, --bootstrap-token and --bootstrap-token-file");
-    }
-    if !args.operator.is_requested() && args.api_key_file.is_none() {
+    if !args.operator.is_requested() {
         bail!(
             "--enrollment and --default name an unattended enrollment: pass \
-             --bootstrap-token-file <PATH> (or --bootstrap-token, --api-key-file, or \
-             --identity-provider with its options) as well"
+             --bootstrap-token-file <PATH> (or --bootstrap-token, or --identity-provider \
+             with its options) as well"
         );
     }
     Ok(())
@@ -183,9 +174,6 @@ pub(crate) fn validate_subcommand(args: &super::LoginArgs) -> Result<()> {
         .into_iter()
         .filter(|flag| *flag != "--json")
         .collect();
-    if args.api_key_file.is_some() {
-        given.push("--api-key-file");
-    }
     if args.server.is_some() {
         given.push("--server");
     }
@@ -202,9 +190,7 @@ pub(crate) fn validate_subcommand(args: &super::LoginArgs) -> Result<()> {
 }
 
 /// `ah login --bootstrap-token[-file] …`: write this host's operator
-/// enrollment for the hub, unattended. With `--api-key-file` the bootstrap
-/// token is minted against the hub with that key first (after the
-/// `--unless-enrolled` guard) (Self-Hosted-Fleet.md §3.2).
+/// enrollment for the hub, unattended.
 ///
 /// The hub is `--server` resolved as every `ah login` resolves it (a catalog
 /// name or a raw URL); no session is read or written, and no browser or device
@@ -228,7 +214,6 @@ pub async fn run_unattended(args: &super::LoginArgs, config: &ConfigResult) -> R
         &remote_server,
         args.default_enrollment,
         &args.operator,
-        args.api_key_file.as_deref(),
     )
     .await?;
     Ok(())
@@ -335,13 +320,13 @@ mod tests {
         assert!(err.contains("--bootstrap-token-file"), "{err}");
     }
 
-    /// `--api-key-file` is the OSS sign-in on its own, and the bootstrap-token
-    /// mint (Self-Hosted-Fleet.md §3.2) only in the unattended form
-    /// (CLI/login.md § Unattended enrollment and enrollment management).
+    /// `--api-key-file` is the OSS sign-in (Self-Hosted-Fleet.md §3.1) and
+    /// never an unattended-enrollment credential: a headless host that holds
+    /// an API key enrolls through the per-user daemon (§3.2).
     #[test]
     #[serial_test::parallel(env)]
-    fn test_login_m6_api_key_file_is_a_sign_in_unless_unattended() {
-        // Plain `ah login --server <URL> --api-key-file <PATH>` stays a sign-in.
+    fn test_login_m6_api_key_file_is_only_a_sign_in() {
+        // Plain `ah login --server <URL> --api-key-file <PATH>` is a sign-in.
         let sign_in = login(&[
             "--server",
             "https://hub.example",
@@ -352,20 +337,22 @@ mod tests {
         assert!(sign_in.command.is_none());
         assert!(
             !super::is_unattended(&sign_in),
-            "--api-key-file alone must not select the unattended form"
+            "--api-key-file must not select the unattended form"
         );
         assert_eq!(
             sign_in.api_key_file.as_deref(),
             Some(std::path::Path::new("/run/secrets/key"))
         );
 
-        // With an unattended option it is that form's credential, not a
-        // refused sign-in flag.
+        // With an unattended option it is refused as the sign-in flag it is,
+        // so no unattended `ah login` mints a bootstrap token with it.
         for extra in [
             &["--unless-enrolled"][..],
             &["--fleet-url", "https://hub.example:4433"][..],
             &["--enrollment", "hub"][..],
             &["--default"][..],
+            &["--bootstrap-token", "t"][..],
+            &["--bootstrap-token-file", "/f"][..],
         ] {
             let mut argv = vec![
                 "--server",
@@ -374,29 +361,13 @@ mod tests {
                 "/run/secrets/key",
             ];
             argv.extend_from_slice(extra);
-            let args = login(&argv).unwrap();
+            let args = login(&argv).unwrap_or_else(|err| panic!("ah login {argv:?}: {err}"));
             assert!(super::is_unattended(&args), "{argv:?} is unattended");
-            super::validate_unattended(&args)
-                .unwrap_or_else(|err| panic!("ah login {argv:?} must be accepted: {err}"));
+            let err = super::validate_unattended(&args)
+                .expect_err("--api-key-file must be refused in the unattended form")
+                .to_string();
+            assert!(err.contains("--api-key-file"), "{argv:?}: {err}");
         }
-
-        // It is an alternative to a staged token, never a companion to one.
-        for token in [
-            &["--bootstrap-token", "t"][..],
-            &["--bootstrap-token-file", "/f"][..],
-        ] {
-            let mut argv = vec!["--api-key-file", "/run/secrets/key", "--unless-enrolled"];
-            argv.extend_from_slice(token);
-            assert!(login(&argv).is_err(), "ah login {argv:?} must be refused");
-        }
-
-        // A sign-in flag still cannot ride along with the unattended form.
-        let mixed = login(&["--api-key-file", "/k", "--unless-enrolled", "--device-code"]).unwrap();
-        let err = super::validate_unattended(&mixed).unwrap_err().to_string();
-        assert!(
-            err.contains("--device-code") && !err.contains("--api-key-file,"),
-            "{err}"
-        );
 
         // And it means nothing to a subcommand.
         let with_subcommand = login(&["--api-key-file", "/k", "list"]).unwrap();

@@ -38,6 +38,7 @@
 #![warn(missing_docs)]
 
 pub mod device;
+pub mod environment;
 pub mod error;
 pub mod hex;
 pub mod keystore_prompt;
@@ -58,13 +59,16 @@ pub use device::{
     PendingDeviceEnrollment, ThisDevice, UnlockBackend, generate_device, new_enrollment_request,
     sign_device_invite, verify_device_invite,
 };
+pub use environment::{
+    VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
+};
 pub use error::{Result, VaultError};
 pub use object::{
-    CREDENTIAL_PREFIX, CREDENTIAL_STATUS_PREFIX, HANDOVER_PREFIX, ObjectState, SealedObject,
-    ServiceCredentialKind, SyncState, credential_object_id, credential_status_object_id,
-    handover_account_object_id, handover_object_id, handover_target, object_id,
-    projection_object_id, secret_id, session_credential_object_id, svc_object_id, svc_secret_id,
-    validate_object_id,
+    CREDENTIAL_PREFIX, CREDENTIAL_STATUS_PREFIX, HANDOVER_PREFIX, ObjectState,
+    PAYMENT_METHOD_PREFIX, PAYMENT_METHOD_SUFFIX, SealedObject, ServiceCredentialKind, SyncState,
+    credential_object_id, credential_status_object_id, handover_account_object_id,
+    handover_object_id, handover_target, object_id, payment_method_object_id, projection_object_id,
+    secret_id, session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
 };
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};

@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tests for dashboard task ordering.
+//!
+//! Mocks: the inbox tests below go through the real REST client to a real
+//! REST server, except that the viewing heartbeat test wraps that client in
+//! `RecordingInbox`, which records each heartbeat it passes on: a heartbeat
+//! changes nothing the dashboard reads back, so the record is how the test
+//! sees when one was sent.
 
 mod common;
 
@@ -98,6 +104,7 @@ use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
 use ah_tui::clock::ManualClock;
 use ah_tui::theme::Theme;
+use ah_tui::view_model::dashboard_inbox::InboxApi;
 use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -386,6 +393,7 @@ fn item(
         entered_at: now - chrono::Duration::minutes(10),
         question: None,
         cache_warmth,
+        budget: None,
         server: None,
     }
 }
@@ -644,4 +652,178 @@ fn test_dashboard_inbox_keys_type_into_the_draft() {
     }
     assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     assert_eq!(vm.draft_cards[0].description.lines().join("\n"), "2][");
+}
+
+/// The dashboard's [`InboxApi`] over the
+/// real REST client, recording each viewing heartbeat it sends and how the
+/// server answered it. The heartbeat changes nothing the dashboard reads
+/// back, so the test needs this record to see when it was sent; every call
+/// still goes to the real server.
+struct RecordingInbox {
+    client: ah_rest_client::RestClient,
+    viewing: std::sync::Mutex<Vec<(String, Result<(), String>)>>,
+}
+
+impl RecordingInbox {
+    fn sent(&self) -> Vec<(String, Result<(), String>)> {
+        self.viewing.lock().expect("record").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl InboxApi for RecordingInbox {
+    async fn inbox(&self) -> Result<InboxResponse, String> {
+        self.client.inbox().await
+    }
+
+    async fn set_priority(
+        &self,
+        session_id: &str,
+        priority: SessionPriority,
+    ) -> Result<(), String> {
+        self.client.set_priority(session_id, priority).await
+    }
+
+    async fn viewing(&self, session_id: &str) -> Result<(), String> {
+        let result = self.client.viewing(session_id).await;
+        self.viewing
+            .lock()
+            .expect("record")
+            .push((session_id.to_string(), result.clone()));
+        Ok(())
+    }
+}
+
+/// Tick the view model, delivering its own messages, until `recorder` has
+/// recorded `count` heartbeats; then a moment more, to see no extra one.
+async fn tick_until_sent(
+    vm: &mut ViewModel,
+    rx: &crossbeam_channel::Receiver<Msg>,
+    recorder: &RecordingInbox,
+    count: usize,
+) -> Vec<(String, Result<(), String>)> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while recorder.sent().len() < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{count} heartbeats were not sent: {:?}",
+            recorder.sent()
+        );
+        vm.update(Msg::Tick).expect("tick");
+        while let Ok(msg) = rx.try_recv() {
+            vm.update(msg).expect("deliver");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..10 {
+        vm.update(Msg::Tick).expect("tick");
+        while let Ok(msg) = rx.try_recv() {
+            vm.update(msg).expect("deliver");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    recorder.sent()
+}
+
+/// The dashboard's focused card sends its item's viewing heartbeat
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "What holds an
+/// item: viewer heartbeats"): at once when a waiting card is focused, again
+/// every 20 s while it stays focused, at once for another waiting card
+/// focused instead, and none while the focused card has no item or no card
+/// is focused, and none while a full-screen page covers the dashboard. The
+/// real server answers each one.
+///
+/// @tag inbox-prioritization
+/// @tag tui
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#viewing-heartbeat
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dashboard_focused_card_sends_the_viewing_heartbeat() {
+    let (mut log, _log_path) =
+        common::create_test_log("dashboard_focused_card_sends_the_viewing_heartbeat");
+    let server =
+        RestHarness::start_with_config(Arc::new(TestTaskController::new()), server_config()).await;
+    let first = session(&server, SessionPriority::Normal, Some(600_000)).await;
+    let second = session(&server, SessionPriority::Normal, Some(300_000)).await;
+    let working = session(&server, SessionPriority::Normal, None).await;
+
+    let (mut vm, rx) = common::build_view_model_with_ui_channel();
+    let clock = Arc::new(ManualClock::new());
+    vm.set_inbox_clock(clock.clone());
+    vm.add_task_card_for_testing(card_task(&first, TaskState::Paused));
+    vm.add_task_card_for_testing(card_task(&second, TaskState::Paused));
+    vm.add_task_card_for_testing(card_task(&working, TaskState::Running));
+    // Nothing is focused yet: the draft card is.
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+    let recorder = Arc::new(RecordingInbox {
+        client: ah_rest_client::RestClient::from_url(&server.rest_url, Default::default())
+            .expect("client"),
+        viewing: std::sync::Mutex::new(Vec::new()),
+    });
+    vm.set_inbox_source(recorder.clone());
+    deliver_until(&mut vm, &rx, &mut log, |msg| {
+        matches!(msg, Msg::InboxLoaded(_))
+    })
+    .await;
+    assert!(
+        tick_until_sent(&mut vm, &rx, &recorder, 0).await.is_empty(),
+        "no card focused, no heartbeat"
+    );
+
+    vm.change_focus(DashboardFocusState::ExistingTask(card_index(&vm, &first)));
+    let sent = tick_until_sent(&mut vm, &rx, &recorder, 1).await;
+    assert_eq!(
+        sent,
+        [(first.clone(), Ok(()))],
+        "one at once, answered by the server"
+    );
+
+    clock.advance(Duration::from_secs(19));
+    assert_eq!(
+        tick_until_sent(&mut vm, &rx, &recorder, 1).await.len(),
+        1,
+        "none before 20 s"
+    );
+    clock.advance(Duration::from_secs(1));
+    let sent = tick_until_sent(&mut vm, &rx, &recorder, 2).await;
+    assert_eq!(sent.len(), 2, "one every 20 s: {sent:?}");
+    assert_eq!(sent[1], (first.clone(), Ok(())));
+
+    vm.change_focus(DashboardFocusState::ExistingTask(card_index(&vm, &second)));
+    let sent = tick_until_sent(&mut vm, &rx, &recorder, 3).await;
+    assert_eq!(
+        sent.len(),
+        3,
+        "one at once for the newly focused item: {sent:?}"
+    );
+    assert_eq!(sent[2], (second.clone(), Ok(())));
+
+    // A full-screen page over the dashboard hides the focused card: none
+    // while it is open, one at once when it closes.
+    vm.open_analytics(ah_tui::view_model::AnalyticsViewModel::from_rollup(
+        &ah_analytics::AnalyticsStore::new(),
+        None,
+        None,
+        Default::default(),
+    ));
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(
+        tick_until_sent(&mut vm, &rx, &recorder, 3).await.len(),
+        3,
+        "none while the dashboard is not on screen"
+    );
+    vm.close_analytics();
+    let sent = tick_until_sent(&mut vm, &rx, &recorder, 4).await;
+    assert_eq!(sent.len(), 4, "one at once when it is back: {sent:?}");
+    assert_eq!(sent[3], (second.clone(), Ok(())));
+
+    vm.change_focus(DashboardFocusState::ExistingTask(card_index(&vm, &working)));
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(
+        tick_until_sent(&mut vm, &rx, &recorder, 4).await.len(),
+        4,
+        "a card with no item sends none"
+    );
+
+    server.shutdown();
 }

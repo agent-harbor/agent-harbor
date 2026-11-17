@@ -26,6 +26,8 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -120,23 +122,19 @@ impl Harness {
     /// directory, which only a launcher that fell back to defaults writes, or
     /// a new `ah_snapshot_branch` snapshot on the host.
     fn assert_no_leak(&mut self) {
-        // The daemon writes its log under the default data directory whatever
-        // its database path (issues/2026-10-25-the-daemon-log-ignores-the-
-        // daemons-isolated-state.org); that is the one file allowed there.
+        // Nothing at all: the daemon `--via-daemon` auto-starts logs inside its
+        // AH_HOME (`ah_logging::daemon_log_path`), and before it did, it wrote
+        // `daemon.log` here, the fake user's own log directory, which the
+        // test-harness guard rightly refused (issues/2026-10-25-the-daemon-
+        // log-ignores-the-daemons-isolated-state.org).
         let default_state = self.home().join(".local/share/agent-harbor");
         let listing = Command::new("find")
             .arg(&default_state)
             .args(["-type", "f"])
-            .output()
+            .reliable_output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let unexpected: Vec<&str> = listing
-            .lines()
-            .filter(|path| {
-                let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                !matches!(name, "daemon.log" | "daemon.log.lock")
-            })
-            .collect();
+        let unexpected: Vec<&str> = listing.lines().collect();
         if !unexpected.is_empty() {
             self.fail(format!(
                 "a process fell back to the default daemon state under {}: {unexpected:?}",
@@ -189,7 +187,7 @@ impl Harness {
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = child.reliable_wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         self.note(format!(
             "$ ah {}\n-- exit {:?}\n-- stdout:\n{}\n-- stderr:\n{}",
@@ -318,7 +316,7 @@ fn host_branch_snapshots() -> Option<Vec<String>> {
     let out = Command::new("zfs")
         .args(["list", "-H", "-t", "snapshot", "-o", "name"])
         .stderr(Stdio::null())
-        .output()
+        .reliable_output()
         .ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)

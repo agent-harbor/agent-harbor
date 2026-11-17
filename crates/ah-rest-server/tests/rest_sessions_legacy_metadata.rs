@@ -121,6 +121,13 @@ async fn spawn_server(recordings_dir: &Path) -> RunningServer {
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+    // The recordings written before the server started get their summary rows
+    // from the start-up backfill, in the background; the lists below read the
+    // rows only, so wait for it as a caller of a server that was just started
+    // over existing recordings must (agent-harbor#673).
+    ah_rest_server::recording_summaries::catch_up(&state)
+        .await
+        .expect("recording summaries of the recordings written before the server started");
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind server");
     let addr = bound.local_addr();

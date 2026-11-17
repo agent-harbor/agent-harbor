@@ -137,7 +137,7 @@ pub fn load_goldens() -> BTreeMap<String, Value> {
 /// deliberate version decision instead of a silent drift.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrozenBaseline {
-    /// The frozen `major.minor` protocol version, e.g. `"1.0"`.
+    /// The frozen `major.minor` protocol version, e.g. `"1.1"`.
     pub protocol: String,
     /// Frozen service interfaces: name → frozen major (as a string).
     pub interfaces: BTreeMap<String, String>,
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn baseline_roundtrips_and_matches_constants() {
         let b = compute_baseline();
-        assert_eq!(b.protocol, "1.1");
+        assert_eq!(b.protocol, "1.2");
         assert_eq!(
             b.interfaces.get("forge.provider").map(String::as_str),
             Some("1")

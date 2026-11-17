@@ -1,0 +1,189 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "launch": {
+        "argv": [
+          "--dangerously-skip-permissions",
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no value flag for it",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the agy launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--conversation=latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "id_leading_dash": {
+      "launch": {
+        "argv": [
+          "--conversation=--help"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--conversation=my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "model_option_like": {
+      "launch": {
+        "argv": [
+          "--model=--dangerously-skip-permissions",
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the agy launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the agy launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--conversation=0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "agy"
+      }
+    }
+  },
+  "key": "agy/native_cli@1.3.5..=1.3.5",
+  "program": "agy",
+  "revision_id": "agy/native_cli@1.3.5..=1.3.5#r1+sha256:fa2bccaf64f91d1da19512c492e91edc1730976f278378b4ddfea574beee23e1",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
+        "refusal": "version_outside_range",
+        "version": "1.3.6"
+      },
+      "version": "1.3.6"
+    },
+    "at_max": {
+      "selected": "agy/native_cli@1.3.5..=1.3.5#r1+sha256:fa2bccaf64f91d1da19512c492e91edc1730976f278378b4ddfea574beee23e1",
+      "version": "1.3.5"
+    },
+    "at_min": {
+      "selected": "agy/native_cli@1.3.5..=1.3.5#r1+sha256:fa2bccaf64f91d1da19512c492e91edc1730976f278378b4ddfea574beee23e1",
+      "version": "1.3.5"
+    },
+    "below_min": {
+      "refused": {
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
+        "refusal": "version_outside_range",
+        "version": "1.3.4"
+      },
+      "version": "1.3.4"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
+        "refusal": "version_outside_range",
+        "version": "1.3.5-rc.1"
+      },
+      "version": "1.3.5-rc.1"
+    }
+  }
+}

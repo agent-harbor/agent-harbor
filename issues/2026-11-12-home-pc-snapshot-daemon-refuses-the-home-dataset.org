@@ -1,0 +1,32 @@
+#+TITLE: home-pc's snapshot daemon allows only a test dataset, so `ah branch` cannot cut workspaces there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: home-pc, ah-fs-snapshots-daemon, dotfiles machines/home-pc/configuration.nix
+  :area: dotfiles machines/home-pc/configuration.nix (services.agent-harbor.snapshotDaemon.allowedZfsDatasets)
+  :severity: medium (the Linux default workspace path is unavailable on the beefiest x86_64 host)
+  :END:
+
+* Observed
+
+  =ah branch create --name sup-core --cwd ~/ah/dev --fs-snapshots zfs --working-copy cow-overlay=
+  on home-pc fails with: "ZFS dataset 'rpool/userdata/home/zahary' is not within any
+  allowed dataset. Allowed dataset prefixes: [rpool/AH_test_zfs/test_dataset]".
+  The setting is =allowedZfsDatasets = ["rpool/AH_test_zfs/test_dataset"]= at
+  =machines/home-pc/configuration.nix:54=. nixos-ci-bare-002 cut the same branch
+  without trouble. The supervision campaign fell back to =repro branch= there
+  (a cold build in a full clone).
+
+* Expected
+
+  home-pc's daemon allows the home dataset (=rpool/userdata/home/zahary=), as the
+  fleet guide's Linux default workspace flow assumes; the fix is a NixOS
+  configuration change followed by a system switch and a daemon restart, which
+  needs the operator (root).
+
+* Related
+
+  =docs/old-school-tmux-home-fleet-development.md= "Workspaces from Agent Harbor
+  branches". Recorded by =supervision-mgr=.

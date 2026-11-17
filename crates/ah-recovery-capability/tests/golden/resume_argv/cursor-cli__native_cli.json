@@ -1,0 +1,168 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for cursor-agent",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for cursor-agent",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "cursor-agent"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    }
+  },
+  "key": "cursor-cli/native_cli@undeclared",
+  "program": "cursor-agent",
+  "revision_id": "cursor-cli/native_cli@undeclared#r1+sha256:3c879ea01d6b2b2b5c0ace5ac1e83b47536ac96f30bc73fae71935c2ff6f5660",
+  "version_boundaries": {
+    "any": {
+      "refused": {
+        "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
+      },
+      "version": "1.0.0"
+    }
+  }
+}

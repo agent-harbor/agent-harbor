@@ -41,6 +41,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1051,7 +1052,7 @@ fn tokio_workload() {
         report(
             "std_process",
             tokio::task::spawn_blocking(|| {
-                std::process::Command::new("git").arg("--version").output()
+                std::process::Command::new("git").arg("--version").reliable_output()
             })
             .await
             .map_err(|error| error.to_string())

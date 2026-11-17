@@ -22,12 +22,13 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use ah_credentials::account_health::{HealthState, SecondChannelResult};
+use ah_credentials::account_health::{HealthState, SecondChannelResult, UnhealthyCause};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::account_limits::IngestSnapshot;
 use crate::admin::{MetricKind, PrometheusText, Sample, flag};
+use crate::cold_cache_loss::ColdCacheLossSnapshot;
 use crate::mitm::MitmCapture;
 
 /// What the listener counts of the requests it serves.
@@ -95,6 +96,112 @@ impl TrafficCounters {
     }
 }
 
+/// What the proxy counts of the new bindings it makes (`MAS-AREQ7`,
+/// `specs/Credentials-Management.md` § Expiry-weighted ordering, the
+/// requirement's "Observation"): one count per account, decision reason,
+/// days-to-reset bucket and whether the weekly reset ordering decided it. The
+/// capture-session answer's `selection_reason` is not otherwise exported.
+///
+/// The key set is bounded: the accounts the proxy serves times the eight
+/// decision reasons, the five buckets and two flags.
+#[derive(Debug, Default)]
+pub struct BindingCounters {
+    counts: std::sync::Mutex<std::collections::BTreeMap<BindingKey, u64>>,
+}
+
+/// One series of [`BindingCounters`]: the labels of the exported metric.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BindingKey {
+    agent: String,
+    account: String,
+    reason: &'static str,
+    days_to_reset: &'static str,
+    reset_ordering_decided: bool,
+}
+
+impl BindingCounters {
+    /// Count one new binding of `account` of `agent` made as `decision` says.
+    /// The bucket is that of the account's **weekly** window
+    /// ([`BindingDecision::days_to_reset_bucket`]).
+    pub fn record(&self, agent: &str, account: &str, decision: &super::selection::BindingDecision) {
+        let key = BindingKey {
+            agent: agent.to_string(),
+            account: account.to_string(),
+            reason: decision.reason.as_str(),
+            days_to_reset: decision.days_to_reset_bucket(),
+            reset_ordering_decided: decision.reset_ordering_decided,
+        };
+        let mut counts = self.counts.lock().unwrap_or_else(|poison| poison.into_inner());
+        let count = counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// The counts now, in label order.
+    pub fn snapshot(&self) -> Vec<BindingCount> {
+        let counts = self.counts.lock().unwrap_or_else(|poison| poison.into_inner());
+        counts
+            .iter()
+            .map(|(key, count)| BindingCount {
+                agent: key.agent.clone(),
+                account: key.account.clone(),
+                reason: key.reason.to_string(),
+                days_to_reset: key.days_to_reset.to_string(),
+                reset_ordering_decided: key.reset_ordering_decided,
+                count: *count,
+            })
+            .collect()
+    }
+}
+
+/// The new bindings of one account for one decision reason and days-to-reset
+/// bucket ([`BindingCounters`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindingCount {
+    /// The account's agent (`cli_arg` spelling).
+    pub agent: String,
+    /// The account's name: the existing account label.
+    pub account: String,
+    /// The decision reason, the `selection_reason` spelling (`policy`,
+    /// `load_fallback`, `only_account`, …).
+    pub reason: String,
+    /// The bucket of the account's weekly reset when it was bound
+    /// ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
+    pub days_to_reset: String,
+    /// Whether the weekly reset ordering decided the binding.
+    pub reset_ordering_decided: bool,
+    /// New bindings since the start.
+    pub count: u64,
+}
+
+/// Render the binding counts as the `account_bindings_total` family (shared by
+/// [`render_metrics`] and the tests that render them alone). Labels: the
+/// existing `agent` and `account`, the decision `reason`, the `days_to_reset`
+/// bucket and `reset_ordering_decided`: no other account detail.
+pub fn render_bindings(text: &mut PrometheusText, bindings: &[BindingCount]) {
+    text.family(
+        "account_bindings_total",
+        MetricKind::Counter,
+        "New capture-session bindings since the proxy started, by decision reason, the days \
+         to the account's weekly reset (0-1, 1-2, 2-4, 4-7, unknown) and whether the weekly \
+         reset ordering decided the binding.",
+        bindings.iter().map(|binding| {
+            (
+                vec![
+                    ("agent", binding.agent.clone()),
+                    ("account", binding.account.clone()),
+                    ("reason", binding.reason.clone()),
+                    ("days_to_reset", binding.days_to_reset.clone()),
+                    (
+                        "reset_ordering_decided",
+                        binding.reset_ordering_decided.to_string(),
+                    ),
+                ],
+                binding.count as f64,
+            )
+        }),
+    );
+}
+
 /// The traffic counters ([`TrafficCounters`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TrafficStatus {
@@ -131,6 +238,12 @@ pub struct RemoteStatus {
     pub sessions: SessionsStatus,
     /// Every account the proxy holds state about, sorted by agent and name.
     pub accounts: Vec<AccountStatus>,
+    /// New bindings by decision reason and the days to the account's weekly
+    /// reset ([`BindingCounters`], `MAS-AREQ7`); only the series counted at
+    /// least once. Metrics only: it is skipped in the JSON status document,
+    /// whose payload EWS5 leaves unchanged (the operator's no-wire-change rule).
+    #[serde(skip)]
+    pub bindings: Vec<BindingCount>,
     /// Runtime switching.
     pub switching: SwitchingStatus,
     /// The limit reporter's buffer, when the proxy reports to a server.
@@ -138,6 +251,15 @@ pub struct RemoteStatus {
     /// The server verifier's last good answers (decision Q117); `None`
     /// (`null`) with a file verifier.
     pub verifier: Option<super::auth::VerifierStatus>,
+    /// Cold Cache Loss counters (LOSS-AREQ3, milestone LSM4). Empty unless the
+    /// process that renders the exposition fed them from its account cache
+    /// ledger ([`RemoteStatus::with_cold_cache_loss`]).
+    #[serde(skip_serializing_if = "ColdCacheLossSnapshot::is_empty")]
+    pub cold_cache_loss: ColdCacheLossSnapshot,
+    /// The unspent-limits-loss counters (LOSS-AREQ1, milestone LSM2); not part
+    /// of the status document, only of the metrics exposition.
+    #[serde(skip)]
+    pub loss: super::loss_metrics::LossStatus,
 }
 
 /// The CA in use (all public: `proxy-ca.json` carries the same).
@@ -207,6 +329,54 @@ pub struct AccountStatus {
     pub live_sessions: u32,
     /// The latest reading of each of its limit windows.
     pub windows: Vec<WindowStatus>,
+    /// Why it is unhealthy now (`persisted`, `second_channel_confirmed`,
+    /// `organization_refused`), while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_cause: Option<String>,
+    /// When its organization first refused it (Unix ms), while it does
+    /// (RLP-AREQ7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused_since_ms: Option<i64>,
+    /// The re-checks of the organization refusal's episode, open or ended.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rechecks: u32,
+    /// When the last re-check finished (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_at_ms: Option<i64>,
+    /// What it found (`refused`, `restored`, `inconclusive`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_outcome: Option<String>,
+    /// The provider's error code or HTTP status of the last re-check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_detail: Option<String>,
+    /// When the next re-check is due (Unix ms), while the account is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_recheck_at_ms: Option<i64>,
+    /// When an organization refusal ended (Unix ms), for as long as its
+    /// record is kept (30 days).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<i64>,
+    /// How it ended (`recheck`, `verified`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// The re-checks recorded since the proxy started, per outcome (the
+    /// `account_refusal_rechecks_total` counter); only the outcomes counted
+    /// at least once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recheck_outcomes: Vec<RecheckCount>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// The re-checks of one account that found one outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecheckCount {
+    /// `refused`, `restored` or `inconclusive`.
+    pub outcome: String,
+    /// Re-checks since the start.
+    pub count: u64,
 }
 
 /// The latest reading of one limit window.
@@ -303,6 +473,8 @@ pub(crate) struct StatusSources<'a> {
     pub live_tokens: (usize, usize),
     /// The verifier's report ([`super::auth::DeviceTokenVerifier::status`]).
     pub verifier: Option<super::auth::VerifierStatus>,
+    /// The unspent-limits-loss feed (milestone LSM2).
+    pub loss: &'a super::loss_metrics::LossFeed,
 }
 
 /// Split `<agent>:<name>` ([`ah_account_limits::account_id`]).
@@ -330,6 +502,16 @@ fn account_entry<'m>(
             limited_until_ms: None,
             live_sessions: 0,
             windows: Vec::new(),
+            health_cause: None,
+            refused_since_ms: None,
+            rechecks: 0,
+            last_recheck_at_ms: None,
+            last_recheck_outcome: None,
+            last_recheck_detail: None,
+            next_recheck_at_ms: None,
+            resolved_at_ms: None,
+            resolved_by: None,
+            recheck_outcomes: Vec::new(),
         }
     })
 }
@@ -370,6 +552,32 @@ impl RemoteStatus {
             status.failure_class = Some(record.failure_class.clone());
             status.failures = record.failures;
             status.second_channel = record.second_channel.clone();
+            if status.state == HealthState::Unhealthy {
+                status.health_cause = record.cause.map(|cause| cause.as_str().to_string());
+            }
+            // The organization refusal (RLP-AREQ7), while it stands and for
+            // as long as the ended episode's record is kept.
+            if record.needs_operator() {
+                status.refused_since_ms = Some(record.refused_since());
+                status.next_recheck_at_ms = record.next_recheck_at_ms;
+            }
+            if record.cause == Some(UnhealthyCause::OrganizationRefused) {
+                status.rechecks = record.rechecks;
+                status.last_recheck_at_ms = record.last_recheck_at_ms;
+                status.last_recheck_outcome =
+                    record.last_recheck_outcome.map(|outcome| outcome.as_str().to_string());
+                status.last_recheck_detail = record.last_recheck_detail.clone();
+            }
+            if let Some(resolved) = record.resolved_refusal() {
+                status.resolved_at_ms = Some(resolved.at_ms);
+                status.resolved_by = Some(resolved.cause.as_str().to_string());
+            }
+        }
+        for (account_id, outcome, count) in accounts.book.health().recheck_counts() {
+            account_entry(&mut by_id, &account_id).recheck_outcomes.push(RecheckCount {
+                outcome: outcome.as_str().to_string(),
+                count,
+            });
         }
         let book = accounts.book.observed(now_ms);
         for (account_id, until) in &book.limited {
@@ -432,6 +640,18 @@ impl RemoteStatus {
             })
             .collect();
 
+        // The unspent-limits-loss counters (milestone LSM2): computed from the
+        // hub's limit history, never from this proxy's memory.
+        let statuses: Vec<AccountStatus> = by_id.into_values().collect();
+        let loss = sources
+            .loss
+            .collect(&super::loss_metrics::LossInputs {
+                accounts: &statuses,
+                health: &accounts.book.health().records(),
+                now_ms,
+            })
+            .await;
+
         Self {
             service: "serve-remote",
             build: crate::build_info::BuildInfo::current(),
@@ -446,7 +666,8 @@ impl RemoteStatus {
                 open_connections: sources.live_tokens.1,
                 attached_shims,
             },
-            accounts: by_id.into_values().collect(),
+            accounts: statuses,
+            bindings: accounts.bindings.snapshot(),
             switching: SwitchingStatus {
                 attached_shims,
                 not_adopted,
@@ -456,8 +677,68 @@ impl RemoteStatus {
             },
             ingest: accounts.book.ingest_snapshot(),
             verifier: sources.verifier.clone(),
+            cold_cache_loss: ColdCacheLossSnapshot::default(),
+            loss,
         }
     }
+}
+
+// --- Cold Cache Loss (LSM4): kept apart from the other exporters' code. ---
+
+impl RemoteStatus {
+    /// This status carrying the cold-cache counters `snapshot` holds.
+    pub fn with_cold_cache_loss(mut self, snapshot: ColdCacheLossSnapshot) -> Self {
+        self.cold_cache_loss = snapshot;
+        self
+    }
+}
+
+/// Render the cold-cache loss counters (LOSS-AREQ3).
+///
+/// Labels are `agent`, `account` and `cause` only; the model enters through
+/// the price-ratio table in [`crate::cold_cache_loss`], never as a label.
+///
+/// Writes nothing while no cold turn has been counted: a process that has no
+/// account cache ledger (today `serve-remote`) must keep its exposition
+/// byte-identical, and `tests/admin_surface.rs` pins the exact set of families
+/// it describes.
+pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let labels = |series: &crate::cold_cache_loss::ColdCacheSeries| {
+        vec![
+            ("agent", series.agent.clone()),
+            ("account", series.account.clone()),
+            ("cause", series.cause.as_str().to_string()),
+        ]
+    };
+    text.family(
+        "cold_cache_turns_total",
+        MetricKind::Counter,
+        "Completed turns that rewrote a prompt cache a cache read would have served, by cause \
+         (gap, account_switch, unknown).",
+        snapshot.series.iter().map(|series| (labels(series), series.turns as f64)),
+    );
+    text.family(
+        "cold_cache_write_tokens_total",
+        MetricKind::Counter,
+        "Prompt-cache tokens written by cold-cache turns, by cause.",
+        snapshot
+            .series
+            .iter()
+            .map(|series| (labels(series), series.write_tokens as f64)),
+    );
+    text.family(
+        "cold_cache_loss_input_token_equivalents_total",
+        MetricKind::Counter,
+        "Prefix cost paid by cold-cache turns minus the cost of a cache read of the same prefix, \
+         in input-token equivalents (read 0.1, 5-minute write 1.25, 1-hour write 2.0), by cause.",
+        snapshot
+            .series
+            .iter()
+            .map(|series| (labels(series), series.loss_input_token_equivalents)),
+    );
 }
 
 /// The body of the public liveness answer: the status and the CA's public
@@ -527,6 +808,7 @@ pub fn render_traffic(text: &mut PrometheusText, traffic: &TrafficStatus) {
 pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
+    render_cold_cache_loss(&mut text, &status.cold_cache_loss);
 
     let account_labels = |account: &AccountStatus| {
         vec![
@@ -561,6 +843,82 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
                 labels.push(("state", state.as_str().to_string()));
                 (labels, flag(account.state == state))
             })
+        }),
+    );
+    // RLP-AREQ7: an account its organization refuses, its re-checks and the
+    // resolution. Labels are agent, account, a fixed cause and a fixed
+    // outcome: never a note, a message or a status text.
+    text.family(
+        "account_health_cause",
+        MetricKind::Gauge,
+        "1 for the cause of the account's current unhealthy mark (persisted, \
+         second_channel_confirmed, organization_refused); no sample while it is not unhealthy.",
+        status.accounts.iter().filter_map(|account| {
+            let cause = account.health_cause.as_ref()?;
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, 1.0))
+        }),
+    );
+    text.family(
+        "account_refused_since_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization first refused it, Unix seconds, while the refusal stands.",
+        status.accounts.iter().filter_map(|account| {
+            account
+                .refused_since_ms
+                .map(|since| (account_labels(account), since as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_last_recheck_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization refusal was last re-checked, Unix seconds, while the \
+         refusal stands, labelled with that re-check's outcome (refused, inconclusive).",
+        status.accounts.iter().filter_map(|account| {
+            account.refused_since_ms?;
+            // One series per refused account: the outcome of the latest
+            // re-check (a closed set, never its detail), so a changed outcome
+            // replaces the series instead of adding one.
+            let (at, outcome) = (
+                account.last_recheck_at_ms?,
+                account.last_recheck_outcome.as_ref()?,
+            );
+            // The label set is closed (Remote-LLM-Proxy.md § Metrics): an
+            // outcome a later build wrote ("unrecognised" here) or one that
+            // ends the refusal has no series rather than a guessed label; the
+            // status document still carries it.
+            if !matches!(outcome.as_str(), "refused" | "inconclusive") {
+                return None;
+            }
+            let mut labels = account_labels(account);
+            labels.push(("outcome", outcome.clone()));
+            Some((labels, at as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_rechecks_total",
+        MetricKind::Counter,
+        "Re-checks of accounts their organization refuses since the proxy started, by outcome \
+         (refused, restored, inconclusive).",
+        status.accounts.iter().flat_map(|account| {
+            account.recheck_outcomes.iter().map(move |counted| {
+                let mut labels = account_labels(account);
+                labels.push(("outcome", counted.outcome.clone()));
+                (labels, counted.count as f64)
+            })
+        }),
+    );
+    text.family(
+        "account_refusal_resolved_timestamp_seconds",
+        MetricKind::Gauge,
+        "When an organization refusal of the account ended, Unix seconds, by what ended it \
+         (recheck, verified); kept for 30 days.",
+        status.accounts.iter().filter_map(|account| {
+            let (at, cause) = (account.resolved_at_ms?, account.resolved_by.as_ref()?);
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, at as f64 / 1000.0))
         }),
     );
     text.family(
@@ -607,6 +965,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         }),
     );
 
+    render_bindings(&mut text, &status.bindings);
     text.single(
         "capture_sessions_active",
         MetricKind::Gauge,
@@ -740,6 +1099,9 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
             .map(|verifier| (Vec::new(), verifier.stale_acceptances as f64)),
     );
 
+    super::loss_metrics::render_loss(&mut text, &status.loss);
+    super::loss_metrics::render_at_risk(&mut text, &status.accounts, status.generated_at_ms);
+
     text.single(
         "ca_not_after_timestamp_seconds",
         MetricKind::Gauge,
@@ -764,6 +1126,7 @@ mod tests {
                 commit: "abc1234".to_string(),
             },
             generated_at_ms: 1,
+            cold_cache_loss: ColdCacheLossSnapshot::default(),
             ca: CaStatus {
                 sha256: "ab".repeat(32),
                 not_after,
@@ -792,24 +1155,98 @@ mod tests {
                 open_connections: 3,
                 attached_shims: 0,
             },
-            accounts: vec![AccountStatus {
+            bindings: vec![BindingCount {
                 agent: "claude".to_string(),
                 account: "work".to_string(),
-                state: HealthState::Suspect,
-                failure_class: Some("authentication_error".to_string()),
-                failures: 1,
-                second_channel: None,
-                limited_until_ms: Some(2_000_000_000_000),
-                live_sessions: 2,
-                windows: vec![WindowStatus {
-                    window_kind: "rolling_5h".to_string(),
-                    scope: String::new(),
-                    status: "warning".to_string(),
-                    utilization: Some(0.8),
-                    reset_at_ms: Some(1_900_000_000_500),
-                    observed_at_ms: 1,
-                }],
+                reason: "policy".to_string(),
+                days_to_reset: "0-1".to_string(),
+                reset_ordering_decided: true,
+                count: 4,
             }],
+            accounts: vec![
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "work".to_string(),
+                    state: HealthState::Suspect,
+                    failure_class: Some("authentication_error".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: Some(2_000_000_000_000),
+                    live_sessions: 2,
+                    windows: vec![WindowStatus {
+                        window_kind: "rolling_5h".to_string(),
+                        scope: String::new(),
+                        status: "warning".to_string(),
+                        utilization: Some(0.8),
+                        reset_at_ms: Some(1_900_000_000_500),
+                        observed_at_ms: 1,
+                    }],
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 0,
+                    last_recheck_at_ms: None,
+                    last_recheck_outcome: None,
+                    last_recheck_detail: None,
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: Vec::new(),
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "refused".to_string(),
+                    state: HealthState::Unhealthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 2,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: Some("organization_refused".to_string()),
+                    refused_since_ms: Some(1_800_000_000_250),
+                    rechecks: 3,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("refused".to_string()),
+                    last_recheck_detail: Some("permission_error".to_string()),
+                    next_recheck_at_ms: Some(1_800_007_200_500),
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: vec![
+                        RecheckCount {
+                            outcome: "refused".to_string(),
+                            count: 2,
+                        },
+                        RecheckCount {
+                            outcome: "inconclusive".to_string(),
+                            count: 1,
+                        },
+                    ],
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "resolved".to_string(),
+                    state: HealthState::Healthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 1,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("restored".to_string()),
+                    last_recheck_detail: Some("200".to_string()),
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: Some(1_800_003_600_500),
+                    resolved_by: Some("recheck".to_string()),
+                    recheck_outcomes: vec![RecheckCount {
+                        outcome: "restored".to_string(),
+                        count: 1,
+                    }],
+                },
+            ],
             switching: SwitchingStatus {
                 attached_shims: 0,
                 not_adopted: Vec::new(),
@@ -849,6 +1286,7 @@ mod tests {
                 stale_acceptances: 7,
                 unanswered_since: None,
             }),
+            loss: super::super::loss_metrics::LossStatus::default(),
         }
     }
 
@@ -870,9 +1308,17 @@ mod tests {
             "ah_llm_proxy_limits_passed_on_total{agent=\"claude\",cause=\"no_permitted_alternate\"} 3",
             "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
             "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
+            "ah_llm_proxy_account_health_cause{agent=\"claude\",account=\"refused\",cause=\"organization_refused\"} 1",
+            "ah_llm_proxy_account_refused_since_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800000000.25",
+            "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 1800003600.5",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 2",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"resolved\",outcome=\"restored\"} 1",
+            "ah_llm_proxy_account_refusal_resolved_timestamp_seconds{agent=\"claude\",account=\"resolved\",cause=\"recheck\"} 1800003600.5",
             "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",
             "ah_llm_proxy_account_window_utilization_ratio{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 0.8",
             "ah_llm_proxy_account_window_reset_timestamp_seconds{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 1900000000.5",
+            "ah_llm_proxy_account_bindings_total{agent=\"claude\",account=\"work\",reason=\"policy\",days_to_reset=\"0-1\",reset_ordering_decided=\"true\"} 4",
             "ah_llm_proxy_capture_sessions_active 2",
             "ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"} 2",
             "ah_llm_proxy_live_tokens_active 1",
@@ -887,6 +1333,54 @@ mod tests {
             assert!(
                 text.lines().any(|candidate| candidate == line),
                 "missing {line:?} in\n{text}"
+            );
+        }
+    }
+
+    /// The last re-check gauge names the outcome of the latest re-check (not
+    /// the most counted one), exactly once per refused account, and never
+    /// the free-text detail.
+    #[test]
+    fn the_last_recheck_gauge_labels_the_latest_outcome_only() {
+        let mut status = status();
+        let refused = status
+            .accounts
+            .iter_mut()
+            .find(|account| account.account == "refused")
+            .expect("the refused account");
+        // Two refused, one inconclusive counted; the latest was inconclusive.
+        refused.last_recheck_outcome = Some("inconclusive".to_string());
+        refused.last_recheck_detail = Some("secret free text 503".to_string());
+        let text = render_metrics(&status);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{")
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1800003600.5"
+            ],
+            "{text}"
+        );
+        assert!(!text.contains("secret free text"), "{text}");
+
+        // An outcome outside the closed set never becomes a label.
+        for other in ["unrecognised", "restored", "free text"] {
+            let refused = status
+                .accounts
+                .iter_mut()
+                .find(|account| account.account == "refused")
+                .expect("the refused account");
+            refused.last_recheck_outcome = Some(other.to_string());
+            let text = render_metrics(&status);
+            assert!(
+                !text.contains(
+                    "refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\""
+                ),
+                "{other}: {text}"
             );
         }
     }

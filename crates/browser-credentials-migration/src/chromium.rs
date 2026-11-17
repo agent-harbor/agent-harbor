@@ -139,6 +139,7 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
         }
         #[cfg(target_os = "macos")]
         if !explicit_password {
+            use ah_process_output::ReliableOutput;
             for (account, service) in [
                 ("Chrome", "Chrome Safe Storage"),
                 ("Chromium", "Chromium Safe Storage"),
@@ -147,7 +148,7 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
             ] {
                 if let Ok(output) = std::process::Command::new("security")
                     .args(["find-generic-password", "-w", "-a", account, "-s", service])
-                    .output()
+                    .reliable_output()
                 {
                     if output.status.success() {
                         let pw = String::from_utf8_lossy(&output.stdout);
@@ -277,12 +278,21 @@ impl ChromiumCookieStore {
     /// browser, not by Agent Harbor. Reads of a managed import target go
     /// through the same path; the hardening costs them nothing but the
     /// `quick_check` of a small file.
+    ///
+    /// The open creates and writes no file in the profile
+    /// ([`ForeignOpenOptions::without_side_files`]): a plain read-only open
+    /// of a WAL-mode store creates its missing `-wal`/`-shm` files and writes
+    /// the WAL index into an existing `-shm`
+    /// (<https://www.sqlite.org/wal.html#readonly>).
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
+        Ok(open_foreign_sqlite(
+            &db_path,
+            ForeignOpenOptions::new().without_side_files(),
+        )?)
     }
 
     /// Open the Cookies database in read-write mode, creating it if needed.
@@ -315,6 +325,10 @@ impl ChromiumCookieStore {
     }
 
     /// Create the Chromium cookies table schema in a fresh database.
+    ///
+    /// The unique index is Chromium's own (store version 24), which includes
+    /// `has_cross_site_ancestor`, so a store Agent Harbor creates is keyed the
+    /// way the Electron automation browser that later reads it expects.
     fn initialize_schema(&self, conn: &Connection) -> Result<(), CookieError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cookies (
@@ -337,8 +351,11 @@ impl ChromiumCookieStore {
                 source_port INTEGER NOT NULL DEFAULT -1,
                 last_update_utc INTEGER NOT NULL DEFAULT 0,
                 source_type INTEGER NOT NULL DEFAULT 0,
-                has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0,
-                UNIQUE (host_key, top_frame_site_key, name, path, source_scheme, source_port)
+                has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS cookies_unique_index ON cookies (
+                host_key, top_frame_site_key, has_cross_site_ancestor, name, path,
+                source_scheme, source_port
             );
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT NOT NULL UNIQUE,
@@ -579,6 +596,45 @@ impl CookieReader for ChromiumCookieStore {
     }
 }
 
+/// The `has_cross_site_ancestor` Chromium records for an unpartitioned cookie
+/// (empty `top_frame_site_key`).
+///
+/// Chromium keys a stored cookie by its partition key, `has_cross_site_ancestor`
+/// included, and deletes the old row by that key when it updates a cookie. A
+/// row written with any other value is missed by that delete, so Chromium's
+/// update would leave it beside the new row: two rows for one cookie.
+const UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR: i32 = 1;
+
+/// Bring the store's unpartitioned rows to what Chromium records.
+///
+/// Agent Harbor wrote `has_cross_site_ancestor = 0` before it matched
+/// Chromium, and Chromium's own update never replaces such a row: its delete
+/// misses the row, and its insert either adds a second row (a store with
+/// Chromium's unique index) or fails against the older table constraint, which
+/// loses the renewed cookie. A row with 0 that already has a twin with 1 is the
+/// stale copy and is removed; every other one is set to 1.
+fn normalize_unpartitioned_rows(conn: &Connection) -> Result<(), CookieError> {
+    let removed = conn.execute(
+        "DELETE FROM cookies WHERE top_frame_site_key = '' AND has_cross_site_ancestor != ?1 \
+         AND EXISTS (SELECT 1 FROM cookies AS twin WHERE twin.host_key = cookies.host_key \
+         AND twin.name = cookies.name AND twin.path = cookies.path \
+         AND twin.top_frame_site_key = '' AND twin.has_cross_site_ancestor = ?1)",
+        params![UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR],
+    )?;
+    let updated = conn.execute(
+        "UPDATE cookies SET has_cross_site_ancestor = ?1 \
+         WHERE top_frame_site_key = '' AND has_cross_site_ancestor != ?1",
+        params![UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR],
+    )?;
+    if removed + updated > 0 {
+        debug!(
+            removed,
+            updated, "Normalized unpartitioned cookie rows to Chromium's form"
+        );
+    }
+    Ok(())
+}
+
 impl CookieWriter for ChromiumCookieStore {
     fn write_cookies(&self, cookies: &[Cookie]) -> Result<usize, CookieError> {
         if cookies.is_empty() {
@@ -586,6 +642,7 @@ impl CookieWriter for ChromiumCookieStore {
         }
 
         let conn = self.open_readwrite()?;
+        normalize_unpartitioned_rows(&conn)?;
         let mut written = 0;
 
         let mut delete_stmt =
@@ -648,7 +705,7 @@ impl CookieWriter for ChromiumCookieStore {
                 source_port,                              // source_port
                 unix_seconds_to_chromium(cookie.last_accessed), // last_update_utc
                 0i32,                                     // source_type (0 = unknown)
-                0i32,                                     // has_cross_site_ancestor
+                UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR,    // has_cross_site_ancestor
             ]);
 
             match result {
@@ -1114,6 +1171,8 @@ fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -1398,7 +1457,7 @@ mod tests {
             .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, test_path)
             .env(DONE_ENV, &done)
-            .output()
+            .reliable_output()
             .expect("spawn the permissive-umask child");
         assert!(
             output.status.success() && done.exists(),
@@ -1559,5 +1618,199 @@ mod tests {
     fn test_epoch_conversion_zero() {
         assert_eq!(chromium_to_unix_seconds(0), 0);
         assert_eq!(unix_seconds_to_chromium(0), 0);
+    }
+
+    /// A cookie store shaped the way Chromium (store version 24) creates it.
+    fn chromium_shaped_store(dir: &Path) -> ChromiumCookieStore {
+        std::fs::create_dir_all(dir).unwrap();
+        let store = ChromiumCookieStore::new(dir);
+        let conn = Connection::open(store.cookie_db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL,
+                top_frame_site_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL,
+                last_access_utc INTEGER NOT NULL, has_expires INTEGER NOT NULL,
+                is_persistent INTEGER NOT NULL, priority INTEGER NOT NULL,
+                samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL,
+                source_port INTEGER NOT NULL, last_update_utc INTEGER NOT NULL,
+                source_type INTEGER NOT NULL, has_cross_site_ancestor INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX cookies_unique_index ON cookies(host_key, top_frame_site_key,
+                has_cross_site_ancestor, name, path, source_scheme, source_port);
+            CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+            INSERT INTO meta VALUES ('version', '24'), ('last_compatible_version', '24');",
+        )
+        .unwrap();
+        store
+    }
+
+    /// What Chromium does when it updates a stored unpartitioned cookie: delete
+    /// the old row by its full unique key, then insert the new one.
+    fn chromium_updates(store: &ChromiumCookieStore, cookie: &Cookie, new_value: &str) {
+        let conn = Connection::open(store.cookie_db_path()).unwrap();
+        let (scheme, port) = if cookie.secure { (2, 443) } else { (1, 80) };
+        conn.execute(
+            "DELETE FROM cookies WHERE host_key = ?1 AND top_frame_site_key = '' \
+             AND has_cross_site_ancestor = 1 AND name = ?2 AND path = ?3 \
+             AND source_scheme = ?4 AND source_port = ?5",
+            params![&cookie.domain, &cookie.name, &cookie.path, scheme, port],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES (0, ?1, '', ?2, ?3, x'', ?4, 0, ?5, 1, 0, 1, 1, 1, 1, \
+             ?6, ?7, 0, 1, 1)",
+            params![
+                &cookie.domain,
+                &cookie.name,
+                new_value,
+                &cookie.path,
+                cookie.secure,
+                scheme,
+                port
+            ],
+        )
+        .unwrap();
+    }
+
+    fn rows_per_cookie(store: &ChromiumCookieStore) -> Vec<(String, String, String, i64)> {
+        let conn = Connection::open(store.cookie_db_path()).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT host_key, name, path, count(*) FROM cookies \
+                 GROUP BY host_key, name, path ORDER BY host_key, name, path",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    #[test]
+    fn a_written_cookie_stays_one_row_after_chromium_updates_it() {
+        let dir = TempDir::new().unwrap();
+        let store = chromium_shaped_store(dir.path());
+        let cookie = sample_cookie();
+
+        store.write_cookies(std::slice::from_ref(&cookie)).unwrap();
+        chromium_updates(&store, &cookie, "refreshed");
+
+        assert_eq!(
+            rows_per_cookie(&store),
+            vec![(
+                ".example.com".to_string(),
+                "session".to_string(),
+                "/".to_string(),
+                1
+            )],
+            "Chromium's update must replace the written row, not add a second one"
+        );
+    }
+
+    fn other_cookie() -> Cookie {
+        Cookie {
+            name: "other".to_string(),
+            ..sample_cookie()
+        }
+    }
+
+    /// Insert a row the way Agent Harbor wrote it before it matched Chromium.
+    fn insert_old_agent_harbor_row(store: &ChromiumCookieStore, cookie: &Cookie) {
+        Connection::open(store.cookie_db_path())
+            .unwrap()
+            .execute(
+                "INSERT INTO cookies VALUES (0, ?1, '', ?2, 'old', x'', ?3, 0, 1, 1, 0, 1, 1, 1, \
+                 1, 2, 443, 0, 0, 0)",
+                params![&cookie.domain, &cookie.name, &cookie.path],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_store_holding_an_earlier_duplicate_is_left_with_one_row_per_cookie() {
+        let dir = TempDir::new().unwrap();
+        let store = chromium_shaped_store(dir.path());
+        let cookie = sample_cookie();
+        insert_old_agent_harbor_row(&store, &cookie);
+        chromium_updates(&store, &cookie, "refreshed");
+        assert_eq!(
+            rows_per_cookie(&store)[0].3,
+            2,
+            "the fixture holds the duplicate"
+        );
+
+        store.write_cookies(&[other_cookie()]).unwrap();
+
+        assert_eq!(
+            rows_per_cookie(&store).iter().map(|row| row.3).collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+    }
+
+    #[test]
+    fn a_cookie_an_earlier_agent_harbor_wrote_survives_chromiums_update() {
+        // A store Agent Harbor created before it matched Chromium: the table's
+        // own unique constraint, without has_cross_site_ancestor.
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        Connection::open(store.cookie_db_path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE cookies (
+                    creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL,
+                    top_frame_site_key TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
+                    value TEXT NOT NULL DEFAULT '', encrypted_value BLOB NOT NULL DEFAULT x'',
+                    path TEXT NOT NULL DEFAULT '/', expires_utc INTEGER NOT NULL DEFAULT 0,
+                    is_secure INTEGER NOT NULL DEFAULT 0, is_httponly INTEGER NOT NULL DEFAULT 0,
+                    last_access_utc INTEGER NOT NULL DEFAULT 0,
+                    has_expires INTEGER NOT NULL DEFAULT 1,
+                    is_persistent INTEGER NOT NULL DEFAULT 1,
+                    priority INTEGER NOT NULL DEFAULT 1, samesite INTEGER NOT NULL DEFAULT -1,
+                    source_scheme INTEGER NOT NULL DEFAULT 0,
+                    source_port INTEGER NOT NULL DEFAULT -1,
+                    last_update_utc INTEGER NOT NULL DEFAULT 0,
+                    source_type INTEGER NOT NULL DEFAULT 0,
+                    has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (host_key, top_frame_site_key, name, path, source_scheme, source_port)
+                );",
+            )
+            .unwrap();
+        let cookie = sample_cookie();
+        insert_old_agent_harbor_row(&store, &cookie);
+
+        store.write_cookies(&[other_cookie()]).unwrap();
+        chromium_updates(&store, &cookie, "refreshed");
+
+        let value: String = Connection::open(store.cookie_db_path())
+            .unwrap()
+            .query_row(
+                "SELECT value FROM cookies WHERE name = 'session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            value, "refreshed",
+            "Chromium's renewal must replace the old row"
+        );
+    }
+
+    #[test]
+    fn a_store_agent_harbor_creates_is_keyed_like_chromiums() {
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let cookie = sample_cookie();
+
+        store.write_cookies(std::slice::from_ref(&cookie)).unwrap();
+        chromium_updates(&store, &cookie, "refreshed");
+
+        assert_eq!(
+            rows_per_cookie(&store).iter().map(|row| row.3).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }

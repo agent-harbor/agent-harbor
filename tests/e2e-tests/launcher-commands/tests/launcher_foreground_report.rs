@@ -32,13 +32,14 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin};
 
 /// How long any one invocation may take. A launch starts the fixture's daemon
 /// cold, which on a loaded host is most of a minute for a debug build.
@@ -78,8 +79,14 @@ fn a_successful_foreground_launch_assembles_its_report_and_publishes_session_fin
 /// The failing twin of
 /// [`a_successful_foreground_launch_assembles_its_report_and_publishes_session_finished`]:
 /// the stand-in exits 3, the launch fails, and the report and the
-/// `session.finished` event both carry `failed` with the exit status as the
-/// failure.
+/// `session.finished` event both carry `interrupted` with the exit status as
+/// the failure.
+///
+/// `interrupted`, not `failed`: an agent that exits non-zero, was not killed
+/// by a signal and was not stopped has crashed, and its execution ends
+/// `interrupted` (`specs/Session-Activity-States.md` § "How an execution ends
+/// (operator decisions, 2026-11-12)", decision 2), with its exit kept as the
+/// failure reason.
 ///
 /// @tag ah-cli
 /// @tag e2e
@@ -94,7 +101,8 @@ fn a_failing_foreground_launch_assembles_its_report_and_publishes_session_finish
         fixture.describe(&launched)
     );
     let session_id = fixture.launched_session_id(&launched);
-    let report = fixture.assert_settled(&session_id, "failed");
+    // Decision 2 of 2026-11-12 (see the doc comment).
+    let report = fixture.assert_settled(&session_id, "interrupted");
     let failure = report["failure"].as_str().unwrap_or_default();
     assert!(
         failure.contains("non-zero status: 3"),
@@ -106,10 +114,10 @@ fn a_failing_foreground_launch_assembles_its_report_and_publishes_session_finish
 /// settles: the report is `finished`, not left `running`, and
 /// `session.finished` is published.
 ///
-/// Which verdict a terminated launch carries is not what this asserts (the
-/// recorder reports the agent's signalled exit, which the launch settles as a
-/// failure, and an operator's `ah session stop` as `cancelled`); only that it
-/// is not `succeeded`.
+/// Which verdict a terminated launch carries is not what this asserts (a
+/// launch that receives `SIGTERM` settles `interrupted`, operator decision 1 of
+/// 2026-11-12 in `specs/Session-Activity-States.md`, and one an operator
+/// stopped as a stop); only that it is not `succeeded`.
 ///
 /// @tag ah-cli
 /// @tag e2e
@@ -247,6 +255,7 @@ impl Fixture {
                 "AH_DETACHED_RUNS_DIR",
                 self.root.path().join("detached-runs"),
             )
+            .env_remove("AH_LOG_FILE")
             .env_remove("AH_PRIORITY")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
@@ -525,25 +534,7 @@ impl Fixture {
     /// Stop this fixture's local daemon, if one runs, and wait for it to exit.
     /// (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
-        let Some(pid) = std::fs::read_to_string(self.ah_home.join("server.pid"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|pid_file| pid_file["pid"].as_u64())
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        else {
-            return;
-        };
-        // SAFETY: plain signals to one pid; a stale pid is a no-op (ESRCH).
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only probes.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // SAFETY: as above; only a daemon that outlived the grace is killed.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
+        private_daemon::stop_private_daemon(&self.ah_home);
     }
 }
 
@@ -633,7 +624,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),

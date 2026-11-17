@@ -234,6 +234,14 @@ impl FireDispatcher for AdmittingFireDispatcher {
         }
     }
 
+    /// The fire-time check of a practice-owned task, against the server's
+    /// configuration as it is now ([`crate::practice_resources::owner_is_effective`]).
+    async fn owner_is_effective(&self, task: &ScheduledTask) -> Result<bool, DispatchError> {
+        crate::practice_resources::owner_is_effective(&self.state, task)
+            .await
+            .map_err(|error| DispatchError::Transport(format!("{error:#}")))
+    }
+
     async fn cancel(
         &self,
         org_id: &str,

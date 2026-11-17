@@ -1,0 +1,116 @@
+#+TITLE: The LocalSshd test fixture starts sshd with the session's command-trace shim preloaded, and an installed shim older than the sshd-auth fix kills sshd-auth under it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 6736447b24a (=agents=); the core dumps were measured on home-pc, the source read at this commit
+  :area: crates/ah-remote-exec/src/test_support.rs (LocalSshd::start_with), crates/ah-cli/tests/remote_agent_matrix.rs, the installed command-trace shim of the fleet (crates/ah-command-trace-shim)
+  :spec: specs/Command-Execution-Tracing.md § 9. Images that run under a seccomp filter (Linux)
+  :END:
+
+* Observed
+
+  On home-pc, measured 2026-11-13 and not re-run since: 498 core dumps of
+  =/nix/store/...-openssh-10.3p1/libexec/sshd-auth=, signal 31 (SYS), in bursts
+  of 8 per connection-attempt series. =coredumpctl info <pid>= shows frame #0 as
+  =getppid= in libc, called from
+  =ah_command_trace_client::ProcessConfig::current_process= in
+  =libah_command_trace_shim.so=. The shim is =LD_PRELOAD=ed into every process
+  of an agent session, and a test-built private sshd inherits it; =sshd-auth=
+  runs under a seccomp filter that does not allow =getppid=.
+
+  Two =remote_agent_matrix_native_tui_*= tests were reported failing with an ssh
+  connection reset. That was not re-run for this record, and whether it is the
+  same crash is not proven.
+
+  Read at 6736447b24a, the source state is:
+
+  - The shim already recognises the image and makes no syscall in it
+    (=is_seccomp_sandboxed_basename= in =crates/ah-command-trace-shim/src/platform/linux.rs=,
+    commit e8cd17a9d8c, 2026-11-13, test
+    =crates/ah-command-trace-shim/tests/seccomp_sandboxed_image.rs=). The
+    installed shim whose frames the dumps show is older than that fix
+    (inferred from the frame, not checked against the installed build's
+    revision).
+  - =crates/ah-command-trace-e2e-tests/tests/support/private_sshd.rs=
+    (=command_outside_the_session=) starts its sshd without =LD_PRELOAD= and
+    every =AH_*= variable. =ssh_under_the_shim.rs= and
+    =crates/ah-cli/tests/recorder_terminal_input_e2e.rs= start their sshd
+    through it.
+  - =LocalSshd::start_with= in =crates/ah-remote-exec/src/test_support.rs=,
+    which =remote_agent_matrix_*= and other suites use (=git grep -l LocalSshd=),
+    spawns sshd with =Command::new(sshd_binary())=
+    and the test process's whole environment, so the daemon under test carries
+    the session's shim and recorder variables.
+
+* Expected
+
+  =specs/Command-Execution-Tracing.md= § 9 specifies the shim's half: in
+  =sshd-auth= the shim is inert, with no connection at load, none at =exit= and
+  no self-report, because "on a host whose commands run under the shim, every
+  loopback =sshd= test failed that way". A shim that still calls =getppid= there
+  is non-conformant; the source conforms since e8cd17a9d8c, so the remaining
+  work for the shim half is that the shim the fleet and the agent sessions
+  install carries that commit. Caching the parent pid would not be enough: the
+  same image's =socket= and =connect= are killed too, which is why § 9
+  recognises the image.
+
+  The harness half is not specified. Proposed: every e2e fixture that starts an
+  sshd removes the shim from the daemon's environment (=LD_PRELOAD= and the
+  shim's own =AH_*= variables), as =private_sshd::command_outside_the_session=
+  does, so the daemon under test is the real daemon; =LocalSshd= does the same.
+
+  Until both hold, these tests must not be run on shared hosts: a run under an
+  older shim writes hundreds of core dumps and fills the journal.
+
+* Evidence
+
+  - =coredumpctl list sshd-auth= and =coredumpctl info <pid>= on home-pc,
+    2026-11-13 (the 498 dumps, frame #0 =getppid=).
+  - =git show e8cd17a9d8c --stat= for the shim fix;
+    =git grep -n 'Command::new(sshd_binary())' -- crates/ah-remote-exec= for
+    the fixture that does not strip the environment.
+  - Not run in this review: no test that starts sshd, on a shared host.
+
+* Suggested direction
+
+  - Shim: roll the installed shim (the fleet pin and the =agent-harbor-cli=
+    build that sessions preload) to a revision containing e8cd17a9d8c; nothing
+    changes in the shim crate.
+  - Harness: make =LocalSshd= spawn sshd through the same environment-free
+    launch as =private_sshd::command_outside_the_session=. Two copies of that
+    launch would be a defect of its own, so move it where both fixtures can
+    use it (=ah-remote-exec= test support, or the shared test-support crate
+    =private_sshd.rs= is included from) instead of copying it. Trade-off:
+    =remote_agent_matrix= cells that deliberately want the shim on the remote
+    side must then pass it explicitly through the session environment
+    (=start_with_session_env=).
+
+* Related
+
+  - =specs/Command-Execution-Tracing.md= § 9.
+  - =issues/2026-11-13-tests-kill-processes-by-command-line-pattern.org=: the
+    hazard of tests that clean up by command-line pattern, already recorded, and
+    not repeated here.
+  - =issues/2026-11-13-rest-server-tests-that-assert-an-exact-child-environment-see-the-command-trace-shims-variables.org=:
+    the same class, tests that inherit the session's shim.
+
+* Status 2026-11-15
+
+  Harness half: =LocalSshd::start_with= now starts sshd through
+  =sshd_command= (=crates/ah-remote-exec/src/test_support.rs=), which sets
+  =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1= on the daemon, and
+  =private_sshd::command_outside_the_session= sets it on its =env=. A shim
+  that honours the marker (=stackable-hooks= =LEAVE_MARKER=, in this
+  branch) then leaves the daemon, and with it every =sshd-auth=, outside
+  the session; stripping the environment with =env_clear= could not do that,
+  because the shim puts itself back (issue 2026-11-08). In an armed session
+  the marker is ignored by design, and the shim half still applies: the
+  installed shim must carry e8cd17a9d8c (inert in =sshd-auth=).
+  Separately reported by nixos-ci-bare-003:switch-kills (2026-11-13): a
+  test-built =sshd-auth= on home-pc crashed 122 times with the shim loaded.
+  That count and the 498 core dumps above were not reconciled here; they
+  may be different windows of the same journal.
+  Test: =sshd_command_tests::the_sshd_command_carries_the_leave_session_marker=
+  (with =--features test-support=). Not run: a test that starts a real sshd.

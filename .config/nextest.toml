@@ -171,7 +171,11 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # under it gets.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
-filter = 'binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+# ah-cli's live Anti-Halting recording tests run their stand-in agents under
+# it: a recorder that finds no shim in the target directory (none was built,
+# since `-p ah-cli` does not build a cdylib) or a stale one would observe an
+# older shim's behaviour, or none.
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
@@ -245,6 +249,14 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 command = ['bash', 'scripts/build-workspace-binaries-for-tests.sh', 'ah']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[scripts.setup.build-workspace-bin-ah-command-relay]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'ah-command-relay',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [scripts.setup.build-workspace-bin-fake-agent-cli]
 command = [
   'bash',
@@ -252,6 +264,22 @@ command = [
   'fake_agent_cli',
 ]
 slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+# ah-cli's live Anti-Halting recording tests launch Claude Code stand-ins
+# through `ah agent start`, which starts them under `llm-api-proxy`'s request
+# capture; without this the launcher would take whatever `llm-api-proxy` the
+# host has installed on `PATH` and the tests would judge its code.
+filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+# The same tests' takeover cells run the command relay from the target
+# directory (`ah_agents::find_relay_binary`), which `-p ah-cli` does not
+# build; `ah_command_relay::testing::require_fresh` fails them, naming the
+# build, when it is missing or older than its sources.
+filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
+setup = 'build-workspace-bin-ah-command-relay'
 
 [[profile.default.scripts]]
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
@@ -1574,6 +1602,20 @@ filter = 'package(ah-cli) & binary(runner_upgrade_resume_lu_m6)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# The viewer-gap reproductions run the real `ah session attach` on an
+# `openpty` pair (tests/common/attached_viewer.rs) against a fake runner.
+filter = 'package(ah-cli) & binary(viewer_runner_replacing_lu_m6)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# NI-M7's recorder cases start a headless `--passthrough` recorder, which
+# allocates the recorder PTY. This entry precedes the broad `ah-cli` daemon
+# override below because nextest takes the first match per setting; the
+# timeout still comes from that override.
+filter = 'package(ah-cli) & binary(daemon_recording)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
 # The recorder's handover cases start a real `PassthroughRecorder`, which is
 # what allocates the recorder PTY.
 filter = 'package(ah-recorder) & binary(handover_lu_m6)'
@@ -2176,7 +2218,7 @@ package(ah-mux) & (
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2187,6 +2229,7 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
@@ -2443,6 +2486,15 @@ filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_read
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA13: the import load test runs a real `ah session
+# import --upload` at the importer's default limits (about 28 MB at 4 MiB/s)
+# against an in-process server while it probes token introspection. It runs
+# alone, so other tests' CPU load does not stretch its latency bound.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_import_load)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor
 # (migrations, enrollment, QUIC lease, a placed session) — so it shares the
@@ -2675,7 +2727,7 @@ package(ah-mux) & (
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2686,6 +2738,7 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)

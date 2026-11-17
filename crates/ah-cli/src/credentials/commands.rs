@@ -328,6 +328,11 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
+    /// Store a short note on an account of this host's registry (typically
+    /// why the provider refuses it and who resolves it), or remove it with
+    /// `--clear`. `ah credentials status` shows it. At most 500 characters;
+    /// never put a secret in it.
+    Note(NoteArgs),
     /// Refresh the usage limits of every account (or one) now: an alias of
     /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
@@ -637,6 +642,28 @@ pub struct RetireArgs {
     #[arg(long)]
     pub force: bool,
     /// Emit JSON (also accepted before the subcommand).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah credentials note` (RLP-AREQ7, `specs/CLI/credentials.md` § `ah
+/// credentials note`). Its own struct, so that clap builds it in a separate
+/// stack frame: the derived `augment_subcommands` of `CredentialCommands` is
+/// the largest frame of the whole-CLI parse, and every option added inline to
+/// it spends the debug test thread's 2 MiB stack budget
+/// (`issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org`).
+#[derive(Debug, Clone, Args)]
+pub struct NoteArgs {
+    /// Account: `<agent>:<name>`, a registry name or an alias
+    pub account: String,
+    /// The note: one line of at most 500 characters. A new note replaces the
+    /// old one.
+    #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+    pub text: Option<String>,
+    /// Remove the account's note
+    #[arg(long)]
+    pub clear: bool,
+    /// Emit JSON instead of human output
     #[arg(long)]
     pub json: bool,
 }
@@ -1108,7 +1135,78 @@ pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<Credential
     if credentials_config.base_config_dir.is_none() {
         credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
     }
+
+    refuse_real_credential_store_under_test_harness(&config.paths, &credentials_config)?;
+
     Ok(credentials_config)
+}
+
+/// CRED-AREQ10 (`specs/Credential-Automation.md`), extended to the CLI entry
+/// point `ah_credentials::CredentialsConfig::storage_dir()`'s own guard
+/// cannot see.
+///
+/// That guard only fires on `storage_dir()`'s *fourth* priority branch,
+/// reached only when nothing at all (no `storage_path`, no `AH_HOME`, no
+/// `base_config_dir`) was supplied. [`credentials_config_for`] — every real
+/// `ah credentials`/`ah accounts` invocation's entry point — always supplies
+/// a `base_config_dir` ([`config::base_config_dir`], derived from
+/// config-core's resolved user config path), so it always lands on the
+/// *third* priority instead and never reaches that guard. This was CSTI1's
+/// own documented gap
+/// (`milestones/2026-11-05-Fleet-Credential-Store-Test-Isolation.milestones.org`):
+/// closing it from inside `ah-credentials` itself would need a literal
+/// comparison against the real OS user's home, which that crate cannot reach
+/// without a dependency cycle on `ah-core` (`ah-core` already depends on
+/// `ah-credentials`). No such cycle exists here: `ah-cli` already depends on
+/// both `ah-domain-types` (the harness detection) and `config-core` (the
+/// classification of *why* the user config path resolved where it did), so
+/// the same refusal can be applied at this call site instead.
+///
+/// Refuses exactly when nothing redirected the resolution away from the real,
+/// on-device default: no `credentials.storage-path`, no `AH_HOME`, and
+/// config-core's own reason for `paths`'s user config location is
+/// [`PlatformDefault`][config_core::paths::UserConfigLocationReason::PlatformDefault]
+/// — neither `AH_USER_CONFIG_LOCATION` nor the system config's
+/// `user-config-location` key chose it. That mirrors exactly what
+/// `storage_dir()`'s own guard means by "nothing isolated this call": a
+/// caller that redirected any one of these made a deliberate resolution
+/// decision this does not second-guess, same as the narrower branch.
+fn refuse_real_credential_store_under_test_harness(
+    paths: &config_core::paths::Paths,
+    credentials_config: &CredentialsConfig,
+) -> Result<()> {
+    if !ah_domain_types::test_harness::under_test_harness() {
+        return Ok(());
+    }
+    if std::env::var(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV).as_deref()
+        == Ok(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL)
+    {
+        return Ok(());
+    }
+    if credentials_config.storage_path.is_some() {
+        return Ok(()); // an explicit storage path is a deliberate redirect
+    }
+    if std::env::var("AH_HOME").is_ok_and(|v| !v.is_empty()) {
+        return Ok(()); // AH_HOME already redirects storage_dir() itself
+    }
+    let (_, reason) = config_core::paths::resolve_user_config_path_with_reason(&paths.system);
+    if !matches!(
+        reason,
+        config_core::paths::UserConfigLocationReason::PlatformDefault
+    ) {
+        return Ok(()); // AH_USER_CONFIG_LOCATION / the system key redirected it
+    }
+    anyhow::bail!(
+        "refusing to resolve the real, on-device credential store \
+         (~/.config/agent-harbor/credentials or its platform equivalent) from what looks like a \
+         test/automation harness (CRED-AREQ10, specs/Credential-Automation.md). Nothing isolated \
+         this call: set `credentials.storage-path`, `AH_HOME`, or `AH_USER_CONFIG_LOCATION` so the \
+         real on-device store is never touched by an unattended run. If this run genuinely means to \
+         use the real on-device store, set \
+         `{env}={sentinel}`.",
+        env = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+        sentinel = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL,
+    )
 }
 
 impl CredentialsArgs {
@@ -1491,6 +1589,20 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
+                    self.json || json,
+                )
+                .await
+            }
+            CredentialCommands::Note(NoteArgs {
+                account,
+                text,
+                clear,
+                json,
+            }) => {
+                note_account(
+                    &credentials_config,
+                    &account,
+                    if clear { None } else { text.as_deref() },
                     self.json || json,
                 )
                 .await
@@ -4544,6 +4656,72 @@ pub(crate) async fn account_for_credential_command(
     )
 }
 
+/// `ah credentials note <ACCOUNT> <TEXT>` / `--clear` (RLP-AREQ7,
+/// `specs/CLI/credentials.md` § `ah credentials note`): set, replace or
+/// remove the operator's note on one account of this host's registry. The
+/// registry holds it (not the proxy's health file, which the proxy alone
+/// writes), stamped with the time it was written.
+async fn note_account(
+    config: &CredentialsConfig,
+    identifier: &str,
+    text: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let account = account_for_note(&registry, identifier).await?;
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    registry.set_note(&account.name, &account.agent, text, at_ms).await?;
+    registry.save().await?;
+    let id = format!("{}:{}", account.agent.cli_arg(), account.name);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "account": id,
+                "note": text.map(str::trim),
+                "note_at_ms": text.map(|_| at_ms),
+            })
+        );
+    } else if text.is_some() {
+        println!("Noted {id}");
+    } else {
+        println!("Cleared the note of {id}");
+    }
+    Ok(())
+}
+
+/// The one registry account `ah credentials note` acts on for `identifier`:
+/// `<agent>:<name>`, a name or an alias. A note belongs to an account, so a
+/// credential selector is refused, and a name several agents share asks for
+/// the `<agent>:` prefix.
+async fn account_for_note(
+    registry: &AccountRegistry,
+    identifier: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let selector = Selector::parse(identifier)?;
+    if selector.is_credential() {
+        anyhow::bail!(
+            "`{identifier}` names a credential; a note belongs to an account \
+             (`<agent>:<name>`)"
+        );
+    }
+    let mut matching: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    match matching.len() {
+        1 => Ok(matching.remove(0)),
+        0 => anyhow::bail!("Account '{identifier}' not found"),
+        count => anyhow::bail!(
+            "`{identifier}` names {count} accounts; name the agent (`<agent>:<name>`)"
+        ),
+    }
+}
+
 async fn verify_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -5308,6 +5486,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             // Isolates the daemon database `verify` records in

@@ -1,0 +1,81 @@
+#+TITLE: `ah goose --account <a Claude account>` launches Claude Code instead of goose
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-14
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 4a90eb77b (agents); ah 0.6.17-dev (channel release); goose 1.50.1, Claude Code 2.1.322 on the host; hub macbook-2012
+  :area: crates/ah-cli/src/agent/start.rs (--account, agent selection); crates/ah-core/src/agent_binary.rs
+  :END:
+
+* Observed
+
+  A goose launch given a Claude account runs Claude Code. The account below
+  is one of the vault's Claude accounts, by its bare name; =goose= on =PATH=
+  was a recording shim, which was never run.
+
+  #+begin_example
+  $ ah goose --account <a Claude account> --home-isolation host --no-sandbox \
+      --name <run name> -- acp
+  ah: llm-proxy: goose is listed in llm-proxy.direct-agents; it launches directly
+  with this device's own login, not through https://<hub>:18443
+  ✘ unknown command "acp"
+    └ Did you mean claude mcp?
+
+  Run claude --help to list commands, or claude -p "acp" to send as a prompt.
+  Error: Process exited with non-zero status: 1
+  #+end_example
+
+  The second and third lines are Claude Code's own CLI error: the process
+  started was =claude=, given goose's extra arguments. The same launch
+  without =--account= ran the goose shim (as =goose session acp=), so the
+  account, not the agent name, chose the binary. Nothing said that the
+  launched agent was changed.
+
+* Expected
+
+  - =ah goose= launches goose, whatever =--account= names. An account whose
+    provider the agent cannot use is refused before launch, with a message
+    that names the account's provider and the agent, never by silently
+    launching another agent.
+  - The direct-agent notice and the launch agree on which agent is started.
+
+* Repro
+
+  1. Put a shim named =goose= first on =PATH= that records its argv and exits 0.
+  2. Run the command above with any bare Claude account name from the vault.
+  3. The shim is never run; Claude Code's error is printed.
+
+* Evidence
+
+  - M12 live measurement, 2026-11-14 (specs/Manager-Agent.md § Results
+    (2026-11-14, part 2), "goose and opencode could not be run live").
+
+* Related
+
+  - issues/2026-11-14-ah-goose-acp-opens-an-interactive-claude-code.org
+
+* Resolution
+
+  Root cause: =AgentStartArgs::run= started the agent of the /resolved
+  account/ (=effective_agent_for_account=), a rule written so that
+  =ah agent start --account <name>= with no =--agent= follows its account. It
+  also applied to every launcher: the bare name matched a Claude account
+  (=find_account= falls back across agents), and the account's agent replaced
+  goose. A label of another agent was already refused; a bare name was not.
+
+  Fix: a launch whose agent the command line names (every =ah <agent>=
+  launcher, =ah agent start --agent <agent>=, and an ACP client's bridged
+  agent) narrows its =--account= to that agent's accounts, as a label does
+  (=LaunchAffinityState::agent_pinned=). An account of another agent is then
+  refused before anything starts, naming the account's agent and the launched
+  one ("names a claude account, and this launch needs a goose account") and
+  what to do. Only an =ah agent start= with no =--agent= still lets its account
+  decide the agent. The launch never falls back to another agent.
+
+  Tests (the real =ah= binary, recording stand-ins, fake accounts):
+  =crates/ah-cli/tests/launch_agent_fixed_by_launcher.rs=; each refusal test
+  fails with the fix reverted (Claude Code ran, exit 0), and the existing
+  =agent_account_label.rs= still passes (an unpinned =ah agent start= follows
+  its account).

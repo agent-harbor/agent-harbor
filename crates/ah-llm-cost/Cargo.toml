@@ -10,6 +10,14 @@ authors.workspace = true
 repository.workspace = true
 description = "LLM cost and prompt-cache accounting: provider usage normalisation, request cache directives, prefix fingerprints, hit/miss classification and the versioned price table (EP14)"
 
+[features]
+# Embeds the vendored legacy Claude BPE vocabulary
+# (`data/tokenizers/claude-legacy-bpe/claude.json`, 700 KB) in the build, for the
+# proxy that counts Claude requests offline (LRC-AREQ4). Off by default so the
+# crates that only read prices and usage (the platform workspace among them) do
+# not carry it.
+tokenizer-data = []
+
 [dependencies]
 # `TokenUsage` is the typed usage superset every capture path stores; the
 # normaliser in this crate is the one place that fills it from provider JSON.
@@ -31,7 +39,13 @@ toml = { workspace = true }
 # credentials stack.
 ah-account-limits = { workspace = true }
 ah-credentials = { workspace = true }
+# Spend Circuit-Breakers M2: the enforcer test reads committed spend from the
+# real spend ledger and live window utilization from the real account limits
+# store, both on an on-disk SQLite database. `ah-local-db` does not depend on
+# this crate, so no second copy of it is built.
+ah-local-db = { workspace = true }
 # The opt-in `live_cost_predicted_hit_billed_as_hit` test talks to the real
 # provider APIs; it is the only consumer of an HTTP client here.
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

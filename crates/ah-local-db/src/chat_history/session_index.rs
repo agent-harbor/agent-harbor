@@ -93,6 +93,31 @@ pub const SESSION_SEARCH_SCAN_WITHOUT_TOKENS: usize = 500;
 /// Characters of context on each side of a match in a snippet.
 const SNIPPET_CHARS: usize = 200;
 
+/// The most blind-index rows one transaction of
+/// [`EncryptedChatHistoryStore::replace_session_index_in_batches`] writes
+/// (Fleet-Session-Archive.md §4 "How a rebuild writes"). A whole entry holds
+/// up to 327,680 rows; in transactions of this size SQLite's one writer is
+/// free again after each of them (tens of milliseconds on a fast disk).
+pub const SESSION_INDEX_WRITE_BATCH_ROWS: usize = 1_000;
+
+/// The recording sequence an entry row carries while
+/// [`EncryptedChatHistoryStore::replace_session_index_in_batches`] is writing
+/// its blind index: older than any recording (whose sequences start at 0),
+/// so a replacement that stops part-way is rebuilt by the next catch-up.
+pub const PENDING_SOURCE_SEQ: i64 = -1;
+
+/// How long [`EncryptedChatHistoryStore::replace_session_index_in_batches`]
+/// leaves SQLite's writer free between two batches. SQLite's default busy
+/// handler, which every waiting writer of this crate runs (`busy_timeout`),
+/// sleeps and retries rather than queueing: once a writer has waited a
+/// quarter of a second it retries every 100 ms
+/// (`sqliteDefaultBusyCallback`, <https://www.sqlite.org/c3ref/busy_timeout.html>).
+/// A rebuild that began its next batch at once would win the writer again
+/// and again while a waiting request lost each race; a pause of one retry
+/// interval lets every waiter in. PostgreSQL queues lock waiters, and does
+/// not pause.
+const SQLITE_WRITER_YIELD: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Rows per multi-row blind-index insert (four binds each).
 const TOKEN_INSERT_CHUNK: usize = 400;
 
@@ -489,6 +514,39 @@ pub struct SessionIndexDocument {
     pub source_seq: i64,
 }
 
+/// An entry rendered, sealed and tokenized, ready to be written
+/// ([`EncryptedChatHistoryStore::prepare_session_index`]).
+pub struct PreparedSessionIndex {
+    org_id: String,
+    session_id: String,
+    payload: ChatConversationPayload,
+    sealed: SealedEntry,
+    tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
+    source_seq: i64,
+}
+
+impl PreparedSessionIndex {
+    /// The blind-index rows the entry has (its distinct tokens).
+    pub fn token_count(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// The turns the entry holds.
+    pub fn turn_count(&self) -> usize {
+        self.payload.turns.len()
+    }
+}
+
+impl std::fmt::Debug for PreparedSessionIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSessionIndex")
+            .field("org_id", &self.org_id)
+            .field("session_id", &self.session_id)
+            .field("tokens", &self.tokens.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Events to add to an existing entry
 /// ([`EncryptedChatHistoryStore::append_session_index`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -525,6 +583,32 @@ pub struct SessionIndexBacklogItem {
     pub has_session_row: bool,
     /// The recording's acknowledged sequence, 0 without a recording.
     pub acknowledged_seq: i64,
+}
+
+/// Which sessions a backlog query returns
+/// ([`EncryptedChatHistoryStore::session_index_backlog_scoped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionIndexBacklogScope {
+    /// Every session whose entry is missing or older than its recording:
+    /// what a search must cover.
+    MissingOrStale,
+    /// Only the sessions without an entry row: what a listing of the
+    /// entries cannot show. A stale entry is listed as it is.
+    Missing,
+}
+
+impl SessionIndexBacklogScope {
+    /// The predicate on the entry `c` and the recording `r`, after the
+    /// tenant's own condition.
+    const fn entry_predicate(self) -> &'static str {
+        match self {
+            Self::MissingOrStale => {
+                "(c.session_id IS NULL OR c.index_source_seq IS NULL \
+                 OR COALESCE(r.acknowledged_seq, 0) > c.index_source_seq)"
+            }
+            Self::Missing => "c.session_id IS NULL",
+        }
+    }
 }
 
 /// A session search ([`EncryptedChatHistoryStore::search_session_index`]).
@@ -1000,8 +1084,44 @@ impl EncryptedChatHistoryStore {
         })
     }
 
+    /// Render, seal and tokenize the entry `doc` describes, without touching
+    /// the database: the CPU-bound half of a rebuild, which a server runs on
+    /// its blocking pool rather than an async worker (Fleet-Session-Archive.md
+    /// §4 "How a rebuild writes").
+    ///
+    /// # Errors
+    ///
+    /// The serialization or sealing error.
+    pub fn prepare_session_index(
+        &self,
+        doc: &SessionIndexDocument,
+    ) -> ChatHistoryResult<PreparedSessionIndex> {
+        let mut builder = EntryBuilder::new(doc.metadata.clone());
+        builder.add_urls(&doc.urls);
+        for entry in &doc.entries {
+            builder.push(entry);
+        }
+        let payload = builder.finish();
+        let sealed = self.seal_entry(&doc.session_id, &doc.metadata.agent, &payload)?;
+        let tokens = session_index_tokens(
+            self.keys.blind_index_key(),
+            &payload.title,
+            payload.turns.iter().map(|t| t.content.as_str()),
+        );
+        Ok(PreparedSessionIndex {
+            org_id: doc.org_id.clone(),
+            session_id: doc.session_id.clone(),
+            payload,
+            sealed,
+            tokens,
+            source_seq: doc.source_seq,
+        })
+    }
+
     /// Replace the entry of `doc.session_id` with `doc`, on `conn` (normally
-    /// the tenant's signed transaction).
+    /// the tenant's signed transaction), in that one transaction. A server
+    /// writes a rebuild with [`Self::replace_session_index_in_batches`]
+    /// instead, which never holds the database's writer for a whole entry.
     ///
     /// # Errors
     ///
@@ -1012,38 +1132,186 @@ impl EncryptedChatHistoryStore {
         conn: &mut sqlx::AnyConnection,
         doc: &SessionIndexDocument,
     ) -> ChatHistoryResult<()> {
-        let mut builder = EntryBuilder::new(doc.metadata.clone());
-        builder.add_urls(&doc.urls);
-        for entry in &doc.entries {
-            builder.push(entry);
-        }
-        let payload = builder.finish();
-        let sealed = self.seal_entry(&doc.session_id, &doc.metadata.agent, &payload)?;
-        self.write_entry_row(
+        // Prepared (and so tokenized) before the first write, which takes the
+        // write lock (#676).
+        let prepared = self.prepare_session_index(doc)?;
+        self.write_prepared_entry_row(conn, &prepared).await?;
+        replace_tokens(
             conn,
-            &doc.org_id,
-            &doc.session_id,
-            &payload,
-            &sealed,
-            doc.source_seq,
-            None,
+            &prepared.org_id,
+            &prepared.session_id,
+            &prepared.tokens,
         )
-        .await?;
+        .await
+    }
+
+    /// Replace the entry `prepared` describes in transactions of at most
+    /// `batch_rows` blind-index rows each, every one its own signed tenant
+    /// transaction on `db` (Fleet-Session-Archive.md §4 "How a rebuild
+    /// writes"):
+    ///
+    /// 1. the entry row is written first, marked as covering no recording
+    ///    sequence ([`PENDING_SOURCE_SEQ`]): the blind index's rows reference
+    ///    it (a foreign key on PostgreSQL), and the mark makes the next
+    ///    search's catch-up rebuild an entry whose replacement stopped;
+    /// 2. the tokens the session's index does not hold yet are inserted;
+    /// 3. the tokens it holds that the new entry lacks are deleted;
+    /// 4. the recording sequence the entry covers is set, unless the entry
+    ///    changed meanwhile: a live append to a pending entry keeps it
+    ///    pending ([`Self::append_session_index`]), so the next catch-up
+    ///    rebuilds it.
+    ///
+    /// One transaction that wrote a whole entry held SQLite's only writer for
+    /// as long as its tens of thousands of random-key B-tree inserts took
+    /// (seconds even on a fast disk), and every other writer of the server
+    /// waited behind it holding a pooled connection (FSA13). In batches the
+    /// writer is free again after each one; on SQLite each batch after the
+    /// first waits [`SQLITE_WRITER_YIELD`] so that waiting writers get it.
+    ///
+    /// Until step 4 a search can miss the session for words of tokens not yet
+    /// written, or find it for words of tokens not yet deleted, which it then
+    /// rejects against the decrypted entry. The caller serializes
+    /// replacements of one session: two interleaved ones could each delete
+    /// rows the other wants (a server rebuilds one entry at a time,
+    /// `SessionIndexService::rebuild_turn` in `ah-rest-server`).
+    ///
+    /// # Errors
+    ///
+    /// The database error, or [`ChatHistoryError::InvalidArgument`] when the
+    /// session id holds another tenant's entry (never overwritten; nothing is
+    /// written).
+    pub async fn replace_session_index_in_batches(
+        &self,
+        db: &crate::Database,
+        prepared: &PreparedSessionIndex,
+        batch_rows: usize,
+    ) -> ChatHistoryResult<()> {
+        let batch_rows = batch_rows.max(1);
+        let org_id = prepared.org_id.as_str();
+        let session_id = prepared.session_id.as_str();
+        let difference = {
+            let mut tx = begin_tenant_tx(db, org_id).await?;
+            self.write_entry_row(
+                tx.as_mut(),
+                org_id,
+                session_id,
+                &prepared.payload,
+                &prepared.sealed,
+                PENDING_SOURCE_SEQ,
+                None,
+            )
+            .await?;
+            let difference =
+                token_difference(tx.as_mut(), org_id, session_id, &prepared.tokens).await?;
+            tx.commit().await?;
+            difference
+        };
+        let sqlite = db.backend() == crate::DatabaseBackend::Sqlite;
+        for chunk in difference.missing.chunks(batch_rows) {
+            if sqlite {
+                tokio::time::sleep(SQLITE_WRITER_YIELD).await;
+            }
+            let mut tx = begin_tenant_tx(db, org_id).await?;
+            insert_tokens(tx.as_mut(), org_id, session_id, chunk).await?;
+            tx.commit().await?;
+        }
+        for chunk in difference.stale.chunks(batch_rows) {
+            if sqlite {
+                tokio::time::sleep(SQLITE_WRITER_YIELD).await;
+            }
+            let mut tx = begin_tenant_tx(db, org_id).await?;
+            delete_tokens(tx.as_mut(), org_id, session_id, chunk).await?;
+            tx.commit().await?;
+        }
+        let mut tx = begin_tenant_tx(db, org_id).await?;
         let sql = portable_conn(
-            conn,
-            "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?",
+            tx.as_mut(),
+            "UPDATE chat_sessions SET index_source_seq = ? \
+             WHERE session_id = ? AND org_id = ? AND content_hash = ?",
         );
         sqlx::query(&sql)
-            .bind(&doc.session_id)
-            .bind(&doc.org_id)
-            .execute(&mut *conn)
+            .bind(prepared.source_seq)
+            .bind(session_id)
+            .bind(org_id)
+            .bind(&prepared.sealed.content_hash)
+            .execute(tx.as_mut())
             .await?;
-        let tokens = session_index_tokens(
-            self.keys.blind_index_key(),
-            &payload.title,
-            payload.turns.iter().map(|t| t.content.as_str()),
-        );
-        insert_tokens(conn, &doc.org_id, &doc.session_id, &tokens).await
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Write the entry row of `prepared` on `conn`.
+    async fn write_prepared_entry_row(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        prepared: &PreparedSessionIndex,
+    ) -> ChatHistoryResult<()> {
+        self.write_entry_row(
+            conn,
+            &prepared.org_id,
+            &prepared.session_id,
+            &prepared.payload,
+            &prepared.sealed,
+            prepared.source_seq,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::append_session_index`] in `append.org_id`'s tenant
+    /// transactions of `db`, reading again after a lost compare-and-set, at
+    /// most `attempts` times; [`SessionIndexAppendOutcome::Conflict`] when
+    /// every attempt lost. This is how a live session's
+    /// `recording/append` adds its frames (Fleet-Session-Archive.md §4
+    /// "When", "Never twice").
+    ///
+    /// # Errors
+    ///
+    /// The database, decryption or sealing error.
+    pub async fn append_session_index_retrying(
+        &self,
+        db: &crate::Database,
+        append: &SessionIndexAppend,
+        attempts: usize,
+    ) -> ChatHistoryResult<SessionIndexAppendOutcome> {
+        for _attempt in 0..attempts.max(1) {
+            // The read runs in a transaction of its own, which only fetches
+            // the sealed row and is rolled back at once: on SQLite, a
+            // transaction that read first cannot be promoted to a writer while
+            // another connection writes (SQLITE_BUSY, without waiting on
+            // busy_timeout) or after it has committed (SQLITE_BUSY_SNAPSHOT);
+            // State-Persistence.md "Concurrency and Locking". Decrypting,
+            // merging, sealing and tokenizing then run with no transaction
+            // open, so neither SQLite's only writer nor a read snapshot (which
+            // keeps the WAL from being checkpointed past it) is held while an
+            // entry of many megabytes is resealed (FSA13).
+            let stored = {
+                let mut tx = begin_tenant_tx(db, &append.org_id).await?;
+                let stored =
+                    read_entry_row(tx.as_mut(), &append.org_id, &append.session_id).await?;
+                tx.rollback().await?;
+                stored
+            };
+            let Some(stored) = stored else {
+                return Ok(SessionIndexAppendOutcome::Missing);
+            };
+            let prepared = self.build_session_index_append(append, &stored)?;
+            // The write's first statement is the compare-and-set UPDATE: it
+            // takes the writer at once, and waits for it on busy_timeout. An
+            // entry changed since the read fails it, and the append reads
+            // again (Fleet-Session-Archive.md §4 "Never twice").
+            let mut tx = begin_tenant_tx(db, &append.org_id).await?;
+            let outcome = self.write_session_index_append(tx.as_mut(), append, &prepared).await?;
+            if matches!(outcome, SessionIndexAppendOutcome::Appended { .. }) {
+                tx.commit().await?;
+                return Ok(outcome);
+            }
+            // A lost compare-and-set has already taken SQLite's writer: give
+            // it back before the next read rather than when the dropped
+            // transaction's rollback happens to run.
+            tx.rollback().await?;
+        }
+        Ok(SessionIndexAppendOutcome::Conflict)
     }
 
     /// Add events to the entry of `append.session_id`.
@@ -1053,6 +1321,17 @@ impl EncryptedChatHistoryStore {
     /// ([`SessionIndexAppendOutcome::Conflict`]: read again). Only events
     /// newer than the newest one the entry holds are added.
     ///
+    /// An entry that a rebuild in batches is still writing, or whose rebuild
+    /// stopped part-way ([`PENDING_SOURCE_SEQ`]), stays marked pending: its
+    /// blind index is incomplete until a rebuild ends, and the rebuild may
+    /// still delete rows this append's text also has. Marking it covered
+    /// would hide it from catch-up for good; kept pending, the next catch-up
+    /// rebuilds it (Fleet-Session-Archive.md §4 "How a rebuild writes").
+    ///
+    /// This reads and then writes on `conn`. Inside a SQLite transaction
+    /// that fails at once under a concurrent writer; a server, whose writers
+    /// are concurrent, appends with [`Self::append_session_index_retrying`].
+    ///
     /// # Errors
     ///
     /// The database, decryption or sealing error.
@@ -1061,11 +1340,24 @@ impl EncryptedChatHistoryStore {
         conn: &mut sqlx::AnyConnection,
         append: &SessionIndexAppend,
     ) -> ChatHistoryResult<SessionIndexAppendOutcome> {
-        let Some((stored, content_hash, stored_seq)) =
-            self.read_entry(conn, &append.org_id, &append.session_id).await?
-        else {
+        let Some(stored) = read_entry_row(conn, &append.org_id, &append.session_id).await? else {
             return Ok(SessionIndexAppendOutcome::Missing);
         };
+        let prepared = self.build_session_index_append(append, &stored)?;
+        self.write_session_index_append(conn, append, &prepared).await
+    }
+
+    /// Build what an append writes back to the entry `stored`: decrypt it,
+    /// add the new events, reseal it and tokenize the new text. Touches no
+    /// database, so it runs with no transaction open.
+    fn build_session_index_append(
+        &self,
+        append: &SessionIndexAppend,
+        stored_row: &StoredEntryRow,
+    ) -> ChatHistoryResult<PreparedSessionIndexAppend> {
+        let stored = self.decrypt_session_row(&stored_row.row)?;
+        let content_hash = stored_row.content_hash.clone();
+        let stored_seq = stored_row.source_seq;
         let mut builder = EntryBuilder::resume(&stored);
         let before = builder.text_turns();
         builder.metadata.merge_from(&append.metadata);
@@ -1088,15 +1380,47 @@ impl EncryptedChatHistoryStore {
             &payload_agent(&payload, &stored),
             &payload,
         )?;
+        // The new text's tokens, and the rewritten metadata, pull request and
+        // URL turns'; tokens already present are kept.
+        let mut texts: Vec<&str> = new_texts.iter().map(String::as_str).collect();
+        for turn in payload.turns.iter().take(FIRST_EVENT_TURN as usize) {
+            texts.push(&turn.content);
+        }
+        let tokens = session_index_tokens(self.keys.blind_index_key(), &payload.title, texts);
+        Ok(PreparedSessionIndexAppend {
+            source_seq: if stored_seq == PENDING_SOURCE_SEQ {
+                PENDING_SOURCE_SEQ
+            } else {
+                append.source_seq.max(stored_seq)
+            },
+            payload,
+            sealed,
+            expected_hash: content_hash,
+            expected_source_seq: stored_seq,
+            tokens,
+            added,
+        })
+    }
+
+    /// Write `prepared` back: the entry row by a compare-and-set on the
+    /// content hash it was read with (the statement that takes SQLite's
+    /// writer), then its new blind-index rows.
+    /// [`SessionIndexAppendOutcome::Conflict`] when the entry changed since.
+    async fn write_session_index_append(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        append: &SessionIndexAppend,
+        prepared: &PreparedSessionIndexAppend,
+    ) -> ChatHistoryResult<SessionIndexAppendOutcome> {
         let written = self
             .write_entry_row(
                 conn,
                 &append.org_id,
                 &append.session_id,
-                &payload,
-                &sealed,
-                append.source_seq.max(stored_seq),
-                Some(&content_hash),
+                &prepared.payload,
+                &prepared.sealed,
+                prepared.source_seq,
+                Some((&prepared.expected_hash, prepared.expected_source_seq)),
             )
             .await;
         match written {
@@ -1106,15 +1430,10 @@ impl EncryptedChatHistoryStore {
             }
             Err(other) => return Err(other),
         }
-        // The new text's tokens, and the rewritten metadata, pull request and
-        // URL turns'; tokens already present are kept.
-        let mut texts: Vec<&str> = new_texts.iter().map(String::as_str).collect();
-        for turn in payload.turns.iter().take(FIRST_EVENT_TURN as usize) {
-            texts.push(&turn.content);
-        }
-        let tokens = session_index_tokens(self.keys.blind_index_key(), &payload.title, texts);
-        insert_tokens(conn, &append.org_id, &append.session_id, &tokens).await?;
-        Ok(SessionIndexAppendOutcome::Appended { added })
+        insert_tokens(conn, &append.org_id, &append.session_id, &prepared.tokens).await?;
+        Ok(SessionIndexAppendOutcome::Appended {
+            added: prepared.added,
+        })
     }
 
     /// Remove the entry of `session_id` and its tokens (a re-import, which
@@ -1128,10 +1447,8 @@ impl EncryptedChatHistoryStore {
         org_id: &str,
         session_id: &str,
     ) -> ChatHistoryResult<()> {
-        let sql = portable_conn(
-            conn,
-            "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?",
-        );
+        let delete = delete_session_tokens_sql(conn);
+        let sql = portable_conn(conn, delete);
         sqlx::query(&sql).bind(session_id).bind(org_id).execute(&mut *conn).await?;
         let sql = portable_conn(
             conn,
@@ -1169,21 +1486,46 @@ impl EncryptedChatHistoryStore {
         include_rowless_recordings: bool,
         limit: usize,
     ) -> ChatHistoryResult<Vec<SessionIndexBacklogItem>> {
+        Self::session_index_backlog_scoped(
+            conn,
+            org_id,
+            include_rowless_recordings,
+            SessionIndexBacklogScope::MissingOrStale,
+            limit,
+        )
+        .await
+    }
+
+    /// [`Self::session_index_backlog`], restricted to `scope`, in the same
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn session_index_backlog_scoped(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        include_rowless_recordings: bool,
+        scope: SessionIndexBacklogScope,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<SessionIndexBacklogItem>> {
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let entry_predicate = scope.entry_predicate();
         // `sessions.org_id` is a `uuid` on PostgreSQL and text on SQLite;
         // compared as text in both.
         let sql = portable_conn(
             conn,
-            "SELECT s.id AS session_id, COALESCE(r.acknowledged_seq, 0) AS acknowledged_seq \
-             FROM sessions s \
-             LEFT JOIN recordings_index r ON r.session_id = s.id \
-             LEFT JOIN chat_sessions c \
-                    ON c.session_id = s.id AND c.org_id = CAST(s.org_id AS TEXT) \
-             WHERE CAST(s.org_id AS TEXT) = ? \
-               AND (c.session_id IS NULL OR c.index_source_seq IS NULL \
-                    OR COALESCE(r.acknowledged_seq, 0) > c.index_source_seq) \
-             ORDER BY s.started_at DESC, s.id ASC \
-             LIMIT ?",
+            &format!(
+                "SELECT s.id AS session_id, COALESCE(r.acknowledged_seq, 0) AS acknowledged_seq \
+                 FROM sessions s \
+                 LEFT JOIN recordings_index r ON r.session_id = s.id \
+                 LEFT JOIN chat_sessions c \
+                        ON c.session_id = s.id AND c.org_id = CAST(s.org_id AS TEXT) \
+                 WHERE CAST(s.org_id AS TEXT) = ? \
+                   AND {entry_predicate} \
+                 ORDER BY s.started_at DESC, s.id ASC \
+                 LIMIT ?"
+            ),
         );
         let rows = sqlx::query(&sql).bind(org_id).bind(limit).fetch_all(&mut *conn).await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -1196,17 +1538,20 @@ impl EncryptedChatHistoryStore {
         }
         if include_rowless_recordings && (items.len() as i64) < limit {
             let rest = limit - items.len() as i64;
+            // `COALESCE` in the shared predicate is a no-op here:
+            // `recordings_index.acknowledged_seq` is `NOT NULL`.
             let sql = portable_conn(
                 conn,
-                "SELECT r.session_id AS session_id, r.acknowledged_seq AS acknowledged_seq \
-                 FROM recordings_index r \
-                 LEFT JOIN sessions s ON s.id = r.session_id \
-                 LEFT JOIN chat_sessions c ON c.session_id = r.session_id AND c.org_id = ? \
-                 WHERE s.id IS NULL \
-                   AND (c.session_id IS NULL OR c.index_source_seq IS NULL \
-                        OR r.acknowledged_seq > c.index_source_seq) \
-                 ORDER BY r.session_id ASC \
-                 LIMIT ?",
+                &format!(
+                    "SELECT r.session_id AS session_id, r.acknowledged_seq AS acknowledged_seq \
+                     FROM recordings_index r \
+                     LEFT JOIN sessions s ON s.id = r.session_id \
+                     LEFT JOIN chat_sessions c ON c.session_id = r.session_id AND c.org_id = ? \
+                     WHERE s.id IS NULL \
+                       AND {entry_predicate} \
+                     ORDER BY r.session_id ASC \
+                     LIMIT ?"
+                ),
             );
             let rows = sqlx::query(&sql).bind(org_id).bind(rest).fetch_all(&mut *conn).await?;
             for row in &rows {
@@ -1362,24 +1707,14 @@ impl EncryptedChatHistoryStore {
         org_id: &str,
         session_id: &str,
     ) -> ChatHistoryResult<Option<(DecryptedChatSession, Vec<u8>, i64)>> {
-        let sql = portable_conn(
-            conn,
-            &format!(
-                "SELECT {ENTRY_COLUMNS}, index_source_seq FROM chat_sessions \
-                 WHERE session_id = ? AND org_id = ? AND session_kind = 'coding'"
-            ),
-        );
-        let Some(row) = sqlx::query(&sql)
-            .bind(session_id)
-            .bind(org_id)
-            .fetch_optional(&mut *conn)
-            .await?
-        else {
+        let Some(stored) = read_entry_row(conn, org_id, session_id).await? else {
             return Ok(None);
         };
-        let hash: Vec<u8> = row.try_get("content_hash")?;
-        let source_seq = row.try_get::<Option<i64>, _>("index_source_seq")?.unwrap_or(0);
-        Ok(Some((self.decrypt_session_row(&row)?, hash, source_seq)))
+        Ok(Some((
+            self.decrypt_session_row(&stored.row)?,
+            stored.content_hash,
+            stored.source_seq,
+        )))
     }
 
     /// Seal an entry's summary and payload under the session's key.
@@ -1424,10 +1759,17 @@ impl EncryptedChatHistoryStore {
         })
     }
 
-    /// Insert or replace an entry's row. With `expected_hash`, only the row
-    /// holding that content hash is replaced (an append's compare-and-set),
-    /// and a lost race is [`ChatHistoryError::InvalidArgument`]; without it,
-    /// a row of another tenant under the same id is refused the same way.
+    /// Insert or replace an entry's row. With `expected`, only the row
+    /// holding that content hash and recording sequence is replaced (an
+    /// append's compare-and-set), and a lost race is
+    /// [`ChatHistoryError::InvalidArgument`]; without it, a row of another
+    /// tenant under the same id is refused the same way.
+    ///
+    /// The sequence is part of the guard because a rebuild can write content
+    /// identical to what the append read while marking the entry
+    /// [`PENDING_SOURCE_SEQ`]; a guard on the hash alone would let the
+    /// append mark that entry covered mid-rebuild. `NULL` compares as `0`,
+    /// as [`read_entry_row`] reads it.
     #[allow(clippy::too_many_arguments)]
     async fn write_entry_row(
         &self,
@@ -1437,7 +1779,7 @@ impl EncryptedChatHistoryStore {
         payload: &ChatConversationPayload,
         sealed: &SealedEntry,
         source_seq: i64,
-        expected_hash: Option<&[u8]>,
+        expected: Option<(&[u8], i64)>,
     ) -> ChatHistoryResult<()> {
         let task_id = payload.extra_metadata.get(keys::TASK_ID).cloned();
         let ahr_path = payload.extra_metadata.get(keys::AHR_PATH).cloned();
@@ -1447,14 +1789,15 @@ impl EncryptedChatHistoryStore {
         let turn_count = i64::try_from(payload.turns.len()).unwrap_or(i64::MAX);
         let uncompressed = i64::try_from(sealed.uncompressed_bytes).unwrap_or(i64::MAX);
         let compressed = i64::try_from(sealed.compressed_bytes).unwrap_or(i64::MAX);
-        let affected = if let Some(expected) = expected_hash {
+        let affected = if let Some((expected_hash, expected_seq)) = expected {
             let sql = portable_conn(
                 conn,
                 "UPDATE chat_sessions SET provider = ?, task_id = ?, ahr_path = ?, \
                      turn_count = ?, uncompressed_bytes = ?, compressed_bytes = ?, \
                      created_at = ?, updated_at = ?, last_synced_at = ?, content_hash = ?, \
                      encrypted_summary_blob = ?, encrypted_payload_blob = ?, index_source_seq = ? \
-                 WHERE session_id = ? AND org_id = ? AND content_hash = ?",
+                 WHERE session_id = ? AND org_id = ? AND content_hash = ? \
+                   AND COALESCE(index_source_seq, 0) = ?",
             );
             sqlx::query(&sql)
                 .bind(&sealed.provider)
@@ -1472,7 +1815,8 @@ impl EncryptedChatHistoryStore {
                 .bind(source_seq)
                 .bind(session_id)
                 .bind(org_id)
-                .bind(expected)
+                .bind(expected_hash)
+                .bind(expected_seq)
                 .execute(&mut *conn)
                 .await?
                 .rows_affected()
@@ -1538,6 +1882,65 @@ impl EncryptedChatHistoryStore {
         }
         Ok(())
     }
+}
+
+/// The sealed row of an entry as read, not yet decrypted
+/// ([`read_entry_row`]).
+struct StoredEntryRow {
+    row: sqlx::any::AnyRow,
+    /// The content hash the row holds: an append's compare-and-set guard.
+    content_hash: Vec<u8>,
+    /// The recording sequence the entry covers.
+    source_seq: i64,
+}
+
+/// The sealed row of the entry of `session_id` in `org_id`, if any. Only
+/// fetches; decrypting it is left to the caller, which can do it after the
+/// reading transaction has ended.
+async fn read_entry_row(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+) -> ChatHistoryResult<Option<StoredEntryRow>> {
+    let sql = portable_conn(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS}, index_source_seq FROM chat_sessions \
+             WHERE session_id = ? AND org_id = ? AND session_kind = 'coding'"
+        ),
+    );
+    let Some(row) = sqlx::query(&sql)
+        .bind(session_id)
+        .bind(org_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let content_hash: Vec<u8> = row.try_get("content_hash")?;
+    let source_seq = row.try_get::<Option<i64>, _>("index_source_seq")?.unwrap_or(0);
+    Ok(Some(StoredEntryRow {
+        row,
+        content_hash,
+        source_seq,
+    }))
+}
+
+/// What an append writes back to an entry, built from the entry as read
+/// ([`EncryptedChatHistoryStore::build_session_index_append`]).
+struct PreparedSessionIndexAppend {
+    payload: ChatConversationPayload,
+    sealed: SealedEntry,
+    /// The recording sequence the written entry covers.
+    source_seq: i64,
+    /// The content hash the entry was read with: the compare-and-set's guard.
+    expected_hash: Vec<u8>,
+    /// The `index_source_seq` the entry was read with (`NULL` as `0`): the
+    /// guard's other half.
+    expected_source_seq: i64,
+    tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
+    /// The text turns the append adds.
+    added: usize,
 }
 
 /// An entry sealed for writing.
@@ -1754,6 +2157,144 @@ async fn insert_tokens(
         query.execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// A signed tenant transaction on `db`, its error as a store error.
+async fn begin_tenant_tx<'a>(
+    db: &'a crate::Database,
+    org_id: &str,
+) -> ChatHistoryResult<sqlx::Transaction<'a, sqlx::Any>> {
+    db.begin_tenant_tx(org_id).await.map_err(|error| match error {
+        crate::Error::Database(error) => ChatHistoryError::Database(error),
+        other => ChatHistoryError::DatabaseOpen(other.to_string()),
+    })
+}
+
+/// The blind-index rows of one session, of every tenant (the caller keeps
+/// its own). Only `idx_chat_blind_index_session` can serve it.
+const SESSION_TOKENS_SQL: &str =
+    "SELECT token_hmac, token_kind, org_id FROM chat_blind_index WHERE session_id = ?";
+
+/// Delete a session's blind-index rows in its tenant (binds: session, org).
+///
+/// SQLite plans `session_id = ? AND org_id = ?` on
+/// `idx_chat_blind_index_org_token` (`org_id = ?`) unless `ANALYZE` has told it
+/// the session index is narrower, and with one tenant that is a scan of the
+/// whole index under the write lock (#676). The unary `+` keeps `org_id` out
+/// of index selection
+/// (<https://sqlite.org/optoverview.html#disqualifying_where_clause_terms_using_unary_>);
+/// PostgreSQL has no unary `+` on text and plans from its own statistics.
+fn delete_session_tokens_sql(conn: &mut sqlx::AnyConnection) -> &'static str {
+    if crate::db_time::conn_is_postgres(conn) {
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?"
+    } else {
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND +org_id = ?"
+    }
+}
+
+/// Delete `count` tokens of one kind from a session's blind index (binds:
+/// session, org, kind, then the token hashes). Each row is found by its key.
+fn delete_tokens_sql(count: usize) -> String {
+    format!(
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ? AND token_kind = ? \
+         AND token_hmac IN ({})",
+        vec!["?"; count].join(", ")
+    )
+}
+
+/// What a session's blind index must gain and lose to hold a new token set
+/// ([`token_difference`]).
+struct TokenDifference {
+    /// Tokens the new entry has and the index lacks, in the entry's order.
+    missing: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
+    /// Rows the index holds that the new entry lacks, as `(token_hmac,
+    /// token_kind)`, sorted.
+    stale: Vec<(Vec<u8>, i64)>,
+}
+
+/// Compare the blind index of `session_id` in `org_id` with `tokens`, reading
+/// the session's rows through `idx_chat_blind_index_session`
+/// ([`SESSION_TOKENS_SQL`]; a filter on `org_id` in SQL would let SQLite plan
+/// on the tenant's whole range, #676). Both [`replace_tokens`] and
+/// [`EncryptedChatHistoryStore::replace_session_index_in_batches`] write
+/// exactly this difference.
+async fn token_difference(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    tokens: &[([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)],
+) -> ChatHistoryResult<TokenDifference> {
+    let sql = portable_conn(conn, SESSION_TOKENS_SQL);
+    let rows = sqlx::query(&sql).bind(session_id).fetch_all(&mut *conn).await?;
+    let mut held: BTreeSet<(Vec<u8>, i64)> = BTreeSet::new();
+    for row in &rows {
+        // Another tenant's rows under the same id are neither kept nor
+        // removed, as the delete by session and tenant left them.
+        if row.try_get::<String, _>("org_id")? == org_id {
+            held.insert((row.try_get("token_hmac")?, row.try_get("token_kind")?));
+        }
+    }
+    let mut missing = Vec::new();
+    for (hmac, kind) in tokens {
+        if !held.remove(&(hmac.to_vec(), i64::from(kind.as_i32()))) {
+            missing.push((*hmac, *kind));
+        }
+    }
+    // What is left of `held` is no longer wanted.
+    Ok(TokenDifference {
+        missing,
+        stale: held.into_iter().collect(),
+    })
+}
+
+/// Delete the rows `stale` names (`(token_hmac, token_kind)`) from the blind
+/// index of `session_id` in `org_id`, each found by its full key: one
+/// statement per kind and [`ID_CHUNK`] tokens ([`delete_tokens_sql`]).
+async fn delete_tokens(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    stale: &[(Vec<u8>, i64)],
+) -> ChatHistoryResult<()> {
+    let mut by_kind: BTreeMap<i64, Vec<&[u8]>> = BTreeMap::new();
+    for (hmac, kind) in stale {
+        by_kind.entry(*kind).or_default().push(hmac);
+    }
+    for (kind, hmacs) in &by_kind {
+        for chunk in hmacs.chunks(ID_CHUNK) {
+            let sql = portable_conn(conn, &delete_tokens_sql(chunk.len()));
+            let mut query = sqlx::query(&sql).bind(session_id).bind(org_id).bind(*kind);
+            for hmac in chunk {
+                query = query.bind(hmac.to_vec());
+            }
+            query.execute(&mut *conn).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the blind index of `session_id` in `org_id` hold exactly `tokens`,
+/// writing only the difference from what it holds.
+///
+/// Every finalize rebuilds a session's entry, and the appends before it have
+/// usually inserted nearly all of its tokens already. Deleting every token and
+/// inserting them again rewrote tens of thousands of index entries per
+/// rebuild, each a random page of a large index, all under the database's
+/// write lock (#676). Reading the session's tokens costs a range of the
+/// session index and a table lookup per token (the index holds only the
+/// session id); only the tokens that came or went are written. On a
+/// generated 10M-row index with SQLite 3.39.4, an unchanged 50k-token rebuild
+/// went from ~30 s and 205k page writes to ~20 ms and none, and one with 5%
+/// of its tokens changed took ~4 s.
+async fn replace_tokens(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    tokens: &[([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)],
+) -> ChatHistoryResult<()> {
+    let difference = token_difference(conn, org_id, session_id, tokens).await?;
+    delete_tokens(conn, org_id, session_id, &difference.stale).await?;
+    insert_tokens(conn, org_id, session_id, &difference.missing).await
 }
 
 /// The sessions of `org_id` whose blind index holds every probe.
@@ -1984,9 +2525,272 @@ mod tests {
         }
     }
 
+    /// The blind-index rows of one session, as sorted token keys.
+    async fn rows_of(db: &crate::Database, org: &str, session: &str) -> Vec<(Vec<u8>, i64)> {
+        sqlx::query(
+            "SELECT token_hmac, token_kind FROM chat_blind_index \
+             WHERE session_id = ? AND org_id = ? ORDER BY token_hmac, token_kind",
+        )
+        .bind(session)
+        .bind(org)
+        .fetch_all(db.pool())
+        .await
+        .expect("rows")
+        .iter()
+        .map(|row| (row.get("token_hmac"), row.get("token_kind")))
+        .collect()
+    }
+
+    /// FSA13 (Fleet-Session-Archive.md §4 "How a rebuild writes"): a
+    /// replacement in batches leaves exactly the rows and entry of a
+    /// replacement in one transaction, removes the rows of text the new entry
+    /// no longer holds, and refuses another tenant's id without leaving rows
+    /// behind. On a SQLite file, in batches of 7 rows, so every step spans
+    /// many transactions.
+    #[tokio::test]
+    async fn a_replacement_in_batches_equals_one_in_a_single_transaction() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([9; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        let old = "the walrus plan about pelican migrations";
+        let new = "the walrus plan about heron migrations and otters";
+        {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            store
+                .replace_session_index(&mut conn, &doc("org-a", "single", new))
+                .await
+                .expect("single transaction");
+        }
+        for text in [old, new] {
+            let prepared =
+                store.prepare_session_index(&doc("org-a", "batched", text)).expect("prepare");
+            assert!(prepared.token_count() > 7, "spans several batches");
+            store
+                .replace_session_index_in_batches(&db, &prepared, 7)
+                .await
+                .expect("in batches");
+        }
+        assert_eq!(
+            rows_of(&db, "org-a", "batched").await,
+            rows_of(&db, "org-a", "single").await,
+            "the same rows as one transaction: pelican's are gone, heron's and otter's are there"
+        );
+        let covered: Option<i64> = sqlx::query_scalar(
+            "SELECT index_source_seq FROM chat_sessions WHERE session_id = 'batched'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("entry row");
+        assert_eq!(
+            covered,
+            Some(1),
+            "the recording sequence is set once the rows are written"
+        );
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let search = |q: &str| SessionIndexQuery {
+            query: q.to_string(),
+            agent: None,
+            limit: 5,
+        };
+        let otters = store
+            .search_session_index(&mut conn, "org-a", &search("otters"))
+            .await
+            .expect("otters");
+        let mut ids: Vec<&str> = otters.hits.iter().map(|hit| hit.session_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["batched", "single"]);
+        let pelican = store
+            .search_session_index(&mut conn, "org-a", &search("pelican"))
+            .await
+            .expect("pelican");
+        assert!(pelican.hits.is_empty(), "{:?}", pelican.hits);
+        drop(conn);
+
+        // Another tenant's id: refused, and none of its rows stay.
+        let prepared = store
+            .prepare_session_index(&doc("org-b", "batched", "a heron of another tenant"))
+            .expect("prepare");
+        let refused = store.replace_session_index_in_batches(&db, &prepared, 7).await;
+        assert!(
+            matches!(refused, Err(ChatHistoryError::InvalidArgument(_))),
+            "{refused:?}"
+        );
+        assert!(rows_of(&db, "org-b", "batched").await.is_empty());
+        db.close().await;
+    }
+
     /// On the migrated SQLite database: another tenant's entry under the same
     /// id is never overwritten, an append to a missing entry asks for a
     /// rebuild, and a search names its tenant.
+    /// FSA13 (Fleet-Session-Archive.md §4 "How a rebuild writes"): a
+    /// replacement in batches that stops part-way (a trigger refuses its rows
+    /// after a few batches, as a crash between them would stop it) leaves
+    /// its entry marked [`PENDING_SOURCE_SEQ`], so it is in the catch-up
+    /// backlog; a live append to it keeps it there instead of marking it
+    /// covered; and one completed replacement takes it out, with exactly the
+    /// rows of a replacement in one transaction (the stopped one's extra
+    /// rows gone). The trigger is the only stand-in: SQLite cannot be killed
+    /// between two commits of one test process.
+    #[tokio::test]
+    async fn an_interrupted_replacement_stays_in_the_backlog_until_one_completes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([9; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        async fn backlog(db: &crate::Database) -> Vec<String> {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            EncryptedChatHistoryStore::session_index_backlog(&mut conn, "org-a", true, 10)
+                .await
+                .expect("backlog")
+                .into_iter()
+                .map(|item| item.session_id)
+                .collect()
+        }
+        async fn covered(db: &crate::Database) -> Option<i64> {
+            sqlx::query_scalar(
+                "SELECT index_source_seq FROM chat_sessions WHERE session_id = 'stopped'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("entry row")
+        }
+        // A rowless recording at sequence 1, its entry complete.
+        sqlx::query(
+            "INSERT INTO recordings_index (session_id, events_ahr_path, acknowledged_seq) \
+             VALUES ('stopped', 'events.ahr', 1)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("recording row");
+        let first = doc("org-a", "stopped", "the walrus plan about heron migrations");
+        let prepared = store.prepare_session_index(&first).expect("prepare");
+        store
+            .replace_session_index_in_batches(&db, &prepared, 7)
+            .await
+            .expect("in batches");
+        assert!(
+            backlog(&db).await.is_empty(),
+            "a complete entry is not stale"
+        );
+
+        // A second replacement stops part-way: the database refuses its
+        // rows once ten of them are written, as a crash between batches
+        // would leave it.
+        let complete = rows_of(&db, "org-a", "stopped").await.len();
+        sqlx::query(&format!(
+            "CREATE TRIGGER fsa13_stop BEFORE INSERT ON chat_blind_index \
+             WHEN NEW.session_id = 'stopped' AND \
+                  (SELECT count(*) FROM chat_blind_index WHERE session_id = 'stopped') >= {} \
+             BEGIN SELECT RAISE(ABORT, 'stopped part-way'); END",
+            complete + 10
+        ))
+        .execute(db.pool())
+        .await
+        .expect("trigger");
+        let second = doc(
+            "org-a",
+            "stopped",
+            "the walrus plan about pelican and cormorant migrations",
+        );
+        let prepared = store.prepare_session_index(&second).expect("prepare");
+        let stopped = store.replace_session_index_in_batches(&db, &prepared, 7).await;
+        assert!(stopped.is_err(), "the trigger stopped it: {stopped:?}");
+        sqlx::query("DROP TRIGGER fsa13_stop")
+            .execute(db.pool())
+            .await
+            .expect("drop trigger");
+        let written = rows_of(&db, "org-a", "stopped").await.len();
+        assert!(
+            written > complete && written <= complete + 10,
+            "whole batches were written before it stopped: {written} of {complete} + 10"
+        );
+        assert_eq!(
+            covered(&db).await,
+            Some(PENDING_SOURCE_SEQ),
+            "the entry stays marked"
+        );
+        assert_eq!(backlog(&db).await, ["stopped"]);
+
+        // A live append to the pending entry keeps it pending.
+        let otters = SessionIndexEntry {
+            event_idx: Some(2),
+            kind: IndexedTurnKind::UserMessage,
+            text: "and the otters".to_string(),
+            created_at: None,
+        };
+        let appended = {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            store
+                .append_session_index(
+                    &mut conn,
+                    &SessionIndexAppend {
+                        org_id: "org-a".to_string(),
+                        session_id: "stopped".to_string(),
+                        entries: vec![otters.clone()],
+                        source_seq: 2,
+                        ..SessionIndexAppend::default()
+                    },
+                )
+                .await
+                .expect("append")
+        };
+        assert!(
+            matches!(appended, SessionIndexAppendOutcome::Appended { .. }),
+            "{appended:?}"
+        );
+        assert_eq!(covered(&db).await, Some(PENDING_SOURCE_SEQ));
+        sqlx::query(
+            "UPDATE recordings_index SET acknowledged_seq = 2 WHERE session_id = 'stopped'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("recording advanced");
+        assert_eq!(
+            backlog(&db).await,
+            ["stopped"],
+            "still stale after the append"
+        );
+
+        // The catch-up's rebuild completes: out of the backlog, every row back.
+        let mut rebuilt = second.clone();
+        rebuilt.entries.push(otters);
+        rebuilt.source_seq = 2;
+        let prepared = store.prepare_session_index(&rebuilt).expect("prepare");
+        store
+            .replace_session_index_in_batches(&db, &prepared, 7)
+            .await
+            .expect("in batches");
+        assert_eq!(covered(&db).await, Some(2));
+        assert!(backlog(&db).await.is_empty(), "rebuilt once, then current");
+        let mut reference = rebuilt.clone();
+        reference.session_id = "reference".to_string();
+        {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            store
+                .replace_session_index(&mut conn, &reference)
+                .await
+                .expect("single transaction");
+        }
+        assert_eq!(
+            rows_of(&db, "org-a", "stopped").await,
+            rows_of(&db, "org-a", "reference").await
+        );
+        db.close().await;
+    }
+
     #[tokio::test]
     async fn entries_belong_to_their_tenant() {
         let db = crate::Database::open_in_memory().await.expect("database");
@@ -2043,6 +2847,446 @@ mod tests {
             .await
             .expect("append");
         assert_eq!(missing, SessionIndexAppendOutcome::Missing);
+    }
+
+    /// A session whose text is the distinct words `w<n>` for `n` in `words`,
+    /// a hundred words per user message.
+    fn large_doc(org: &str, session: &str, words: std::ops::Range<usize>) -> SessionIndexDocument {
+        let words: Vec<String> = words.map(|n| format!("w{n}")).collect();
+        SessionIndexDocument {
+            entries: words
+                .chunks(100)
+                .zip(1..)
+                .map(|(chunk, idx)| SessionIndexEntry {
+                    event_idx: Some(idx),
+                    kind: IndexedTurnKind::UserMessage,
+                    text: chunk.join(" "),
+                    created_at: None,
+                })
+                .collect(),
+            ..doc(org, session, "")
+        }
+    }
+
+    /// The blind-index tokens `session` holds.
+    async fn session_tokens(
+        conn: &mut sqlx::AnyConnection,
+        session: &str,
+    ) -> BTreeSet<(Vec<u8>, i64)> {
+        sqlx::query("SELECT token_hmac, token_kind FROM chat_blind_index WHERE session_id = ?")
+            .bind(session)
+            .fetch_all(&mut *conn)
+            .await
+            .expect("tokens")
+            .iter()
+            .map(|row| (row.get("token_hmac"), row.get("token_kind")))
+            .collect()
+    }
+
+    /// The rows the connection has inserted, updated or deleted so far
+    /// (<https://sqlite.org/lang_corefunc.html#total_changes>).
+    async fn rows_written(conn: &mut sqlx::AnyConnection) -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("total_changes")
+    }
+
+    /// #676: rebuilding the entry of a large session writes only the
+    /// blind-index tokens that changed. Every finalize rebuilds the entry, and
+    /// a rebuild that deleted all of a session's tokens and inserted them again
+    /// held the database's write lock for ~10 s for 10k tokens and ~90 s for
+    /// 115k on the fleet hub, timing out every other request waiting for a
+    /// connection. The work under the lock is bounded here by the rows written,
+    /// which wall time on a shared test host cannot bound reliably.
+    #[tokio::test]
+    async fn a_rebuild_writes_only_the_tokens_that_changed() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([7; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let first = large_doc("org-a", "s-big", 0..50_000);
+        let started = std::time::Instant::now();
+        store.replace_session_index(&mut conn, &first).await.expect("index");
+        let indexed_in = started.elapsed();
+        let held = session_tokens(&mut conn, "s-big").await;
+        assert!(held.len() >= 50_000, "{} tokens", held.len());
+
+        // A finalize after the appends indexed every event: nothing changed.
+        let before = rows_written(&mut conn).await;
+        let started = std::time::Instant::now();
+        store.replace_session_index(&mut conn, &first).await.expect("rebuild");
+        let rebuilt_in = started.elapsed();
+        let written = rows_written(&mut conn).await - before;
+        assert!(
+            written <= 1,
+            "an unchanged rebuild of {} tokens wrote {written} rows, the entry's own row \
+             being 1 (indexed in {indexed_in:?}, rebuilt in {rebuilt_in:?})",
+            held.len()
+        );
+        assert_eq!(session_tokens(&mut conn, "s-big").await, held);
+
+        // A twentieth of the words replaced: only their tokens are written,
+        // and the entry ends with exactly the tokens a fresh entry of the same
+        // events has.
+        let changed = large_doc("org-a", "s-big", 2_500..52_500);
+        let before = rows_written(&mut conn).await;
+        store.replace_session_index(&mut conn, &changed).await.expect("rebuild");
+        let written = rows_written(&mut conn).await - before;
+        store
+            .replace_session_index(&mut conn, &large_doc("org-a", "s-ref", 2_500..52_500))
+            .await
+            .expect("reference");
+        let reference = session_tokens(&mut conn, "s-ref").await;
+        assert_eq!(session_tokens(&mut conn, "s-big").await, reference);
+        let difference = held.symmetric_difference(&reference).count();
+        assert!(
+            written <= i64::try_from(difference).expect("count") + 1,
+            "a rebuild changing {difference} of {} tokens wrote {written} rows",
+            reference.len()
+        );
+    }
+
+    /// #676 for the server's rebuild (FSA13,
+    /// [`EncryptedChatHistoryStore::replace_session_index_in_batches`]): an
+    /// unchanged rebuild in batches writes no blind-index row, only its entry
+    /// row, and one with a twentieth of its words replaced writes at most the
+    /// difference and leaves exactly a fresh entry's tokens. The batches run on
+    /// several pooled connections, so a counter that triggers keep in the
+    /// database stands in for `total_changes()`, which counts one connection.
+    #[tokio::test]
+    async fn a_rebuild_in_batches_writes_only_the_tokens_that_changed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([7; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        for sql in [
+            "CREATE TABLE token_writes (n INTEGER NOT NULL)",
+            "INSERT INTO token_writes VALUES (0)",
+            "CREATE TRIGGER token_inserted AFTER INSERT ON chat_blind_index \
+             BEGIN UPDATE token_writes SET n = n + 1; END",
+            "CREATE TRIGGER token_deleted AFTER DELETE ON chat_blind_index \
+             BEGIN UPDATE token_writes SET n = n + 1; END",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.expect("counter");
+        }
+        let token_writes = || async {
+            sqlx::query_scalar::<_, i64>("SELECT n FROM token_writes")
+                .fetch_one(db.pool())
+                .await
+                .expect("token writes")
+        };
+        let rebuild = |doc: SessionIndexDocument| {
+            let store = &store;
+            let db = &db;
+            async move {
+                let prepared = store.prepare_session_index(&doc).expect("prepare");
+                store
+                    .replace_session_index_in_batches(db, &prepared, SESSION_INDEX_WRITE_BATCH_ROWS)
+                    .await
+                    .expect("in batches");
+            }
+        };
+        let held_tokens = |session: &'static str| {
+            let db = &db;
+            async move {
+                let mut conn = db.pool().acquire().await.expect("connection");
+                session_tokens(&mut conn, session).await
+            }
+        };
+        rebuild(large_doc("org-a", "s-big", 0..20_000)).await;
+        let held = held_tokens("s-big").await;
+        assert!(held.len() >= 20_000, "{} tokens", held.len());
+
+        let before = token_writes().await;
+        rebuild(large_doc("org-a", "s-big", 0..20_000)).await;
+        assert_eq!(
+            token_writes().await - before,
+            0,
+            "an unchanged rebuild of {} tokens writes only its entry row",
+            held.len()
+        );
+        assert_eq!(held_tokens("s-big").await, held);
+        let covered: Option<i64> = sqlx::query_scalar(
+            "SELECT index_source_seq FROM chat_sessions WHERE session_id = 's-big'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("entry row");
+        assert_eq!(covered, Some(1), "the entry row is marked covered again");
+
+        let before = token_writes().await;
+        rebuild(large_doc("org-a", "s-big", 1_000..21_000)).await;
+        let written = token_writes().await - before;
+        rebuild(large_doc("org-a", "s-ref", 1_000..21_000)).await;
+        let reference = held_tokens("s-ref").await;
+        assert_eq!(held_tokens("s-big").await, reference);
+        let difference = held.symmetric_difference(&reference).count();
+        assert!(
+            written <= i64::try_from(difference).expect("count"),
+            "a rebuild changing {difference} of {} tokens wrote {written} blind-index rows",
+            reference.len()
+        );
+        db.close().await;
+    }
+
+    /// An append's compare-and-set guards the entry's recording sequence as
+    /// well as its content hash (Fleet-Session-Archive.md §4 "How a rebuild
+    /// writes"). The append reads the entry, then a rebuild writes content
+    /// identical to what it read but marks the entry pending
+    /// ([`PENDING_SOURCE_SEQ`]), as a rebuild's first step does before its
+    /// blind index is complete. The append must lose the race and read
+    /// again; a guard on the hash alone let it mark the entry covered
+    /// mid-rebuild, hiding it from catch-up.
+    #[tokio::test]
+    async fn an_append_loses_its_compare_and_set_to_a_rebuild_that_marked_the_entry_pending() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([5; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        store
+            .replace_session_index(&mut conn, &doc("org-a", "live", "the walrus plan"))
+            .await
+            .expect("seed entry");
+        let append = SessionIndexAppend {
+            org_id: "org-a".to_string(),
+            session_id: "live".to_string(),
+            entries: vec![SessionIndexEntry {
+                event_idx: Some(2),
+                kind: IndexedTurnKind::AssistantMessage,
+                text: "and the otters".to_string(),
+                created_at: None,
+            }],
+            source_seq: 2,
+            ..SessionIndexAppend::default()
+        };
+        let stored =
+            read_entry_row(&mut conn, "org-a", "live").await.expect("read").expect("entry");
+        assert_ne!(
+            stored.source_seq, PENDING_SOURCE_SEQ,
+            "the seeded entry is covered"
+        );
+        let prepared = store.build_session_index_append(&append, &stored).expect("prepared");
+
+        let hash_before: Vec<u8> =
+            sqlx::query_scalar("SELECT content_hash FROM chat_sessions WHERE session_id = 'live'")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("hash");
+        sqlx::query("UPDATE chat_sessions SET index_source_seq = ? WHERE session_id = 'live'")
+            .bind(PENDING_SOURCE_SEQ)
+            .execute(&mut *conn)
+            .await
+            .expect("the rebuild marks the entry pending");
+
+        let outcome = store
+            .write_session_index_append(&mut conn, &append, &prepared)
+            .await
+            .expect("write");
+        assert!(
+            matches!(outcome, SessionIndexAppendOutcome::Conflict),
+            "the append overwrote an entry a rebuild had marked pending: {outcome:?}"
+        );
+        let (hash_after, seq_after): (Vec<u8>, Option<i64>) = sqlx::query_as(
+            "SELECT content_hash, index_source_seq FROM chat_sessions WHERE session_id = 'live'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("row");
+        assert_eq!(
+            hash_after, hash_before,
+            "the entry is as the rebuild left it"
+        );
+        assert_eq!(
+            seq_after,
+            Some(PENDING_SOURCE_SEQ),
+            "the entry stays pending"
+        );
+        drop(conn);
+        db.close().await;
+    }
+
+    /// A live append waits for a concurrent SQLite writer instead of failing
+    /// with `database is locked` (State-Persistence.md "Concurrency and
+    /// Locking": a transaction that will write must write first;
+    /// Fleet-Session-Archive.md §4 "Never twice").
+    ///
+    /// On a SQLite file in WAL mode, a second connection holds the writer
+    /// (`BEGIN IMMEDIATE` and an uncommitted write to another session's entry)
+    /// when the append starts, and commits 200 ms later; a third holds a read
+    /// snapshot from before the append to after it, as a long search or
+    /// history listing does. An append that read its entry in the
+    /// transaction that then writes it could not be promoted to a writer:
+    /// SQLite answers that at once with `SQLITE_BUSY` (5), without waiting on
+    /// `busy_timeout`, or with `SQLITE_BUSY_SNAPSHOT` (517) once the other
+    /// writer has committed. The fleet hub logged both, about 300 an hour
+    /// (issues/2026-11-14-live-session-index-appends-and-svid-renewals-fail-with-database-is-locked.org).
+    /// The reader blocks no writer under WAL; it is here to show that.
+    #[tokio::test]
+    async fn a_live_append_waits_for_a_concurrent_sqlite_writer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(db.pool())
+            .await
+            .expect("mode");
+        assert_eq!(
+            journal_mode.to_ascii_lowercase(),
+            "wal",
+            "the hub's journal mode"
+        );
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([5; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            for (session, text) in [("live", "the walrus plan"), ("bystander", "a heron")] {
+                store
+                    .replace_session_index(&mut conn, &doc("org-a", session, text))
+                    .await
+                    .expect("seed entry");
+            }
+        }
+
+        let mut reader = db.pool().acquire().await.expect("reader connection");
+        sqlx::query("BEGIN").execute(&mut *reader).await.expect("begin reader");
+        let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions")
+            .fetch_one(&mut *reader)
+            .await
+            .expect("reader snapshot");
+        assert_eq!(seen, 2);
+
+        let mut writer = db.pool().acquire().await.expect("writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *writer)
+            .await
+            .expect("take the writer");
+        sqlx::query(
+            "UPDATE chat_sessions SET last_synced_at = '2026-11-14T00:00:00Z' \
+             WHERE session_id = 'bystander'",
+        )
+        .execute(&mut *writer)
+        .await
+        .expect("uncommitted write");
+
+        let append = SessionIndexAppend {
+            org_id: "org-a".to_string(),
+            session_id: "live".to_string(),
+            entries: vec![SessionIndexEntry {
+                event_idx: Some(2),
+                kind: IndexedTurnKind::AssistantMessage,
+                text: "and the otters".to_string(),
+                created_at: None,
+            }],
+            source_seq: 2,
+            ..SessionIndexAppend::default()
+        };
+        let started = std::time::Instant::now();
+        let release_writer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await.expect("commit the writer");
+        };
+        let append_and_time = async {
+            let appended = store.append_session_index_retrying(&db, &append, 3).await;
+            (appended, started.elapsed())
+        };
+        let ((appended, elapsed), ()) = tokio::join!(append_and_time, release_writer);
+        let appended = appended.unwrap_or_else(|error| {
+            panic!("the append must wait for the writer, not fail after {elapsed:?}: {error}")
+        });
+        assert!(
+            elapsed >= std::time::Duration::from_millis(190),
+            "the append finished after {elapsed:?}, before the writer committed"
+        );
+        assert_eq!(appended, SessionIndexAppendOutcome::Appended { added: 1 });
+        sqlx::query("COMMIT").execute(&mut *reader).await.expect("end reader");
+        drop((reader, writer));
+
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let found = store
+            .search_session_index(
+                &mut conn,
+                "org-a",
+                &SessionIndexQuery {
+                    query: "otters".to_string(),
+                    agent: None,
+                    limit: 5,
+                },
+            )
+            .await
+            .expect("search");
+        let ids: Vec<&str> = found.hits.iter().map(|hit| hit.session_id.as_str()).collect();
+        assert_eq!(ids, ["live"], "the appended text is indexed");
+        let covered: Option<i64> = sqlx::query_scalar(
+            "SELECT index_source_seq FROM chat_sessions WHERE session_id = 'live'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("entry row");
+        assert_eq!(covered, Some(2));
+        drop(conn);
+        db.close().await;
+    }
+
+    /// #676: without `sqlite_stat1` (every database until something runs
+    /// `ANALYZE`), the statements that read or delete one session's tokens
+    /// find them by session or by key, never by a scan of the tenant's range
+    /// of `idx_chat_blind_index_org_token` (with one tenant, the whole index).
+    #[tokio::test]
+    async fn session_token_statements_never_scan_the_tenant() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let analyzed: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("sqlite_stat1");
+        assert_eq!(analyzed, 0, "the planner decides without statistics");
+        let statements = [
+            SESSION_TOKENS_SQL.to_string(),
+            delete_session_tokens_sql(&mut conn).to_string(),
+            delete_tokens_sql(3),
+        ];
+        for sql in &statements {
+            let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .fetch_all(&mut *conn)
+                .await
+                .expect("plan")
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            // By session, or by every column of a token's key.
+            assert!(
+                plan.iter().all(|step| step.starts_with("SEARCH ")
+                    && (step.contains("idx_chat_blind_index_session (session_id=?)")
+                        || (step.contains("token_hmac=?")
+                            && step.contains("token_kind=?")
+                            && step.contains("session_id=?")))),
+                "{sql}\nplans as {plan:?}"
+            );
+        }
     }
 
     #[test]

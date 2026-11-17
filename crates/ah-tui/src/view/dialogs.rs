@@ -1431,6 +1431,17 @@ pub fn render_fuzzy_modal(
     }
 }
 
+/// What the agent multi-selector's drawing needs besides its rows: whether the
+/// agents are still loading, and where keyboard focus is (the picker's focus,
+/// TPK-AREQ3).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelSelectionDrawState {
+    /// Show the loading message in place of the list.
+    pub is_loading: bool,
+    /// The filter box or the list.
+    pub focus: crate::view_model::PickerFocus,
+}
+
 /// Render model selection modal with hit regions for +/- controls
 pub fn render_model_selection_modal_with_hit_regions(
     frame: &mut Frame,
@@ -1439,8 +1450,9 @@ pub fn render_model_selection_modal_with_hit_regions(
     area: Rect,
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
-    is_loading: bool,
+    state: ModelSelectionDrawState,
 ) {
+    let ModelSelectionDrawState { is_loading, focus } = state;
     use crate::view_model::MouseAction;
 
     // Calculate modal dimensions - wider for +/- controls
@@ -1507,8 +1519,12 @@ pub fn render_model_selection_modal_with_hit_regions(
     };
 
     // Render input with placeholder text when empty
+    // The filter box is the picker's (TPK-AREQ2, TPK-AREQ3): out of the way
+    // while focus is on the list, which is where the cursor is not.
     let input_text = if modal.input_value.is_empty() {
         Span::styled("Type to search agents...", Style::default().fg(theme.muted))
+    } else if focus == crate::view_model::PickerFocus::List {
+        Span::styled(modal.input_value.as_str(), Style::default().fg(theme.muted))
     } else {
         Span::styled(modal.input_value.as_str(), Style::default().fg(theme.text))
     };
@@ -1518,10 +1534,12 @@ pub fn render_model_selection_modal_with_hit_regions(
     // Set cursor position at the end of the input text.
     // Use unicode display width instead of byte count to handle non-ASCII input
     // correctly (e.g. CJK characters, emoji, accented letters).
-    let cursor_x =
-        input_area.x + unicode_width::UnicodeWidthStr::width(modal.input_value.as_str()) as u16;
-    let cursor_y = input_area.y;
-    frame.set_cursor_position((cursor_x, cursor_y));
+    if focus == crate::view_model::PickerFocus::Filter {
+        let cursor_x =
+            input_area.x + unicode_width::UnicodeWidthStr::width(modal.input_value.as_str()) as u16;
+        let cursor_y = input_area.y;
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
 
     // Options section
     let options_area = layout[1];
@@ -1600,18 +1618,46 @@ pub fn render_model_selection_modal_with_hit_regions(
                         };
 
                         // Use the preformatted text from the filtered option so
-                        // indentation under the group header is preserved.
-                        let name_span = Span::styled(
-                            format!("{:<width$}", text, width = model_name_width as usize),
+                        // indentation under the group header is preserved. The
+                        // characters the filter matched are highlighted as in every
+                        // picker (TPK-AREQ2): the matcher is the picker's, run on the
+                        // name, whose offset in the text is the indentation.
+                        let indent = text.len().saturating_sub(option.name.len());
+                        let ranges: Vec<(usize, usize)> =
+                            crate::view_model::fuzzy_match(&option.name, &modal.input_value)
+                                .map(|m| {
+                                    m.ranges
+                                        .into_iter()
+                                        .map(|(s, e)| (s + indent, e + indent))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        let mut name_spans = super::picker::label_spans(
+                            text,
+                            &ranges,
                             style,
+                            global_idx == modal.selected_index,
                         );
+                        let name_width: usize = name_spans
+                            .iter()
+                            .map(|span| {
+                                unicode_width::UnicodeWidthStr::width(span.content.as_ref())
+                            })
+                            .sum();
+                        if name_width < model_name_width as usize {
+                            name_spans.push(Span::styled(
+                                " ".repeat(model_name_width as usize - name_width),
+                                style,
+                            ));
+                        }
                         let model_name_rect = Rect {
                             x: options_area.x,
                             y,
                             width: model_name_width,
                             height: 1,
                         };
-                        frame.render_widget(Paragraph::new(Line::from(name_span)), model_name_rect);
+                        frame
+                            .render_widget(Paragraph::new(Line::from(name_spans)), model_name_rect);
 
                         // Register hit region for model name selection - use global_idx (from filtered list)
                         hit_registry
@@ -2290,7 +2336,7 @@ mod tests {
                     area,
                     &theme,
                     &mut hit_registry,
-                    false,
+                    ModelSelectionDrawState::default(),
                 );
             })
             .unwrap();
@@ -2376,7 +2422,7 @@ mod tests {
                     area,
                     &theme,
                     &mut hit_registry,
-                    false,
+                    ModelSelectionDrawState::default(),
                 );
             })
             .unwrap();

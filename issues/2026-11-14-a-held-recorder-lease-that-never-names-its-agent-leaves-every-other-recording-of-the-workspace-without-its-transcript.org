@@ -1,0 +1,55 @@
+#+TITLE: A held recorder lease that never names its agent leaves every other recording of the workspace without its transcript (no transcript usage, $0.00 and 0% ctx)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 0957d4d60c (pin 21, m1, macOS); ah 0.6.17-dev (channel release); Claude Code 2.1.322
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs (other_recordings, held_lease_agent); crates/ah-agents/src/session_watchers/session_attribution.rs (verdict)
+  :END:
+
+* Observed
+
+  macOS UX hunt (ux-hunt11). A Claude Code session launched with =ai
+  --ah-lite claude= in a checkout where other Claude sessions run keeps its
+  status row at =$0.00 • $0.00/h= and =0% ctx= after real turns, and its
+  recording holds no usage record at all (=ah session cost <recording.ahr>=:
+  "0 requests"), although the agent's transcript carries =message.usage= for
+  every request. The transcript fallback of LRC-AREQ1 is the only usage
+  source the device has while the remote proxy's records are missing (the
+  2026-11-13 issue), so the row shows nothing.
+
+  The debug log of a probe launch (=ah --log-file ... --log-level debug claude ...=):
+
+  #+begin_example
+  another recording holds this native home's lease for the workspace; joining it,
+    following only the sessions the agent's session map names for this recording's agent
+  recorder session watcher: not following a native session of this workspace that is
+    not this recording's child's ... attribution=Unmapped has_session_map=true
+  #+end_example
+
+  The session map is fine: =~/.claude/sessions/<pid>.json= names the probe's
+  session for a live claude whose parent chain reaches the recorded agent.
+  The verdict is =Unmapped= because =other_recordings= reports =unknown=:
+  the workspace's main lease
+  (=$TMPDIR/ah-native-session-leases/recorder-workspace-<hash>.lock=) is held
+  by a recorder that has run since the day before, and the file is empty.
+  It never named its agent. =held_lease_agent= reads a held lease that names
+  no pid as "a recording whose agent is not known yet", and =verdict= then
+  places no session at all. "Not yet" becomes "never": as long as that one
+  recording lives, every other recording of the workspace follows none of
+  its own sessions.
+
+* Expected
+
+  A held lease that has not named its agent within the time a recording
+  takes to start its agent (seconds) does not stop other recordings from
+  placing their own sessions. A lease that is still within that window keeps
+  today's rule.
+
+* Evidence
+
+  - Lease directory listing: the main lease 0 bytes, held by an =ah claude=
+    started 2026-11-13 21:45; the companion leases each name an agent pid.
+  - The probe's transcript holds request =req_011Ch3TYZ...= (sonnet) with
+    usage; neither the recording nor the hub's timeline carries it.

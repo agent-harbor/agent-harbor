@@ -411,7 +411,7 @@ pub fn build_follower_session_view_deps(
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
         terminal_rows: 40,
-        scrollback: 1_000_000,
+        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
         // A followed session is live, not a review of a finished recording:
         // `LiveRecording` shows no task composer and keeps the newest output
         // on screen (a review starts with the composer up, which suspends
@@ -519,7 +519,7 @@ pub fn build_shared_view_session_deps(
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
         terminal_rows: 40,
-        scrollback: 1_000_000,
+        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
         is_replay_mode: true,
     };
     // A shared view never feeds the native grid, but the loop still builds a
@@ -1836,6 +1836,8 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
     // the tests can drive the real blocking decider on `PendingRegistry`.
     use ah_sudo_broker::ApprovalDecider as _;
@@ -1886,7 +1888,7 @@ mod tests {
             .arg("-c")
             .arg(&command_line)
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .expect("execute quoted external editor command");
         let marker = workspace.path().join("AH-EXTERNAL-EDITOR-INJECTION");
         let mut log_file = std::fs::File::create(&log).expect("create external editor test log");

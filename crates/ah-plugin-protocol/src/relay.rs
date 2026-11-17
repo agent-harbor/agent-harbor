@@ -12,7 +12,9 @@
 
 use crate::activity::ActivityFeed;
 use crate::inbox::{InboxActionKind, InboxModel};
-use crate::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
+use crate::messages::{
+    PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
+};
 use serde::{Deserialize, Serialize};
 
 /// The SSE event name used for plugin web frames on the shared fan-out.
@@ -27,6 +29,18 @@ pub const TUI_FRAME_EVENT: &str = "plugin.panel.tui.frame";
 /// fan-out — the consuming surface (`ah-tui`) places + clamps each via
 /// [`crate::slot::place_slot`] into its host-managed status-bar location (X8b).
 pub const SLOT_FRAME_EVENT: &str = "plugin.slot.frame";
+
+/// The SSE event name carrying a `slot/upsert` (protocol 1.1): a status row
+/// widget's typed content, which the session viewer fits and degrades like its
+/// own widgets. The payload is the [`SlotUpsertParams`] as the plugin sent them;
+/// the viewer sanitizes and rate-caps them.
+pub const SLOT_UPSERT_EVENT: &str = "plugin.slot.upsert";
+
+/// The SSE event name carrying the plugin host's state: whether it is up, and
+/// the status row widgets each of its plugins declares
+/// ([`crate::slot::declared_status_bar_widgets`]). While the host is down its
+/// plugins are unhealthy and their widgets take no space.
+pub const HOST_STATE_EVENT: &str = "plugin.host.state";
 
 /// The SSE event name carrying a host-ordered inbox card **snapshot** (X7b). The
 /// browser renders the cards in the given order — the host owns ordering + the
@@ -139,6 +153,42 @@ pub fn slot_frame_to_sse(params: &SlotFrameParams) -> SseEvent {
     SseEvent {
         event: SLOT_FRAME_EVENT.to_string(),
         data: serde_json::to_string(&payload).expect("slot frame payload serializes"),
+    }
+}
+
+/// Build the SSE event for a `slot/upsert`.
+pub fn slot_upsert_to_sse(params: &SlotUpsertParams) -> SseEvent {
+    SseEvent {
+        event: SLOT_UPSERT_EVENT.to_string(),
+        data: serde_json::to_string(params).expect("slot upsert serializes"),
+    }
+}
+
+/// One plugin of a [`HostStatePayload`]: its id and the status row widgets
+/// (slot ids) its manifest declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPlugin {
+    pub id: String,
+    #[serde(default)]
+    pub status_bar_widgets: Vec<String>,
+}
+
+/// The payload of [`HOST_STATE_EVENT`]: whether the plugin host is up, and the
+/// plugins of its latest `hello` for this tenant. A host that went down keeps
+/// its plugin list, so a template naming their widgets stays valid while the
+/// host restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStatePayload {
+    pub up: bool,
+    pub plugins: Vec<HostPlugin>,
+}
+
+/// Build the SSE event for the host's state.
+pub fn host_state_to_sse(payload: &HostStatePayload) -> SseEvent {
+    SseEvent {
+        event: HOST_STATE_EVENT.to_string(),
+        data: serde_json::to_string(payload).expect("host state serializes"),
     }
 }
 

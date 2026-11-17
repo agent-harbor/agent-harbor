@@ -54,8 +54,9 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
             parallelism: 2,
             cache_ttl_secs: 60,
         },
-        selection_strategy: ah_credentials::SelectionStrategy::Auto,
+        selection_strategy: ah_credentials::SelectionStrategy::Balanced,
         proxy_auto_switch: true,
+        selection: Default::default(),
         minting: ah_credentials::vault_account::MintingConfig {
             on_demand_accounts: vec!["claude:work".to_string()],
         },
@@ -68,6 +69,35 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
         faults.is_empty(),
         "the schema rejects keys CredentialsConfig reads: {faults:?}"
     );
+}
+
+/// ASTR-AREQ1: `auto` is accepted wherever a strategy name is, as the alias of
+/// `balanced`, so a configuration file that says `selection-strategy = "auto"`
+/// passes the schema (which rejects a misspelling) and reads as `balanced`.
+#[test]
+fn selection_strategy_auto_is_accepted_by_the_schema_as_the_alias_of_balanced() {
+    for accepted in [
+        "balanced",
+        "auto",
+        "default",
+        "round-robin",
+        "highest-limit",
+    ] {
+        let layer = serde_json::json!({ "credentials": { "selection-strategy": accepted } });
+        let faults = config_core::loader::schema_faults(&layer);
+        assert!(
+            faults.is_empty(),
+            "the schema rejects selection-strategy = {accepted:?}: {faults:?}"
+        );
+    }
+    let misspelt = serde_json::json!({ "credentials": { "selection-strategy": "fastest" } });
+    assert!(
+        !config_core::loader::schema_faults(&misspelt).is_empty(),
+        "a misspelling must still fail the layer"
+    );
+    let parsed: ah_credentials::SelectionStrategy =
+        serde_json::from_value(serde_json::json!("auto")).expect("auto reads");
+    assert_eq!(parsed, ah_credentials::SelectionStrategy::Balanced);
 }
 
 /// Tests extracting credentials config from merged config-core JSON.
@@ -300,6 +330,7 @@ async fn test_ah_home_environment_override() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
@@ -345,6 +376,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
@@ -390,6 +422,7 @@ async fn test_credentials_config_serialization() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
@@ -553,6 +586,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: credentials_config.base_config_dir,
         ah_home_override: None,
@@ -576,4 +610,57 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         "Test log file should exist at: {}",
         log_path.display()
     );
+}
+
+/// `MAS-AREQ7`: `[credentials.selection.overdue-boost]` passes the
+/// configuration schema in the spellings the operator writes it, and the
+/// schema (not only the reader) refuses an unknown key, a malformed duration
+/// and a non-positive scale, each naming the key.
+#[test]
+fn the_overdue_boost_table_is_in_the_configuration_schema() {
+    let accepted = serde_json::json!({ "credentials": { "selection": {
+        "max-concurrent-per-account": 2,
+        "overdue-boost": {
+            "agents": { "claude": { "target": "3d", "time-constant": "12h", "scale": 4000 } },
+            "accounts": { "claude:work": { "target": "1d12h" } }
+        }
+    } } });
+    let faults = config_core::loader::schema_faults(&accepted);
+    assert!(
+        faults.is_empty(),
+        "the schema rejects the overdue-boost table: {faults:?}"
+    );
+
+    for (what, layer) in [
+        (
+            "an unknown key",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "tau": "1d" } } } } } }),
+        ),
+        (
+            "a malformed duration",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "target": "two days" } } } } } }),
+        ),
+        (
+            "a zero scale",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "scale": 0 } } } } } }),
+        ),
+        (
+            "a negative scale",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "scale": -3 } } } } } }),
+        ),
+        (
+            "a per-account time constant",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "accounts": { "claude:work": { "time-constant": "1d" } } } } } }),
+        ),
+    ] {
+        assert!(
+            !config_core::loader::schema_faults(&layer).is_empty(),
+            "the schema must refuse {what}"
+        );
+    }
 }

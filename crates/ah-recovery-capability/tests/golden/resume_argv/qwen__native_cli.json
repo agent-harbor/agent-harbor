@@ -1,0 +1,169 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no bypass switch for it",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "launch": {
+        "argv": [
+          "--approval-mode",
+          "on-request",
+          "-r",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENAI_API_KEY": "<redacted:agent-credential:qwen>"
+        },
+        "program": "qwen"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the qwen launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "refused": {
+        "error": "invalid_native_id",
+        "reason": "a reserved word of the agent's CLI"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "-r",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENAI_API_KEY": "<redacted:agent-credential:qwen>"
+        },
+        "program": "qwen"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "-r",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENAI_API_KEY": "<redacted:agent-credential:qwen>"
+        },
+        "program": "qwen"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "-r",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENAI_API_KEY": "<redacted:agent-credential:qwen>"
+        },
+        "program": "qwen"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "-r",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "qwen"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the qwen launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the qwen launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "-r",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENAI_API_KEY": "<redacted:agent-credential:qwen>"
+        },
+        "program": "qwen"
+      }
+    }
+  },
+  "key": "qwen/native_cli@undeclared",
+  "program": "qwen",
+  "revision_id": "qwen/native_cli@undeclared#r3+sha256:14647c492187025abf87f2750c94081bea341c2a406646628829d8f119006d74",
+  "version_boundaries": {
+    "any": {
+      "refused": {
+        "key": "qwen/native_cli@0.23.4..=0.23.4",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
+      },
+      "version": "1.0.0"
+    }
+  }
+}

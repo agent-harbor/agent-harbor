@@ -185,7 +185,9 @@
 pub mod bounded_output;
 pub mod error;
 pub mod id;
+pub mod launch_secrets;
 pub mod reap_on_drop;
+pub mod server_secrets;
 pub mod tier;
 pub mod timeout;
 pub mod traits;
@@ -257,5 +259,5 @@ mod test_log;
 #[cfg(unix)]
 pub mod walk;
 // Termination signals a launcher passes on to the command it waits for.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod forward_signals;

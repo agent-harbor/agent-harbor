@@ -249,7 +249,17 @@ fn history_for(
     key: SecurityCriticalKey,
     provenance: &Provenance,
 ) -> Vec<(ScopeRef, SecurityValue)> {
-    let Some(changes) = provenance.changes.get(key.dotted()) else {
+    history_at(key, key.dotted(), provenance)
+}
+
+/// The history of the leaf at `dotted`, decided by `key`'s lattice: `key`
+/// itself, or one entry of a table-valued key ([`explain_entry_rows`]).
+fn history_at(
+    key: SecurityCriticalKey,
+    dotted: &str,
+    provenance: &Provenance,
+) -> Vec<(ScopeRef, SecurityValue)> {
+    let Some(changes) = provenance.changes.get(dotted) else {
         return Vec::new();
     };
     changes
@@ -771,6 +781,54 @@ pub struct ExplainRow {
     pub effective: Option<String>,
     /// A one-line note naming what the floor did, when it did something.
     pub note: Option<String>,
+    /// Whether the floor refused the key (the launch is refused). Kept apart
+    /// from `effective` being `None`, which also means that a trusted-scopes-only
+    /// key's untrusted value was ignored and no trusted scope set one: the key
+    /// is then unset, and the launch proceeds.
+    pub refused: bool,
+}
+
+/// The security-critical keys whose value is a table of independent entries,
+/// each decided on its own by the key's lattice: `[telemetry.otel] headers_env`
+/// (header name -> environment variable), whose entries
+/// `config_core::otel_floor` floors one by one (OpenTelemetry M6).
+/// `ah config --explain-security` reports these entry by entry
+/// ([`explain_entry_rows`]). A key whose table is one value (`sandbox.vm`) is
+/// not listed here.
+pub const TABLE_OF_ENTRIES_KEYS: &[SecurityCriticalKey] =
+    &[SecurityCriticalKey::TelemetryOtelHeadersEnv];
+
+/// The `--explain-security` rows of the entries of the table-valued key `key`
+/// (`telemetry.otel.headers_env`, whose entries are request headers), one per
+/// entry any layer set, in dotted-path order, each paired with the entry's
+/// name (the dotted path with `key`'s own prefix removed; the name may itself
+/// contain a `.`).
+///
+/// Why per entry: the configuration loader records a table's entries at their
+/// own dotted paths, so `key` itself has no history, and its one row would
+/// show neither what a repository asked for nor what was ignored.
+/// `config_core::otel_floor` decides each entry on its own by `key`'s lattice;
+/// this evaluates the same history with the same floor
+/// (`specs/Configuration.md` § "`[telemetry]` Section").
+pub fn explain_entry_rows(
+    provenance: &Provenance,
+    key: SecurityCriticalKey,
+    session: SessionPolicy,
+) -> Vec<(String, ExplainRow)> {
+    let prefix = format!("{}.", key.dotted());
+    provenance
+        .changes
+        .keys()
+        .filter_map(|dotted| dotted.strip_prefix(&prefix).map(|entry| (dotted, entry)))
+        .filter_map(|(dotted, entry)| {
+            let request = KeyRequest {
+                key,
+                history: history_at(key, dotted, provenance),
+            };
+            let report = apply_policy_floor(&[request], session);
+            explain_rows(&report).into_iter().next().map(|row| (entry.to_string(), row))
+        })
+        .collect()
 }
 
 /// Turn a floor report into the `--explain-security` rows.
@@ -783,6 +841,7 @@ pub fn explain_rows(report: &PolicyFloorReport) -> Vec<ExplainRow> {
             requested: row.requested.as_ref().map(SecurityValue::to_string),
             requesting_scope: row.requesting_scope.as_ref().map(|s| s.tag.clone()),
             effective: row.effective.as_ref().map(SecurityValue::to_string),
+            refused: row.refusal().is_some(),
             note: match &row.constraint {
                 Constraint::Honoured => None,
                 Constraint::ClampedToScopeFloor {

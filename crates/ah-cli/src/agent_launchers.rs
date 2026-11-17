@@ -864,13 +864,9 @@ pub(crate) fn request_capture_origins(routes: &[String]) -> Vec<SocketAddr> {
 }
 
 pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) -> PathBuf {
-    std::env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // Shared with the relay, which makes it owner-only from the root down
-            // (decision Q115).
-            llm_api_proxy::capture_dir::default_out_dir(agent.cli_arg(), session_id)
-        })
+    // Shared with the relay, which makes it owner-only from the root down
+    // (decision Q115).
+    llm_api_proxy::capture_dir::session_out_dir(agent.cli_arg(), session_id)
 }
 
 fn request_capture_notification_socket(session_id: &str) -> PathBuf {
@@ -927,6 +923,174 @@ fn recording_notification_socket(session_id: &str) -> String {
     })
 }
 
+/// The environment variable that carries the union of a launch's connectors'
+/// department `shield_patterns` (`\x1f`-separated registry names) from the
+/// Extras resolution to [`secret_shielding_launch_args`] (Department SaaS
+/// Connectors M7f).
+pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
+
+/// TPWI M16 deliverable 2. One spelling of the marker, shared with
+/// `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
+/// cannot disagree about which sessions are third-party. The classifier errs
+/// toward `Present`, so a marker value nobody anticipated yields the *strict*
+/// class rather than the permissive one. Nothing is emitted without a grant:
+/// the child then resolves `trusted-local` from its own (equally marker-free)
+/// environment. See [`secret_shielding_launch_args`] for why the trusted
+/// spelling is never emitted.
+fn push_third_party_trust_class_flag(args: &mut Vec<String>) {
+    if ah_config_types::session_trust::third_party_grant_presence_from_env()
+        == ah_config_types::session_trust::ThirdPartyGrantPresence::Present
+    {
+        args.push("--session-trust-class".to_string());
+        args.push(
+            ah_config_types::session_trust::SessionTrustClass::THIRD_PARTY_NO_STORE_ID.to_string(),
+        );
+    }
+}
+
+/// The shield's value lists. Their variables hold the raw values to mask from the
+/// agent, so `ah` takes them out of its environment before anything of the agent
+/// starts ([`withhold_shield_values_from_the_environment`]) and keeps them here.
+static WITHHELD_SHIELD_VALUES: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The variables that hold what the shield must mask.
+pub(crate) const SHIELD_VALUE_VARS: [&str; 3] =
+    ["AH_SHIELD_SECRET", "AH_SHIELD_FROM", "AH_SHIELD_ENV"];
+
+/// The value of the shield variable `var` (one of [`SHIELD_VALUE_VARS`]): the
+/// value withheld from the environment by [`withhold_shield_value`] when there
+/// is one, else the environment's. The proxy's launch flags read the values
+/// through this, so withholding them from the agent does not take them from
+/// the proxy.
+fn shield_values(var: &str) -> Option<String> {
+    let withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+    withheld
+        .iter()
+        .find(|(name, _)| name == var)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(var).ok())
+}
+
+/// Keep `value` for the proxy's flags, out of this process's environment.
+pub(crate) fn withhold_shield_value(var: &str, value: String) {
+    let mut withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+    withheld.retain(|(name, _)| name != var);
+    withheld.push((var.to_string(), value));
+}
+
+/// Move the shield's value lists out of the environment, so the agent and what it
+/// runs inherit none of them; the proxy still gets them as its flags.
+pub(crate) fn withhold_shield_values_from_the_environment() {
+    for var in SHIELD_VALUE_VARS {
+        if let Ok(value) = std::env::var(var) {
+            withhold_shield_value(var, value);
+        }
+        std::env::remove_var(var);
+    }
+}
+
+/// A secrets file written for the proxy's `--shield-secrets-file`
+/// ([`write_shield_secrets_file`]), removed with its private directory when
+/// this guard is dropped. The proxy normally takes the file as it starts
+/// (`llm_api_proxy::secret_shielding::take_secrets_file`), so the removal is
+/// then a no-op; the guard is what removes the file when the launch fails
+/// before the proxy takes it: a later launch step returns an error, the proxy
+/// cannot be spawned or `exec`ed, or it exits before taking the file. The
+/// launch keeps the guard until its proxy has exited, or `exec`s the proxy in
+/// its place, which replaces this process and so hands the file over.
+#[must_use = "dropping the guard removes the secrets file before the proxy can take it"]
+#[derive(Debug)]
+pub(crate) struct ShieldSecretsFile {
+    path: PathBuf,
+}
+
+impl ShieldSecretsFile {
+    /// The file's path, as the proxy's `--shield-secrets-file` takes it.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stop removing the file: something else now owns it, and removes it.
+    #[cfg(test)]
+    pub(crate) fn hand_over(self) -> PathBuf {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.path.clone()
+    }
+
+    /// Remove the file and its directory, which is what dropping the guard does,
+    /// returning the failure the drop can only log.
+    pub(crate) fn remove(self) -> std::io::Result<()> {
+        let this = std::mem::ManuallyDrop::new(self);
+        remove_shield_secrets_file(&this.path)
+    }
+}
+
+/// Remove the shield's secrets file of a launch that is about to end with
+/// `process::exit`, which skips every `Drop`: the guard's own removal would not
+/// run, and a proxy that ended before taking the file would leave it on disk.
+/// Every spawn-wait-exit path calls this after its command has exited, before
+/// it exits, so the removal is written once.
+pub(crate) fn remove_before_exit(file: Option<ShieldSecretsFile>) {
+    if let Some(file) = file {
+        if let Err(error) = file.remove() {
+            tracing::error!(%error, "the shield's secrets file is left behind");
+        }
+    }
+}
+
+impl Drop for ShieldSecretsFile {
+    fn drop(&mut self) {
+        if let Err(error) = remove_shield_secrets_file(&self.path) {
+            tracing::error!(%error, "the shield's secrets file is left behind");
+        }
+    }
+}
+
+/// Remove `path` and its directory, which [`write_shield_secrets_file`] made for
+/// it alone. What is already gone (the proxy took it) is not an error.
+fn remove_shield_secrets_file(path: &Path) -> std::io::Result<()> {
+    let gone_is_fine = |result: std::io::Result<()>, at: &Path| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+            error.kind(),
+            format!("could not remove {}: {error}", at.display()),
+        )),
+        _ => Ok(()),
+    };
+    gone_is_fine(std::fs::remove_file(path), path)?;
+    match path.parent() {
+        Some(dir) => gone_is_fine(std::fs::remove_dir(dir), dir),
+        None => Ok(()),
+    }
+}
+
+/// Write `values` for the proxy's `--shield-secrets-file`: a JSON array in a fresh
+/// directory only this user can enter, mode 0600. The proxy reads it once and
+/// removes it with the directory
+/// (`llm_api_proxy::secret_shielding::take_secrets_file`), and the returned
+/// guard removes both if the launch fails before that. A failure while writing
+/// leaves nothing behind either.
+pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<ShieldSecretsFile> {
+    // The directory is owned by a `TempDir` until the file is complete, so an
+    // error below removes it with whatever was written into it.
+    let dir = tempfile::Builder::new().prefix("ah-shield-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = dir.path().join("secrets.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path)?;
+    std::io::Write::write_all(&mut file, serde_json::to_string(values)?.as_bytes())?;
+    drop(file);
+    let _ = dir.keep();
+    Ok(ShieldSecretsFile { path })
+}
+
 /// Outbound Secret Shielding launch flags for the `raw-tls-mitm-launch`
 /// subcommand, derived from the `AH_SECRET_SHIELD_*` environment the recorder
 /// session exports when secret-shielding is configured (`mode != off`). When
@@ -959,43 +1123,91 @@ fn recording_notification_socket(session_id: &str) -> String {
 ///   shielding-`off` path below where this function returns early. The flag is an
 ///   explicit declaration on top of that, so the launch record says which class
 ///   was intended rather than leaving it to be inferred from the environment.
-fn secret_shielding_launch_args() -> Vec<String> {
+///
+/// # Department patterns (Department SaaS Connectors M7f)
+///
+/// [`SHIELD_DEPARTMENT_PATTERNS_ENV`] carries the union of the session's
+/// connectors' `shield_patterns`, set by the launch that resolved them
+/// ([`crate::agent::extras_launch::export_department_shield_patterns`]). Each
+/// becomes one `--shield-department-pattern <name>`, whatever the
+/// `[secret-shielding]` mode: the proxy runs those patterns (and is `strict`)
+/// even when the mode is `off`, so connector data is never forwarded
+/// unscanned because shielding of local secrets was not configured.
+///
+/// # The values to mask
+///
+/// The values of `AH_SHIELD_SECRET` go in a secrets file
+/// ([`write_shield_secrets_file`]), never on the proxy's command line, where any
+/// process of this user could read them. The returned guard is that file: the
+/// caller keeps it until the proxy has taken it (see [`ShieldSecretsFile`]).
+pub(crate) fn secret_shielding_launch_args() -> (Vec<String>, Option<ShieldSecretsFile>) {
     let mode = std::env::var("AH_SECRET_SHIELD_MODE")
         .ok()
         .map(|m| m.trim().to_ascii_lowercase())
         .filter(|m| !m.is_empty());
     let mode = match mode.as_deref() {
-        Some("on") => "on",
-        Some("strict") => "strict",
-        // off / unset / unrecognized → shielding inactive.
-        _ => return Vec::new(),
+        Some("on") => Some("on"),
+        Some("strict") => Some("strict"),
+        // off / unset / unrecognized → shielding of local secrets inactive.
+        _ => None,
+    };
+    let department: Vec<String> = std::env::var(SHIELD_DEPARTMENT_PATTERNS_ENV)
+        .map(|raw| {
+            raw.split('\u{1f}')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(mode) = mode else {
+        if department.is_empty() {
+            return (Vec::new(), None);
+        }
+        // Only the department patterns: the proxy activates (strict) for them.
+        let mut args = Vec::new();
+        push_third_party_trust_class_flag(&mut args);
+        for name in department {
+            args.push("--shield-department-pattern".to_string());
+            args.push(name);
+        }
+        return (args, None);
     };
 
     let mut args = vec!["--secret-shield-mode".to_string(), mode.to_string()];
-    // TPWI M16 deliverable 2. One spelling of the marker, shared with
-    // `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
-    // cannot disagree about which sessions are third-party. The classifier errs
-    // toward `Present`, so a marker value nobody anticipated yields the *strict*
-    // class rather than the permissive one.
-    match ah_config_types::session_trust::third_party_grant_presence_from_env() {
-        ah_config_types::session_trust::ThirdPartyGrantPresence::Present => {
-            args.push("--session-trust-class".to_string());
-            args.push(
-                ah_config_types::session_trust::SessionTrustClass::THIRD_PARTY_NO_STORE_ID
-                    .to_string(),
-            );
+    for name in department {
+        args.push("--shield-department-pattern".to_string());
+        args.push(name);
+    }
+    push_third_party_trust_class_flag(&mut args);
+    // The values to mask go in a file the proxy reads and removes, never on its
+    // command line, where any process of this user could read them.
+    let mut secrets_file = None;
+    if let Some(raw) = shield_values("AH_SHIELD_SECRET") {
+        let values: Vec<String> =
+            raw.split('\u{1f}').filter(|e| !e.is_empty()).map(str::to_string).collect();
+        if !values.is_empty() {
+            match write_shield_secrets_file(&values) {
+                Ok(file) => {
+                    args.push("--shield-secrets-file".to_string());
+                    args.push(file.path().to_string_lossy().into_owned());
+                    secrets_file = Some(file);
+                }
+                // Masking fails closed: the proxy is told a file that does not
+                // exist, so it refuses to start rather than run without it.
+                Err(error) => {
+                    tracing::error!(%error, "could not write the shield's secrets file");
+                    args.push("--shield-secrets-file".to_string());
+                    args.push("/nonexistent/ah-shield-secrets-unwritable".to_string());
+                }
+            }
         }
-        // Nothing emitted: the child then resolves `trusted-local` from its own
-        // (equally marker-free) environment. See this function's docs for why the
-        // trusted spelling is never emitted.
-        ah_config_types::session_trust::ThirdPartyGrantPresence::Absent => {}
     }
     for (var, flag) in [
-        ("AH_SHIELD_SECRET", "--shield-secret"),
         ("AH_SHIELD_FROM", "--shield-from"),
         ("AH_SHIELD_ENV", "--shield-env"),
     ] {
-        if let Ok(raw) = std::env::var(var) {
+        if let Some(raw) = shield_values(var) {
             for entry in raw.split('\u{1f}').filter(|e| !e.is_empty()) {
                 args.push(flag.to_string());
                 args.push(entry.to_string());
@@ -1015,7 +1227,7 @@ fn secret_shielding_launch_args() -> Vec<String> {
     {
         args.push("--shield-patterns".to_string());
     }
-    args
+    (args, secrets_file)
 }
 
 /// The capture proxy's flags for `[monitoring] record-llm-traffic-in-ahr` and
@@ -1636,9 +1848,15 @@ fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // Qwen Coding Plan endpoint (coding[-intl].dashscope.aliyuncs.com); without the
     // Node shim its connect escapes to the real provider. AntiGravity's static
     // Go frontend uses the explicit HTTP proxy configured below. Selecting the
-    // Node shim for it deliberately prevents LD_PRELOAD from reaching its
-    // dynamically linked helper, where connect interposition corrupts SQLite
-    // opens; it also covers any Node helper the frontend may launch.
+    // Node shim for it means the capture wrapper neither injects the native
+    // shim nor sets a native connect-redirect rule (`Redirector::Node` in
+    // llm-api-proxy), so the native shim redirects none of the connects of its
+    // dynamically linked helper, where connect interposition was reported to corrupt
+    // SQLite opens; it also covers any Node helper the frontend may launch.
+    // It does not keep the native shim out of the helper: the wrapper does not
+    // strip it, so in a recorded session, where `ah agent start` merges the
+    // command-trace shim into the agent's preload variable, auto-propagation
+    // still loads it there, with no redirect rule.
     matches!(
         agent,
         AgentSoftware::AntiGravity
@@ -1827,6 +2045,31 @@ pub(crate) enum CodexCaptureAuth {
     ScenarioKey,
 }
 
+/// The capture wrapper [`wrap_command_with_transparent_request_capture_backend`]
+/// builds: the proxy to run, its arguments (ending in `-- <agent command>`), the
+/// endpoint its notifications leave through (the socket it binds, else the sink
+/// it connects to, else empty), and the secrets file its arguments name, if
+/// any, which the launch keeps until the proxy has taken it.
+#[derive(Debug)]
+pub(crate) struct TransparentCaptureWrapper {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) notification_endpoint: String,
+    pub(crate) shield_secrets_file: Option<ShieldSecretsFile>,
+}
+
+impl TransparentCaptureWrapper {
+    /// The program, arguments and notification endpoint, handing the secrets file (if any) over
+    /// to the caller's test, which reads and removes it as the proxy would.
+    #[cfg(test)]
+    fn into_parts(self) -> (String, Vec<String>, String) {
+        if let Some(file) = self.shield_secrets_file {
+            file.hand_over();
+        }
+        (self.program, self.args, self.notification_endpoint)
+    }
+}
+
 /// [`wrap_command_with_transparent_request_capture_backend`] with no backend
 /// override and [`CodexCaptureAuth::ScenarioKey`], the shape most wrapper
 /// tests check. Production calls the full form, which `ah agent start` needs
@@ -1847,38 +2090,269 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         agent_version,
         None,
         CodexCaptureAuth::ScenarioKey,
-        false,
+        WrapperSandbox::None,
     )
+    .map(TransparentCaptureWrapper::into_parts)
 }
+
+/// The sandbox a wrapper that runs the agent (the capture wrapper, or the
+/// remote mode's device relay) runs inside, as far as its notification
+/// endpoint is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrapperSandbox {
+    /// No sandbox: the wrapper binds the recorder's advertised socket.
+    None,
+    /// The Linux local (namespace) sandbox, which seals the recorder's socket
+    /// directory read-only: the wrapper binds a socket of its own in the
+    /// sandbox's private `/tmp` and also delivers to the recorder's sink.
+    LinuxNamespace,
+    /// The macOS default (Seatbelt) sandbox, which refuses every `bind(2)` of
+    /// a sandboxed process: the wrapper binds nothing and delivers only to
+    /// the recorder's sink (`specs/LLM-Request-Capture.md`, LRC-AREQ6).
+    MacosSeatbelt,
+}
+
+impl WrapperSandbox {
+    /// The sandbox the launch's local sandbox arm runs its wrapper in on this
+    /// platform, when `sandboxed_locally` (a `--sandbox-type local` launch
+    /// with the sandbox on).
+    pub(crate) fn for_local_launch(sandboxed_locally: bool) -> Self {
+        if !sandboxed_locally {
+            Self::None
+        } else if cfg!(target_os = "linux") {
+            Self::LinuxNamespace
+        } else if cfg!(target_os = "macos") {
+            Self::MacosSeatbelt
+        } else {
+            Self::None
+        }
+    }
+
+    fn is_sandboxed(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// The descriptor number a capture wrapper the macOS default sandbox runs
+/// finds its MITM listener on (`raw-tls-mitm-launch --listen-fd`). Seatbelt
+/// cannot confine a `bind(2)` to loopback (a `local ip "localhost:*"` filter
+/// also admits the wildcard address, so a sandboxed listener would be
+/// reachable from the network), so the profile admits no bind at all and
+/// `ah` binds the listener on `127.0.0.1` outside it and hands it down on
+/// this descriptor (MACSB-AREQ2,
+/// `specs/Sandboxing/Local-Sandboxing-on-macOS.md`). Holding the socket from
+/// the bind to the agent's end also leaves no window in which another process
+/// could take the port the profile names.
+pub(crate) const SEATBELT_MITM_LISTENER_FD: i32 = 3;
+
+/// The inherited listener descriptor the capture wrapper in `args` (the
+/// launch command's arguments, the wrapper's among them) was told to serve
+/// on with `--listen-fd` (MACSB-AREQ2).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mitm_listen_fd_in_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<i32> {
+    let wrapper = args.iter().position(|arg| arg.as_ref() == "raw-tls-mitm-launch")?;
+    let tail = &args[wrapper + 1..];
+    let end = tail.iter().position(|arg| arg.as_ref() == "--").unwrap_or(tail.len());
+    tail[..end]
+        .windows(2)
+        .find(|pair| pair[0].as_ref() == "--listen-fd")
+        .and_then(|pair| pair[1].as_ref().to_str()?.parse::<i32>().ok())
+}
+
+/// The proxy variables a capture wrapper the macOS default sandbox runs
+/// clears for its agent when `ah` gave the workload the host-side model
+/// egress relay (MACSB-AREQ2): the relay is the wrapper's own way to its
+/// upstreams, and an agent that honours the proxy variables would otherwise
+/// tunnel to its provider past the capture. They are inserted at the front of
+/// the wrapper's arguments, so an agent that reaches the MITM through these
+/// same variables (Codex, Grok, AntiGravity) keeps its own later templates.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn clear_relay_proxy_env_for_wrapped_agent(args: &mut Vec<String>) {
+    let Some(wrapper) = args.iter().position(|arg| arg == "raw-tls-mitm-launch") else {
+        return;
+    };
+    let templates = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .flat_map(|name| ["--child-env-template".to_string(), format!("{name}=")]);
+    args.splice(wrapper + 1..wrapper + 1, templates);
+}
+
+/// The upstream base URLs (and custom backends) of the capture wrapper's
+/// `--route HOST=URL[,backend=URL]` arguments in `args`: where the wrapper
+/// itself connects for the agent's model traffic (MACSB-AREQ2).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn route_upstreams_in_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Vec<String> {
+    let Some(wrapper) = args.iter().position(|arg| arg.as_ref() == "raw-tls-mitm-launch") else {
+        return Vec::new();
+    };
+    let tail = &args[wrapper + 1..];
+    let end = tail.iter().position(|arg| arg.as_ref() == "--").unwrap_or(tail.len());
+    let mut upstreams = Vec::new();
+    for pair in tail[..end].windows(2) {
+        if pair[0].as_ref() != "--route" {
+            continue;
+        }
+        let Some(route) = pair[1].as_ref().to_str() else {
+            continue;
+        };
+        let Some((_, targets)) = route.split_once('=') else {
+            continue;
+        };
+        for (index, target) in targets.split(',').enumerate() {
+            let target = target.trim();
+            let url = if index == 0 {
+                Some(target)
+            } else {
+                target.strip_prefix("backend=")
+            };
+            if let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) {
+                if !upstreams.iter().any(|known: &String| known == url) {
+                    upstreams.push(url.to_string());
+                }
+            }
+        }
+    }
+    upstreams
+}
+
+#[cfg(test)]
+mod wrapper_arg_tests {
+    use super::{
+        SEATBELT_MITM_LISTENER_FD, clear_relay_proxy_env_for_wrapped_agent, mitm_listen_fd_in_args,
+        route_upstreams_in_args,
+    };
+
+    /// MACSB-AREQ2: the launch reads the wrapper's port and its routes'
+    /// upstreams back from the command it built, and nothing of the agent's
+    /// own arguments after `--`.
+    #[test]
+    fn the_wrapper_port_and_route_upstreams_are_read_from_the_wrapper_arguments_only() {
+        let args = [
+            "-c",
+            "exec \"$0\" \"$@\"",
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/x",
+            "--listen-fd",
+            "3",
+            "--route",
+            "api.anthropic.com=https://api.anthropic.com",
+            "--route",
+            "127.0.0.1=https://api.anthropic.com",
+            "--route",
+            "api.openai.com=https://api.openai.com/v1,backend=http://127.0.0.1:8080",
+            "--",
+            "claude",
+            "--listen-fd",
+            "9",
+            "--route",
+            "evil.example=https://evil.example",
+        ];
+        assert_eq!(mitm_listen_fd_in_args(&args), Some(3));
+        assert_eq!(
+            route_upstreams_in_args(&args),
+            vec![
+                "https://api.anthropic.com".to_string(),
+                "https://api.openai.com/v1".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            ]
+        );
+        let unwrapped = ["claude", "--listen-fd", "9"];
+        assert_eq!(mitm_listen_fd_in_args(&unwrapped), None);
+        assert!(route_upstreams_in_args(&unwrapped).is_empty());
+    }
+
+    /// MACSB-AREQ2: with the relay in the environment, the wrapped agent's
+    /// proxy variables are cleared ahead of the wrapper's own templates, so a
+    /// later template (the MITM proxy of Codex and the static agents) still
+    /// wins, and nothing after `--` is touched.
+    #[test]
+    fn the_relay_proxy_is_cleared_for_the_wrapped_agent_ahead_of_its_own_templates() {
+        let mut args: Vec<String> = [
+            "-c",
+            "exec \"$0\" \"$@\"",
+            "raw-tls-mitm-launch",
+            "--listen-fd",
+            &SEATBELT_MITM_LISTENER_FD.to_string(),
+            "--child-env-template",
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "--",
+            "codex",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        clear_relay_proxy_env_for_wrapped_agent(&mut args);
+        let templates: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--child-env-template")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            templates,
+            vec![
+                "HTTPS_PROXY=",
+                "https_proxy=",
+                "ALL_PROXY=",
+                "all_proxy=",
+                "HTTPS_PROXY=http://{mitm_addr}",
+            ]
+        );
+        assert_eq!(args[2], "raw-tls-mitm-launch");
+        assert_eq!(args.last().map(String::as_str), Some("codex"));
+        assert_eq!(
+            mitm_listen_fd_in_args(&args),
+            Some(SEATBELT_MITM_LISTENER_FD)
+        );
+
+        let mut unwrapped = vec!["claude".to_string()];
+        clear_relay_proxy_env_for_wrapped_agent(&mut unwrapped);
+        assert_eq!(unwrapped, vec!["claude".to_string()]);
+    }
+}
+
+/// The notification endpoints of a wrapper that runs the agent: the socket it
+/// binds, if any, and the recorder's sink it connects to, if any.
+pub(crate) type WrapperNotificationEndpoint = (Option<PathBuf>, Option<PathBuf>);
 
 /// Where a wrapper that runs the agent (the capture wrapper, or the remote
 /// mode's device relay) binds its notification socket, and the recorder's
-/// sink it also delivers to: the recorder's inherited `AH_NOTIFICATION_SOCKET`,
-/// or a socket of the launch's own; and inside the Linux local sandbox, which
-/// seals the recorder's socket directory read-only, a socket of the launch's
-/// own plus the recorder's sink (`specs/LLM-Request-Capture.md` § "The
-/// notification sink"). `None` when the launch has nowhere writable for a
-/// socket.
+/// sink it also delivers to (`specs/LLM-Request-Capture.md` § "The
+/// notification sink"):
+///
+/// - unsandboxed, the recorder's inherited `AH_NOTIFICATION_SOCKET`, or a
+///   socket of the launch's own, and no sink;
+/// - inside the Linux local sandbox, which seals the recorder's socket
+///   directory read-only, a socket of the launch's own plus the recorder's
+///   sink;
+/// - inside the macOS default sandbox, which refuses the bind, no socket at
+///   all, only the recorder's sink (LRC-AREQ6). Without a sink such a wrapper
+///   has no notification endpoint and the recorder reports the degraded
+///   capture, as for any capture that never attaches.
+///
+/// `None` when the launch needs a socket and has nowhere writable for one.
 pub(crate) fn request_capture_notification_endpoint(
     session_id: &str,
-    inside_local_sandbox: bool,
-) -> Option<(PathBuf, Option<PathBuf>)> {
-    let notification_sink = inside_local_sandbox
+    sandbox: WrapperSandbox,
+) -> Option<WrapperNotificationEndpoint> {
+    let notification_sink = sandbox
+        .is_sandboxed()
         .then(|| std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV))
         .flatten()
         .filter(|sink| !sink.is_empty())
         .map(PathBuf::from);
-    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
-        if inside_local_sandbox && notification_sink.is_none() {
-            tracing::info!(
-                "the launch's wrapper runs inside the local sandbox, which seals the \
-                 recorder's notification socket directory read-only, and the recorder offers \
-                 no sink; the wrapper binds its own socket and the recorder will not receive \
-                 its notifications"
-            );
-        }
-        !inside_local_sandbox
-    });
+    if sandbox.is_sandboxed() && notification_sink.is_none() {
+        tracing::info!(
+            ?sandbox,
+            "the launch's wrapper runs inside the local sandbox, which keeps it from binding \
+             the recorder's notification socket, and the recorder offers no sink; the recorder \
+             will not receive its notifications"
+        );
+    }
+    if sandbox == WrapperSandbox::MacosSeatbelt {
+        return Some((None, notification_sink));
+    }
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| !sandbox.is_sandboxed());
     let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
@@ -1889,7 +2363,7 @@ pub(crate) fn request_capture_notification_endpoint(
             socket
         }
     };
-    Some((notification_socket, notification_sink))
+    Some((Some(notification_socket), notification_sink))
 }
 
 // Each argument is an independent launch fact the caller resolved; bundling
@@ -1904,8 +2378,8 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent_version: Option<&str>,
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
-    inside_local_sandbox: bool,
-) -> Option<(String, Vec<String>, String)> {
+    sandbox: WrapperSandbox,
+) -> Option<TransparentCaptureWrapper> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
     // asked by `AgentStartArgs::request_capture_should_wrap_agent`). This
@@ -1999,11 +2473,13 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // wrapper binds its own socket in the sandbox's private temp directory
     // instead, and delivers its notifications by connecting to the
     // recorder's sink, a listener the recorder bound outside the sandbox
-    // (specs/LLM-Request-Capture.md § "The notification sink"). Without a
+    // (specs/LLM-Request-Capture.md § "The notification sink"). A wrapper the
+    // macOS default sandbox runs binds no socket at all, because Seatbelt
+    // refuses the bind, and delivers only to the sink (LRC-AREQ6). Without a
     // sink the recorder reports the degraded capture capability, as it does
     // for every launch whose capture never attaches.
     let (notification_socket, notification_sink) =
-        request_capture_notification_endpoint(session_id, inside_local_sandbox)?;
+        request_capture_notification_endpoint(session_id, sandbox)?;
     let proxy_bin = find_llm_api_proxy_bin()?;
     let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
     let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
@@ -2023,13 +2499,24 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         "raw-tls-mitm-launch".to_string(),
         "--out-dir".to_string(),
         out_dir.to_string_lossy().to_string(),
-        "--notification-socket".to_string(),
-        notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    if let Some(socket) = &notification_socket {
+        wrapper_args.push("--notification-socket".to_string());
+        wrapper_args.push(socket.to_string_lossy().to_string());
+    }
     if let Some(sink) = &notification_sink {
         wrapper_args.push("--notification-sink".to_string());
         wrapper_args.push(sink.to_string_lossy().to_string());
+    }
+    // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): the macOS
+    // default sandbox admits no `bind(2)`, so the wrapper serves on a
+    // loopback listener the launch binds outside the profile and hands down
+    // on a fixed descriptor; the launch finds this request in these arguments
+    // (`mitm_listen_fd_in_args`) and names the listener's port in the profile.
+    if sandbox == WrapperSandbox::MacosSeatbelt {
+        wrapper_args.push("--listen-fd".to_string());
+        wrapper_args.push(SEATBELT_MITM_LISTENER_FD.to_string());
     }
     // RLP-AREQ2: on macOS the listener signs with the device CA that the
     // installation trusted, so agents that verify only against the system
@@ -2277,16 +2764,25 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // Outbound Secret Shielding (M1 request + M2 response): thread the resolved
     // secret-shielding launch flags into the proxy so a real session activates
     // the transform end-to-end when `mode != off`.
-    wrapper_args.extend(secret_shielding_launch_args());
+    let (shield_args, shield_secrets_file) = secret_shielding_launch_args();
+    wrapper_args.extend(shield_args);
     wrapper_args.push("--".to_string());
     wrapper_args.push(command);
     wrapper_args.extend(args);
 
-    Some((
-        proxy_bin,
-        wrapper_args,
-        notification_socket.to_string_lossy().to_string(),
-    ))
+    // The third element names the endpoint the wrapper's notifications leave
+    // through, for the caller's log: the socket it binds, else the sink it
+    // connects to, else nothing.
+    let notification_endpoint = notification_socket
+        .or(notification_sink)
+        .map(|endpoint| endpoint.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Some(TransparentCaptureWrapper {
+        program: proxy_bin,
+        args: wrapper_args,
+        notification_endpoint,
+        shield_secrets_file,
+    })
 }
 
 /// What an agent-screen collection (Account Limits Dashboard AL19) needs to
@@ -2432,6 +2928,27 @@ pub(crate) fn with_monitor_bootstrap_args(
         ],
     );
     wrapper_args
+}
+
+/// Add the Manager's feed stage spec (FM-AREQ36) to a transparent-capture
+/// wrapper command line, as `--manager-feed <json>` before the `--` that starts
+/// the child command.
+///
+/// Unlike [`with_monitor_bootstrap_args`] this fails closed: a command line
+/// with nowhere to put the spec is an error, because a baseline launched
+/// without its stage would make model turns.
+pub(crate) fn with_manager_feed_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> anyhow::Result<Vec<String>> {
+    let separator = wrapper_args.iter().position(|arg| arg == "--").ok_or_else(|| {
+        anyhow::anyhow!(
+            "the capture wrapper command has no child command to give the Manager feed spec to"
+        )
+    })?;
+    let json = serde_json::to_string(spec)?;
+    wrapper_args.splice(separator..separator, ["--manager-feed".to_string(), json]);
+    Ok(wrapper_args)
 }
 
 /// Add the session's Active Proxy note (Agent Notification Channel M5) to a
@@ -2916,6 +3433,18 @@ impl AgentLaunch {
         }
         if json && server_target.is_some() {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
+        }
+
+        // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
+        // bare, checked HERE — before the detach decision, so a detached and
+        // a foreground launch refuse alike, and before a recorded launch
+        // sends it to a remote LLM proxy, which would refuse a label only
+        // after a round trip. The flag keeps the label: `AgentStartArgs::run`
+        // (the server target's, and the re-exec'd child's) reads its agent
+        // to look up exactly that account; only the capture session below is
+        // sent the bare name.
+        if let Some(given) = &self.common.account {
+            crate::agent::account_resolution::launch_account_name(given, self.agent)?;
         }
 
         // Agentic-UX M9's capability gate, and it runs HERE — before the
@@ -3435,6 +3964,13 @@ impl AgentLaunch {
         // Remote LLM proxy (milestone M5, decision Q15): the capture session
         // is opened before the recorder starts, so the recording's session
         // metadata names it, and the inner launch joins it.
+        // The proxy host takes the bare name (checked against `agent` above).
+        let capture_account = self
+            .common
+            .account
+            .as_deref()
+            .map(|given| crate::agent::account_resolution::launch_account_name(given, agent))
+            .transpose()?;
         let llm_proxy = crate::agent::remote_llm_proxy::prepare_recorded_launch(
             self.common.cwd.as_deref(),
             self.common.llm_api_proxy_url.as_deref(),
@@ -3448,7 +3984,14 @@ impl AgentLaunch {
             )
             .as_ref(),
             &session_id,
-            self.common.account.as_deref(),
+            capture_account.as_deref(),
+            crate::agent::remote_llm_proxy::RecordedContinuation {
+                continues_native_session: crate::agent::remote_llm_proxy::continued_native_session(
+                    agent,
+                    &self.extra_args,
+                ),
+                manager_feed: self.common.manager_feed.clone(),
+            },
         )
         .await?;
         let (llm_proxy, remote_usage) = match llm_proxy {
@@ -3494,6 +4037,7 @@ impl AgentLaunch {
         let mut record_args = ah_tui::record::RecordArgs {
             adoption: Default::default(),
             resume_launch: Some(crate::resume_launch::resume_args),
+            launch_sandbox: Some(crate::resume_launch::launch_sandbox),
             direct_events: false,
             // OpenTelemetry export from layered configuration lands in M4.
             otel: None,
@@ -3746,7 +4290,10 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
-            let registration = crate::detach::register_launch_session(
+            // This launch settles its row through the registration's own
+            // handle, so it starts its agent without waiting out the whole
+            // Git baseline of a large workspace (#672).
+            let registration = crate::detach::register_foreground_launch_session(
                 &launch_session,
                 &session_id,
                 crate::detach::FOREGROUND_LAUNCH_ROLE,
@@ -3966,6 +4513,8 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     use std::path::{Path, PathBuf};
 
@@ -5199,7 +5748,7 @@ mod tests {
     fn process_is_live(pid: libc::pid_t) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .reliable_output()
             .expect("ps should run");
         if !output.status.success() {
             return false;
@@ -6292,9 +6841,10 @@ mod tests {
                 None,
                 None,
                 CodexCaptureAuth::ScenarioKey,
-                true,
+                WrapperSandbox::LinuxNamespace,
             )
-            .expect("wrapper should be configured");
+            .expect("wrapper should be configured")
+            .into_parts();
         assert_ne!(
             sandboxed_socket, socket,
             "a sandboxed wrapper must not bind the recorder's socket"
@@ -6315,6 +6865,88 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
+        );
+
+        // The same launch run by the macOS default sandbox: Seatbelt refuses
+        // the wrapper every bind, so it is handed no socket at all, only the
+        // recorder's sink (specs/LLM-Request-Capture.md, LRC-AREQ6).
+        let (_program, seatbelt_args, seatbelt_endpoint) =
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::MacosSeatbelt,
+            )
+            .expect("wrapper should be configured")
+            .into_parts();
+        assert!(
+            !seatbelt_args.iter().any(|arg| arg == "--notification-socket"),
+            "a Seatbelt-sandboxed wrapper binds no notification socket: {seatbelt_args:?}"
+        );
+        assert!(
+            seatbelt_args
+                .windows(2)
+                .any(|pair| pair[0] == "--notification-sink" && pair[1] == sink),
+            "it delivers to the recorder's sink: {seatbelt_args:?}"
+        );
+        assert_eq!(
+            seatbelt_endpoint, sink,
+            "its notifications leave through the sink"
+        );
+    }
+
+    /// A Seatbelt-sandboxed wrapper whose recorder offers no sink still
+    /// captures (the launch is not refused), with no notification endpoint
+    /// at all: it binds nothing, and the recorder reports the degraded
+    /// capture (LRC-AREQ6).
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_seatbelt_wrapper_without_a_sink_binds_nothing_and_still_wraps() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let socket = std::env::temp_dir().join("agent-harbor-test-events.sock");
+        let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket.to_string_lossy());
+        let _sink = EnvGuard::unset(ah_core::expected_events_client::NOTIFICATION_SINK_ENV);
+
+        let (_program, args, endpoint) = wrap_command_with_transparent_request_capture_backend(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+            None,
+            None,
+            CodexCaptureAuth::ScenarioKey,
+            WrapperSandbox::MacosSeatbelt,
+        )
+        .expect("the wrapper is still built")
+        .into_parts();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--notification-socket" || arg == "--notification-sink"),
+            "no notification endpoint: {args:?}"
+        );
+        assert!(endpoint.is_empty(), "{endpoint}");
+        // MACSB-AREQ2: the listener is bound by the launch and inherited, so
+        // the profile admits no bind and names exactly its port.
+        assert_eq!(
+            mitm_listen_fd_in_args(&args),
+            Some(SEATBELT_MITM_LISTENER_FD),
+            "the Seatbelt wrapper serves on the launch's listener: {args:?}"
         );
     }
 
@@ -6574,9 +7206,10 @@ mod tests {
             None,
             None,
             CodexCaptureAuth::Native,
-            false,
+            WrapperSandbox::None,
         )
-        .expect("wrapper should be configured");
+        .expect("wrapper should be configured")
+        .into_parts();
 
         let templates: Vec<&str> = args
             .windows(2)
@@ -6738,11 +7371,14 @@ mod tests {
             shield.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "on"),
             "mode flag missing: {args:?}"
         );
+        assert_eq!(
+            handed_shield_values(&args),
+            vec!["supersecretvalue"],
+            "{args:?}"
+        );
         assert!(
-            shield
-                .windows(2)
-                .any(|p| p[0] == "--shield-secret" && p[1] == "supersecretvalue"),
-            "shield-secret flag missing: {args:?}"
+            !args.iter().any(|arg| arg.contains("supersecretvalue")),
+            "a value to mask is on the proxy's command line: {args:?}"
         );
         assert!(
             shield.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
@@ -6781,7 +7417,7 @@ mod tests {
         //    line.
         {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
                 "the strict trust class was not declared: {args:?}"
@@ -6792,7 +7428,7 @@ mod tests {
         //    trusted spelling.
         for absent in ["0", "false", "off", "no", ""] {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", absent);
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 !args.iter().any(|a| a == "--session-trust-class"),
                 "marker {absent:?} must emit no trust-class flag: {args:?}"
@@ -6804,7 +7440,7 @@ mod tests {
         }
         {
             let _grant = EnvGuard::unset("AH_THIRD_PARTY_GRANT");
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 !args.iter().any(|a| a == "--session-trust-class"),
                 "{args:?}"
@@ -6820,12 +7456,53 @@ mod tests {
         // 3. The spellings the pre-M16 one-off read let through.
         for present in ["yes", "on", "enabled", "true", "2", "grant-7"] {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", present);
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
                 "marker {present:?} must be read as a grant in force: {args:?}"
             );
         }
+    }
+
+    /// The values the proxy is handed in its `--shield-secrets-file`, read and
+    /// removed as the proxy would.
+    fn handed_shield_values(args: &[String]) -> Vec<String> {
+        let path = args
+            .windows(2)
+            .find(|pair| pair[0] == "--shield-secrets-file")
+            .map(|pair| std::path::PathBuf::from(&pair[1]))
+            .expect("a secrets file is handed over");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{path:?}");
+        }
+        let values: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+        values
+    }
+
+    /// The values leave the environment, so no child inherits them, and still
+    /// reach the proxy, in its secrets file.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_shield_values_reach_the_proxy_and_leave_the_environment() {
+        let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
+        let _secret = EnvGuard::set("AH_SHIELD_SECRET", "a-value");
+        withhold_shield_values_from_the_environment();
+        assert!(std::env::var_os("AH_SHIELD_SECRET").is_none());
+        let child = ah_process_output::ReliableOutput::reliable_output(
+            &mut std::process::Command::new("env"),
+        )
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&child.stdout).contains("a-value"));
+        let (args, _secrets_file) = secret_shielding_launch_args();
+        WITHHELD_SHIELD_VALUES.lock().unwrap().clear();
+        assert_eq!(handed_shield_values(&args), vec!["a-value"], "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("a-value")), "{args:?}");
     }
 
     // `off`/unset mode emits no shielding flags (spec `off` mode).
@@ -6834,9 +7511,11 @@ mod tests {
     fn secret_shielding_launch_args_off_is_empty() {
         let _env = crate::test_env::EnvSnapshot::take();
         let _mode = EnvGuard::unset("AH_SECRET_SHIELD_MODE");
-        assert!(secret_shielding_launch_args().is_empty());
+        let (args, secrets_file) = secret_shielding_launch_args();
+        assert!(args.is_empty() && secrets_file.is_none());
         let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
-        assert!(secret_shielding_launch_args().is_empty());
+        let (args, secrets_file) = secret_shielding_launch_args();
+        assert!(args.is_empty() && secrets_file.is_none());
     }
 
     // M6 activation seam: a resolved `[secret-shielding]` config (mode/secrets/
@@ -6884,7 +7563,7 @@ mod tests {
         // Ensure no stale list vars from a prior test leak in.
         let _mode_present = EnvGuard::set("AH_SECRET_SHIELD_MODE", "strict");
 
-        let args = secret_shielding_launch_args();
+        let (args, _secrets_file) = secret_shielding_launch_args();
 
         // Mode threads through.
         assert!(
@@ -6893,9 +7572,9 @@ mod tests {
         );
         // The value with an embedded comma+space survives intact (unit-separator
         // encoding, not comma-split).
-        assert!(
-            args.windows(2)
-                .any(|p| p[0] == "--shield-secret" && p[1] == "super,secret value"),
+        assert_eq!(
+            handed_shield_values(&args),
+            vec!["super,secret value"],
             "shield-secret value mangled: {args:?}"
         );
         assert!(
@@ -7943,7 +8622,7 @@ from-env = ["DATABASE_URL"]
         // proving the start path's env is honored end-to-end.
         let _restore: Vec<EnvGuard> =
             exports.iter().map(|(k, v)| EnvGuard::set_owned(k.clone(), v.clone())).collect();
-        let args = secret_shielding_launch_args();
+        let (args, _secrets_file) = secret_shielding_launch_args();
         assert!(
             args.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "strict"),
             "proxy mode flag missing: {args:?}"
@@ -7952,5 +8631,40 @@ from-env = ["DATABASE_URL"]
             args.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
             "proxy shield-env flag missing: {args:?}"
         );
+    }
+
+    /// The Manager feed spec goes to the capture wrapper before the child
+    /// command, and a wrapper command line with nowhere to put it is an error:
+    /// a baseline launched without its stage would make model turns.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_manager_feed_goes_to_the_wrapper_and_fails_closed_without_one() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec {
+            role: ah_domain_types::manager_feed::ManagerFeedRole::Baseline,
+            baseline_conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            state_dir: "/var/lib/ah/feed/conv".into(),
+            fork_margin_blocks: 5,
+            never_warm: false,
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "claude",
+            "--",
+            "--resume",
+            "x",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_manager_feed_args(args.clone(), &spec).expect("spliced");
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--manager-feed");
+        let parsed: ah_domain_types::manager_feed::ManagerFeedSpec =
+            serde_json::from_str(&spliced[4]).expect("JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
+        assert!(with_manager_feed_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
     }
 }

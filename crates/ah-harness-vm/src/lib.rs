@@ -127,6 +127,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+use ah_process_output::ReliableOutput;
 #[cfg(not(windows))]
 pub mod darwin;
 pub mod test_isolation;
@@ -348,7 +349,7 @@ impl VMInstance {
                 "-o",
                 &result_link,
             ])
-            .output()
+            .reliable_output()
             .context("Failed to execute nix build command")?;
 
         // Check if the build succeeded.
@@ -1198,7 +1199,7 @@ fn build_vm_package_at_link(vm_package: &str, out_link: &Path) -> Result<PathBuf
     let output = std::process::Command::new("nix")
         .args(["build", &format!(".#{}", vm_package), "-o"])
         .arg(out_link)
-        .output()
+        .reliable_output()
         .context("Failed to execute nix build command")?;
     if !output.status.success() {
         return Err(VMError::BuildFailed(format!(
@@ -1344,7 +1345,7 @@ fn populate_ephemeral_vm_tree(
         .arg(&base_disk)
         .arg(&runtime_disk)
         .arg(format!("{disk_gib}G"))
-        .output()
+        .reliable_output()
         .map_err(|error| {
             VMError::RuntimeDiskPreparationFailed(format!(
                 "execute {}: {error}",
@@ -2450,7 +2451,7 @@ mod tests {
             .args(["create", "-q", "-f", "qcow2"])
             .arg(package.join("disk.qcow2"))
             .arg("160G")
-            .output()
+            .reliable_output()
             .expect("qemu-img creates test base");
         assert!(
             output.status.success(),
@@ -2483,7 +2484,7 @@ mod tests {
         let output = std::process::Command::new("qemu-img")
             .args(["info", "--output=json"])
             .arg(&disk)
-            .output()
+            .reliable_output()
             .expect("inspect runtime overlay");
         fs::write(
             &log_path,

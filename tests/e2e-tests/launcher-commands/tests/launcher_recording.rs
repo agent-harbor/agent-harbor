@@ -17,12 +17,16 @@
 //! proxy variable points at a local tripwire so a request that tries to leave
 //! for anywhere but the mock fails the test.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
+use launcher_commands_e2e::{
+    PrivateDaemonStop, ProxyHandle, apply_env, private_daemon_env, resolve_ah_bin,
+    resolve_scenario_file,
+};
 
 /// Verify that `ah codex` exposes the flags needed for record wrapping.
 ///
@@ -35,7 +39,7 @@ fn test_codex_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah codex --help");
 
     assert!(
@@ -78,7 +82,7 @@ fn test_grok_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["grok", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah grok --help");
 
     assert!(
@@ -119,7 +123,7 @@ fn test_agy_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["agy", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah agy --help");
 
     assert!(
@@ -161,7 +165,7 @@ fn test_muse_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["muse", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah muse --help");
 
     assert!(
@@ -204,7 +208,7 @@ fn test_all_agent_launchers_exist() {
     for agent in agents {
         let output = Command::new(&ah_bin)
             .args([agent, "--help"])
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("Failed to run ah {} --help: {}", agent, e));
 
         assert!(
@@ -328,53 +332,6 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The environment that gives a launch its own local daemon: `HOME` (the
-/// daemon's `daemon.log` lands under it, never in the caller's
-/// `~/Library/Logs`), database, pid file and sockets under the test's
-/// temporary directory, and no ambient REST target or agent shell.
-fn private_daemon_env(root: &Path, ah_home: &Path) -> Vec<(&'static str, Option<PathBuf>)> {
-    vec![
-        ("HOME", Some(root.join("home"))),
-        ("AH_HOME", Some(ah_home.to_path_buf())),
-        ("AH_DAEMON_DB_PATH", Some(ah_home.join("daemon.sqlite"))),
-        ("AH_DAEMON_PID_FILE", Some(ah_home.join("server.pid"))),
-        ("AH_DAEMON_CONTROL_SOCK", Some(ah_home.join("control.sock"))),
-        ("AH_SOCKET_DIR", Some(root.join("sockets"))),
-        ("AH_DETACHED_RUNS_DIR", Some(root.join("detached-runs"))),
-        ("AH_LOG_FILE", None),
-        ("AH_DETACH_AGENTS", None),
-        ("IN_AGENT_SHELL", None),
-        ("AH_API_BASE_URL", None),
-        ("AH_REMOTE_SERVER", None),
-        ("AH_REST_BASE_URL", None),
-    ]
-}
-
-/// Stops the private daemon a recorded launch started (`ah daemon stop` with
-/// the same isolation) when dropped, so neither a passing nor a failing run
-/// leaves an `ah server start` behind.
-struct PrivateDaemonStop {
-    ah_bin: PathBuf,
-    env: Vec<(&'static str, Option<PathBuf>)>,
-}
-
-impl Drop for PrivateDaemonStop {
-    fn drop(&mut self) {
-        let mut stop = Command::new(&self.ah_bin);
-        stop.args(["daemon", "stop"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        for (name, value) in &self.env {
-            match value {
-                Some(value) => stop.env(name, value),
-                None => stop.env_remove(name),
-            };
-        }
-        let _ = stop.status();
-    }
-}
-
 fn muse_test_log_path() -> PathBuf {
     let dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-logs/launcher-commands");
@@ -495,19 +452,10 @@ async fn launcher_muse_basic_scenario() {
         cmd.env_remove(name);
     }
 
-    let daemon_env = private_daemon_env(tmp.path(), &ah_home);
-    for (name, value) in &daemon_env {
-        match value {
-            Some(value) => cmd.env(name, value),
-            None => cmd.env_remove(name),
-        };
-    }
+    apply_env(cmd.as_std_mut(), &private_daemon_env(tmp.path(), &ah_home));
     // Declared after `tmp`, so it is dropped (stopping the daemon) before the
     // directory holding the daemon's pid file and sockets is removed.
-    let daemon_stop = PrivateDaemonStop {
-        ah_bin: ah_bin.clone(),
-        env: daemon_env,
-    };
+    let mut daemon_stop = PrivateDaemonStop::new(&ah_home);
 
     let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {}: {e}", ah_bin.display()));
     let output =
@@ -519,7 +467,7 @@ async fn launcher_muse_basic_scenario() {
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let _ = proxy.kill().await;
     // Stop the launch's daemon before asserting; `Drop` covers a panic above.
-    drop(daemon_stop);
+    let daemon_leak = daemon_stop.stop_and_verify();
     let hits = tripwire.hits();
     let recordings = files_named(&ah_home.join("recordings"), "recording.ahr");
     let managed_sessions = files_named(&ah_home.join("agents/muse"), "session.jsonl");
@@ -552,6 +500,9 @@ async fn launcher_muse_basic_scenario() {
         hits.is_empty(),
         "a request tried to leave loopback: {hits:?}; {hint}"
     );
+    if let Err(leak) = daemon_leak {
+        panic!("ah muse left its local daemon behind:\n{leak}\n{hint}");
+    }
     assert!(
         !stdout.contains(MUSE_INVENTED_KEY) && !stderr.contains(MUSE_INVENTED_KEY),
         "the key must never be printed; {hint}"

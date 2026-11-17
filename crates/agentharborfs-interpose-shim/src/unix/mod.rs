@@ -3642,6 +3642,7 @@ mod interpose {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use ah_process_output::ReliableOutput;
 
         #[test]
         fn passthrough_to_libc_accepts_system_paths() {
@@ -3738,7 +3739,7 @@ mod interpose {
                     "--test-threads=1",
                 ])
                 .env(UMASK_CHILD_ENV, "1")
-                .output()
+                .reliable_output()
                 .expect("re-run the test binary under a known umask");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);

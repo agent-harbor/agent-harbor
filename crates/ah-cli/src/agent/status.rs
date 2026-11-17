@@ -447,6 +447,39 @@ impl AgentStatusArgs {
                     timestamp, account, e.trigger_status
                 );
             }
+            SessionEvent::SpendWarning(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] SPEND_WARNING ({} {} at {}%)",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    e.soft_warn_percent
+                );
+            }
+            SessionEvent::BudgetCircuitBreakerTripped(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PAUSED_BY_BUDGET ({} {} {} {}/{})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit),
+                    e.spent,
+                    e.limit
+                );
+            }
+            SessionEvent::BudgetOverrideApproved(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_OVERRIDE_APPROVED ({} {} +{} by {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    e.delta,
+                    String::from_utf8_lossy(&e.approved_by)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -511,6 +544,16 @@ impl AgentStatusArgs {
                 println!(
                     "[{}] LOGIN_REQUIRED ({}) [request {}]",
                     timestamp, provider, request
+                );
+            }
+            SessionEvent::ApprovalRequired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let category = String::from_utf8_lossy(&e.category);
+                let summary = String::from_utf8_lossy(&e.summary);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] APPROVAL_REQUIRED ({}) {} [request {}]",
+                    timestamp, category, summary, request
                 );
             }
             SessionEvent::LinkSpans(e) => {
@@ -613,6 +656,14 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
                     "[{}] COMMIT PATCH ID: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
+            SessionEvent::SessionGitCommitMessageDigest(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT MESSAGE DIGEST: {}",
                     timestamp,
                     String::from_utf8_lossy(&e.commit_sha)
                 );
@@ -725,6 +776,7 @@ fn format_status(status: &SessionStatus) -> String {
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
         SessionStatus::Interrupted => "Interrupted".to_string(),
+        SessionStatus::PausedByBudget => "Paused by budget".to_string(),
     }
 }
 

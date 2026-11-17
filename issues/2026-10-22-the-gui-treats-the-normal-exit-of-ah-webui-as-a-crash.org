@@ -74,6 +74,16 @@
   that did not happen. Log:
   =.result/test-logs/appimage-background-hvmr7osc/appimage.log=.
 
+  Measured again 2026-11-13 with the same image built from bg-packaging
+  (0.6.17), started through its own runtime in an Incus Ubuntu 24.04 container
+  (=just test-linux-appimage-runtime-incus=, BPP-M2i). This time the window
+  does not load the WebUI. =ah webui= printed =http://127.0.0.1:3001/= and
+  exited with code 0 after about 2.8 s. The GUI then logged
+  =[main] Failed to start ah webui: Error: WebUI server failed to create PID
+  file within 10000ms=, and its only window is titled "Agent Harbor - Error".
+  The daemon had written =~/.local/state/agent-harbor/server.pid= and the
+  =webui.pid= shim beside it.
+
 * Suggested direction
 
   Treat a code-0 exit of the launcher as the end of the spawn step and stop

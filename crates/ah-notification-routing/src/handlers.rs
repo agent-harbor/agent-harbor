@@ -18,6 +18,10 @@ use crate::model::{
     NotificationKind, NotificationKindMatcher, NotificationRecipient, NotificationRoute,
     NotificationRoutePatch, NotificationState, OwnerScope, ResponsePayload, RouteId,
 };
+use crate::person_answer::{
+    PersonAnswerVia, PersonCredential, record_person_answer, redact_person_only_extras,
+    requires_person_answer,
+};
 use crate::publish_await::PendingAwaitRegistry;
 use crate::resolver::RouteResolver;
 use crate::router::{
@@ -331,6 +335,12 @@ impl From<RouterError> for HandlerError {
             RouterError::ExpectResponseRequired(id) => HandlerError::BadRequest(format!(
                 "publish_and_await requires expect_response=true (notification {id})"
             )),
+            error @ RouterError::PersonAnswerRequired(_) => {
+                HandlerError::Forbidden(error.to_string())
+            }
+            RouterError::PersonAnswerUnavailable(msg) => {
+                HandlerError::BadRequest(format!("cannot record the person's answer: {msg}"))
+            }
         }
     }
 }
@@ -450,10 +460,16 @@ pub struct ListNotificationsQuery {
     pub until: Option<DateTime<Utc>>,
     /// One of: `pending|routing|delivering|awaiting_response|completed|failed|expired`.
     pub state: Option<String>,
-    /// One of the NotificationKind variant names (PascalCase, matches
-    /// the JSON wire format) — single-kind filter.  For multi-kind
-    /// filtering use the API at the Rust layer.
+    /// NotificationKind variant names (PascalCase, matches the JSON wire
+    /// format), comma-separated: rows of any of them. Applied before
+    /// `limit`.
     pub kind: Option<String>,
+    /// `true`: only notifications still open (not completed, failed,
+    /// expired or retracted). Applied before `limit`, so a client listing
+    /// what waits (the WebUI's and `ah inbox list`'s handoffs) is not
+    /// crowded out by answered rows.
+    #[serde(default)]
+    pub open: bool,
     /// Override the default page size ([`crate::DEFAULT_LIST_LIMIT`]).
     pub limit: Option<u32>,
     /// Recipient user id override.  Defaults to the calling user.  In
@@ -461,6 +477,12 @@ pub struct ListNotificationsQuery {
     /// integration tests can list a different user's inbox without an
     /// auth handshake.
     pub recipient_user: Option<String>,
+    /// List the inbox of a role of the caller's organization instead of a
+    /// user's (`operator`: where browser handoffs and the other
+    /// operator-facing requests are addressed). The person's signed-in WebUI
+    /// lists the handoffs it shows this way; the rows are redacted as for
+    /// any other caller without the person's credential.
+    pub recipient_role: Option<String>,
 }
 
 /// Optional body for `POST /api/v1/notifications/{id}/acknowledge`.
@@ -520,6 +542,7 @@ pub(crate) fn build_router(state: &NotificationApiState, org_id: &str) -> BasicN
 async fn list_notifications(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Query(q): Query<ListNotificationsQuery>,
 ) -> Result<Json<Vec<Notification>>, HandlerError> {
@@ -528,13 +551,32 @@ async fn list_notifications(
     // Resolve recipient: prefer explicit ?recipient_user= query param;
     // else fall back to the calling user; else fail with 400 (we don't
     // surface a tenant-wide inbox at A.2's scope — would leak rows).
-    let recipient_id =
-        q.recipient_user.clone().or_else(|| caller.user_id.clone()).ok_or_else(|| {
-            HandlerError::BadRequest(
-                "no recipient: supply ?recipient_user=<id> or authenticate as a user".to_string(),
-            )
-        })?;
-    let recipient = NotificationRecipient::User(recipient_id);
+    let recipient = match (q.recipient_role.as_deref(), q.recipient_user.clone()) {
+        (Some(_), Some(_)) => {
+            return Err(HandlerError::BadRequest(
+                "supply ?recipient_role= or ?recipient_user=, not both".to_string(),
+            ));
+        }
+        (Some(role), None) => {
+            if role.is_empty() || role.len() > 64 || role.chars().any(char::is_control) {
+                return Err(HandlerError::BadRequest(format!("invalid role: {role:?}")));
+            }
+            NotificationRecipient::Role {
+                org_id: tenant.0.clone(),
+                role: role.to_string(),
+            }
+        }
+        (None, user) => {
+            let recipient_id = user.or_else(|| caller.user_id.clone()).ok_or_else(|| {
+                HandlerError::BadRequest(
+                    "no recipient: supply ?recipient_user=<id>, ?recipient_role=<role> or \
+                     authenticate as a user"
+                        .to_string(),
+                )
+            })?;
+            NotificationRecipient::User(recipient_id)
+        }
+    };
 
     let state_filter = match q.state.as_deref() {
         None => None,
@@ -546,8 +588,16 @@ async fn list_notifications(
     let kind_filter = match q.kind.as_deref() {
         None => None,
         Some(s) => {
-            let k = parse_kind(s)?;
-            Some(NotificationKindMatcher::AnyOf(vec![k]))
+            let kinds = s
+                .split(',')
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(parse_kind)
+                .collect::<Result<Vec<_>, _>>()?;
+            if kinds.is_empty() {
+                return Err(HandlerError::BadRequest("empty ?kind=".to_string()));
+            }
+            Some(NotificationKindMatcher::AnyOf(kinds))
         }
     };
 
@@ -555,24 +605,34 @@ async fn list_notifications(
         since: q.since,
         until: q.until,
         state: state_filter,
+        open_only: q.open,
         kind: kind_filter,
         limit: q.limit,
     };
-    let rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
+    let mut rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
+    if person.is_none() {
+        // The handoff secret (the remote view's token) reaches the person's
+        // delivery only (crate::person_answer).
+        rows.iter_mut().for_each(redact_person_only_extras);
+    }
     Ok(Json(rows))
 }
 
 async fn get_notification(
     Extension(tenant): Extension<TenantId>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
 ) -> Result<Json<NotificationWithDeliveries>, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    let notif = state
+    let mut notif = state
         .store
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    if person.is_none() {
+        redact_person_only_extras(&mut notif);
+    }
     let deliveries = state.store.list_deliveries(id).await?;
     Ok(Json(NotificationWithDeliveries {
         notification: notif,
@@ -599,6 +659,7 @@ async fn get_notification_deliveries(
 async fn acknowledge_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     body: Option<Json<AcknowledgeBody>>,
@@ -606,11 +667,25 @@ async fn acknowledge_notification(
     let id = parse_notification_id(&id_str)?;
     let caller = caller.map(|Extension(c)| c).unwrap_or_default();
     // Existence check first so we don't ack a missing row silently.
-    state
+    let notif = state
         .store
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Acknowledging moves a delivery to a terminal state: on a request only
+    // the person answers, that would take it out of the person's inbox, so
+    // it is the person's to do.
+    if requires_person_answer(&notif) && person.is_none() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_acknowledge_refused",
+            notification_id = %id,
+            "refused to acknowledge a person-answered request without the person's credential"
+        );
+        return Err(HandlerError::Forbidden(
+            "this request is the person's: acknowledge it from the signed-in inbox".to_string(),
+        ));
+    }
     let hint = body.and_then(|Json(b)| b.sink_id_hint);
     state
         .store
@@ -653,6 +728,7 @@ pub struct ReassignBody {
 async fn respond_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ResponsePayload>,
@@ -679,7 +755,35 @@ async fn respond_notification(
     // `Completed` — it persists as the mirror of the remaining condition
     // (the daemon-side consumer that owns the substrate providers picks up
     // the recorded response, executes it, and republishes the remainder).
-    let resolved = if notif.kind.is_level_triggered() {
+    let resolved = if requires_person_answer(&notif) {
+        // A request only the person answers (a browser handoff): the REST
+        // layer must have authenticated a person's UI credential. An agent's
+        // credential (session or SDK token), or none at all, is refused and
+        // audited, and the request stays open (crate::person_answer).
+        let Some(Extension(person)) = person else {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "person_answer_refused",
+                notification_id = %id,
+                "refused /respond without a person's credential on a request only the person answers"
+            );
+            return Err(HandlerError::Forbidden(format!(
+                "notification {id} is answered only by the person: sign in to the inbox (the \
+                 desktop app, or `ah webui --open`) and answer it there, or finish in the live \
+                 page's remote view"
+            )));
+        };
+        record_person_answer(
+            state.store.as_ref(),
+            &state.registry,
+            &tenant.0,
+            id,
+            body,
+            PersonAnswerVia::Inbox,
+            &person.responder,
+        )
+        .await?
+    } else if notif.kind.is_level_triggered() {
         record_level_triggered_response(
             state.store.as_ref(),
             &state.registry,
@@ -782,6 +886,7 @@ async fn respond_notification(
 ///    the WebUI can deep-link to the new deliveries list.
 async fn reassign_notification(
     Extension(tenant): Extension<TenantId>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ReassignBody>,
@@ -792,6 +897,22 @@ async fn reassign_notification(
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Moving a request only the person answers moves its deliveries, and the
+    // response below carries the request: only the person may do it, as only
+    // they may answer it (crate::person_answer). Otherwise any caller could
+    // send it to a recipient whose routes it wrote, or read the secret back.
+    if requires_person_answer(&notif) && person.is_none() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_reassign_refused",
+            notification_id = %id,
+            "refused /reassign without a person's credential on a request only the person answers"
+        );
+        return Err(HandlerError::Forbidden(format!(
+            "notification {id} is answered only by the person: only they can reassign it, from \
+             the signed-in inbox"
+        )));
+    }
     if matches!(
         notif.state,
         NotificationState::Completed | NotificationState::Failed | NotificationState::Expired

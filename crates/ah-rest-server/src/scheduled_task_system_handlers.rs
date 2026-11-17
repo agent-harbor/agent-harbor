@@ -85,6 +85,103 @@ impl SystemTaskHandler for AuditLogReapHandler {
     }
 }
 
+/// In-process handler for the email follow-up sentinel
+/// (`{"kind": "system.email_follow_up", "threadId": ...}`): the payload of the
+/// one-shot (`at`) scheduled task that is a tracked thread's follow-up
+/// (`specs/Communication-Channels.md` EML-AREQ3). When it fires it prepares the
+/// reminder under the approval rules ([`crate::email_correspondence`]); it never
+/// launches a task.
+#[derive(Clone)]
+pub struct EmailFollowUpHandler {
+    state: crate::state::AppState,
+}
+
+impl EmailFollowUpHandler {
+    /// A handler preparing reminders on `state`'s server.
+    pub fn new(state: crate::state::AppState) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait]
+impl SystemTaskHandler for EmailFollowUpHandler {
+    async fn try_handle(
+        &self,
+        task: &ScheduledTask,
+        _run: &ScheduledTaskRun,
+        task_payload_json: &serde_json::Value,
+    ) -> Result<SystemTaskOutcome, DispatchError> {
+        if task_payload_json.get("kind").and_then(|kind| kind.as_str())
+            != Some(crate::email_correspondence::FOLLOW_UP_KIND)
+        {
+            return Ok(SystemTaskOutcome::NotHandled);
+        }
+        let thread_id = task_payload_json
+            .get("threadId")
+            .and_then(|id| id.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                DispatchError::Rejected("an email follow-up names no thread".to_string())
+            })?;
+        let outcome = crate::email_correspondence::on_follow_up_due(&self.state, task, thread_id)
+            .await
+            .map_err(|error| {
+                DispatchError::Rejected(format!("the email follow-up failed: {error}"))
+            })?;
+        let metadata = match outcome {
+            crate::email_correspondence::FollowUpOutcome::Prepared { request_id, state } => {
+                serde_json::json!({
+                    "kind": crate::email_correspondence::FOLLOW_UP_KIND,
+                    "threadId": thread_id,
+                    "reminderRequestId": request_id,
+                    "reminderState": state,
+                })
+            }
+            crate::email_correspondence::FollowUpOutcome::Skipped(reason) => {
+                serde_json::json!({
+                    "kind": crate::email_correspondence::FOLLOW_UP_KIND,
+                    "threadId": thread_id,
+                    "skipped": reason,
+                })
+            }
+        };
+        Ok(SystemTaskOutcome::Handled {
+            metadata: Some(metadata),
+        })
+    }
+}
+
+/// Several system-task handlers as one: each is asked in turn and the first
+/// that owns the payload runs it.
+pub struct ChainedSystemTaskHandler {
+    handlers: Vec<std::sync::Arc<dyn SystemTaskHandler>>,
+}
+
+impl ChainedSystemTaskHandler {
+    /// The handlers, asked in the order given.
+    pub fn new(handlers: Vec<std::sync::Arc<dyn SystemTaskHandler>>) -> Self {
+        Self { handlers }
+    }
+}
+
+#[async_trait]
+impl SystemTaskHandler for ChainedSystemTaskHandler {
+    async fn try_handle(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        task_payload_json: &serde_json::Value,
+    ) -> Result<SystemTaskOutcome, DispatchError> {
+        for handler in &self.handlers {
+            match handler.try_handle(task, run, task_payload_json).await? {
+                SystemTaskOutcome::NotHandled => {}
+                handled => return Ok(handled),
+            }
+        }
+        Ok(SystemTaskOutcome::NotHandled)
+    }
+}
+
 /// Idempotently seed the canonical audit-log-reap scheduled task into
 /// the `scheduled_tasks` table.  Restarting the daemon does NOT
 /// duplicate the row -- the helper checks for an existing row keyed
@@ -176,6 +273,10 @@ fn audit_log_reap_task(
         notify_on_failure: true,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     // Its first fire, like any task created enabled.
     task.next_fire_at = ah_scheduled_tasks_parser::scheduled_next_fire_at(&task, now)
@@ -323,6 +424,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),
@@ -388,6 +493,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),

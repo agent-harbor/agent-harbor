@@ -59,7 +59,7 @@
     in the picker only: it is not a value the listener or the configuration
     may fall back to, so it does not license a code default either.
   - The same section → "Before a name is chosen" (written 2026-11-04 to carry
-    out MN-Q10, awaiting the operator's review): the listener does not listen
+    out MN-Q10, approved 2026-11-15 by Zahary Karadjov): the listener does not listen
     for a workspace without a name, does not run at all when no workspace has
     one, and an updated installation stops listening for the built-in
     =Harbor, please …=; a leader the user set themselves is kept.

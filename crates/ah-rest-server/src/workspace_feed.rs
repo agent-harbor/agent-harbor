@@ -118,6 +118,7 @@
 //! [`TrackedRepositorySource`]. Which source a server uses is wiring, not
 //! this module's concern; see [`spawn_commit_sweep`].
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -802,6 +803,8 @@ impl GitRunner {
     /// runner's environment.
     fn command(&self, dir: Option<&Path>, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
+        // A repository's hooks and configured helpers run under Git.
+        ah_core::server_secrets::scrub_std(&mut command);
         if let Some(dir) = dir {
             command.arg("-C").arg(dir);
         }
@@ -923,7 +926,9 @@ fn anonymous_environment(command: &mut Command, home: &Path) {
 /// Run a prepared Git command (`args` names it in the error): its stdout, or
 /// its stderr as the error.
 fn run_git<S: AsRef<str>>(mut command: Command, args: &[S]) -> anyhow::Result<Vec<u8>> {
-    let output = command.output().map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
+    let output = command
+        .reliable_output()
+        .map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -1587,6 +1592,13 @@ fn ref_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_feeds_git_inherits_no_server_secret() {
+        let command = GitRunner::inherited("git").command(None, &["status"]);
+        assert!(ah_core::server_secrets::command_is_scrubbed(&command));
+    }
 
     /// A multi-tenant server fetches anonymous network URLs only: local
     /// paths, `file://`, Windows drives, SSH, other schemes and remote helpers

@@ -8,6 +8,111 @@ last_updated: 2026-06-27
 
 # SSH Remote Sessions
 
+## Authoritative Requirements
+
+Namespace `SRS`. Both requirements are operator decisions of 2026-11-11 about
+the Layer 3 real-agent matrix (§10, `crates/ah-cli/tests/remote_agent_matrix.rs`).
+They settle the two "needs a decision" points of
+`issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org`
+(sections "Decision needed" and "The mock native-TUI cell", 2026-11-08).
+
+### SRS-AREQ1: The real-agent cells of the remote agent matrix go through the MITM capture path `[status:approved]`
+
+◐ Partly implemented. The capture's connect redirect can now fail closed
+(`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, [LLM-Request-Capture.md](LLM-Request-Capture.md)
+§ Transparent interpose/MITM path), and every capture chain of the matrix sets
+it, so a process carrying the native shim cannot open a TCP connection
+(`connect(2)` and its macOS extended variant) to a host the redirect does not cover.
+UDP, a Linux TCP Fast Open `sendto(2)` and direct system calls are outside
+those hooks. The Node connect shim honours the same variable, so a Node agent
+(qwen, gemini, cursor) cannot open a `net.Socket` TCP connection to such a host
+either; UDP and native addons are outside it. A non-Node subprocess of a Node
+agent carries the native shim, which propagates from the capture wrapper to
+every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
+not run. The in-test socket poller is in place: every real-agent cell and
+every native-TUI cell runs its `ah agent record` chain under
+`crates/ah-cli/tests/common/socket_watcher.rs`, which samples, every 200 ms,
+the internet sockets of that process and its descendants, and of the cell's
+remote side: the loopback sshd and the session daemon, which detaches from
+its ssh session and runs the agent's forwarded commands. Processes are found
+by walking the process table from those root PIDs, never by name (`lsof` on
+macOS, `/proc/<pid>/fd` and `/proc/<pid>/net/{tcp,udp}[6]` on Linux). The
+cell fails on any socket with an endpoint that is neither loopback nor
+unspecified, naming the process, the endpoint and the time, and on any
+sample that could not be taken. It polls, so a connection
+opened and closed between two samples is not seen, nor is the destination of
+an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
+and the poller a backstop. Its Linux path is covered by unit tests on fixture
+text only (not run on Linux yet). Not yet done: the refusal for processes
+outside both shims (the static grok, and images that drop the preload, such
+as SIP-protected macOS binaries), the macOS trust path for platform-verifier
+agents, and the per-agent runs that would extend
+`real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
+third-party agent reaches the scripted model backend through the production
+transparent request capture: the capture wrapper's connect redirect and its
+TLS MITM with the per-session CA
+([LLM-Request-Capture.md](LLM-Request-Capture.md)), with no base-URL override.
+The cell does not point the agent at the backend through the agent's own
+provider settings (`ANTHROPIC_BASE_URL`, `OPENAI_HOST` and the like) with fake
+credentials, as `session_migration_cli` does for Claude Code. This supersedes
+step 3 of the M12 description in the test file's header ("the agent's
+**provider base URL pointed at the proxy**").
+
+Rationale: the cells exist to prove that a real agent launched the way
+production launches it works over `ah ssh`. A base-URL override would skip
+transparent capture, the path production uses, so a cell could pass while
+that path is broken. The decision accepts the work the issue lists for it:
+a redirect that covers every host each agent dials and refuses instead of
+falling through to the real host (the claude and qwen cells made
+non-redirected `*:443` connects), and, on macOS, a trust path for agents
+that verify TLS with the platform verifier (goose, codex) that a test can
+use without the login keychain.
+
+Observed when it holds: a real-agent cell that passes shows the agent's
+model requests in the capture log, answered by the scripted backend; the
+agent's environment carries no provider base-URL override; and a poller on
+the cell's process tree sees no non-loopback socket (`socket_watcher.rs`,
+above). Until then the cells
+stay gated by `real_agent_launch_is_hermetic` and record a tracked skip that
+names the issue.
+
+### SRS-AREQ2: The mock native-TUI cell makes a scripted model turn `[status:approved]`
+
+◐ Implemented; passes on macOS (2026-11-14, m3), Linux not run yet. The mock
+is `mock-native-agent` (`crates/mock-agent/src/bin/mock-native-agent.rs`),
+launched as the codex binary inside the production capture wrapper against the
+scripted `llm-api-proxy test-server` backend; the companion negative cell
+disables the shim's rewrite and asserts the declared command ran locally.
+The capture log (`captures.ndjson`) records exchange metadata, not bodies, so
+the cell reads the scripted request there (both model requests to
+`api.openai.com`, routed to the backend) and the tool call in the agent's
+recorded output, next to the shim's allowlist decision.
+`remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
+drives a mock native agent that makes one model request through the capture
+wrapper to the scripted backend, receives the marker command as a declared
+tool call, and executes it. The command reaches the remote command-exec
+service because the capture proxy allowlisted it (milestone M20,
+[Proxy-Driven-Command-Routing.md](Proxy-Driven-Command-Routing.md)), and the cell proves that a declared native command lands on
+the remote. The mock is an executable the command-trace shim can interpose
+on macOS, not a `#!/bin/sh` script: `/bin/sh` is SIP-protected there, so dyld
+drops the shim and the script's own `exec` is never seen.
+
+Rationale: since M20 a native agent's command routes to the remote only when
+the model declared it through the capture proxy, and an undeclared exec runs
+locally. Today's mock has no model turn, so the routing it asserts is not the
+one specified, and it fails deterministically on macOS once `ah agent start`
+no longer re-routes its own capture wrapper ("the edit leaked onto a LOCAL
+path"). Of the issue's three options this is option 1; re-scoping the cell
+to an undeclared self-exec that stays local (option 2) and changing what a
+native launch without capture routes (option 3) were not taken.
+
+Observed when it holds: the cell passes on macOS and Linux; the marker on the
+real remote filesystem carries the daemon-injected `AH_REMOTE_EXEC_NONCE`; the
+capture log holds the scripted request and its tool call; and the shim log
+shows the marker command allowed by the allowlist. The companion
+`remote_agent_matrix_native_tui_routing_is_decisive` still fails the
+positive assertions when the shim is disabled.
+
 ## 1. Overview
 
 This spec describes **running an Agent Harbor agentic session against a remote
@@ -259,6 +364,13 @@ recorder uses a new `PtySource::Remote` instead of spawning a local PTY:
 - The daemon streams `PtyEvent::{Data,Resize,Exit}` back; the local recorder
   feeds them into the existing event loop (the same loop `run_external_pty`
   drives), writing `.ahr` records and broadcasting to the session socket.
+  The exit is a `PtyExit` frame (the code) followed by a `PtyExitSignal`
+  frame (whether the child died by a signal; the daemon's PTY backend does
+  not report which, so its signal number is `0`), after
+  which the daemon closes the channel; a recorder that predates the second
+  frame stops at `PtyExit` and never reads it
+  ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 4).
 - Local follower input and resize (`inject_rx`, `resize_rx`, `TaskManagerMessage::
 {InjectInput,PtyResize}`) are forwarded to the remote PTY.
 

@@ -1,0 +1,14 @@
+{
+  "method": "slot/upsert",
+  "params": {
+    "contributionId": "ci-status:ci",
+    "viewer": "fixed-viewer",
+    "visible": true,
+    "forms": [
+      { "text": "CI 3 passed, 1 running", "style": "success" },
+      { "text": "CI 3/4", "style": "success" },
+      { "text": "CI" }
+    ],
+    "action": { "kind": "panel", "panel": "ci-detail" }
+  }
+}

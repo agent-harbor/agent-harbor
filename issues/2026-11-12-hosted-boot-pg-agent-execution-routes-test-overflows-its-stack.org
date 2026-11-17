@@ -1,0 +1,67 @@
+#+TITLE: hosted_boot_pg::rest_server_agent_execution_routes_stay_reachable overflows its test thread's stack, and its abort fails every later hosted test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ cd47959e6 (`agents`), platform @ 14112e585
+  :area: crates/ah-rest-server/tests/hosted_boot_pg.rs (test rest_server_agent_execution_routes_stay_reachable); the hosted fixture's cleanup on abort
+  :END:
+
+* Observed
+
+  Linux x86_64, debug build (=CARGO_PROFILE_DEV_DEBUG=0=), run alone:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server -E 'binary(hosted_boot_pg) & test(=rest_server_agent_execution_routes_stay_reachable)'
+
+  thread 'rest_server_agent_execution_routes_stay_reachable' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  (test aborted with signal 6: SIGABRT)
+  #+end_example
+
+  about 5 s in, after the server reports it is listening. It reproduces with
+  =crates/ah-rest-server/src/dependencies.rs= restored to =origin/agents=
+  (the only hosted-boot code the Public-Telemetry-Badges M2 closing follow-up
+  changed, in the tree where it was found); the rest of that follow-up's
+  =ah-rest-server= changes are match arms of a new =SessionEvent= variant, which
+  does not change the enum's size. It is the same class as
+  =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org= and
+  =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=.
+
+  It also reproduces on an unmodified =origin/agents= (=0612f5df0=, platform at
+  its pin =1764ec4=), run alone the same way on 2026-11-13: =SIGABRT= after
+  3.4 s, "has overflowed its stack". So it predates the M2 change.
+
+  The abort has a second effect: the test dies without releasing its hosted
+  fixture's cluster-global roles, so in a run of =hosted_boot_pg= and
+  =hosted_rls_boot= every later test fails fast in its fixture preparation
+  (=PlatformMigration=, or the resource guard), 44 of 80 tests in one run.
+  A failure that is one test's reads as a failure of the whole hosted suite.
+
+* Expected
+
+  The test passes in a debug build on the default 2 MiB test-thread stack, and
+  an aborted hosted test does not fail the hosted tests after it.
+
+* Notes
+
+  Excluding the test (=- test(=rest_server_agent_execution_routes_stay_reachable)=)
+  lets every other =hosted_boot_pg= and =hosted_rls_boot= test run on its own
+  fixture.
+
+* Additional evidence, 2026-11-16 (=origin/agents= =5176e8f358=)
+
+  Two more tests of the same class overflow on an unmodified
+  =origin/agents= =5176e8f358=, each run alone with =--test-threads 1=
+  (Public-Telemetry-Badges M3 review of the =chat_org_installs= port, whose
+  changes were stashed for the run):
+  =hosted_boot_pg::hosted_operation_progress_driver_acts_under_rls_and_refuses_integrations=
+  (=SIGABRT= after about 141 s, "has overflowed its stack") and
+  =tenant_isolation::test_agentharborfs_routes_are_isolated_by_authenticated_tenant=
+  (=SIGABRT= after about 12 s). In a run of =hosted_boot_pg= and
+  =hosted_rls_boot= with =--test-threads 8=, the first one's abort left the
+  shared crypto executor role drifted and failed the 59 hosted tests after it
+  with =PlatformMigration= ("shared crypto executor role privileges or
+  membership drifted"), the cascade described above and in
+  =issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=.

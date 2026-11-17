@@ -82,7 +82,7 @@ pub struct PanelWebFrameParams {
     pub html: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub morph: Option<String>,
-    /// The contribution's placement hint (protocol 1.1), copied by the host from
+    /// The contribution's placement hint (protocol 1.2), copied by the host from
     /// the panel declaration: `"row"` asks the WebUI for the whole row of its
     /// plugin-panel grid. Kept as raw JSON rather than a string or an enum so a
     /// value from a newer minor (a column count, say) is carried, not rejected:
@@ -461,6 +461,73 @@ pub struct SlotFrameParams {
     pub extra: Map<String, Value>,
 }
 
+// ---------------------------------------------------------------------------
+// Protocol 1.1 — the `slot/upsert` method and the manifest's slot location.
+// ---------------------------------------------------------------------------
+
+/// One `slots[]` entry of a manifest's `contributes`: a slot the plugin fills,
+/// and the host location it targets (`session-viewer.status-bar` for a status
+/// row widget). Added in protocol 1.1.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotContribution {
+    /// The slot's id within its plugin; a status row template names the widget
+    /// `<plugin-id>.<id>`.
+    pub id: String,
+    /// The host-managed location the slot targets.
+    pub location: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One form of a `slot/upsert` widget: a short text and an optional theme
+/// role (`text`, `muted`, `accent`, `success`, `warning`, `error`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotForm {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// What a click on a `slot/upsert` widget does: `kind` is `panel` (open the
+/// plugin's `panel` contribution `panel` as a popup above the widget),
+/// `command` (run the plugin's input command `command`) or `link` (open
+/// `href`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotAction {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `slot/upsert` — Host→Core (protocol 1.1): a slot's typed content for a
+/// host location that fits and degrades it like its own widgets (the session
+/// viewer's status row): its forms widest first, whether it is shown, and
+/// its action. `contributionId` is `<plugin-id>:<slot-id>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotUpsertParams {
+    pub contribution_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    pub visible: bool,
+    pub forms: Vec<SlotForm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<SlotAction>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
@@ -474,11 +541,13 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands. Minor 1 is
-/// the additive minor of the 2026-11-11 additions (`specs/Plugin-Framework.md`
-/// § Plugin Protocol): the optional `span` on `panels[]` and `panel/web/frame`
-/// first, then plugin options and `plugin/options` as they land.
-pub const PROTOCOL_MINOR: u32 = 1;
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 2. Minor 1
+/// is the `slot/upsert` method and the manifest's slot `location`
+/// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
+/// 2026-11-11 additions (§ Plugin Protocol), the optional `span` on `panels[]`
+/// and `panel/web/frame` first, then plugin options and `plugin/options` as
+/// they land.
+pub const PROTOCOL_MINOR: u32 = 2;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {
@@ -518,7 +587,7 @@ impl Negotiation {
 /// separately by [`HelloParams::extra`] — they are preserved, never rejected.
 pub fn negotiate(peer: &str) -> Negotiation {
     match parse_version(peer) {
-        // Agree on the lower of the peer's and this build's minor.
+        // Agree on the lower of the peer's and the host's minor.
         Some((major, minor)) if major == PROTOCOL_MAJOR => Negotiation::Agreed {
             major,
             minor: minor.min(PROTOCOL_MINOR),

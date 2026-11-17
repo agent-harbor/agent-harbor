@@ -56,6 +56,9 @@ pub struct ListArgs {
     /// Filter: only paused (true) / only enabled (false).
     #[arg(long = "paused")]
     pub paused: Option<bool>,
+    /// Include practice-owned tasks reconciliation retired.
+    #[arg(long = "include-retired")]
+    pub include_retired: bool,
 }
 
 #[derive(Args)]
@@ -123,6 +126,10 @@ pub struct ValidateScheduleArgs {
     /// RFC 5545 RRULE subset.
     #[arg(long = "rrule", value_name = "RULE", group = "trigger")]
     pub rrule: Option<String>,
+    /// One-shot instant, RFC 3339 with an explicit offset
+    /// (`2026-12-01T09:00:00+01:00`).
+    #[arg(long = "at", value_name = "INSTANT", group = "trigger")]
+    pub at: Option<String>,
     /// Timezone for cron / rrule resolution (IANA name).
     #[arg(long = "timezone", value_name = "TZ", default_value = "UTC")]
     pub timezone: String,
@@ -163,6 +170,9 @@ impl ConcurrencyOpt {
 ///   * 5-field cron expression
 ///   * `every:<SECS>` → Interval trigger
 ///   * `rrule:<RULE>` → RRule trigger
+///   * `at:<RFC3339>` → one-shot trigger, e.g. `at:2026-12-01T09:00:00+01:00`
+///     (the offset is required: an instant never depends on a zone the
+///     caller did not state)
 ///
 /// Returns the wire-shape JSON object, serialized from the typed
 /// [`ScheduleSpec`] the server deserializes, so the trigger's `kind` tag
@@ -184,12 +194,30 @@ pub fn schedule_spec_from_cli(spec: &str, timezone: &str, jitter_secs: u32) -> R
         ScheduleTrigger::RRule {
             rule: rest.to_string(),
         }
+    } else if let Some(rest) = spec.strip_prefix("at:") {
+        ScheduleTrigger::At {
+            at: parse_instant(rest)?,
+        }
     } else {
         ScheduleTrigger::Cron {
             expression: spec.to_string(),
         }
     };
     schedule_spec_value(trigger, timezone, jitter_secs)
+}
+
+/// An RFC 3339 instant with an explicit offset
+/// (<https://www.rfc-editor.org/rfc/rfc3339#section-5.6>) as UTC. A time with
+/// no offset is refused rather than read in the machine's zone.
+pub fn parse_instant(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|instant| instant.with_timezone(&chrono::Utc))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{raw:?} is not an RFC 3339 instant with an explicit offset \
+                 (like 2026-12-01T09:00:00+01:00 or ...Z): {error}"
+            )
+        })
 }
 
 /// The wire JSON of a [`ScheduleSpec`] with `trigger`, `timezone` and
@@ -301,8 +329,48 @@ impl ListArgs {
         if let Some(p) = self.paused {
             path.push_str(&format!("paused={p}&"));
         }
-        let value: Value = target.get_json(&path).await?;
+        if self.include_retired {
+            path.push_str("include_retired=true&");
+        }
+        let mut value: Value = target.get_json(&path).await?;
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            items.iter_mut().for_each(annotate_managed);
+        }
         print_json_value(value)
+    }
+}
+
+/// Add `managed_by` to a scheduled task's JSON when a practice owns it:
+/// "practice <title>" — the owning Extension's title, else its name — so
+/// `list` and `show` say which practice manages the task, and that its
+/// parameters change through that practice's options
+/// (`specs/Enabled-Practices.md` § "Practice-owned server resources").
+fn annotate_managed(task: &mut Value) {
+    let Some(owner) = task.get("owner").filter(|owner| owner.is_object()) else {
+        return;
+    };
+    let practice = owner
+        .get("extension_title")
+        .and_then(Value::as_str)
+        .or_else(|| owner.get("extension").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    task["managed_by"] = json!(format!("practice {practice}"));
+}
+
+/// The server's own explanation of a refused request: a scheduled-task
+/// refusal carries it as `detail` (for a practice-owned task, the owning
+/// Extension and the option that controls the field), which is relayed
+/// instead of the raw response.
+fn relay_refusal(error: anyhow::Error) -> anyhow::Error {
+    let message = error.to_string();
+    let detail = message
+        .find('{')
+        .and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok())
+        .and_then(|body| body.get("detail").and_then(Value::as_str).map(str::to_string));
+    match detail {
+        Some(detail) => anyhow::anyhow!("refused: {detail}"),
+        None => error,
     }
 }
 
@@ -310,16 +378,21 @@ impl IdArgs {
     pub async fn run(self, config: &Config, _label: &str, method: &str) -> Result<()> {
         let target = self.rest.client(config)?;
         let path = format!("/api/v1/scheduled-tasks/{}", self.id);
-        let value: Value = match method {
-            "GET" => target.get_json(&path).await?,
+        let mut value: Value = match method {
+            "GET" => target.get_json(&path).await.map_err(relay_refusal)?,
             "DELETE" => {
-                let _: Value = target.delete_empty_ok(&path).await?;
+                let _: Value = target.delete_empty_ok(&path).await.map_err(relay_refusal)?;
                 json!({ "status": "deleted", "id": self.id })
             }
-            "POST_PAUSE" => target.post_empty(&format!("{path}/pause")).await?,
-            "POST_RESUME" => target.post_empty(&format!("{path}/resume")).await?,
+            "POST_PAUSE" => {
+                target.post_empty(&format!("{path}/pause")).await.map_err(relay_refusal)?
+            }
+            "POST_RESUME" => {
+                target.post_empty(&format!("{path}/resume")).await.map_err(relay_refusal)?
+            }
             _ => unreachable!("unknown ScheduledTaskCommands IdArgs verb"),
         };
+        annotate_managed(&mut value);
         print_json_value(value)
     }
 }
@@ -335,7 +408,7 @@ impl TriggerArgs {
             body["labels"] = json!(self.labels);
         }
         let path = format!("/api/v1/scheduled-tasks/{}/trigger", self.id);
-        let value: Value = target.post_json(&path, &body).await?;
+        let value: Value = target.post_json(&path, &body).await.map_err(relay_refusal)?;
         print_json_value(value)
     }
 }
@@ -377,19 +450,23 @@ impl ValidateScheduleArgs {
             self.cron.as_deref(),
             self.interval_secs,
             self.rrule.as_deref(),
+            self.at.as_deref(),
         ) {
-            (Some(expr), None, None) => ScheduleTrigger::Cron {
+            (Some(expr), None, None, None) => ScheduleTrigger::Cron {
                 expression: expr.to_string(),
             },
-            (None, Some(secs), None) => ScheduleTrigger::Interval {
+            (None, Some(secs), None, None) => ScheduleTrigger::Interval {
                 every_secs: secs,
                 anchor_at: None,
             },
-            (None, None, Some(rule)) => ScheduleTrigger::RRule {
+            (None, None, Some(rule), None) => ScheduleTrigger::RRule {
                 rule: rule.to_string(),
             },
+            (None, None, None, Some(at)) => ScheduleTrigger::At {
+                at: parse_instant(at)?,
+            },
             _ => anyhow::bail!(
-                "validate-schedule requires exactly one of --cron / --interval-secs / --rrule"
+                "validate-schedule requires exactly one of --cron / --interval-secs / --rrule / --at"
             ),
         };
         let body = json!({
@@ -414,6 +491,18 @@ mod tests {
         assert_eq!(v["trigger"]["expression"], "0 * * * *");
         assert_eq!(v["timezone"], "UTC");
         assert_eq!(v["jitter_secs"], 0);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn schedule_spec_at_takes_an_instant_with_an_offset_only() {
+        let v = schedule_spec_from_cli("at:2026-12-01T09:00:00+01:00", "UTC", 0).unwrap();
+        assert_eq!(v["trigger"]["kind"], "at");
+        // Stored as the UTC instant the offset names.
+        assert_eq!(v["trigger"]["at"], "2026-12-01T08:00:00Z");
+        for bad in ["at:2026-12-01T09:00:00", "at:tomorrow", "at:"] {
+            assert!(schedule_spec_from_cli(bad, "UTC", 0).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -457,6 +546,31 @@ mod tests {
     fn misfire_policy_invalid_rejected() {
         assert!(misfire_policy_from_cli("nope").is_err());
         assert!(misfire_policy_from_cli("runall:abc").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn managed_tasks_are_annotated_and_refusals_relayed() {
+        let mut owned = json!({
+            "id": "t1",
+            "owner": { "extension": "fixture-practice", "extension_title": "Fixture practice" },
+        });
+        annotate_managed(&mut owned);
+        assert_eq!(owned["managed_by"], "practice Fixture practice");
+        let mut manual = json!({ "id": "t2", "owner": null });
+        annotate_managed(&mut manual);
+        assert!(manual.get("managed_by").is_none());
+
+        let refused = anyhow::anyhow!(
+            "REST request failed with HTTP 409 Conflict: {}",
+            json!({ "error": "scheduled_task_managed", "detail": "managed by practice X" })
+        );
+        assert_eq!(
+            relay_refusal(refused).to_string(),
+            "refused: managed by practice X"
+        );
+        let other = anyhow::anyhow!("connection refused");
+        assert_eq!(relay_refusal(other).to_string(), "connection refused");
     }
 
     #[test]

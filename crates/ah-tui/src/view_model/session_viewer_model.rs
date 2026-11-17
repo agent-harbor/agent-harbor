@@ -265,6 +265,10 @@ pub enum SessionViewerMouseAction {
     /// Click on the cost or the spending-rate segment: open the cost popup
     /// (SVSB-AREQ6, SVSB-AREQ10).
     OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
+    ContributedWidget(usize),
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -547,10 +551,22 @@ pub struct SessionViewerViewModel {
     /// count as taking them.
     fs_snapshot_mode: FsSnapshotMode,
 
-    /// The blank columns at both ends of the status row: the inset the
-    /// session's agent uses for its own rows (SVSB-AREQ5,
-    /// [`crate::view::status_bar::status_row_inset`]).
+    /// The gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]): the status row's
+    /// gutter at both ends until one is measured from the agent's screen
+    /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
     status_row_inset: u16,
+
+    /// `tui.status-bar.gutter`: measure the status row's gutter or use the
+    /// configured one ([`Self::status_row_gutter`]).
+    status_row_gutter_setting: crate::view::status_bar::GutterSetting,
+
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
 
     /// The live recorder's status-row additions (leader caption, leader-mode
     /// followers, inbox segment); `None` elsewhere.
@@ -753,6 +769,9 @@ impl SessionViewerViewModel {
             switch_affordance_short: String::new(),
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
             live_status: None,
             relay_notice: None,
             moment_notice: None,
@@ -1864,15 +1883,71 @@ impl SessionViewerViewModel {
         self.fs_snapshot_mode = mode;
     }
 
-    /// The blank columns at both ends of the status row (SVSB-AREQ5).
-    pub fn status_row_inset(&self) -> u16 {
-        self.status_row_inset
+    /// The blank columns at the two ends of the status row (SVSB-AREQ5,
+    /// § Gutters): the configured gutter, else the one measured from the
+    /// agent's screen ([`ah_recorder::TerminalState::measured_gutter`]), else
+    /// the gutter table's inset for the session's agent.
+    pub fn status_row_gutter(&self) -> crate::view::status_bar::Gutter {
+        crate::view::status_bar::resolve_status_row_gutter(
+            self.status_row_gutter_setting,
+            self.recording_terminal_state.borrow().measured_gutter(),
+            self.status_row_inset,
+        )
     }
 
-    /// Set the status row's gutter to the inset of the session's agent
-    /// ([`crate::view::status_bar::status_row_inset`]).
+    /// Set the gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]), the status row's
+    /// gutter until one is measured.
     pub fn set_status_row_inset(&mut self, inset: u16) {
         self.status_row_inset = inset;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// The view the native status row is laid out for: the live recorder's
+    /// while it carries the live status, else the post-record viewer's.
+    pub fn status_view(&self) -> crate::view::status_bar::StatusView {
+        if self.live_status.is_some() {
+            crate::view::status_bar::StatusView::NativeLive
+        } else {
+            crate::view::status_bar::StatusView::PostRecord
+        }
+    }
+
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
+    }
+
+    /// Apply `tui.status-bar.gutter` ([`Self::status_row_gutter`]).
+    pub fn set_status_row_gutter_setting(
+        &mut self,
+        setting: crate::view::status_bar::GutterSetting,
+    ) {
+        self.status_row_gutter_setting = setting;
     }
 
     /// Derive the render-ready status-bar indicators from model state: the
@@ -2410,6 +2485,8 @@ impl SessionViewerViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // Only the Unix-gated tmux tests below spawn external processes.
     #[cfg(unix)]
     use std::process::Command;
@@ -2436,7 +2513,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server on this socket
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Create dashboard session with a named window
@@ -2523,7 +2600,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2535,7 +2612,7 @@ mod tests {
         // Verify list-clients works (no client attached in test, so empty)
         let clients_output = Command::new("tmux")
             .args(["-L", socket, "list-clients", "-F", "#{client_name}"])
-            .output()
+            .reliable_output()
             .expect("list clients");
         let clients = String::from_utf8_lossy(&clients_output.stdout).trim().to_string();
         writeln!(log, "clients: '{clients}'").ok();
@@ -2555,7 +2632,7 @@ mod tests {
         let full_output = Command::new("sh")
             .arg("-c")
             .arg(&cmd)
-            .output()
+            .reliable_output()
             .expect("run full switch command");
         writeln!(
             log,
@@ -2566,7 +2643,7 @@ mod tests {
         .ok();
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
 
         // Minimal success breadcrumb — the log file has full details.
         // (println! is disallowed by project clippy config)
@@ -2596,7 +2673,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Step 1: Simulate first dashboard run in session "old-dash"
@@ -2675,7 +2752,7 @@ mod tests {
                 "-v",
                 "@ah_dashboard_window",
             ])
-            .output()
+            .reliable_output()
             .expect("query stale option");
         let stale_value = String::from_utf8_lossy(&stale_output.stdout).trim().to_string();
         writeln!(log, "stale session value on old-dash: '{stale_value}'").ok();
@@ -2692,7 +2769,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2713,7 +2790,7 @@ mod tests {
         );
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         let _ = writeln!(log, "PASSED");
     }
 

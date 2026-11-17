@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -430,6 +431,23 @@ spec = "x"
         self.assertEqual(probe.session_for(probe.PROFILES["grok"], "native-file", "retryable"), "headless")
 
 
+def processes_carrying(entry: str) -> list[int]:
+    """The PIDs of this user's processes whose environment holds `entry`
+    (`NAME=value`), read from `/proc/<pid>/environ` (Linux)."""
+    wanted = entry.encode()
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/environ", "rb") as environ:
+                if wanted in environ.read().split(b"\0"):
+                    found.append(int(name))
+        except OSError:
+            continue
+    return found
+
+
 class IsolationTests(unittest.TestCase):
     def test_netns_command_maps_back_to_the_caller(self) -> None:
         command = probe.netns_command(["python3", "x.py"])
@@ -446,22 +464,38 @@ class IsolationTests(unittest.TestCase):
     def test_netns_command_leaves_no_detached_process_behind(self) -> None:
         # Agents fork detached daemons; none may outlive the namespace, or it
         # keeps a copy of the host mount table (and every mount in it) alive.
-        marker = f"{4000 + os.getpid() % 1000}.{os.getpid()}"
+        #
+        # Everything this test starts carries a variable unique to this run,
+        # which only its descendants inherit (a detached child escapes the
+        # process group and its parent, but not its environment). A survivor
+        # is found and killed by that, never by a name or command-line
+        # pattern, which could hit an unrelated process.
+        marker_var = "AH_TEST_NETNS_LEAK_MARKER"
+        marker = f"{os.getpid()}-{time.time_ns()}"
         command = probe.netns_command(
-            ["sh", "-c", f"setsid sleep {marker} </dev/null >/dev/null 2>&1 & echo started"]
+            ["sh", "-c", "setsid sleep 4000 </dev/null >/dev/null 2>&1 & echo started"]
         )
         try:
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, marker_var: marker},
+            )
         except OSError as error:
             self.skipTest(f"cannot create namespaces here: {error}")
         if completed.returncode != 0:
             self.skipTest(f"cannot create namespaces here: {completed.stderr.strip()}")
         self.assertIn("started", completed.stdout)
         time.sleep(0.5)
-        survivors = subprocess.run(["pgrep", "-f", f"^sleep {marker}$"], capture_output=True, text=True)
-        if survivors.stdout.strip():
-            subprocess.run(["pkill", "-f", f"^sleep {marker}$"], check=False)
-        self.assertEqual(survivors.stdout.strip(), "", "a detached child outlived the namespace")
+        survivors = processes_carrying(f"{marker_var}={marker}")
+        for pid in survivors:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.assertEqual(survivors, [], "a detached child outlived the namespace")
 
     def test_scrubbed_env_drops_credentials_and_proxies(self) -> None:
         saved = dict(probe.os.environ)

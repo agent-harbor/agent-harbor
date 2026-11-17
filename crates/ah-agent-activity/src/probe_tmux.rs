@@ -10,6 +10,7 @@
 //! is what `capture-pane -p` prints, the same text the agents' idle prompts were
 //! measured on (`specs/evidence/live-upgrades-lu-m5/idle-prompts.md`).
 
+use ah_process_output::ReliableOutput;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -101,7 +102,7 @@ impl PrivateTmux {
             command.args(["env", "--"]);
         }
         command.args(argv);
-        let output = command.output()?;
+        let output = command.reliable_output()?;
         if !output.status.success() {
             return Err(failed("start the terminal", &output));
         }
@@ -180,7 +181,7 @@ impl PrivateTmux {
     }
 
     fn output(&self, args: &[&str]) -> io::Result<Output> {
-        let output = self.command().args(args).output()?;
+        let output = self.command().args(args).reliable_output()?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -197,7 +198,7 @@ impl Drop for PrivateTmux {
     fn drop(&mut self) {
         // The server is this terminal's own (a socket made for it), so ending
         // it ends the program and nothing else.
-        let _ = self.command().arg("kill-server").output();
+        let _ = self.command().arg("kill-server").reliable_output();
     }
 }
 

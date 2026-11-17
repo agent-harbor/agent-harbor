@@ -63,7 +63,7 @@ pub enum RestBranchCommands {
     /// List task-management AgentHarborFS branches.
     List(RestBranchListArgs),
     /// Create a task-management AgentHarborFS branch from a snapshot.
-    Create(RestBranchCreateArgs),
+    Create(Box<RestBranchCreateArgs>),
     /// Show branch metadata.
     Show(RestBranchShowArgs),
     /// Delete a branch.
@@ -179,6 +179,18 @@ pub struct RestBranchCreateArgs {
     /// an active executor of the caller's tenant, again before provisioning.
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
+    /// Create the branch under this ownership-root id instead of minting one.
+    ///
+    /// For callers that have already committed a durable record naming the
+    /// branch (a session's supervision obligation, `specs/Agent-Session-Supervision.md`
+    /// SS-1) and must hand the same id to the allocator, so that no branch
+    /// exists that nothing names. The id must have the shape `ah` mints
+    /// (`branch-<uuid>`). Local provisioning only. The resource intents a provider
+    /// records are keyed by tokens derived from the id, so a retried create
+    /// under the same id meets its own earlier intent instead of recording a
+    /// second one.
+    #[arg(long = "branch-id", value_name = "ID", hide = true)]
+    pub branch_id: Option<String>,
 
     // ---- Provider-agnostic local provisioning (M17; supersedes the removed
     // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
@@ -257,7 +269,7 @@ impl RestBranchArgs {
         match self.command {
             None => enter_selected_branch(config, json).await,
             Some(RestBranchCommands::List(args)) => args.run(config, json).await,
-            Some(RestBranchCommands::Create(args)) => args.run(config_result, json).await,
+            Some(RestBranchCommands::Create(args)) => (*args).run(config_result, json).await,
             Some(RestBranchCommands::Show(args)) => args.run(config, json).await,
             Some(RestBranchCommands::Delete(args)) => args.run(config, json).await,
             Some(RestBranchCommands::Diff(args)) => args.run(config, json).await,
@@ -873,6 +885,14 @@ impl RestBranchCreateArgs {
         // "check the name before the pre-create hook" ordering exists for the
         // same reason, and a capability mismatch is cheaper to detect than a
         // name collision.
+        if self.branch_id.is_some()
+            && (self.executor.is_some() || self.rest.remote_server.is_some())
+        {
+            bail!(
+                "--branch-id names the branch of a local workspace; it cannot be combined with \
+                 --executor or --remote-server"
+            );
+        }
         if let Some(executor_id) = self.executor.clone() {
             crate::executor::discovery::resolve_executor_target(
                 &self.rest,
@@ -983,7 +1003,17 @@ impl RestBranchCreateArgs {
 
         // Mint the provider-agnostic ownership-root id up front so it is
         // available to both hooks and the JSON contract.
-        let branch_id = crate::agent::branch::new_branch_owner_id();
+        let branch_id = branch_id_for_create(self.branch_id.as_deref())?;
+        if self.branch_id.is_some() {
+            // Nothing is allocated, and no hook runs, under an id nothing
+            // reserved: the flag is for the allocator a supervised launch hands
+            // the id its obligation already names, never a way to pick (or
+            // collide with) another session's branch.
+            let (pool, ledger) = open_reservation_ledger().await?;
+            ensure_open_obligation_names_branch(&pool, &branch_id)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error} (ledger consulted: {ledger})"))?;
+        }
 
         // Check the name BEFORE the pre-create hook, so a name that cannot work
         // costs nothing: no hook side effects, no allocation, no obligation.
@@ -1234,6 +1264,7 @@ fn scope_db_tag(scope: Scope) -> &'static str {
     match scope {
         Scope::BuiltIn => "built-in",
         Scope::System => "system",
+        Scope::Managed => "managed",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",
         Scope::WorkspaceFile => "workspace-file",
@@ -1887,6 +1918,79 @@ fn validate_branch_name(name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The ownership-root id a local `ah branch create` allocates under: the one
+/// the caller already committed a record for (`--branch-id`), after checking it
+/// has the shape `ah` mints, or a fresh one.
+fn branch_id_for_create(requested: Option<&str>) -> Result<String> {
+    match requested {
+        Some(id) if looks_like_branch_id(id) => Ok(id.to_string()),
+        Some(id) => bail!("--branch-id '{id}' is not a branch id (expected `branch-<uuid>`)"),
+        None => Ok(crate::agent::branch::new_branch_owner_id()),
+    }
+}
+
+/// Open the ledger the `--branch-id` guard consults, and describe it for the
+/// refusal message.
+///
+/// The launch that reserved the branch committed its obligation to its own
+/// ledger. When that ledger is a SQLite file the launcher names it in
+/// [`ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV`], and the guard
+/// opens that file **read-only** (it never creates, migrates or writes it, and
+/// a file that does not exist refuses the id). Without the variable the launch
+/// was made by the daemon's own server, whose ledger is the daemon's default
+/// database. The variable only chooses where to look; the id must still be
+/// named by an open obligation there, so it cannot be used to pick a branch
+/// nothing reserved. Specification: `specs/Agent-Session-Supervision.md`
+/// section 3.1, rule 7.
+async fn open_reservation_ledger() -> Result<(sqlx::AnyPool, String)> {
+    match reservation_ledger_path(std::env::var_os(
+        ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV,
+    ))? {
+        Some(path) => {
+            let pool = ah_local_db::connection::open_sqlite_read_only(&path)
+                .await
+                .with_context(|| format!("open the reservation ledger {}", path.display()))?;
+            Ok((pool, path.display().to_string()))
+        }
+        None => {
+            let db = crate::agent::branch::open_branch_intent_db().await?;
+            Ok((
+                db.pool().clone(),
+                "the daemon's default database".to_string(),
+            ))
+        }
+    }
+}
+
+/// The ledger file a launcher named, if any. An empty value is a mistake, not
+/// "unset": silently falling back to the daemon's database would hide it.
+fn reservation_ledger_path(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
+    match value {
+        None => Ok(None),
+        Some(path) if path.is_empty() => bail!(
+            "{} is set but empty; name the SQLite file that holds the reservation or unset it",
+            ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV
+        ),
+        Some(path) => Ok(Some(PathBuf::from(path))),
+    }
+}
+
+/// Refuse a `--branch-id` that no open session obligation names
+/// (`specs/Agent-Session-Supervision.md` section 3.1, rule 7). The obligation
+/// is committed before the allocator runs, so the only legitimate caller finds
+/// it already there.
+async fn ensure_open_obligation_names_branch(pool: &sqlx::AnyPool, branch_id: &str) -> Result<()> {
+    if ah_local_db::SessionObligationStore::open_obligation_names_branch(pool, branch_id)
+        .await
+        .context("read the session obligations that name branches")?
+    {
+        return Ok(());
+    }
+    bail!(
+        "--branch-id '{branch_id}' is not named by an open session obligation; the flag hands          the allocator the branch a launch already reserved and cannot choose one"
+    )
 }
 
 /// Whether a string has the shape `ah` mints branch ids in (`branch-<uuid>`).
@@ -3828,6 +3932,46 @@ mod tests {
         ));
         assert!(!looks_like_branch_id("branch-of-my-own"));
         validate_branch_name("branch-of-my-own").expect("a non-uuid `branch-` name is fine");
+    }
+
+    /// `--branch-id` hands the allocator the id a caller already committed a
+    /// record for (a session obligation, SS-1); only the shape `ah` mints is
+    /// accepted, and without the flag a fresh id is minted.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_session_supervision_branch_id_for_create_accepts_only_minted_shape_ids() {
+        let id = "branch-123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(branch_id_for_create(Some(id)).unwrap(), id);
+        assert!(branch_id_for_create(Some("branch-of-my-own")).is_err());
+        assert!(branch_id_for_create(Some("")).is_err());
+        let minted = branch_id_for_create(None).unwrap();
+        assert!(looks_like_branch_id(&minted));
+    }
+
+    /// A `--branch-id` is honoured only for a branch an open session obligation
+    /// names: an id nothing reserved is refused before anything is allocated.
+    #[tokio::test]
+    async fn test_session_supervision_branch_id_must_be_named_by_open_obligation() {
+        let db = ah_local_db::Database::open_in_memory().await.expect("in-memory ledger");
+        let error = ensure_open_obligation_names_branch(
+            db.pool(),
+            "branch-123e4567-e89b-12d3-a456-426614174000",
+        )
+        .await
+        .expect_err("no obligation names the branch");
+        assert!(error.to_string().contains("not named by an open session obligation"));
+    }
+
+    /// The launcher's ledger variable names a file; an empty value is refused
+    /// instead of silently meaning the daemon's database.
+    #[test]
+    fn test_session_supervision_reservation_ledger_path_is_the_named_file_or_nothing() {
+        assert_eq!(reservation_ledger_path(None).unwrap(), None);
+        assert_eq!(
+            reservation_ledger_path(Some("/srv/ah/rest.sqlite".into())).unwrap(),
+            Some(PathBuf::from("/srv/ah/rest.sqlite"))
+        );
+        assert!(reservation_ledger_path(Some("".into())).is_err());
     }
 
     /// A catalog row keeps the launch cwd, but inherited sandbox identity must

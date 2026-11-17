@@ -43,6 +43,40 @@ repos:
   - repo: local
     hooks:
       # ========================================================================
+      # A push the remote will reject
+      # ========================================================================
+      # git runs the pre-push hooks before it sends anything, also when the
+      # remote branch moved since the last fetch, and rejects the push only
+      # after them: the whole-workspace clippy lint ran to completion for a
+      # push that was already lost (issue #688). This fails such a push in
+      # seconds, and `fail_fast` skips every pre-push hook after it, so it
+      # comes first. scripts/hooks/clippy-push-gate.py (`remote_moved`) says
+      # how it tells, and how a deliberate force-push skips it.
+      - id: remote-tip-current
+        name: fail a push the remote branch has moved past
+        entry: python3 scripts/hooks/clippy-push-gate.py remote-tip
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
+      # A branch registered with the landing queue lands through the queue,
+      # which is the only writer of `agents` once the repository's landing
+      # mode is `queue`: this refuses a push to `agents` from such a branch,
+      # and a push that rewrites it (rule R1). It reads the workspace record
+      # store (.repro/records) and lets the push through when there is none.
+      # metacraft-dev-guidelines policies/agents-landing-queue.md §1, §2.
+      - id: landing-queue-check
+        name: a registered branch lands through the landing queue
+        entry: python3 scripts/land_queue.py pre-push-check
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
+      # ========================================================================
       # Cargo dependency ordering
       # ========================================================================
       - id: cargo-sort
@@ -68,6 +102,8 @@ repos:
         # Retain vendor and exact root lockfile exclusions. The pinned Yarn
         # executable is checked by path, size and digest in the shared hook;
         # excluding its directory would also admit unreviewed executable bytes.
+        # The generated OpenAPI schema is checked by path and by equality with
+        # the generator's current output (verify-large-file-guard).
         exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
@@ -107,6 +143,17 @@ repos:
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
         files: ^(?:\.gitattributes|\.pre-commit-config\.yaml|scripts/(?:hooks/check-crlf|test_check_crlf|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-large-file-guard
+        name: verify the large-file guard
+        # The guard accepts the generated OpenAPI schema by its exact path and
+        # by equality with the generator's output, and nothing else over the
+        # limit. The tests run the hook against a throwaway root with an
+        # injected generator, so they never build the crate.
+        entry: python3 -m unittest scripts.test_check_added_large_files
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/(?:check-added-large-files|cargo_disk_guard)|test_check_added_large_files)\.py)$
         pass_filenames: false
 
       - id: cargo-lock-is-locked
@@ -634,11 +681,14 @@ repos:
           case "$MODE" in
             workspace)
               # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
-              # tree that already passed with the same lint inputs, narrows a
-              # clean merge of a passed commit with the remote tip to what the
-              # merge changed, and otherwise lints the whole workspace. It
-              # prints `skip`, or a record token (`-`: do not record) and the
-              # package arguments. It keys passes on this entry text too.
+              # tree that already passed with the same lint inputs, and a
+              # clean merge of a passed commit with the remote tip when the
+              # merge changed nothing a crate compiles, and otherwise lints
+              # the whole workspace, which on a warm target directory
+              # re-checks only what changed. It prints `skip`, or a record
+              # token (`-`: do not record) and the cargo package arguments
+              # (`--workspace` and the exclusions). It keys passes on this
+              # entry text too.
               PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
               if [ "$PLAN" = skip ]; then exit 0; fi
               RECORD="${PLAN%% *}"
@@ -668,7 +718,15 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
-          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          STARTED=$SECONDS
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          STATUS=$?
+          # The pre-push run adds the result and its duration to the report of
+          # the push, which the verbose clippy-push-gate-report hook prints.
+          if [ "$MODE" = workspace ]; then
+            python3 scripts/hooks/clippy-push-gate.py outcome "--status=$STATUS" "--seconds=$((SECONDS - STARTED))" -- $SCOPE
+          fi
+          if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
           # Only a passing pre-push run is recorded.
           if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
             CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
@@ -721,6 +779,20 @@ repos:
         pass_filenames: false
         stages: [pre-push, manual]
 
+      # prek shows a passing hook's output only when the hook is verbose, and
+      # a verbose clippy-workspace would print every crate cargo checks. So
+      # the gate keeps a report of the push (its decision, and how long clippy
+      # took on what), and this hook, after it, prints the report on every
+      # push, passing or not. It never fails the push.
+      - id: clippy-push-gate-report
+        name: show what the pre-push clippy gate decided
+        entry: python3 scripts/hooks/clippy-push-gate.py report
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
+
       - id: verify-ah-lint-gate
         name: verify the milestone hooks' docs-only skip and disk floor
         # A docs-only commit must build no Rust, a code commit must still
@@ -756,6 +828,18 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-land-queue
+        name: verify the landing queue
+        # The queue is the only writer of `agents` in `queue` mode; a defect
+        # lands an ungated tree or drops work. The tests run real git
+        # repositories: two concurrent queue instances, races, R1-R3,
+        # conflicts, red attribution, timeouts and restarts. The real-gate
+        # class runs clippy and is left to `just test-land-queue`.
+        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests
+        language: system
+        files: ^scripts/(?:land_queue|test_land_queue|hook_test_env)\.py$
         pass_filenames: false
 
       - id: verify-clippy-hook-preload

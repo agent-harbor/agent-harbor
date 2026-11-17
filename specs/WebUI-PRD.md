@@ -22,7 +22,7 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
-- Showing money for sessions (WUI-AREQ1).
+- Showing money for sessions, other than the cost features of [WPAR-AREQ1](#wpar-areq1): the task details page's cost chips and popup, and the compact cost chip of a task card or list row (WUI-AREQ1).
 
 ### WUI-AREQ1: No dollar costs in the UI
 
@@ -38,6 +38,18 @@ price-free units such as base-input-token equivalents and used only for ranking
 and thresholds. Budget administration specs that quote dollars on user-facing
 cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
 reconciled with this requirement before they are implemented.
+
+**Exception, approved by the operator on 2026-11-12 (the status-row cost
+features) and on 2026-11-14 (the compact cost chip).** The session viewer
+status row's cost features, which the WebUI offers as the TUI does
+([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
+the session cost chip, the spending-rate chip and the cost popup (with its
+API-equivalent and real figures) in the task details page's info row; the
+API-equivalent cost if cold that the account switch confirmation states
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and, on each task card
+and session list row, the compact cost chip alone: one cost figure, with no
+rate chip, no popup and nothing else that shows money. Every other surface
+shows no dollar value: an inbox item and every other surface.
 _Rationale:_ the operator's decision above.
 _Observed by:_ the inbox line format in
 [Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
@@ -617,6 +629,7 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry. The launch request carries one `agents[]` entry per agent of the draft (with `count` when the draft has several instances of it), so each row's choice lands on its own entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
@@ -878,7 +891,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Reconnection**: a dropped socket reconnects with capped exponential backoff (1 s doubling to 30 s), and every reconnect starts with a fresh snapshot, which replaces the screen (it begins with a terminal reset), so nothing is painted twice. A browser attached to a session the server relays from its own hub is repainted from a new snapshot when it falls behind the live stream or when the recorder's stream moves (a reconnect's resend, or skipped bytes), instead of drawing a gap or a duplicate; on the other paths a follower that falls behind still skips frames. An `exit` frame ends the attachment; the panel then shows the recording.
         - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
-      - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
+      - **Click-to-open in the terminal**: Identifiers (file paths, commits, milestone, issue and requirement ids, sessions, URLs) in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Clickable-Identifiers.md`](Clickable-Identifiers.md)).
       - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), session handles (the tmux `host:window` slug the hub reports as `handle`, operator decision 2026-11-06, R32: they are "exactly the strings agents quote in their output"), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ9: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
       - **Predictive local echo (planned)**: Over a slow link, printable keystrokes are drawn dim at once and reconciled with the server's echo. Adaptive by measured round trip, on by default, toggleable per viewer, and off in read-only views. See [Live Terminal: Predictive Local Echo](#live-terminal-predictive-local-echo-planned) (LECHO-AREQ1..7).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
@@ -901,7 +914,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
           - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
           - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count
         - **EDITED Card (File Modifications)**: List of modified files with file icon, path, and git-style `+A -D` stats per file. Subtle separators between entries. No total summary row. Click file to scroll to diff in right panel.
-          - **File-path links (all activity text)**: Beyond the structured file lists in EDITED/READ/DELETED cards, file paths anywhere in activity text — thought content, tool output, and native-output blocks — arrive **already resolved to links**: because agents cite relative and partial paths and the browser has no workspace file list, the **executor** driving the session (co-located with the workspace) eagerly resolves paths (filename-index match at the viewed snapshot) and ships a **sidecar source map** with the content — relayed to the browser by the Agent Harbor server/daemon, which brokers but does not resolve (see [`Click-To-Open-File.md`](Click-To-Open-File.md)). The WebUI consumes the map to render links before display. Clicking a link opens it in the right files/diff sidebar: the diff for a modified file (the existing `handleFileClick` → session-diff path), or read-only content (`GET /api/v1/sessions/{id}/files/content/*path`) for an unmodified file. Links with multiple candidate targets open a small popover; text with no target is not a link.
+          - **File-path links (all activity text)**: Beyond the structured file lists in EDITED/READ/DELETED cards, file paths anywhere in activity text — thought content, tool output, and native-output blocks — arrive **already resolved to links**: because agents cite relative and partial paths and the browser has no workspace file list, the **executor** driving the session (co-located with the workspace) eagerly resolves paths (filename-index match at the viewed snapshot) and ships a **sidecar source map** with the content — relayed to the browser by the Agent Harbor server/daemon, which brokers but does not resolve (see [`Clickable-Identifiers.md`](Clickable-Identifiers.md)). The WebUI consumes the map to render links before display. Clicking a link opens it in the right files/diff sidebar: the diff for a modified file (the existing `handleFileClick` → session-diff path), or read-only content (`GET /api/v1/sessions/{id}/files/content/*path`) for an unmodified file. Links with multiple candidate targets open a small popover; text with no target is not a link.
         - **READ Card**: List of read files with file icon, path, and line ranges (e.g., "lines 50-100"). Same row layout and separator style as EDITED card for visual consistency.
         - **DELETED Card**: "DELETED" label header, deleted filenames with removal summary, red accent
         - **TASK COMPLETED Card**: "TASK COMPLETED" label, summary of accomplishments with markdown and code blocks, prominent success accent
@@ -1143,6 +1156,166 @@ The status line carries two session-health chips:
   [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
   opens the recorded-changes management surface (the [AgentHarborFS Snapshot Browser](#agentharborfs-snapshot-browser),
   which supports deleting recorded changes to reclaim disk space).
+
+<a id="webui-status-row-parity"></a>
+
+##### WebUI parity with the status row
+
+Approved by the operator on 2026-11-12. ☐ Planned (milestone M12 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org),
+in parts M12a to M12d).
+
+The WebUI offers the features of the TUI session viewer's status row
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
+similar interaction. They are chips in the task details page's info row
+([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
+in the status row's order after the halts and changes chips (cost, spending
+rate, runway, then context); a chip opens a popup anchored to it, which closes
+on `Esc` or a click outside and is operable from the keyboard; the chips wrap
+with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+**references** the SVSB and
+[LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
+shown and defines no figure: labels, the `~` mark, thresholds and colors,
+"shown when" conditions and every popup's content are the status row's, and a
+key or hit zone those name has a click, `Enter` or `Space` on the chip as its
+WebUI counterpart. The figures for a session equal the TUI's for the same
+usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)); the WebUI does
+not carry its own price table or ledger rules: the server computes them
+([Where the figures come from](#webui-parity-data)).
+
+<a id="wpar-areq1"></a>
+
+###### WPAR-AREQ1: Cost and spending-rate chips, with the cost popup
+
+The info row shows the session's cost and spending rate
+([SVSB-AREQ6, SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6);
+[LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)). A click opens the
+[cost popup](Session-Viewer-Status-Bar.md#cost-popup): the **Show real cost**
+checkbox chooses which figure the chips show, the other figure (the alternative
+value) is always shown in the popup, and the popup carries the rate, the
+sparkline and the breakdowns. The checkbox choice persists across sessions as a
+per-user WebUI preference. Each task card and session list row shows the cost
+figure alone, as a compact cost chip (the figure the checkbox selects, in the
+status row's cost format, `$12.34` or `~$12.34`; no rate chip, no popup, not
+clickable): the card's own click behaviour is unchanged. _Why_: the operator
+wants the same view of cost in the browser as in the terminal, and to see which
+sessions are costly without opening them. _Observed_: toggling the checkbox
+changes both chips and survives a reload, the popup shows both figures, and the
+cards show the compact chip in the same figure and nothing else about money.
+This is the exception to [WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui).
+
+<a id="wpar-areq2"></a>
+
+###### WPAR-AREQ2: The context chip, with the context-breakdown popup
+
+The info row shows `N% ctx`
+([SVSB-AREQ3](Session-Viewer-Status-Bar.md#svsb-areq3);
+[LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3)). A click opens the
+[context breakdown](Session-Viewer-Status-Bar.md#context-breakdown)
+([LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4)): the usage rows at once, then
+**the files still in the context with their line ranges first**, from
+`GET /api/v1/sessions/{id}/context-breakdown`, with the loading, stale (`r` or a
+Refresh button asks again), estimated (`~`) and error states that section
+defines. _Observed_: for a Claude Code session that read `src/foo.rs` lines
+1-200, the popup lists `src/foo.rs 1-200` first, below the usage rows.
+
+<a id="wpar-areq3"></a>
+
+###### WPAR-AREQ3: The runway chip, with the account popup and Switch Account
+
+The info row shows the runway
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7);
+[AL-AREQ13](Account-Limits-Dashboard.md#al-areq13)). A click opens the
+[account popup](Session-Viewer-Status-Bar.md#account-popup), whose **Switch
+Account** button opens the [account picker](#webui-account-picker) with the
+confirm step, and the confirmation states the target and the cost as that
+section describes; confirming sends
+`POST /api/v1/sessions/{id}/account-switch`
+([REST API](REST-Service/API.md#switch-session-account)). A pinned session
+shows the button disabled with its reason. _Observed_: choosing another account
+and confirming moves the session's next request to it.
+
+<a id="webui-account-picker"></a>
+
+###### WPAR-AREQ4: The account picker, in Switch Account and at task launch
+
+The WebUI's account picker is the web counterpart of the TUI's
+([Credentials-Management.md § Account picker](Credentials-Management.md#account-picker),
+ACCP-AREQ1): a dialog with the same items in the same order (one **Auto** entry
+per strategy, `balanced` (the default) first, then `highest-limit` and
+`round-robin`, then every account with its plan, headroom and
+reset), read from
+[`GET /api/v1/account-picker`](REST-Service/API.md#account-picker-items). It
+behaves as the [picker dialog](TUI-PRD.md#picker-dialog) specifies, with the
+browser's keys and mouse: the filter box is focused on opening and matches as
+TPK-AREQ2 says, the arrows, `Enter`, `Esc` and a click work as in TPK-AREQ3,
+limited accounts and accounts the session's policy does not permit are shown
+disabled with the reason (TPK-AREQ4; `aria-disabled`, with the reason readable
+by a screen reader), and the confirm step is TPK-AREQ5.
+
+It is invoked from the account popup's **Switch Account** (WPAR-AREQ3, with the
+confirm step) and from the task entry card's
+[Advanced Options modal](#advanced-options-modal) (**Account**, one row per
+agent, no confirm step), where choosing an account pins the launch and choosing
+an Auto entry picks a strategy, as ACCP-AREQ2 specifies; the launch carries it
+in `agents[].settings`
+([REST API](REST-Service/API.md#create-task--session-the-account-of-a-launch)).
+
+<a id="webui-parity-data"></a>
+
+###### Where the figures come from, where the choice lives, which pages
+
+Approved by the operator on 2026-11-14. It settles how WPAR-AREQ1 and
+WPAR-AREQ2 are delivered and adds no behaviour to them beyond the compact cost
+chip of item 3.
+
+1. **The figures are computed by the server, in Rust, and pushed.** The ledger,
+   the price table and the occupancy rules live in `ah-llm-cost`; the WebUI
+   holds none of them and parses no usage record. The server folds the session's
+   usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)) into a
+   `UsageLedger` and serves the TUI's figures for the same records as a
+   [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
+   `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
+   dedicated Server-Sent Events stream,
+   [`GET /api/v1/sessions/{id}/usage-summary/stream`](REST-Service/API.md#session-usage-summary-stream).
+   The chips and the popup's usage rows are drawn from that stream; the page
+   does not poll. The stream is separate from the session event stream: its
+   frames are never persisted, never enter the session's AHR recording or any
+   session record, and are never replayed as session events; the session event
+   stream's `llm_usage` frames are not the chips' source. The server decides when a frame is
+   sent (coalesced, and while a rate is falling), as the API section states.
+2. **The Show real cost choice is a per-user server-side preference.** It is
+   the `show_real_cost` field of the existing
+   [user preferences](REST-Service/API.md#user-preferences)
+   (`GET` and `PUT /api/v1/user/preferences`, the store the WebUI's other
+   per-user settings use). The summary carries both figures, so toggling the
+   checkbox changes the chips at once and writes the field; the field is read
+   when the page loads. Unset, it is `true`, the TUI's default (SVSB-AREQ6).
+   The TUI's `tui.status-bar.cost` setting is the TUI's own and is not shared
+   with it. In multi-tenant mode the store keeps one document per organization
+   and authenticated user, so each user of an organization has a Show real cost
+   choice of their own.
+3. **Two places show cost.** The task details page's info row shows the chips
+   and the popup
+   ([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9),
+   TDP-AREQ9). Each task card and session list row of the dashboard and its
+   lists shows the compact cost chip alone, with the card's other badges: the
+   figure the Show real cost choice selects from the session's `cost`
+   (`realMicroUsd` when `show_real_cost` is `true`, else
+   `apiEquivalentMicroUsd`), with the `~` mark when the real figure is shown and
+   `realApproximate` is true, and no chip when the item has no `cost` (no usage
+   source, or the caller may not read the usage records). A task card shows the
+   chip of the session whose status it shows. No other surface shows a dollar
+   value ([WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui)): not an inbox item,
+   not a card's other lines.
+
+   `[status:proposed]` The card chip's data source and freshness: the figure is
+   the `cost` field of each item of
+   [`GET /api/v1/sessions`](REST-Service/API.md#list-sessions), built by the same
+   Rust ledger as the summary; the cards open no stream and make no request of
+   their own, and the chip is as fresh as the session list the dashboard already
+   refreshes (WDASH-AREQ1, "Live activity"). The alternative is a coalesced
+   `cost_updated` frame on a list-level, unpersisted SSE stream.
 
 ##### Session Tabs/Pills
 

@@ -21,6 +21,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result, bail, ensure};
 use futures::{SinkExt, StreamExt};
-use oss_hub_harness::{Hub, TestLog, ah_bin};
+use oss_hub_harness::{ChildGuard, Hub, TestLog, ah_bin};
 use ssz::{Decode, Encode};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -51,7 +52,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn git {args:?}"))?;
     ensure!(
         output.status.success(),
@@ -70,9 +71,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 /// of its own, stamped now (a recorder takes only a transcript begun after its
 /// launch, or the one the launch resumes). It writes
 /// them a moment after it starts, as Claude Code does once its first turn
-/// has been answered.
-const FIXTURE_TRANSCRIPT: &str = r#"sid=; tmodel=; prev=
-for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; --fixture-transcript-model) tmodel=$a ;; esac; prev=$a; done
+/// has been answered. Given `--fixture-transcript-monitor <task id>` too, the
+/// answer then starts a Monitor: the call and its result, in the shape
+/// Claude Code 2.1.312 writes (`toolUseResult` `{taskId, timeoutMs,
+/// persistent}`).
+const FIXTURE_TRANSCRIPT: &str = r#"sid=; tmodel=; tmon=; prev=
+for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; --fixture-transcript-model) tmodel=$a ;; --fixture-transcript-monitor) tmon=$a ;; esac; prev=$a; done
 if [ -n "$tmodel" ]; then (
 sleep 3
 [ -n "$sid" ] || sid=$(cat /proc/sys/kernel/random/uuid)
@@ -82,6 +86,10 @@ dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$cwd" | sed 's/
 mkdir -p "$dir"
 printf '{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"user","message":{"role":"user","content":"hello"},"uuid":"00000000-0000-4000-8000-0000000000a1","timestamp":"%s"}\n' "$cwd" "$sid" "$now" >> "$dir/$sid.jsonl"
 printf '{"parentUuid":"00000000-0000-4000-8000-0000000000a1","isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"assistant","message":{"role":"assistant","model":"%s","content":[{"type":"text","text":"hi"}],"id":"msg_1","type":"message"},"uuid":"00000000-0000-4000-8000-0000000000a2","timestamp":"%s"}\n' "$cwd" "$sid" "$tmodel" "$now" >> "$dir/$sid.jsonl"
+if [ -n "$tmon" ]; then
+printf '{"parentUuid":"00000000-0000-4000-8000-0000000000a2","isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"assistant","message":{"role":"assistant","model":"%s","content":[{"type":"tool_use","id":"toolu_m20_monitor","name":"Monitor","input":{"command":"tail -f build.log","description":"build"}}],"id":"msg_2","type":"message"},"uuid":"00000000-0000-4000-8000-0000000000a3","timestamp":"%s"}\n' "$cwd" "$sid" "$tmodel" "$now" >> "$dir/$sid.jsonl"
+printf '{"parentUuid":"00000000-0000-4000-8000-0000000000a3","isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_m20_monitor","content":"Monitor started"}]},"toolUseResult":{"taskId":"%s","timeoutMs":3600000,"persistent":false},"uuid":"00000000-0000-4000-8000-0000000000a4","timestamp":"%s"}\n' "$cwd" "$sid" "$tmon" "$now" >> "$dir/$sid.jsonl"
+fi
 ) & fi
 "#;
 
@@ -227,7 +235,7 @@ impl Machine {
         let output = self
             .ah(&self.work)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         log.record(format!(
             "ah {args:?}: {}\nstdout={}\nstderr={}",
@@ -1093,7 +1101,7 @@ fn run_timed(
     command.args(args);
     std::thread::spawn(move || {
         let started = Instant::now();
-        let output = command.output().context("run ah")?;
+        let output = command.reliable_output().context("run ah")?;
         Ok((output, started.elapsed()))
     })
 }
@@ -1849,20 +1857,41 @@ async fn direct_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result
     Ok(())
 }
 
-/// A launch that resumes a Claude Code session in place (`-- --resume <id>`,
-/// how the fleet restores its sessions after a restart) reaches the hub with
-/// the model the resumed agent runs. Claude Code goes on writing the
-/// session's existing transcript, which the recorder ignores unless it knows
-/// the launch resumes that session (`specs/AHR-Event-Fusion.md`, "Native
-/// Session Ownership Invariant"); the launch tells it, so the transcript is
-/// followed from its length and its next assistant record names the model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result<()> {
-    let mut log = TestLog::create(SUITE, "resumed_model")?;
-    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
-    let hub = Hub::new(tmp.path().join("hub"), "m20r")?;
-    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
-    let mut host = Machine::new(tmp.path(), "host", &mut log)?;
+/// The task id of the Monitor the resumed agent starts.
+const RESUMED_MONITOR: &str = "bm20resumed";
+
+/// A hub and a host whose agent resumes the Claude Code session `NATIVE_ID`
+/// in place (`-- --resume <id>`, how the fleet restores its sessions after a
+/// restart). The session's transcript exists before the launch, in the store
+/// of the host's own home (`--home-isolation host`), ends with an earlier
+/// answer, and its first record declares the session `declared`. When
+/// `writes`, the resumed agent appends a turn of `RESUMED_MODEL` that starts a
+/// Monitor (`RESUMED_MONITOR`); otherwise it stays idle and writes nothing.
+struct ResumedLaunch {
+    hub: Hub,
+    hub_process: ChildGuard,
+    host: Machine,
+    id: String,
+    log: TestLog,
+    /// The transcript the agent resumes.
+    transcript: PathBuf,
+}
+
+const NATIVE_ID: &str = "3f0b6c2e-8d4a-4e7b-9c1d-2a5e6f7a8b9c";
+const RESUMED_MODEL: &str = "claude-m20-resumed-model";
+
+async fn resumed_launch(
+    tmp: &Path,
+    label: &str,
+    hub_name: &str,
+    declared: &str,
+    writes: bool,
+) -> Result<ResumedLaunch> {
+    const EARLIER_MODEL: &str = "claude-m20-earlier-model";
+    let mut log = TestLog::create(SUITE, label)?;
+    let hub = Hub::new(tmp.join("hub"), hub_name)?;
+    let hub_process = hub.start(&[], &mut log, "hub").await?;
+    let mut host = Machine::new(tmp, "host", &mut log)?;
     // `--home-isolation host` runs the agent in the user's real home, which
     // `ah` reads from the password database: this machine's root stands in
     // for it, its daemon included.
@@ -1870,12 +1899,6 @@ async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Res
     host.env.push(("_AH_TEST_HOME".to_string(), real_home));
     host.add_server("hub", &hub, &mut log)?;
 
-    // The session being resumed: its transcript exists before the launch, in
-    // the store of the host's own home (`--home-isolation host`), and ends
-    // with an earlier answer.
-    const NATIVE_ID: &str = "3f0b6c2e-8d4a-4e7b-9c1d-2a5e6f7a8b9c";
-    const EARLIER_MODEL: &str = "claude-m20-earlier-model";
-    const RESUMED_MODEL: &str = "claude-m20-resumed-model";
     let cwd = host.work.canonicalize()?;
     let cwd_text = cwd.to_string_lossy().to_string();
     let slug: String = cwd_text
@@ -1890,7 +1913,7 @@ async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Res
             "isSidechain": false,
             "userType": "external",
             "cwd": cwd_text,
-            "sessionId": NATIVE_ID,
+            "sessionId": declared,
             "version": "1.2.3",
             "type": kind,
             "message": message,
@@ -1899,8 +1922,9 @@ async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Res
         })
         .to_string()
     };
+    let transcript = store.join(format!("{NATIVE_ID}.jsonl"));
     std::fs::write(
-        store.join(format!("{NATIVE_ID}.jsonl")),
+        &transcript,
         format!(
             "{}\n{}\n",
             record(
@@ -1924,50 +1948,202 @@ async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Res
         ),
     )?;
 
-    let (id, _) = host.launch_detached_with(
-        &[
-            "--home-isolation",
-            "host",
-            "--",
-            "--resume",
-            NATIVE_ID,
+    let mut args = vec!["--home-isolation", "host", "--", "--resume", NATIVE_ID];
+    if writes {
+        args.extend([
             "--fixture-transcript-model",
             RESUMED_MODEL,
-        ],
-        &mut log,
-    )?;
-    let path = format!("/api/v1/sessions/{id}");
+            "--fixture-transcript-monitor",
+            RESUMED_MONITOR,
+        ]);
+    }
+    let (id, _) = host.launch_detached_with(&args, &mut log)?;
     wait_for_hub(
         &hub,
-        &path,
+        &format!("/api/v1/sessions/{id}"),
         "the hub records the launch with its version",
         DEADLINE,
         &mut log,
         |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
     )
     .await?;
+    Ok(ResumedLaunch {
+        hub,
+        hub_process,
+        host,
+        id,
+        log,
+        transcript,
+    })
+}
+
+impl ResumedLaunch {
+    /// Ends the session and the hub; the first of `outcomes` that failed, if any.
+    async fn end(mut self, outcomes: Vec<Result<serde_json::Value>>) -> Result<()> {
+        let path = format!("/api/v1/sessions/{}", self.id);
+        let _ = self.host.run(&["session", "prompt", &self.id, "QUIT"], &mut self.log)?;
+        let ended = wait_for_hub(
+            &self.hub,
+            &path,
+            "the session ends",
+            DEADLINE,
+            &mut self.log,
+            |body| body["status"].as_str().is_some_and(is_terminal),
+        )
+        .await;
+        self.hub_process.stop();
+        for outcome in outcomes {
+            outcome?;
+        }
+        ended?;
+        Ok(())
+    }
+}
+
+/// Every class a session's state counts or names as unobservable.
+const STATE_CLASSES: [&str; 6] = [
+    "sub_agents",
+    "tool_executions",
+    "background",
+    "watchers",
+    "schedules",
+    "queued_input",
+];
+
+/// The classes a session's state names as unobservable on the hub.
+fn hub_unobservable(body: &serde_json::Value) -> Vec<&str> {
+    body["state_unobservable"]
+        .as_array()
+        .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// A launch that resumes a Claude Code session in place reaches the hub with
+/// the model the resumed agent runs, and with the background work it starts.
+/// Claude Code goes on writing the session's existing transcript, which the
+/// recorder ignores unless it knows the launch resumes that session
+/// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant"); the
+/// launch tells it, so the transcript is followed from its length: its next
+/// assistant record names the model, and the task ledger reads the Monitor
+/// the agent starts. Before the launch told it (fleet pins up to 20), the
+/// transcript stayed in the watcher's pre-spawn baseline and the hub showed
+/// neither (issue 2026-11-11, ledger-sourced sessions report no background
+/// work their screens show).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result<()> {
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let mut launch = resumed_launch(tmp.path(), "resumed_model", "m20r", NATIVE_ID, true).await?;
+    let path = format!("/api/v1/sessions/{}", launch.id);
     let named = wait_for_hub(
-        &hub,
+        &launch.hub,
         &path,
         "the hub names the model the resumed agent runs",
         Duration::from_secs(60),
-        &mut log,
+        &mut launch.log,
         |body| body["agent"]["model"].as_str() == Some(RESUMED_MODEL),
     )
     .await;
-
-    let _ = host.run(&["session", "prompt", &id, "QUIT"], &mut log)?;
-    let ended = wait_for_hub(
-        &hub,
+    let counted = wait_for_hub(
+        &launch.hub,
         &path,
-        "the session ends",
-        DEADLINE,
-        &mut log,
-        |body| body["status"].as_str().is_some_and(is_terminal),
+        "the hub counts the Monitor the resumed agent starts, from the task ledger",
+        Duration::from_secs(60),
+        &mut launch.log,
+        |body| {
+            body["state_source"].as_str() == Some("claude-task-ledger")
+                && body["state_counts"]["watchers"].as_u64() == Some(1)
+                && hub_unobservable(body).is_empty()
+        },
     )
     .await;
-    hub_process.stop();
-    named?;
-    ended?;
-    Ok(())
+    launch.end(vec![named, counted]).await
+}
+
+/// A resumed launch that writes nothing (the agent idle at its prompt) but
+/// whose transcript the recorder follows is observable with zero background
+/// work: the earlier process's tasks died with it
+/// (`specs/Session-Activity-States.md` T0). A live upgrade confirms such a
+/// resumed agent on this record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_resumed_launch_reports_zero_background_work() -> Result<()> {
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let mut launch = resumed_launch(tmp.path(), "resumed_idle", "m20i", NATIVE_ID, false).await?;
+    let path = format!("/api/v1/sessions/{}", launch.id);
+    let observable = wait_for_hub(
+        &launch.hub,
+        &path,
+        "the hub counts every class of the idle resumed session as zero",
+        Duration::from_secs(60),
+        &mut launch.log,
+        |body| {
+            body["state_source"].as_str() == Some("claude-task-ledger")
+                && hub_unobservable(body).is_empty()
+                && STATE_CLASSES
+                    .iter()
+                    .all(|class| body["state_counts"][class].as_u64() == Some(0))
+        },
+    )
+    .await;
+    launch.end(vec![observable]).await
+}
+
+/// A resumed launch whose transcript the recorder does not follow (here, its
+/// first record declares another session, so the recorder records as one
+/// that resumes nothing and the transcript stays in the watcher's pre-spawn
+/// baseline) never has its watcher follow the agent's main transcript. Its
+/// state names the ledger's classes as unobservable, so the hub never shows
+/// the Monitor the agent starts as zero background work
+/// (`specs/Session-Activity-States.md` T0, OD-19 (c)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_transcript_the_recorder_does_not_follow_reports_its_classes_unobservable()
+-> Result<()> {
+    const OTHER_SESSION: &str = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4";
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let mut launch = resumed_launch(
+        tmp.path(),
+        "resumed_unfollowed",
+        "m20u",
+        OTHER_SESSION,
+        true,
+    )
+    .await?;
+    let path = format!("/api/v1/sessions/{}", launch.id);
+    // The agent has started its Monitor, in the transcript it resumes.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&launch.transcript)
+        .unwrap_or_default()
+        .contains("toolu_m20_monitor")
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "the agent never wrote its Monitor; {}",
+            launch.log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Longer than the recorder's one-second state tick and the watcher's
+    // latency: anything it would publish for the Monitor is on the hub.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let reported = match hub_get(&launch.hub, &path).await {
+        Some(body) => {
+            launch.log.record(format!("after the Monitor: {body}"));
+            let unobservable = hub_unobservable(&body);
+            let missing: Vec<&str> = STATE_CLASSES
+                .iter()
+                .copied()
+                .filter(|class| !unobservable.contains(class))
+                .collect();
+            if body["state_source"].as_str() == Some("claude-task-ledger") && missing.is_empty() {
+                Ok(body)
+            } else {
+                Err(anyhow::anyhow!(
+                    "the hub must name every class unobservable, not zero; not named: \
+                     {missing:?}; {body}; {}",
+                    launch.log.context()
+                ))
+            }
+        }
+        None => Err(anyhow::anyhow!("the hub has no session {}", launch.id)),
+    };
+    launch.end(vec![reported]).await
 }

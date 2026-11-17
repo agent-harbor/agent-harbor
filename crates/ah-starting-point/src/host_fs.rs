@@ -22,6 +22,8 @@
 //!   an in-memory stub provider until it has request-scoped tenant/provider
 //!   construction.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,12 +87,12 @@ fn run_git_command(
         .with_context(|| format!("failed to wait for git {operation}"))?
     {
         Some(_) => child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .with_context(|| format!("failed to collect git {operation} output")),
         None => {
             let _ = child.kill();
             let output = child
-                .wait_with_output()
+                .reliable_wait_with_output()
                 .with_context(|| format!("failed to collect timed-out git {operation} output"))?;
             bail!(
                 "git {operation} timed out after {:?} in {}; stdout: {}; stderr: {}",
@@ -384,7 +386,7 @@ fn copy_workspace_contents(source: &Path, destination: &Path) -> Result<()> {
             .arg(&destination)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!(
                     "copy source entry {} into starting-point dataset {}",
@@ -1038,7 +1040,7 @@ impl HostFsStartingPointProvider {
                     for (key, value) in &build_config.env {
                         command.env(key, value);
                     }
-                    let output = command.output().with_context(|| {
+                    let output = command.reliable_output().with_context(|| {
                         format!(
                             "failed to run build command via {}. {}",
                             shell.describe(),
@@ -1686,7 +1688,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 for (key, value) in &build_config.env {
                     cmd.env(key, value);
                 }
-                let build_output = cmd.output().with_context(|| {
+                let build_output = cmd.reliable_output().with_context(|| {
                     format!(
                         "failed to run build command via {}. {}",
                         shell.describe(),
@@ -2260,7 +2262,7 @@ exit 1
                 .current_dir(repo)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .output()
+                .reliable_output()
                 .expect("git command should execute");
 
             let mut log = std::fs::OpenOptions::new()

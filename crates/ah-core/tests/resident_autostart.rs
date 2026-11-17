@@ -78,11 +78,19 @@ struct FakeSupervisor {
     systemd_show: Mutex<Option<String>>,
     /// What `launchctl print gui/<uid>/<label>` answers, if anything.
     launchd_print: Mutex<Option<String>>,
+    /// What `systemctl --user is-active graphical-session.target` answers, if
+    /// anything (`None`: no user bus, the command fails).
+    graphical_session: Mutex<Option<String>>,
 }
 
 impl FakeSupervisor {
     fn with_linger(self, linger: bool) -> Self {
         *self.linger.lock().expect("linger") = Some(linger);
+        self
+    }
+
+    fn with_graphical_session(self, answer: Option<&str>) -> Self {
+        *self.graphical_session.lock().expect("graphical session") = answer.map(str::to_owned);
         self
     }
 
@@ -147,6 +155,18 @@ impl CommandRunner for FakeSupervisor {
             ("systemctl", ["--user", "is-enabled", _]) => {
                 match self.systemd_is_enabled.lock().expect("is-enabled").clone() {
                     Some(answer) => ok(format!("{answer}\n")),
+                    None => failed(),
+                }
+            }
+            ("systemctl", ["--user", "is-active", "graphical-session.target"]) => {
+                match self.graphical_session.lock().expect("graphical session").clone() {
+                    // `is-active` prints the state and exits non-zero (3)
+                    // unless it is active; the word on stdout is what counts.
+                    Some(answer) => Ok(CommandOutput {
+                        code: Some(if answer == "active" { 0 } else { 3 }),
+                        stdout: format!("{answer}\n"),
+                        stderr: String::new(),
+                    }),
                     None => failed(),
                 }
             }
@@ -1642,28 +1662,30 @@ fn test_systemd_unit_bounds_its_restarts_with_a_start_limit() {
     const { assert!(STARTUP_SERVICE_START_LIMIT_BURST * 5 < STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS) };
 }
 
-/// `ConditionPathExists=` (specs/Agent-Harbor-GUI.md § "Background Process
-/// Login Start From an AppImage", rule 4): a registration of an AppImage is
-/// skipped at login, not retried, once the image is moved or deleted.
+/// `ConditionFileIsExecutable=` (specs/Agent-Harbor-GUI.md § "Background
+/// Process Login Start From an AppImage", rules 1 and 4): a registration of
+/// an AppImage is skipped at login, not retried, once the image is moved,
+/// deleted or replaced by a file without the execute bit.
 ///
 /// The condition is part of the registration: it is written into `[Unit]`
 /// with `%` escaped, read back, and a unit whose condition differs from the
-/// desired one is stale, so the next `enable` rewrites it. launchd and the
-/// Run key cannot express it, and their renderers refuse a spec that has one
-/// rather than drop it.
+/// desired one is stale, so the next `enable` rewrites it; so is a unit
+/// written with the first implementation's `ConditionPathExists=`. launchd
+/// and the Run key cannot express it, and their renderers refuse a spec that
+/// has one rather than drop it.
 #[test]
-fn test_systemd_unit_carries_the_condition_path() {
+fn test_systemd_unit_carries_the_executable_condition() {
     use ah_core::resident::autostart::{
-        parse_linux_unit_condition_path_exists, render_linux_systemd_unit,
+        parse_linux_unit_condition_file_is_executable, render_linux_systemd_unit,
         render_macos_launchd_plist, render_windows_run_value,
     };
-    let mut log = TestLog::create("test_systemd_unit_carries_the_condition_path");
+    let mut log = TestLog::create("test_systemd_unit_carries_the_executable_condition");
     let fixture = Fixture::new();
     let image = fixture.root.join("Agent Harbor 100%.AppImage");
     fs::write(&image, b"image").expect("write image");
     let spec = AutostartSpec::new(BACKGROUND_APP, &image)
         .with_args(["--background-process"])
-        .with_condition_path_exists(&image);
+        .with_condition_file_is_executable(&image);
 
     let unit = render_linux_systemd_unit(&spec).expect("render unit");
     log.record(format!("--- unit ---\n{unit}"));
@@ -1673,7 +1695,7 @@ fn test_systemd_unit_carries_the_condition_path() {
         .and_then(|rest| rest.split("\n[").next())
         .expect("the unit has a [Unit] section");
     let expected = format!(
-        "ConditionPathExists={}",
+        "ConditionFileIsExecutable={}",
         image.display().to_string().replace('%', "%%")
     );
     assert!(
@@ -1681,8 +1703,9 @@ fn test_systemd_unit_carries_the_condition_path() {
         "[Unit] must carry {expected}; {}",
         log.hint()
     );
+    assert!(!unit.contains("ConditionPathExists"), "{}", log.hint());
     assert_eq!(
-        parse_linux_unit_condition_path_exists(&unit),
+        parse_linux_unit_condition_file_is_executable(&unit),
         Some(image.clone()),
         "the condition round-trips; {}",
         log.hint()
@@ -1695,13 +1718,14 @@ fn test_systemd_unit_carries_the_condition_path() {
         log.hint()
     );
     let newline = AutostartSpec::new(BACKGROUND_APP, &image)
-        .with_condition_path_exists(fixture.root.join("a\nb"));
+        .with_condition_file_is_executable(fixture.root.join("a\nb"));
     assert!(
         render_linux_systemd_unit(&newline).is_err(),
         "{}",
         log.hint()
     );
-    let relative = AutostartSpec::new(BACKGROUND_APP, &image).with_condition_path_exists("a/b");
+    let relative =
+        AutostartSpec::new(BACKGROUND_APP, &image).with_condition_file_is_executable("a/b");
     assert!(
         render_linux_systemd_unit(&relative).is_err(),
         "{}",
@@ -1715,7 +1739,7 @@ fn test_systemd_unit_carries_the_condition_path() {
         "../x.AppImage",
     ] {
         let spec = AutostartSpec::new(BACKGROUND_APP, &image)
-            .with_condition_path_exists(fixture.root.join(unwritable));
+            .with_condition_file_is_executable(fixture.root.join(unwritable));
         assert!(
             render_linux_systemd_unit(&spec).is_err(),
             "{unwritable:?} must be refused; {}",
@@ -1741,6 +1765,377 @@ fn test_systemd_unit_carries_the_condition_path() {
     assert!(
         status.stale,
         "a differing condition is stale; {}",
+        log.hint()
+    );
+
+    // The first implementation wrote ConditionPathExists=; such a unit is
+    // stale, so the next launch rewrites it with the new condition.
+    let unit_path = fixture.paths.linux_unit_path(&BACKGROUND_APP);
+    let old = fs::read_to_string(&unit_path)
+        .expect("read unit")
+        .replace("ConditionFileIsExecutable=", "ConditionPathExists=");
+    fs::write(&unit_path, &old).expect("write the old unit");
+    log.record(format!("--- old unit ---\n{old}"));
+    let status = engine.status(&spec);
+    log.record(format!("status of the old unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a ConditionPathExists= unit is stale; {}",
+        log.hint()
+    );
+}
+
+/// `Environment=` takes `$` literally: systemd.exec(5) says "Variable
+/// expansion is not performed inside the strings and the `$` character has
+/// no special meaning", while `%` specifiers are expanded, so only `%` is
+/// doubled
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=>).
+/// A value with `$` (a path such as `/home/u/cost$5`, or the AppImage
+/// registration's extraction directory under a home that contains one) must
+/// reach the program unchanged. A unit written by the earlier escaping, which
+/// doubled `$`, is stale, so the next `enable` rewrites it.
+#[test]
+fn test_systemd_environment_keeps_dollar_and_doubles_percent() {
+    use ah_core::resident::autostart::{parse_linux_unit_environment, render_linux_systemd_unit};
+    let mut log = TestLog::create("test_systemd_environment_keeps_dollar_and_doubles_percent");
+    let fixture = Fixture::new();
+    let value = "/home/u/cost$5 100%/$HOME \"q\" back\\slash";
+    let spec =
+        AutostartSpec::new(DAEMON_APP, &fixture.program).with_environment([("AH_HOME", value)]);
+
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let expected = "Environment=\"AH_HOME=/home/u/cost$5 100%%/$HOME \\\"q\\\" back\\\\slash\"";
+    assert!(
+        unit.lines().any(|line| line == expected),
+        "the unit must carry {expected}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_linux_unit_environment(&unit),
+        vec![("AH_HOME".to_owned(), value.to_owned())],
+        "the environment round-trips; {}",
+        log.hint()
+    );
+
+    // A unit the earlier escaping wrote: `$` doubled, which systemd would
+    // have passed on as `$$`.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    engine.enable(&spec).expect("enable");
+    assert!(!engine.status(&spec).stale, "{}", log.hint());
+    let unit_path = fixture.paths.linux_unit_path(&DAEMON_APP);
+    let doubled = fs::read_to_string(&unit_path)
+        .expect("read unit")
+        .replace("cost$5", "cost$$5")
+        .replace("/$HOME", "/$$HOME");
+    fs::write(&unit_path, &doubled).expect("write the old unit");
+    log.record(format!("--- old unit ---\n{doubled}"));
+    let status = engine.status(&spec);
+    log.record(format!("status of the old unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a unit whose `$` was doubled is stale; {}",
+        log.hint()
+    );
+}
+
+/// Rule 4 of specs/Agent-Harbor-GUI.md § "Background Process Login Start From
+/// an AppImage" (amendment of 2026-11-13): the Background Process unit is
+/// bound to the graphical session when the user's session has one, and keeps
+/// `default.target` when it does not.
+///
+/// systemd.special(7): `graphical-session.target` "is active whenever any
+/// graphical session is running", a desktop's session target starts it with
+/// `BindsTo=`, and services that only make sense in a graphical session use
+/// `PartOf=graphical-session.target` so they stop with it
+/// (https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html#graphical-session.target).
+/// Real files and the real engine; only systemctl's answers are recorded (the
+/// `FakeSupervisor` header says why). Covers: the rendered unit; the engine
+/// choosing the target from `systemctl --user is-active graphical-session.target`;
+/// migration of the unit an earlier build wrote (`WantedBy=default.target`, no
+/// `PartOf=`), which must read stale and be rewritten with its old
+/// `default.target.wants` link removed; the fallback for a session without the
+/// target or without a user bus; the daemon's unit, which must not change and
+/// must not probe; and `disable` removing either link.
+#[test]
+fn test_graphical_session_registration_binds_to_the_session_or_falls_back() {
+    use ah_core::resident::autostart::{
+        AutostartAction, LinuxStartTarget, render_linux_systemd_unit, render_linux_systemd_unit_for,
+    };
+    let mut log =
+        TestLog::create("test_graphical_session_registration_binds_to_the_session_or_falls_back");
+    let fixture = Fixture::new();
+    let tier1 = fixture.root.join("v1").join("bin").join("ah-background");
+    fs::write(&tier1, b"#!/bin/sh\nexit 0\n").expect("write tier 1");
+    let spec = AutostartSpec::new(BACKGROUND_APP, &tier1).with_graphical_session();
+    let unit_dir = fixture.paths.linux_user_unit_dir();
+    let unit_path = unit_dir.join(BACKGROUND_APP.systemd_unit_name);
+    let graphical_link = unit_dir
+        .join("graphical-session.target.wants")
+        .join(BACKGROUND_APP.systemd_unit_name);
+    let default_link = unit_dir.join("default.target.wants").join(BACKGROUND_APP.systemd_unit_name);
+    let section = |unit: &str, name: &str| -> Vec<String> {
+        unit.split(&format!("[{name}]\n"))
+            .nth(1)
+            .map(|rest| rest.split("\n[").next().unwrap_or("").lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+
+    // The unit as rendered for the session.
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- graphical unit ---\n{unit}"));
+    let unit_lines = section(&unit, "Unit");
+    for wanted in [
+        "After=graphical-session.target",
+        "PartOf=graphical-session.target",
+    ] {
+        assert!(
+            unit_lines.iter().any(|line| line == wanted),
+            "[Unit] must carry {wanted}; {}",
+            log.hint()
+        );
+    }
+    assert_eq!(
+        section(&unit, "Install"),
+        vec!["WantedBy=graphical-session.target".to_owned()],
+        "{}",
+        log.hint()
+    );
+    let fallback =
+        render_linux_systemd_unit_for(&spec, LinuxStartTarget::Default).expect("render fallback");
+    log.record(format!("--- fallback unit ---\n{fallback}"));
+    assert!(
+        section(&fallback, "Unit")
+            .iter()
+            .any(|line| line == "PartOf=graphical-session.target"),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        section(&fallback, "Install"),
+        vec!["WantedBy=default.target".to_owned()],
+        "{}",
+        log.hint()
+    );
+
+    // Migration: the unit and link an earlier build wrote.
+    let old =
+        render_linux_systemd_unit(&AutostartSpec::new(BACKGROUND_APP, &tier1)).expect("old unit");
+    assert!(!old.contains("PartOf="), "{}", log.hint());
+    fs::create_dir_all(default_link.parent().expect("parent")).expect("wants dir");
+    fs::write(&unit_path, &old).expect("write old unit");
+    std::os::unix::fs::symlink(&unit_path, &default_link).expect("old link");
+    let runner = FakeSupervisor::default()
+        .with_linger(false)
+        .with_graphical_session(Some("active"));
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        BACKGROUND_APP,
+        &runner,
+    );
+    let before = engine.status(&spec);
+    log.record(format!(
+        "status of the old unit in a graphical session: {before:?}"
+    ));
+    assert!(
+        before.stale,
+        "a unit installed into default.target is stale in a graphical session; {}",
+        log.hint()
+    );
+    let enabled = engine.enable(&spec).expect("enable");
+    log.record(format!(
+        "after enable: {:?}\n{}",
+        enabled.status,
+        fs::read_to_string(&unit_path).unwrap_or_default()
+    ));
+    assert_eq!(
+        fs::read_to_string(&unit_path).expect("unit"),
+        unit,
+        "the unit is rewritten for the session; {}",
+        log.hint()
+    );
+    assert_eq!(
+        fs::read_link(&graphical_link).ok(),
+        Some(unit_path.clone()),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        default_link.symlink_metadata().is_err(),
+        "the old default.target.wants link is removed; {}",
+        log.hint()
+    );
+    assert!(
+        runner.ran_any("systemctl --user start agent-harbor-background.service"),
+        "{}",
+        log.hint()
+    );
+    let after = engine.status(&spec);
+    assert!(
+        !after.stale && after.state == AutostartState::Enabled,
+        "{after:?}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        engine.enable(&spec).expect("again").action,
+        AutostartAction::Unchanged,
+        "{}",
+        log.hint()
+    );
+
+    // A target that is starting (or reloading) is the session's: rule 4's
+    // "active (or starting)". `is-active` exits non-zero for `activating`, so
+    // only the word decides (systemctl(1), `is-active`).
+    for answer in ["activating", "reloading"] {
+        let runner = FakeSupervisor::default()
+            .with_linger(false)
+            .with_graphical_session(Some(answer));
+        let engine = AutostartEngine::new(
+            AutostartPlatform::Linux,
+            fixture.paths.clone(),
+            BACKGROUND_APP,
+            &runner,
+        );
+        assert_eq!(
+            engine.linux_start_target(&spec),
+            LinuxStartTarget::GraphicalSession,
+            "{answer}: {}",
+            log.hint()
+        );
+        assert!(
+            !engine.status(&spec).stale,
+            "{answer}: the unit in graphical-session.target is current; {}",
+            log.hint()
+        );
+    }
+
+    // Without systemd's answer, status reports the link under the unit's own
+    // target, and says which one it read.
+    let silent = FakeSupervisor::default()
+        .with_linger(false)
+        .with_graphical_session(Some("active"));
+    let silent_status = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        BACKGROUND_APP,
+        &silent,
+    )
+    .status(&spec);
+    log.record(format!("status without is-enabled: {silent_status:?}"));
+    assert_eq!(
+        silent_status.state,
+        AutostartState::Enabled,
+        "{}",
+        log.hint()
+    );
+    assert!(
+        silent_status
+            .notes
+            .iter()
+            .any(|note| note.contains("graphical-session.target.wants symlink")),
+        "{:?}; {}",
+        silent_status.notes,
+        log.hint()
+    );
+
+    // A session without the target, and a host without a user bus, fall back.
+    for answer in [Some("inactive"), None] {
+        let runner = FakeSupervisor::default().with_linger(false).with_graphical_session(answer);
+        let engine = AutostartEngine::new(
+            AutostartPlatform::Linux,
+            fixture.paths.clone(),
+            BACKGROUND_APP,
+            &runner,
+        );
+        assert!(
+            engine.status(&spec).stale,
+            "{answer:?}: a unit bound to a session that is not there is stale; {}",
+            log.hint()
+        );
+        engine.enable(&spec).expect("enable fallback");
+        assert_eq!(
+            fs::read_to_string(&unit_path).expect("unit"),
+            fallback,
+            "{answer:?}; {}",
+            log.hint()
+        );
+        assert_eq!(
+            fs::read_link(&default_link).ok(),
+            Some(unit_path.clone()),
+            "{answer:?}; {}",
+            log.hint()
+        );
+        assert!(
+            graphical_link.symlink_metadata().is_err(),
+            "{answer:?}; {}",
+            log.hint()
+        );
+        assert_eq!(
+            engine.status(&spec).state,
+            AutostartState::Enabled,
+            "{answer:?}; {}",
+            log.hint()
+        );
+        // Back into a graphical session: the link moves again.
+        let graphical = FakeSupervisor::default()
+            .with_linger(false)
+            .with_graphical_session(Some("active"));
+        AutostartEngine::new(
+            AutostartPlatform::Linux,
+            fixture.paths.clone(),
+            BACKGROUND_APP,
+            &graphical,
+        )
+        .enable(&spec)
+        .expect("enable graphical");
+        assert!(
+            graphical_link.symlink_metadata().is_ok() && default_link.symlink_metadata().is_err(),
+            "{}",
+            log.hint()
+        );
+    }
+
+    // `disable` removes either link.
+    std::os::unix::fs::symlink(&unit_path, &default_link).expect("stray link");
+    engine.disable(&spec).expect("disable");
+    assert!(
+        graphical_link.symlink_metadata().is_err()
+            && default_link.symlink_metadata().is_err()
+            && !unit_path.exists(),
+        "{}",
+        log.hint()
+    );
+
+    // The daemon's unit is not a graphical-session service: unchanged, no probe.
+    let daemon_runner = FakeSupervisor::default()
+        .with_linger(false)
+        .with_graphical_session(Some("active"));
+    let daemon = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &daemon_runner,
+    );
+    daemon.enable(&fixture.spec()).expect("enable daemon");
+    let daemon_unit =
+        fs::read_to_string(unit_dir.join(DAEMON_APP.systemd_unit_name)).expect("daemon unit");
+    assert!(!daemon_unit.contains("PartOf="), "{}", log.hint());
+    assert_eq!(
+        section(&daemon_unit, "Install"),
+        vec!["WantedBy=default.target".to_owned()],
+        "{}",
+        log.hint()
+    );
+    assert!(
+        !daemon_runner.ran_any("graphical-session.target"),
+        "the daemon must not probe the session; {}",
         log.hint()
     );
 }

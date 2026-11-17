@@ -75,6 +75,12 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ConnectorCatalogResponse,
+  ConnectorProposal,
+  ConnectorProposalListQuery,
+  ConnectorProposalListResponse,
+  ApplyWorkspaceTemplateRequest,
+  ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -189,6 +195,9 @@ import type {
   TransitionLoginRequest,
   TransitionLoginResponse,
   CreateLoginRequest,
+  ApprovalRequest,
+  ApprovalRequestListResponse,
+  ApprovalDecisionRequest,
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
@@ -331,7 +340,15 @@ import type {
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
+  AccountPickerItems,
+  SessionUsageSummary,
+  UsageSummaryEnd,
+  UsageSummaryStreamHandlers,
+  ContextBreakdown,
+  ContextBreakdownQuery,
+  AccountPickerQuery,
 } from './types.js';
+import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -1404,6 +1421,16 @@ export class ApiClient {
   }
 
   /**
+   * Tells the server the operator is looking at the session now
+   * (`PUT /api/v1/sessions/{id}/viewing`, no body; specs/REST-Service/API.md
+   * § Viewing heartbeat): its Manager holds the session's waiting item for 60 s
+   * after the last one. A surface sends it every 20 s while the item is visible.
+   */
+  async putSessionViewing(id: string): Promise<void> {
+    await this.request<unknown>(`/sessions/${encodeURIComponent(id)}/viewing`, { method: 'PUT' });
+  }
+
+  /**
    * Gets tracked branch maintenance status for image-backed starting points.
    *
    * This exposes configured tracked refs plus any in-flight refresh and last
@@ -1789,6 +1816,99 @@ export class ApiClient {
    */
   async listAccountLimits(query?: AccountLimitsQuery): Promise<AccountLimitsList> {
     return this.request(`/account-limits${ApiClient.accountLimitsQueryString(query)}`);
+  }
+
+  /**
+   * What the account picker lists for an agent
+   * (`GET /api/v1/account-picker?agent=<agent>[&sessionId=<id>][&repo=<url>]`):
+   * the Auto strategies and the accounts, with the reason an account cannot be
+   * chosen. A data endpoint, like the account limits it is read from.
+   */
+  async getAccountPicker(query: AccountPickerQuery): Promise<AccountPickerItems> {
+    const params = new URLSearchParams();
+    params.set('agent', query.agent);
+    if (query.sessionId) params.set('sessionId', query.sessionId);
+    if (query.repo) params.set('repo', query.repo);
+    return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /**
+   * A session's cost, spending rate and context occupancy as the server computed
+   * them (`GET /api/v1/sessions/{id}/usage-summary`, REST-Service/API.md
+   * § Session Usage Summary): the initial state, before the stream connects.
+   * `401` and `404` (a session the caller may not read, or none) throw
+   * `ApiClientError`.
+   */
+  async getSessionUsageSummary(id: string): Promise<SessionUsageSummary> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/usage-summary`);
+  }
+
+  /**
+   * The context breakdown of a session's request: the files still in the context
+   * with their line ranges, the parts, the largest results and the cache
+   * (`GET /api/v1/sessions/{id}/context-breakdown`, REST-Service/API.md
+   * § Context Breakdown). The component holding the request counts it, so the
+   * call may take seconds. A refusal (`401`, `404`, `409`, `410`, `422`, `429`,
+   * `502` to `504`) throws `ApiClientError`; {@link readContextBreakdownRefusal}
+   * reads its `code` and its own fields.
+   */
+  async getContextBreakdown(
+    id: string,
+    query: ContextBreakdownQuery = {},
+  ): Promise<ContextBreakdown> {
+    const params = new URLSearchParams();
+    if (query.requestId !== undefined) params.set('requestId', query.requestId);
+    if (query.refresh) params.set('refresh', 'true');
+    const text = params.toString();
+    const suffix = text ? `?${text}` : '';
+    return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
+  }
+
+  /** The URL of a session's usage-summary stream, for an `EventSource`. */
+  getSessionUsageSummaryStreamUrl(id: string): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/usage-summary/stream`,
+    );
+  }
+
+  /**
+   * Subscribes to a session's usage-summary stream with the browser's
+   * EventSource (`GET /api/v1/sessions/{id}/usage-summary/stream`): a `summary`
+   * frame is the whole state and replaces any earlier one, `end` closes the
+   * stream for good (the source is closed here, so it does not reconnect), and
+   * a dropped connection is reconnected by the browser, which gets a full
+   * `summary` first (a frame carries no id; nothing is replayed). Authenticates
+   * as the session event stream does.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeToSessionUsageSummary(id: string, handlers: UsageSummaryStreamHandlers): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getSessionUsageSummaryStreamUrl(id));
+    eventSource.addEventListener(USAGE_SUMMARY_SSE_EVENT, (event: MessageEvent<string>) => {
+      try {
+        handlers.onSummary(JSON.parse(event.data) as SessionUsageSummary);
+      } catch (error) {
+        console.error('Failed to parse a usage summary frame:', error);
+      }
+    });
+    eventSource.addEventListener(USAGE_SUMMARY_END_SSE_EVENT, (event: MessageEvent<string>) => {
+      eventSource.close();
+      try {
+        handlers.onEnd?.(JSON.parse(event.data) as UsageSummaryEnd);
+      } catch (error) {
+        console.error('Failed to parse the usage summary end frame:', error);
+        handlers.onEnd?.({ reason: 'session_ended' });
+      }
+    });
+    eventSource.onerror = () => {
+      handlers.onError?.(eventSource.readyState === EventSource.CLOSED);
+    };
+    return eventSource;
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
@@ -3447,6 +3567,78 @@ export class ApiClient {
    */
   async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
     return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
+   * Lists the installed and built-in Department SaaS Connectors
+   * (`GET /api/v1/extensions?category=saas-connector`) with their connector
+   * policy summary. It carries no credential status.
+   *
+   * @returns The connector catalog and any unreadable-manifest problems
+   */
+  async listSaasConnectors(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=saas-connector');
+  }
+
+  /**
+   * Lists the installed and built-in Department Presets
+   * (`GET /api/v1/extensions?category=department-preset`) with their members.
+   *
+   * @returns The preset catalog and any unreadable-manifest problems
+   */
+  async listDepartmentPresets(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=department-preset');
+  }
+
+  /**
+   * Lists write-gated connector tool proposals, oldest first
+   * (`GET /api/v1/proposals`). Served by single-user servers only; a
+   * multi-tenant server answers 404.
+   *
+   * @param query - Optional department and status filters
+   * @returns The matching proposals
+   */
+  async listConnectorProposals(
+    query: ConnectorProposalListQuery = {},
+  ): Promise<ConnectorProposalListResponse> {
+    const params = new URLSearchParams();
+    if (query.department) params.set('department', query.department);
+    if (query.status) params.set('status', query.status);
+    const suffix = params.toString();
+    return this.request(suffix ? `/proposals?${suffix}` : '/proposals');
+  }
+
+  /**
+   * One write-gated connector tool proposal (`GET /api/v1/proposals/{id}`).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @returns The proposal
+   */
+  async getConnectorProposal(id: string): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Applies a Workspace Template to a workspace the server hosts, or previews
+   * the application with `dryRun`
+   * (`POST /api/v1/workspaces/{id}/template`): the server-side
+   * `ah workspace init --template`. Requires workspace-administration
+   * permission on the workspace's team. A server that does not host the
+   * workspace's checkout answers 409, and a refused template or override 422;
+   * both throw and nothing was written.
+   *
+   * @param id - The workspace identity (`ws_<ULID>`)
+   * @param data - The template, overrides, connectors and dry-run flag
+   * @returns The plan and, unless a dry run, what was applied
+   */
+  async applyWorkspaceTemplate(
+    id: string,
+    data: ApplyWorkspaceTemplateRequest,
+  ): Promise<ApplyWorkspaceTemplateResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/template`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
   }
 
   /**
@@ -6007,6 +6199,58 @@ export class ApiClient {
     return this.request(`/login-requests/${requestId}/transition`, {
       method: 'POST',
       body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // Approval requests (specs/Interactive-Login-Requests.md § Approval requests)
+  // ===========================================================================
+
+  /**
+   * Lists approval requests, optionally by status and session.
+   *
+   * Backed by `GET /api/v1/approval-requests`. The inbox card for an
+   * `approval_request` item loads the step's exact content, evidence, expiry
+   * and required category here (the inbox item carries only a summary).
+   *
+   * @param status - Optional status filter (e.g. `pending`)
+   * @param sessionId - Optional session filter
+   */
+  async listApprovalRequests(
+    status?: string,
+    sessionId?: string,
+  ): Promise<ApprovalRequestListResponse> {
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (sessionId) params.set('sessionId', sessionId);
+    const query = params.toString();
+    return this.request(`/approval-requests${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Decides an approval request: approve, edit-and-approve (`editedText`, text
+   * steps only) or reject (`reason` required).
+   *
+   * Backed by `POST /api/v1/approval-requests/{id}/decision`.
+   */
+  async decideApprovalRequest(
+    requestId: string,
+    decision: ApprovalDecisionRequest,
+  ): Promise<ApprovalRequest> {
+    return this.request(`/approval-requests/${encodeURIComponent(requestId)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(decision),
+    });
+  }
+
+  /**
+   * Withdraws an approval request; for a granted step in its cancel window this
+   * is the cancellation. Backed by `POST /api/v1/approval-requests/{id}/withdraw`.
+   */
+  async withdrawApprovalRequest(requestId: string, reason?: string): Promise<ApprovalRequest> {
+    return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
     });
   }
 

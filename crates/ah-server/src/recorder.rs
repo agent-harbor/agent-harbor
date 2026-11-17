@@ -18,13 +18,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
 use ah_core::task_manager_wire::{
     RUNNER_PROTOCOL_VERSION_CURRENT, RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED, RegisterRunnerPayload,
-    RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
+    RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage, UpgradePrepareOutcome,
     runner_protocol_version_supported,
 };
 use ah_local_db::{AnyPool, RecordingsIndexStore};
@@ -128,7 +128,6 @@ pub struct RecordingAggregator {
 struct RecordingAggregatorInner {
     registry: AhrEventWriterRegistry,
     recordings_dir: PathBuf,
-    next_event_idx: AtomicU32,
     tray_metrics: Option<Arc<TokenRateAggregator>>,
     /// Per-session highest `seq` already persisted. Used to de-dup
     /// `SessionEventSeq` frames on reconnect. `0` means "no events yet";
@@ -166,6 +165,10 @@ struct RecordingAggregatorInner {
     /// What the runners last said about an agent upgrade
     /// ([`RecordingAggregator::upgrade_frames`]).
     upgrade_frames: crate::upgrade_frames::UpgradeFrames,
+    /// The epoch the daemon advances at a runner's fence and the profile
+    /// changes it appends at the adoption
+    /// ([`RecordingAggregator::version_transitions`]).
+    version_transitions: crate::version_transitions::VersionTransitions,
     /// The same for its event producers (`event_producer`, `runner`). Kept
     /// apart from the connection bookkeeping, which a control link also
     /// registers in.
@@ -280,6 +283,11 @@ impl RecordingAggregator {
             capture_startup_reconciliation_candidates(&recordings_dir);
         let registry =
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+        let upgrade_frames = crate::upgrade_frames::UpgradeFrames::default();
+        let version_transitions = crate::version_transitions::VersionTransitions::new(
+            recordings_index_pool.clone(),
+            upgrade_frames.clone(),
+        );
         let recordings_index = recordings_index_pool.map(|pool| RecordingIndexUpdater {
             pool,
             recordings_dir: recordings_dir.clone(),
@@ -288,7 +296,6 @@ impl RecordingAggregator {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
                 recordings_dir,
-                next_event_idx: AtomicU32::new(0),
                 tray_metrics,
                 last_seen_seq: Mutex::new(HashMap::new()),
                 event_counts: Mutex::new(HashMap::new()),
@@ -302,7 +309,8 @@ impl RecordingAggregator {
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
                 control_links_seen: Mutex::new(HashSet::new()),
-                upgrade_frames: crate::upgrade_frames::UpgradeFrames::default(),
+                upgrade_frames,
+                version_transitions,
                 event_producers_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
@@ -419,6 +427,16 @@ impl RecordingAggregator {
         self.inner.upgrade_frames.clone()
     }
 
+    /// The daemon's decisions about version transitions: the session epoch
+    /// advanced at a runner's fence, and the `SessionExecutionProfileChanged`
+    /// records appended at the adoption (`specs/Live-Upgrades.md` § Stop and
+    /// resume). The sender of `PrepareUpgrade` tells it what it asked for
+    /// ([`crate::version_transitions::VersionTransitions::note_requested`]).
+    /// Shared by clone.
+    pub fn version_transitions(&self) -> crate::version_transitions::VersionTransitions {
+        self.inner.version_transitions.clone()
+    }
+
     #[doc(hidden)]
     pub fn with_disconnect_grace_for_tests(
         recordings_dir: PathBuf,
@@ -451,6 +469,24 @@ impl RecordingAggregator {
             disconnected_recorder_grace,
             startup_reconciliation_grace,
         )
+    }
+
+    /// Tell the REST server's recording summary maintainer of every change
+    /// this aggregator makes to a recording: its registry is a separate
+    /// writer of the same recordings directory, so without this a session
+    /// it records gets its summary only from the maintainer's periodic
+    /// backfill (`specs/Session-Activity-States.md` § "Recording summaries
+    /// are kept as recordings are written"). `None` (a server that keeps no
+    /// summaries) changes nothing.
+    #[must_use]
+    pub fn with_recording_summaries(
+        self,
+        maintainer: Option<Arc<ah_rest_server::recording_summaries::RecordingSummaryMaintainer>>,
+    ) -> Self {
+        if let Some(maintainer) = maintainer {
+            self.inner.registry.set_recording_summaries(maintainer);
+        }
+        self
     }
 
     /// Borrow the underlying registry. Useful for callers that want to
@@ -1058,11 +1094,50 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(DISCONNECTED_RECORDER_STATUS, ts);
         self.write_event(session_id, &event);
+        self.end_row_of_a_lost_recorder(session_id, ts).await;
         // The marker is terminal: the session has ended, so its writer closes
         // and what its runner said about an upgrade is dropped.
         self.inner.registry.finalize_session(session_id);
         self.inner.upgrade_frames.forget(session_id);
+        self.inner.version_transitions.forget(session_id);
         self.sync_recordings_index(session_id).await;
+    }
+
+    /// End the row of `session_id`, whose recorder the disconnect marker just
+    /// marked lost at `at_ms`, when its recorder is gone for good: a handle is
+    /// held while its session's row is not terminal, so a row left `running`
+    /// keeps the session's name from the next launch, which is then refused
+    /// until it passes `--replace` (`specs/Session-Handles.md` SH-AREQ5).
+    ///
+    /// The startup reconciliation's rule decides whether the recorder is gone
+    /// for good: neither its recorded process nor its runner lives. A
+    /// recorder still running can reconnect after the marker's grace (its
+    /// control link backs off for up to seconds), and the session it
+    /// reconnects is not revived from this marker, so ending its row would
+    /// free the name of a session that runs on. Its row stays as it was, as
+    /// before; the recording holds the marker, which the session view does
+    /// not let decide while the recorder lives.
+    ///
+    /// The check and the write are made under the adoption lock, after
+    /// checking again that no recorder connection registered in the
+    /// meantime, as the startup reconciliation does.
+    async fn end_row_of_a_lost_recorder(&self, session_id: &str, at_ms: u64) {
+        let _adoption = self.inner.adoption.lock().await;
+        if self.session_has_active_connection(session_id)
+            || crate::session_adoption::recorded_recorder_alive(
+                &self.inner.recordings_dir,
+                session_id,
+            )
+            || self.runner_lives(session_id)
+        {
+            debug!(
+                session_id = %session_id,
+                "the lost recorder's process or runner still lives, or it reconnected; its row is kept"
+            );
+            return;
+        }
+        self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms })
+            .await;
     }
 
     /// The direct sessions this daemon's database holds (sessions another
@@ -1284,8 +1359,11 @@ impl RecordingAggregator {
     }
 
     /// Whether the session's row in the daemon database holds an operator's
-    /// stop (`stopped` or `cancelled`). `false` without a database, a row, or
-    /// a successful read: the marker then behaves as it always did.
+    /// stop (`stopped` or `cancelled`), or one in progress (`stopping`, which
+    /// the daemon writes before it signals the session's launch:
+    /// `specs/Session-Activity-States.md` § How an execution ends, decision
+    /// 1). `false` without a database, a row, or a successful read: the
+    /// marker then behaves as it always did.
     async fn session_row_holds_an_operators_stop(&self, session_id: &str) -> bool {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return false;
@@ -1294,7 +1372,7 @@ impl RecordingAggregator {
             return false;
         };
         match ah_local_db::SessionStore::new(&index.pool, &tenant).get(session_id).await {
-            Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "cancelled"),
+            Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "stopping" | "cancelled"),
             Ok(None) => false,
             Err(error) => {
                 warn!(%session_id, %error, "could not read the session's row before marking its recorder's disconnect");
@@ -1416,6 +1494,7 @@ impl RecordingAggregator {
             // The session has ended: what its runner said about an upgrade
             // is of no use any more.
             self.inner.upgrade_frames.forget(session_id);
+            self.inner.version_transitions.forget(session_id);
         }
         // A recorder resends its status after a reconnect; only a change is
         // logged (specs/Fleet-Observability.md § 3.2).
@@ -1640,7 +1719,7 @@ impl RecordingAggregator {
         let terminal = source == FrameSource::RecorderControl;
         match msg {
             TaskManagerMessage::SessionEvent(event) => {
-                self.write_event(session_id, &event);
+                self.write_event_observed(session_id, &event).await;
                 self.persist_selected_model(session_id, &event).await;
             }
             TaskManagerMessage::SessionEventSeq(payload) if payload.is_usage_timing_carrier() => {
@@ -1674,7 +1753,7 @@ impl RecordingAggregator {
                             let Some(event) = usage_timing.fold(event) else {
                                 continue;
                             };
-                            self.write_event(session_id, &event);
+                            self.write_event_observed(session_id, &event).await;
                             self.persist_selected_model(session_id, &event).await;
                             if index == 0 {
                                 self.enqueue_upstream(session_id, seq, &event);
@@ -1787,6 +1866,9 @@ impl RecordingAggregator {
             // A follower frame (the runner lifts its fence for viewers only);
             // the daemon is not sent it.
             | TaskManagerMessage::RunnerReplacingAborted(_)
+            // Carried only on the remote-session daemon's command-exec
+            // channel, to the recorder that reads it.
+            | TaskManagerMessage::PtyExitSignal(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -1823,6 +1905,14 @@ impl RecordingAggregator {
                     to = %payload.to_text(),
                     "runner is replacing the agent"
                 );
+                if self.seed_version_transitions(session_id).await {
+                    self.inner
+                        .version_transitions
+                        .on_replacing(session_id, &payload, |records| {
+                            self.write_events(session_id, records)
+                        })
+                        .await;
+                }
                 self.inner.upgrade_frames.note_replacing(session_id, payload);
             }
             TaskManagerMessage::UpgradePrepared(payload) => {
@@ -1832,7 +1922,15 @@ impl RecordingAggregator {
                     detail = %payload.detail_text(),
                     "runner answered the upgrade preparation"
                 );
+                let aborted = payload.outcome() == UpgradePrepareOutcome::Aborted;
                 self.inner.upgrade_frames.note_prepared(session_id, payload);
+                if aborted {
+                    // A fence the runner announced is withdrawn: it stays the
+                    // session's runner, under the epoch the fence granted.
+                    if self.seed_version_transitions(session_id).await {
+                        self.inner.version_transitions.on_prepare_aborted(session_id).await;
+                    }
+                }
             }
             TaskManagerMessage::RegisterSession(_) => {
                 // Two RegisterSessions in a row is illegal; the aggregator
@@ -1863,6 +1961,85 @@ impl RecordingAggregator {
         }
     }
 
+    /// Write the records the daemon decided on ([`crate::version_transitions`]).
+    fn write_events(&self, session_id: &str, events: &[SessionEvent]) {
+        for event in events {
+            self.write_event(session_id, event);
+        }
+    }
+
+    /// Read a session's open-fence state from its recording when this daemon
+    /// holds none: a daemon that restarted between a fence and the resume.
+    ///
+    /// Answers whether the daemon now knows the state. A recording that cannot
+    /// be read (retried a few times) leaves it unknown and the caller decides
+    /// nothing: reading it as "never fenced" would fence again and advance the
+    /// epoch a second time for one transition.
+    async fn seed_version_transitions(&self, session_id: &str) -> bool {
+        const ATTEMPTS: usize = 3;
+        let transitions = &self.inner.version_transitions;
+        if transitions.knows_phase(session_id) {
+            return true;
+        }
+        let path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        for attempt in 1..=ATTEMPTS {
+            let reading = path.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                if reading.exists() {
+                    ah_rest_server::ahr_events::reconstruct_session_events(&reading)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .await;
+            match read {
+                Ok(Ok(recorded)) => {
+                    transitions.seed(session_id, &recorded);
+                    return true;
+                }
+                Ok(Err(error)) => {
+                    warn!(session_id = %session_id, attempt, %error, "could not read the recording for the session's upgrade state");
+                }
+                Err(error) => {
+                    warn!(session_id = %session_id, attempt, %error, "the recording read for the session's upgrade state failed");
+                }
+            }
+            if attempt < ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        false
+    }
+
+    /// [`Self::write_event`], then what the daemon decides on a runner's
+    /// `session.upgrade.*` observation (the adoption's profile change, a
+    /// rollback's epoch). The phase is read from the recording before the
+    /// event is written into it, so the event does not close the fence it is
+    /// about.
+    async fn write_event_observed(&self, session_id: &str, event: &SessionEvent) {
+        let upgrade = match event {
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.starts_with(b"session.upgrade.") =>
+            {
+                Some(observation)
+            }
+            _ => None,
+        };
+        let known = match upgrade {
+            Some(_) => self.seed_version_transitions(session_id).await,
+            None => false,
+        };
+        self.write_event(session_id, event);
+        if let Some(observation) = upgrade.filter(|_| known) {
+            let records = self
+                .inner
+                .version_transitions
+                .on_observation(session_id, &observation.name, &observation.payload)
+                .await;
+            self.write_events(session_id, &records);
+        }
+    }
+
     fn write_event(&self, session_id: &str, event: &SessionEvent) {
         if let SessionEvent::Status(status) = event {
             self.record_session_status(session_id, status.status.clone());
@@ -1871,9 +2048,11 @@ impl RecordingAggregator {
             tray.record_event(session_id, event);
         }
         self.ensure_session_event_count_entry(session_id);
-        let idx = self.inner.next_event_idx.fetch_add(1, Ordering::Relaxed);
-        match self.inner.registry.write_event(session_id, event, idx) {
-            Ok(()) => {
+        // The index comes from the session's recording, under its events
+        // lock: the REST store's delivery records share the file and take
+        // indexes in it too.
+        match self.inner.registry.append_event(session_id, event) {
+            Ok(_) => {
                 let acknowledged_seq = self.increment_session_event_count(session_id);
                 if let Some(upstream) = self.direct_upstream.as_ref() {
                     upstream.events_written(session_id);
@@ -1980,7 +2159,8 @@ fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect:
 /// row.
 #[derive(Debug, Clone, Copy)]
 enum SessionRowChange {
-    /// The startup reconciliation interrupted the session at `at_ms`.
+    /// The startup reconciliation, or the disconnect marker for a recorder
+    /// that is gone for good, interrupted the session at `at_ms`.
     Interrupted { at_ms: u64 },
     /// Its recorder returned: running again, with no end.
     Revived,
@@ -2177,6 +2357,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 
@@ -2429,9 +2610,29 @@ impl DaemonSessionClient {
     /// Append an event. Assigns the next monotonic seq, queues it, and
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
+        self.enqueue(event);
+        self.flush_pending().await
+    }
+
+    /// Queue `event` under the number `seq`, which the caller assigned (a
+    /// forwarder that numbers events as it accepts them, ahead of the worker
+    /// that sends them). The client's own counter moves up to it.
+    pub fn enqueue_numbered(&mut self, seq: u64, event: SessionEvent) {
+        self.next_seq = self.next_seq.max(seq);
+        self.pending.push_back((seq, event));
+    }
+
+    /// Number `event` and queue it for [`Self::flush_pending`], sending
+    /// nothing. The number is assigned here, before any attempt to send, so a
+    /// caller that must know which numbers are spent (a runner writing its
+    /// final manifest's `last_emitted_frame_seq`, `specs/Live-Upgrades.md`
+    /// § Stop and resume, step 5) can read [`Self::last_assigned_seq`] while
+    /// the flush of an event is still stalled on a slow daemon. Returns the
+    /// number.
+    pub fn enqueue(&mut self, event: SessionEvent) -> u64 {
         let seq = self.next_sequence();
         self.pending.push_back((seq, event));
-        self.flush_pending().await
+        seq
     }
 
     /// Drain `pending` over the current connection. Reconnects on
@@ -4410,8 +4611,9 @@ mod tests {
     /// `interrupted`: it would be later than the row's end, and the session
     /// view, which lets a status event newer than a terminal row's end
     /// decide, would relabel the operator's stop as a lost execution. A row
-    /// the store holds `stopped` or `cancelled` gets no marker; a `running`
-    /// one still does. Real SQLite (in memory) as the daemon database.
+    /// the store holds `stopped` or `cancelled` gets no marker, nor (NI-M7
+    /// (1)) one that reads `stopping`, a stop in progress; a `running` one
+    /// still does. Real SQLite (in memory) as the daemon database.
     ///
     /// @tag session-lifecycle
     /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
@@ -4424,11 +4626,12 @@ mod tests {
         for (id, row_status) in [
             ("sess-op-stopped", "stopped"),
             ("sess-op-cancelled", "cancelled"),
+            ("sess-op-stopping", "stopping"),
             ("sess-lost", "running"),
         ] {
             let mut record =
                 ah_local_db::SessionRecord::new(id, row_status, "2026-11-10T00:00:00Z");
-            if row_status != "running" {
+            if !matches!(row_status, "running" | "stopping") {
                 record.ended_at = Some("2026-11-10T00:01:00Z".to_string());
             }
             sessions.insert(&record).await.unwrap();
@@ -4445,6 +4648,7 @@ mod tests {
         for (id, expected) in [
             ("sess-op-stopped", vec![SessionStatus::Running]),
             ("sess-op-cancelled", vec![SessionStatus::Running]),
+            ("sess-op-stopping", vec![SessionStatus::Running]),
             (
                 "sess-lost",
                 vec![SessionStatus::Running, SessionStatus::Interrupted],
@@ -4487,6 +4691,179 @@ mod tests {
             "stopped",
             "the operator's row is kept"
         );
+    }
+
+    /// A session whose recorder is lost (the wrapper was killed: the OOM
+    /// killer, a `kill -9`) ends in the daemon database too, so the name it
+    /// held is free for the next launch (`specs/Session-Handles.md` SH-AREQ5:
+    /// "a session that has ended releases its handle").
+    ///
+    /// The disconnect marker appended `interrupted` to the recording, which
+    /// `ah session list` shows, but left the row `running`. A handle is held
+    /// while its session's row is not terminal, so relaunching under the same
+    /// `--name` was refused ("held by live session ...") until the operator
+    /// passed `--replace`. Real SQLite (in memory) as the daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Handles.md#sh-areq5-a-name-is-unique-among-the-live-sessions-of-its-scope
+    #[tokio::test]
+    async fn a_session_whose_recorder_is_lost_frees_its_name_for_the_next_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let named = |id: &str| {
+            let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-16T00:00:00Z");
+            record.runtime_config = Some(
+                serde_json::json!({ "workspace": { "host": "test-host" }, "session_name": "rp1" })
+                    .to_string(),
+            );
+            record
+        };
+        sessions.insert(&named("sess-killed")).await.unwrap();
+
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let accept = listener.accept_with_peer();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        let (stream, peer) = accept.await.unwrap();
+        let server =
+            tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-killed".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        // The recorder dies: its connection closes with no terminal status.
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        // The marker runs after the 10 ms grace; poll for the row's end.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            let row = sessions.get("sess-killed").await.unwrap().unwrap();
+            if row.status != "running" || std::time::Instant::now() > deadline {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            row.status, "interrupted",
+            "the lost recorder's session must end in the daemon database, not only in its recording"
+        );
+        assert!(
+            row.ended_at.is_some(),
+            "the ended row records when it ended"
+        );
+
+        // The next launch under the same name is not refused.
+        sessions
+            .insert(&named("sess-relaunched"))
+            .await
+            .expect("the name of a session whose recorder was lost is free for the next launch");
+    }
+
+    /// A recorder whose connections closed but whose process still runs (its
+    /// control link backs off for seconds before it reconnects, longer than
+    /// the marker's grace) keeps its session's row and name: the marker is
+    /// not revived when that recorder returns, so ending the row would free
+    /// the name of a session that runs on (`specs/Session-Handles.md`
+    /// SH-AREQ5). The recorded recorder process is this test's own, alive.
+    /// Real SQLite (in memory) as the daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Handles.md#sh-areq5-a-name-is-unique-among-the-live-sessions-of-its-scope
+    #[tokio::test]
+    async fn a_disconnected_recorder_that_still_runs_keeps_its_session_s_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let named = |id: &str| {
+            let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-16T00:00:00Z");
+            record.runtime_config = Some(
+                serde_json::json!({ "workspace": { "host": "test-host" }, "session_name": "rp2" })
+                    .to_string(),
+            );
+            record
+        };
+        sessions.insert(&named("sess-reconnecting")).await.unwrap();
+        crate::session_adoption::record_recorder_process(
+            tmp.path(),
+            "sess-reconnecting",
+            std::process::id(),
+        )
+        .unwrap();
+
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let accept = listener.accept_with_peer();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        let (stream, peer) = accept.await.unwrap();
+        let server =
+            tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-reconnecting".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        // Wait until the marker has run: it appends `interrupted` to the
+        // recording, and decides the row in the same pass.
+        let events_path = events_ahr_path(tmp.path(), "sess-reconnecting");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let marked = reconstruct_session_events(&events_path).is_ok_and(|events| {
+                events.iter().any(|event| {
+                    matches!(event, SessionEvent::Status(status)
+                        if status.status == SessionStatus::Interrupted)
+                })
+            });
+            assert!(std::time::Instant::now() < deadline, "the marker never ran");
+            if marked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            sessions.get("sess-reconnecting").await.unwrap().unwrap().status,
+            "running",
+            "a recorder that still runs may reconnect: its session's row is kept"
+        );
+        sessions
+            .insert(&named("sess-second"))
+            .await
+            .expect_err("the name stays held while its session's recorder runs");
     }
 
     /// NI-OD5: a recorder whose connection fails with a read error rather
@@ -4573,6 +4950,31 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(statuses, expected, "{id}");
         }
+    }
+
+    /// A client numbers an event when it queues it, before any send, so a
+    /// runner can read which numbers are spent while a flush is stalled; the
+    /// number continues from the runner this one replaces.
+    #[tokio::test]
+    async fn a_client_numbers_an_event_when_it_queues_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = DaemonSessionClient::open_for_tests(
+            "sess-numbering".to_string(),
+            tmp.path().join("daemon.pid"),
+            tmp.path().join("daemon.sock"),
+            |_opts| Box::pin(async { Ok(()) }),
+        );
+        let event = |n: u64| SessionEvent::status(SessionStatus::Running, n);
+        assert_eq!(client.last_assigned_seq(), 0);
+        assert_eq!(client.enqueue(event(1)), 1);
+        assert_eq!(client.enqueue(event(2)), 2);
+        assert_eq!(client.last_assigned_seq(), 2, "numbered with nothing sent");
+        client.continue_from(10);
+        assert_eq!(
+            client.enqueue(event(3)),
+            11,
+            "the successor continues after 10"
+        );
     }
 
     /// What a runner told the daemon about an upgrade is kept while the session
@@ -4730,6 +5132,132 @@ mod tests {
                 "{session_id}'s events.ahr is still held open after its recorder left"
             );
         }
+    }
+
+    /// The aggregator's registry is a second writer of the recordings
+    /// directory: a session it records must get its summary row when the event
+    /// is written, not at the maintainer's next ten-minute backfill (#673).
+    #[tokio::test]
+    async fn recorded_events_update_the_recording_summary_when_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-summary-on-write";
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let maintainer = Arc::new(
+            ah_rest_server::recording_summaries::RecordingSummaryMaintainer::new(
+                db.pool().clone(),
+                tmp.path().to_path_buf(),
+                tokio::runtime::Handle::current(),
+            ),
+        );
+        let aggregator = RecordingAggregator::new(tmp.path().to_path_buf())
+            .with_recording_summaries(Some(Arc::clone(&maintainer)));
+
+        aggregator.write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+        aggregator.registry().flush_session(session_id);
+        maintainer.settle().await;
+
+        let row = ah_local_db::RecordingSummaries::get(db.pool(), session_id)
+            .await
+            .unwrap()
+            .expect("writing an event through the aggregator keeps the session's summary row");
+        assert!(
+            row.is_listable(),
+            "a recording with an agent event is listable"
+        );
+    }
+
+    /// The AHR event indexes of a session's `events.ahr`, in file order.
+    fn recorded_event_indexes(recordings_dir: &std::path::Path, session_id: &str) -> Vec<u32> {
+        let path = events_ahr_path(recordings_dir, session_id);
+        let mut reader = ah_recorder::reader::AhrReader::new(&path).unwrap();
+        let mut indexes = Vec::new();
+        reader
+            .visit_agent_event_records(|_timestamp, event_idx, _tag, _payload| {
+                indexes.push(event_idx);
+                Ok(())
+            })
+            .unwrap();
+        indexes
+    }
+
+    /// A prompt delivered to a recorder-attached session is written twice
+    /// into its `events.ahr` by two writers: the daemon's durable delivery
+    /// record (`write_delivery_event_once`, which takes the file's next free
+    /// index) and the runner's echo of it, which this aggregator records. The
+    /// aggregator's next index must account for the one the delivery took:
+    /// observed 2026-11-14, the delivery and the echo both got index 41 and
+    /// every later event was shifted by one.
+    #[tokio::test]
+    async fn a_delivered_prompt_and_its_echo_get_distinct_contiguous_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-delivery-shares-indexes";
+        let aggregator = RecordingAggregator::new(tmp.path().to_path_buf());
+        for ts in 1..=3 {
+            aggregator.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Running, ts),
+            );
+        }
+        // The REST store's writer is a separate registry over the same
+        // recordings directory, as in the daemon.
+        let deliveries = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::SqliteIndexed,
+        );
+        let prompt = SessionEvent::user_input("third task".to_string(), "text", None, None, 10);
+        let (written, delivery_idx) = deliveries
+            .write_delivery_event_once(session_id, &prompt, "op-third-task", 0, 0)
+            .unwrap();
+        assert!(written, "the delivery is recorded");
+        aggregator.write_event(session_id, &prompt);
+        aggregator.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Completed, 11),
+        );
+        aggregator.registry().flush_session(session_id);
+
+        let indexes = recorded_event_indexes(tmp.path(), session_id);
+        assert_eq!(
+            indexes,
+            (0..6).collect::<Vec<u32>>(),
+            "every event of the recording has its own index, in order (the delivery took \
+             {delivery_idx})"
+        );
+    }
+
+    /// The aggregator's next index for a session comes from that session's
+    /// recording, not from a count of everything this process wrote: a daemon
+    /// that restarts continues an adopted recording after its last index, and
+    /// a session recorded alongside another one is not given the other's
+    /// indexes.
+    #[tokio::test]
+    async fn recorded_indexes_continue_per_session_across_a_daemon_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = "sess-indexes-first";
+        let second = "sess-indexes-second";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        for ts in 1..=3 {
+            before_restart.write_event(first, &SessionEvent::status(SessionStatus::Running, ts));
+            before_restart.write_event(second, &SessionEvent::status(SessionStatus::Running, ts));
+        }
+        before_restart.registry().flush_session(first);
+        before_restart.registry().flush_session(second);
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::new(tmp.path().to_path_buf());
+        restarted.write_event(first, &SessionEvent::status(SessionStatus::Completed, 4));
+        restarted.registry().flush_session(first);
+
+        assert_eq!(
+            recorded_event_indexes(tmp.path(), first),
+            (0..4).collect::<Vec<u32>>(),
+            "the first session's indexes are its own and continue after the restart"
+        );
+        assert_eq!(
+            recorded_event_indexes(tmp.path(), second),
+            (0..3).collect::<Vec<u32>>(),
+            "the second session's indexes are its own"
+        );
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@
 //! These types represent the business domain entities and should be
 //! UI-agnostic, reusable across different contexts.
 
+pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
 pub mod agent_harbor_state;
@@ -18,6 +19,7 @@ pub mod auto_answer_timing;
 pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
+pub mod capture_dir;
 pub mod cli;
 pub mod client_stores;
 pub mod command_diagnostics;
@@ -36,13 +38,19 @@ pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod history_key_storage;
+pub mod launch_account;
 pub mod login_surface;
+pub mod manager_feed;
+pub mod manager_feed_launch;
+pub mod manager_journal;
 pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod notification_notice;
 pub mod notification_readers;
+pub mod practice_owner;
+pub mod prefix_normalization;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;
@@ -53,17 +61,20 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_execution_profile;
 pub mod session_handle;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
+pub mod spend;
 pub mod starting_point;
 pub mod task;
 pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
+pub mod workspace_starting_point;
 
 // Re-export commonly used types
 pub use agent::{
@@ -91,6 +102,10 @@ pub use executor_features::{
 };
 pub use experimental_features::ExperimentalFeature;
 pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOutput};
+pub use launch_account::{
+    AccountChoice, AccountChoiceError, AccountStrategy, SETTING_ACCOUNT, SETTING_ACCOUNTS_STRATEGY,
+    UnknownStrategy,
+};
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;
@@ -107,6 +122,10 @@ pub use session_event::{
     OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
     PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
     TokenUsage, TokenUsagePhase, TokenUsageSource,
+};
+pub use session_execution_profile::{
+    ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,
+    SessionExecutionProfileChanged,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

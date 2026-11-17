@@ -3,6 +3,7 @@
 
 //! Shared live QEMU/KVM fixtures for local-VM image launcher tests.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -581,7 +582,7 @@ fn write_nix_store_closure_export(
     let output = StdCommand::new("nix-store")
         .arg("--export")
         .args(&closure_roots)
-        .output()
+        .reliable_output()
         .context("execute nix-store --export for local-VM target ACP runtime closure")?;
     log.record(format!("nix_store_export_status={}", output.status));
     log.record(format!(
@@ -616,7 +617,7 @@ fn direct_nix_store_roots_for_binaries(
     for binary in binaries {
         let output = StdCommand::new("ldd")
             .arg(binary)
-            .output()
+            .reliable_output()
             .with_context(|| format!("execute ldd for {}", binary.display()))?;
         log.record(format!(
             "ldd_status binary={} status={}",
@@ -672,7 +673,7 @@ fn nix_store_runtime_closure(roots: &[String], log: &mut TestLog) -> Result<Vec<
     let output = StdCommand::new("nix-store")
         .arg("-qR")
         .args(roots)
-        .output()
+        .reliable_output()
         .context("execute nix-store -qR for local-VM target ACP runtime closure")?;
     log.record(format!("nix_store_closure_status={}", output.status));
     if !output.status.success() {

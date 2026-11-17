@@ -297,6 +297,41 @@ fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::respo
 // Handler
 // =============================================================================
 
+/// [`launch`], called in process by the daemon rather than over HTTP (the
+/// `cloud-vm-image` task route, `ah_cli::agent::cloud_image_task_backend`):
+/// the same launch, for `tenant_ctx` and `team_ctx`, answered as the parsed
+/// response or, for a refused launch, `(HTTP status, error body or text)`.
+pub async fn launch_in_process(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    team_ctx: TeamContext,
+    req: VmSessionLaunchRequest,
+) -> std::result::Result<VmSessionLaunchResponse, (StatusCode, String)> {
+    let response = launch(
+        Extension(tenant_ctx),
+        Extension(team_ctx),
+        State(state),
+        Json(req),
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .map_err(|e| (status, format!("read the vm-sessions/launch response: {e}")))?;
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<VmSessionErrorBody>(&body)
+            .map(|e| format!("{}: {}", e.error, e.detail))
+            .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
+        return Err((status, detail));
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        (
+            status,
+            format!("parse the vm-sessions/launch response: {e}"),
+        )
+    })
+}
+
 /// `POST /api/v1/vm-sessions/launch` — co-locate mint + boot + await.
 ///
 /// OpenAPI schema for this endpoint is omitted at LR3 — the wire shapes

@@ -1,0 +1,1115 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Tests for the landing queue, scripts/land_queue.py.
+
+Design: metacraft-dev-guidelines ``policies/agents-landing-queue.md`` (§N
+below). Every test runs against real git repositories in a temporary
+directory:
+
+* ``origin.git``, a bare repository standing in for GitHub, with ``agents``;
+* ``records.git``, a bare record store (the registry and the bounce records);
+* one clone per **session**, which pushes its registered branch, as an agent
+  does;
+* one checkout and one store clone per **queue instance**. The queue pushes
+  with the checkout's own ``pre-push`` hook, exactly as in production.
+
+**The stand-in, and why.** ``QueueTests`` install a *recording gate* as
+the queue checkout's pre-push hook instead of the repository's hook set. The
+real gate is a whole-workspace clippy taking minutes, and these tests need to
+choose its verdict, its delay and its diagnostics to drive ordering, races,
+attribution and timeouts. The recording gate fails a tree with a file
+containing ``LINT`` (printing a rustc-style ``--> path:1:1``), fails the
+combination of ``a.flag`` and ``b.flag`` at ``core.rs`` (an interaction
+neither candidate's files show), can sleep, and logs every tree it saw with
+its verdict. That log is how every test asserts the policy's guarantee:
+each tip ``agents`` ever pointed to is a tree the gate passed.
+
+``RealGateTests`` drop the stand-in. They run the repository's real
+``clippy-workspace`` hook (``scripts/hooks/clippy-push-gate.py`` and cargo
+clippy, through prek) in the seven-crate fixture of
+scripts/test_clippy_push_gate.py. They show that the queue's gate decides by
+reverse dependencies, not by touched files:
+
+* a docs-only candidate is not linted (rule 3);
+* a crate change is linted;
+* a candidate that breaks a crate it never touched, through a dependency,
+  is caught;
+* a lost race onto a docs-only interloper reuses the passed tree (rule 2);
+* a registered branch pushed through the real hook under rule 0, from a
+  worktree sharing the queue's pass cache, records no pass, so the queue's
+  rule 2 takes the landed tip, never the candidate, as the passed side.
+
+**A second stand-in: GitHub's API.** ``GitHubAppTests`` serve the
+installation-token endpoint from a local HTTP server, because a test cannot
+call GitHub as a real App. Everything around it is real: the JWT is signed by
+``openssl`` with a key generated for the test and verified with its public
+half, and the token's git configuration is read back by ``git config
+--get-urlmatch``, which is git's own URL matching.
+
+**A third: the lock command.** ``repro workspace lock`` needs a whole
+reprobuild workspace and publishes to a real record store, so the test of
+§3.4's records below the tip passes a command that records only where it ran
+and what was checked out: the two facts the queue is responsible for.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from scripts import land_queue as lq  # noqa: E402
+from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
+
+IDENTITY = {
+    "GIT_AUTHOR_NAME": "Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_EDITOR": "true",
+    # Submodules over file:// (git >= 2.38 refuses them by default).
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "protocol.file.allow",
+    "GIT_CONFIG_VALUE_0": "always",
+}
+
+#: The recording gate (see the module docstring). Paths are filled in per test.
+GATE = r'''#!/usr/bin/env python3
+import subprocess, sys, time
+from pathlib import Path
+
+CONTROL = Path({control!r})
+def git(*a):
+    return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
+
+refs = sys.stdin.read().split()
+sha = refs[1]
+tree = git("rev-parse", sha + "^{{tree}}").strip()
+files = git("ls-tree", "-r", "--name-only", sha).split()
+errors = []
+for f in files:
+    if "LINT" in git("show", f"{{sha}}:{{f}}"):
+        errors.append(f"error: lint\n  --> {{f}}:1:1")
+    if "NOLOC" in git("show", f"{{sha}}:{{f}}"):
+        errors.append("error: something broke, no location")
+if "a.flag" in files and "b.flag" in files:
+    errors.append("error: interaction\n  --> core.rs:1:1")
+delay = CONTROL / "sleep"
+if delay.exists():
+    time.sleep(float(delay.read_text()))
+with open(CONTROL / "gate.log", "a") as log:
+    log.write(f"{{tree}} {{'fail' if errors else 'pass'}}\n")
+print("\n".join(errors))
+sys.exit(1 if errors else 0)
+'''
+
+#: Moves `agents` to the commit named in `move-to` just before accepting a
+#: push, so the push loses the race exactly as on GitHub ("cannot lock ref").
+#: git refuses ref updates inside the push's object quarantine; the commit
+#: moved to is already in the repository, so the update leaves it.
+PRE_RECEIVE = r"""#!/bin/sh
+if [ -e "$GIT_DIR/move-to" ]; then
+  env -u GIT_QUARANTINE_PATH git update-ref refs/heads/agents "$(cat "$GIT_DIR/move-to")" || exit 1
+  rm -f "$GIT_DIR/move-to"
+fi
+exit 0
+"""
+
+
+class Harness:
+    """Repositories, sessions and queue instances; shared by both test classes."""
+
+    tmp: Path
+    origin: Path
+    records: Path
+
+    def init_harness(self, seed_files: dict[str, str], seed_dir: Path | None = None) -> None:
+        self.env = {**scrubbed_git_env(), **IDENTITY, "HOME": str(self.tmp / "home")}
+        (self.tmp / "home").mkdir(exist_ok=True)
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.origin = self.tmp / "origin.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "agents", str(self.origin))
+        # A reflog in the bare remote lists every tip `agents` ever had.
+        self.run_git(self.origin, "config", "core.logAllRefUpdates", "always")
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text(PRE_RECEIVE)
+        hook.chmod(0o755)
+        seed = seed_dir or self.tmp / "seed"
+        if seed_dir is None:
+            seed.mkdir()
+            self.run_git(seed, "init", "-q", "-b", "agents")
+            self.write_commit(seed, seed_files, "seed")
+        self.run_git(seed, "push", "-q", "--no-verify", str(self.origin), "HEAD:refs/heads/agents")
+
+        self.records = self.tmp / "records.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "latest", str(self.records))
+        rseed = self.tmp / "records-seed"
+        rseed.mkdir()
+        self.run_git(rseed, "init", "-q", "-b", "latest")
+        self.write_commit(rseed, {"README.md": "record store\n"}, "store")
+        self.run_git(rseed, "push", "-q", str(self.records), "latest")
+        self.manager_store = lq.Store(self.clone(self.records, "manager-store", "latest"))
+
+    # -- helpers ----------------------------------------------------------
+
+    def run_git(self, cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=os.environ.copy())
+        if check and result.returncode != 0:
+            raise AssertionError(f"git {args} failed in {cwd}:\n{result.stdout}\n{result.stderr}")
+        return result
+
+    def out(self, cwd: Path, *args: str) -> str:
+        return self.run_git(cwd, *args).stdout.strip()
+
+    def clone(self, remote: Path, name: str, branch: str = "agents") -> Path:
+        path = self.tmp / name
+        self.run_git(self.tmp, "clone", "-q", "-b", branch, str(remote), str(path))
+        return path
+
+    def write_commit(self, repo: Path, files: dict[str, str | None], message: str, date: str | None = None) -> str:
+        for rel, text in files.items():
+            path = repo / rel
+            if text is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.run_git(repo, "add", "-A")
+        env_date = {"GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date} if date else {}
+        with mock.patch.dict(os.environ, env_date):
+            self.run_git(repo, "commit", "-q", "-m", message)
+        return self.out(repo, "rev-parse", "HEAD")
+
+    def session(self, name: str, register: bool = True) -> Path:
+        """A session's clone on a new branch ``name`` cut from ``agents``, registered."""
+
+        repo = self.clone(self.origin, f"session-{name}")
+        self.run_git(repo, "checkout", "-q", "-b", name)
+        if register:
+            lq.register(self.manager_store, name, f"host-{name}:{name}@mgr", "test")
+        return repo
+
+    def push(self, repo: Path, *files: tuple[str, str | None], message: str = "work") -> str:
+        sha = self.write_commit(repo, dict(files), message)
+        branch = self.out(repo, "symbolic-ref", "--short", "HEAD")
+        self.run_git(repo, "push", "-q", "--no-verify", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def agents(self) -> str:
+        return self.out(self.origin, "rev-parse", "refs/heads/agents")
+
+    def first_parents(self, since: str) -> list[str]:
+        return self.out(self.origin, "rev-list", "--first-parent", f"{since}..agents").split()
+
+    def landed_snapshots(self, since: str) -> list[str]:
+        """The ``Landing-Snapshot`` trailers on ``agents`` since ``since``, oldest first."""
+
+        bodies = self.out(self.origin, "log", "--reverse", "--first-parent", "--format=%(trailers:key=Landing-Snapshot,valueonly)", f"{since}..agents")
+        return [line.strip() for line in bodies.splitlines() if line.strip()]
+
+    def bounce(self, branch: str, sha: str) -> dict | None:
+        self.manager_store.refresh()
+        path = self.manager_store.bounce_path(branch, sha)
+        if not path.exists():
+            return None
+        import tomllib
+
+        return tomllib.loads(path.read_text())
+
+
+class QueueTests(Harness, unittest.TestCase):
+    """The queue's protocol, with the recording gate (see the module docstring)."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="land-queue-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.control = self.tmp / "control"
+        self.control.mkdir()
+        self.init_harness({"core.rs": "uses g\n", "defs.rs": "fn g\n", "README.md": "hello\n"})
+        self.base = self.agents()
+        self.interlopers: set[str] = set()
+        self.messages = self.tmp / "messages.log"
+
+    def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
+        checkout = self.clone(self.origin, f"{name}-checkout")
+        hook = checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text(GATE.format(control=str(self.control)))
+        hook.chmod(0o755)
+        store = self.clone(self.records, f"{name}-store", "latest")
+        notify = [
+            sys.executable,
+            "-c",
+            f"import json, sys; open({str(self.messages)!r}, 'a').write(sys.argv[1] + ' ' + sys.argv[2].splitlines()[0] + chr(10)); "
+            f"open({str(self.messages) + '.jsonl'!r}, 'a').write(json.dumps([sys.argv[1], sys.argv[2]]) + chr(10))",
+            "{host}:{window}",
+            "{message}",
+        ]
+        config = dict(
+            checkout=checkout,
+            store=store,
+            use_lease=False,
+            lock_command=None,
+            notify=notify,
+            poll_seconds=0,
+            git_timeout=60,
+            instance=name,
+            metrics_path=self.tmp / f"{name}.prom",
+        )
+        config.update(overrides)
+        queue = lq.Queue(lq.Config(**config))
+        queue.log = lambda m: None
+        return queue
+
+    def sent(self, address: str) -> list[str]:
+        """The whole messages the queue sent to ``address``, oldest first."""
+
+        path = Path(str(self.messages) + ".jsonl")
+        if not path.exists():
+            return []
+        pairs = [json.loads(line) for line in path.read_text().splitlines()]
+        return [message for to, message in pairs if to == address]
+
+    def gate_log(self) -> list[tuple[str, str]]:
+        path = self.control / "gate.log"
+        if not path.exists():
+            return []
+        return [tuple(line.split()) for line in path.read_text().splitlines()]
+
+    def assertEveryTipGated(self) -> None:
+        """§ Decision: each tip `agents` pointed to since the seed is a tree the gate passed.
+
+        The tips are the remote's reflog of `agents`; merges inside a batch
+        were never tips, so they are not in it. A tip a test moved `agents`
+        to directly (an interloper) is not the queue's and is skipped.
+        """
+
+        passed = {tree for tree, verdict in self.gate_log() if verdict == "pass"}
+        tips = self.out(self.origin, "reflog", "--format=%H", "refs/heads/agents").split()
+        self.assertTrue(tips)
+        for commit in tips:
+            if commit == self.base or commit in self.interlopers:
+                continue
+            tree = self.out(self.origin, "rev-parse", f"{commit}^{{tree}}")
+            self.assertIn(tree, passed, f"agents pointed to {commit} without a passing gate on its tree")
+
+    # -- landing -----------------------------------------------------------
+
+    def test_a_registered_branch_lands_as_a_merge_onto_agents(self) -> None:
+        s = self.session("feat")
+        sha = self.push(s, ("feature.rs", "fn feature\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        tip = self.agents()
+        self.assertEqual(self.out(self.origin, "rev-parse", f"{tip}^1"), self.base, "first parent is the old agents tip")
+        self.assertEqual(self.out(self.origin, "rev-parse", f"{tip}^2"), sha, "the session's commit keeps its SHA")
+        reg = self.manager_store.registration("feat")
+        self.manager_store.refresh()
+        reg = self.manager_store.registration("feat")
+        self.assertEqual((reg.last_landed_snapshot, reg.last_landed_merge), (sha, tip))
+        self.assertEveryTipGated()
+        self.assertIn("landing_landed_total 1", (self.tmp / "q.prom").read_text())
+
+    def test_an_unregistered_branch_and_an_unmoved_tip_are_left_alone(self) -> None:
+        s = self.session("loose", register=False)
+        self.push(s, ("loose.rs", "fn loose\n"))
+        q = self.make_queue()
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base)
+        t = self.session("feat")
+        self.push(t, ("f.rs", "fn f\n"))
+        q.step()
+        landed = self.agents()
+        self.assertFalse(q.step(), "the same snapshot is not landed twice")
+        self.assertEqual(self.agents(), landed)
+
+    def test_a_batch_lands_in_arrival_order_with_one_gate_run(self) -> None:
+        shas = []
+        for name in ("one", "two", "three"):
+            s = self.session(name)
+            shas.append(self.push(s, (f"{name}.rs", f"fn {name}\n")))
+            time.sleep(1.1)  # distinct arrival times
+        q = self.make_queue()
+        # Arrival order is the time the queue first sees a tip: seed it as if
+        # the queue had seen them one by one.
+        for i, name in enumerate(("one", "two", "three")):
+            q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), shas)
+        self.assertEqual(len(self.gate_log()), 1)
+        self.assertEveryTipGated()
+
+    def test_each_merge_below_the_tip_is_locked_from_the_workspace_root(self) -> None:
+        """§3.4: the push records the tip; the queue records each merge below it.
+
+        ``repro workspace lock`` takes no commit and reads the workspace state
+        from its working directory, so the queue checks each merge out and runs
+        it from the workspace root (the store's ``<root>/.repro/records``). The
+        stand-in lock command records where it ran and what was checked out.
+        """
+
+        shas = []
+        for i, name in enumerate(("one", "two")):
+            shas.append(self.push(self.session(name), (f"{name}.rs", f"fn {name}\n")))
+        workspace = self.tmp / "queue-workspace"
+        store = workspace / ".repro" / "records"
+        store.parent.mkdir(parents=True)
+        self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(store))
+        calls = self.tmp / "lock-calls"
+        q = self.make_queue(store=store, lock_command=[
+            sys.executable, "-c",
+            "import os, subprocess, sys; head = subprocess.run(['git', '-C', sys.argv[2], 'rev-parse', 'HEAD'], "
+            "capture_output=True, text=True, check=True).stdout.strip(); "
+            "open(sys.argv[1], 'a').write(os.getcwd() + ' ' + head + chr(10))",
+            str(calls), str(self.tmp / "q-checkout"),
+        ])
+        for i, name in enumerate(("one", "two")):
+            q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), shas)
+        tip = self.agents()
+        below = self.out(self.origin, "rev-parse", f"{tip}^1")
+        self.assertEqual(calls.read_text().split(), [str(workspace), below])
+        self.assertEqual(self.out(self.tmp / "q-checkout", "rev-parse", "HEAD"), tip, "the checkout is back at the tip")
+
+    def test_a_landing_notifies_each_session_with_the_agents_commit_its_merge_and_the_gate_time(self) -> None:
+        """§5: a driver learns of its landing without polling ``agents``."""
+
+        shas = [self.push(self.session(name), (f"{name}.rs", f"fn {name}\n")) for name in ("one", "two")]
+        q = self.make_queue()
+        for i, name in enumerate(("one", "two")):
+            q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
+        self.assertTrue(q.step())
+        tip = self.agents()
+        below = self.out(self.origin, "rev-parse", f"{tip}^1")
+        for name, sha, merge in (("one", shas[0], below), ("two", shas[1], tip)):
+            sent = self.sent(f"host-{name}:{name}@mgr")
+            self.assertEqual(len(sent), 1, sent)
+            notice = sent[0]
+            self.assertTrue(notice.startswith(f"landing queue: {name} @ {sha[:12]} landed on agents in {tip[:12]}."), notice)
+            self.assertIn(f"Its merge: {merge[:12]}", notice)
+            self.assertRegex(notice, r"Gate: \d+ s for the landing push\.")
+            self.assertIn(f"must contain {merge[:12]}", notice, "the R2 reminder names the merge")
+        self.assertIn(f"below the batch tip {tip[:12]}", self.sent("host-one:one@mgr")[0])
+        self.assertNotIn("below the batch tip", self.sent("host-two:two@mgr")[0])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+
+    def test_batch_max_bounds_a_batch(self) -> None:
+        for name in ("a1", "a2", "a3"):
+            self.push(self.session(name), (f"{name}.rs", "x\n"))
+        q = self.make_queue(batch_max=2)
+        q.step()
+        self.assertEqual(len(self.landed_snapshots(self.base)), 2)
+        q.step()
+        self.assertEqual(len(self.landed_snapshots(self.base)), 3)
+        self.assertEqual(len(self.gate_log()), 2)
+
+    # -- the branch interval (§3.8) ----------------------------------------
+
+    def metric(self, name: str, queue: str = "q") -> float:
+        for line in (self.tmp / f"{queue}.prom").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key == name:
+                return float(value)
+        self.fail(f"no {name} in the metrics")
+
+    def test_the_branch_interval_defers_a_branch_s_next_landing_without_bouncing_it(self) -> None:
+        clock = [time.time()]
+        s = self.session("feat")
+        self.push(s, ("one.rs", "fn one\n"))
+        q = self.make_queue(min_interval=3600, clock=lambda: clock[0])
+        q.step()
+        landed = self.agents()
+        self.run_git(s, "pull", "-q", "--no-rebase", "origin", "agents")
+        second = self.push(s, ("two.rs", "fn two\n"))
+        clock[0] += 1800
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), landed, "half the interval: not yet")
+        self.assertIsNone(self.bounce("feat", second))
+        self.assertEqual(self.metric("landing_deferred_candidates"), 1)
+        self.assertEqual(self.metric("landing_queue_depth"), 0, "a deferred snapshot is not lag")
+        self.assertEqual(self.metric("landing_branch_interval_seconds"), 3600)
+        clock[0] += 1801
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], second)
+        self.assertEveryTipGated()
+
+    def test_an_R2_bounce_during_the_interval_names_the_branch_s_newest_tip(self) -> None:
+        """§3.8: R2 is checked on the current tip every round, before any deferral.
+
+        A deferral remembers no snapshot, so a bounce always names the tip the
+        branch has at that round, never one it has since replaced; and the
+        session hears of the violation at once, not when the interval ends.
+        """
+
+        clock = [time.time()]
+        s = self.session("feat")
+        self.push(s, ("one.rs", "fn one\n"))
+        q = self.make_queue(min_interval=3600, clock=lambda: clock[0])
+        q.step()
+        landed = self.agents()
+        stale = self.push(s, ("two.rs", "fn two\n"))  # no pull of agents: lacks the landing merge
+        newer = self.push(s, ("three.rs", "fn three\n"))
+        clock[0] += 60
+        self.assertTrue(q.step(), "a bounce is work done")
+        self.assertIsNone(self.bounce("feat", stale), "a replaced tip is never bounced")
+        self.assertEqual(self.bounce("feat", newer)["reason"], lq.R2, "bounced inside the interval")
+        newest = self.push(s, ("four.rs", "fn four\n"))
+        clock[0] += 60
+        self.assertTrue(q.step())
+        self.assertEqual(self.bounce("feat", newest)["reason"], lq.R2)
+        self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        fixed = self.out(s, "rev-parse", "HEAD")
+        clock[0] += 60
+        self.assertFalse(q.step())
+        self.assertIsNone(self.bounce("feat", fixed))
+        self.assertEqual(self.metric("landing_deferred_candidates"), 1, "the fixed tip waits out the interval")
+        self.assertEqual(self.agents(), landed)
+        clock[0] += 3600
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], fixed)
+        self.assertEveryTipGated()
+
+    def test_the_interval_rises_while_the_queue_is_behind_and_relaxes_once_it_catches_up(self) -> None:
+        clock = [time.time()]
+        for name in ("b1", "b2", "b3", "b4"):
+            self.push(self.session(name), (f"{name}.rs", "x\n"))
+        q = self.make_queue(batch_max=1, clock=lambda: clock[0])
+        interval = lambda: self.metric("landing_branch_interval_seconds")  # noqa: E731
+        q.step()  # four ready for batches of one: behind
+        self.assertEqual(interval(), q.c.interval_step)
+        q.step()  # still behind, but one raise per adapt_period
+        self.assertEqual(interval(), q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()  # two left, still more than a batch: raised again
+        self.assertEqual(interval(), 2 * q.c.interval_step)
+        q.step()
+        self.assertEqual(len(self.landed_snapshots(self.base)), 4)
+        self.assertEqual(self.metric("landing_interval_raises_total"), 2)
+        q.step()  # caught up: the relax waits a period
+        self.assertEqual(interval(), 2 * q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(interval(), q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(interval(), 0, "back to the operator's setting")
+        self.assertEqual(self.metric("landing_interval_relaxes_total"), 2)
+        # The interval survives a restart (the queue's state file).
+        self.assertEqual(self.make_queue("q2", state_dir=q.c.state_dir).interval, 0)
+
+    def test_the_interval_never_relaxes_below_the_operator_setting(self) -> None:
+        clock = [time.time()]
+        q = self.make_queue(min_interval=600, clock=lambda: clock[0])
+        q.state["interval"] = 1200
+        q.state["interval_changed_at"] = clock[0]
+        q.step()
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(q.interval, 600)
+        clock[0] += 10 * q.c.adapt_period
+        q.step()
+        self.assertEqual(q.interval, 600)
+
+    # -- compare-and-swap (§3.4) ------------------------------------------
+
+    def test_two_concurrent_queue_instances_land_each_snapshot_once_and_only_gated_trees(self) -> None:
+        (self.control / "sleep").write_text("0.6")
+        expected = {}
+        for i in range(6):
+            name = f"c{i}"
+            expected[name] = self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
+        q1 = self.make_queue("q1", batch_max=2)
+        q2 = self.make_queue("q2", batch_max=2)
+        errors: list[BaseException] = []
+
+        def drive(q: lq.Queue) -> None:
+            try:
+                for _ in range(12):
+                    q.step()
+                    if set(self.landed_snapshots(self.base)) >= set(expected.values()):
+                        return
+            except BaseException as error:  # surfaced in the main thread
+                errors.append(error)
+
+        threads = [threading.Thread(target=drive, args=(q,)) for q in (q1, q2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=300)
+        self.assertEqual(errors, [])
+        landed = self.landed_snapshots(self.base)
+        self.assertEqual(sorted(landed), sorted(expected.values()), "every snapshot landed exactly once")
+        # Only fast-forwards: the first-parent chain from the seed is unbroken.
+        self.assertTrue(lq.is_ancestor(self.origin, self.base, self.agents()))
+        self.assertEveryTipGated()
+        self.assertGreater(q1.metrics["landing_landed_total"], 0)
+        self.assertGreater(q2.metrics["landing_landed_total"], 0)
+        for name, sha in expected.items():
+            self.assertIsNone(self.bounce(name, sha))
+
+    def test_a_lost_race_is_merged_again_and_retried_not_bounced(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(self.out(self.origin, "rev-parse", "agents^1"), interloper)
+        self.assertEveryTipGated()
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertIsNone(self.bounce("feat", sha))
+        self.assertEqual(len(self.gate_log()), 2, "the new tree is gated again")
+        (notice,) = self.sent("host-feat:feat@mgr")
+        self.assertRegex(notice, r"Gate: \d+ s for the landing push, \d+ s in all after 1 lost race\.")
+        passed = {t for t, v in self.gate_log() if v == "pass"}
+        self.assertIn(self.out(self.origin, "rev-parse", "agents^{tree}"), passed)
+
+    def test_a_retry_after_a_lost_race_takes_in_candidates_pushed_during_the_gate(self) -> None:
+        """§3.4: a looping batch never starves a branch pushed while it gates.
+
+        The interloper moves ``agents`` during the first gate. A branch pushed
+        during that gate joins the retry, in arrival order, and ``batch_max``
+        still bounds the batch: of two late branches only one fits.
+        """
+
+        first = self.push(self.session("first"), ("first.rs", "fn first\n"))
+        late = self.session("late")
+        later = self.session("later")
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue(batch_max=2)
+        gate_push = q.gate_push
+        pushed: list[str] = []
+
+        def push_during_the_first_gate(base: str, tip: str):
+            if not pushed:
+                pushed.append(self.push(late, ("late.rs", "fn late\n")))
+                time.sleep(1.1)  # a later arrival
+                pushed.append(self.push(later, ("later.rs", "fn later\n")))
+            return gate_push(base, tip)
+
+        q.gate_push = push_during_the_first_gate
+        self.assertTrue(q.step())
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertEqual(self.landed_snapshots(self.base), [first, pushed[0]], "the retry took in the first late branch")
+        self.assertEqual(self.out(self.origin, "rev-parse", f"{self.agents()}~2"), interloper)
+        self.assertEveryTipGated()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], pushed[1], "the second lands in the next round")
+
+    # -- lease (§4) -----------------------------------------------------------
+
+    def test_the_lease_keeps_a_second_instance_standing_by_until_it_goes_stale(self) -> None:
+        clock = [1000.0]
+        q1 = self.make_queue("q1", use_lease=True, clock=lambda: clock[0])
+        q2 = self.make_queue("q2", use_lease=True, clock=lambda: clock[0])
+        self.assertTrue(q1.acquire_lease())
+        self.assertFalse(q2.acquire_lease())
+        clock[0] += 60
+        self.assertTrue(q1.acquire_lease(), "the holder keeps it (no round trip yet)")
+        clock[0] += q1.c.lease_renew_seconds
+        self.assertTrue(q1.acquire_lease(), "the holder renews")
+        self.assertFalse(q2.acquire_lease())
+        clock[0] += q2.c.lease_stale_seconds + 1
+        self.assertTrue(q2.acquire_lease(), "a stale lease is taken over")
+        self.assertEqual(q2.metrics["landing_lease_reclaims_total"], 1)
+        clock[0] += q1.c.lease_renew_seconds
+        self.assertFalse(q1.acquire_lease(), "the old holder lost it")
+
+    # -- bounces (§2, §3.2, §5) -----------------------------------------------
+
+    def test_a_conflict_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+        a = self.session("a")
+        b = self.session("b")
+        self.push(a, ("README.md", "from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        record = self.bounce("b", bsha)
+        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertIn("README.md", record["detail"])
+        self.assertEqual(record["tried_against"], self.base)
+        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
+        self.assertEqual(len(self.landed_snapshots(self.base)), 1)
+        self.assertEveryTipGated()
+
+    def test_R1_a_rewritten_branch_bounces(self) -> None:
+        s = self.session("feat")
+        first = self.push(s, ("f.rs", "one\n"))
+        q = self.make_queue()
+        q.step()
+        self.run_git(s, "reset", "-q", "--hard", self.base)
+        rewritten = self.write_commit(s, {"f.rs": "two\n"}, "rewritten")
+        self.run_git(s, "push", "-q", "--force", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        q.step()
+        self.assertEqual(self.bounce("feat", rewritten)["reason"], lq.R1)
+        self.assertEqual(self.landed_snapshots(self.base), [first])
+
+    def test_R2_a_next_snapshot_must_contain_the_landing_merge(self) -> None:
+        s = self.session("feat")
+        self.push(s, ("f.rs", "one\n"))
+        q = self.make_queue()
+        q.step()
+        stale = self.push(s, ("g.rs", "two\n"))
+        q.step()
+        self.assertEqual(self.bounce("feat", stale)["reason"], lq.R2)
+        self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
+        fixed = self.out(s, "rev-parse", "HEAD")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        q.step()
+        self.assertIn(fixed, self.landed_snapshots(self.base))
+        self.assertEveryTipGated()
+
+    def test_R3_a_first_landing_needs_a_recent_base(self) -> None:
+        # The branch's newest agents commit is the seed; the queue's clock is
+        # 25 h ahead, so the seed is older than the 24 h `max_staleness`.
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(clock=lambda: time.time() + 25 * 3600)
+        q.step()
+        self.assertEqual(self.bounce("feat", sha)["reason"], lq.R3)
+        self.assertEqual(self.agents(), self.base)
+
+    def test_an_unpublished_submodule_pin_bounces(self) -> None:
+        sub = self.tmp / "sub.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sub))
+        subseed = self.tmp / "subseed"
+        subseed.mkdir()
+        self.run_git(subseed, "init", "-q", "-b", "main")
+        self.write_commit(subseed, {"lib.rs": "sub\n"}, "sub")
+        self.run_git(subseed, "push", "-q", str(sub), "main")
+        adder = self.clone(self.origin, "adder")
+        self.run_git(adder, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "platform")
+        self.run_git(adder, "commit", "-q", "-m", "add platform")
+        self.run_git(adder, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/agents")
+        base = self.agents()
+        s = self.session("pin")
+        self.run_git(s, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+        local = self.write_commit(s / "platform", {"lib.rs": "unpushed\n"}, "local only")
+        self.run_git(s, "add", "platform")
+        self.run_git(s, "commit", "-q", "-m", "bump platform to an unpublished commit")
+        sha = self.out(s, "rev-parse", "HEAD")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/pin")
+        q = self.make_queue()
+        q.step()
+        record = self.bounce("pin", sha)
+        self.assertEqual(record["reason"], lq.UNPUBLISHED_PIN, record)
+        self.assertEqual(self.agents(), base)
+        self.assertTrue(local)
+
+    # -- red (§3.5) -------------------------------------------------------------
+
+    def test_a_red_batch_bounces_the_candidate_its_diagnostics_name_and_lands_the_rest(self) -> None:
+        good = self.push(self.session("good"), ("good.rs", "fn good\n"))
+        bad = self.push(self.session("bad"), ("bad.rs", "LINT\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"good": {"sha": good, "first_seen": 1}, "bad": {"sha": bad, "first_seen": 2}}
+        q.step()
+        record = self.bounce("bad", bad)
+        self.assertEqual(record["reason"], lq.RED)
+        self.assertIn("--> bad.rs:1:1", record["detail"])
+        self.assertEqual(self.landed_snapshots(self.base), [good])
+        self.assertEqual([v for _, v in self.gate_log()], ["fail", "pass"])
+        self.assertEveryTipGated()
+
+    def test_an_interaction_failure_lands_the_batch_one_candidate_at_a_time(self) -> None:
+        a = self.push(self.session("a"), ("a.flag", "a\n"))
+        b = self.push(self.session("b"), ("b.flag", "b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": a, "first_seen": 1}, "b": {"sha": b, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [a], "the first in arrival order lands")
+        self.assertEqual(self.bounce("b", b)["reason"], lq.RED)
+        self.assertIn("core.rs", self.bounce("b", b)["detail"])
+        self.assertEqual([v for _, v in self.gate_log()], ["fail", "pass", "fail"])
+        self.assertEveryTipGated()
+
+    def test_reds_naming_no_candidate_file_twice_suspect_the_gate_and_stop_bouncing(self) -> None:
+        one = self.push(self.session("one"), ("one.rs", "NOLOC\n"))
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(self.bounce("one", one)["reason"], lq.RED)
+        two = self.push(self.session("two"), ("two.rs", "NOLOC\n"))
+        q.step()
+        self.assertIsNone(self.bounce("two", two), "the second unexplained red is not bounced")
+        self.assertEqual(q.suspect, 2)
+        gates = len(self.gate_log())
+        self.assertFalse(q.step(), "a suspected gate pauses landing")
+        self.assertEqual(len(self.gate_log()), gates, "no gate run while paused")
+        self.assertIn("landing_gate_suspect 2", (self.tmp / "q.prom").read_text())
+
+    def test_a_gate_that_times_out_twice_bounces(self) -> None:
+        (self.control / "sleep").write_text("5")
+        sha = self.push(self.session("slow"), ("slow.rs", "x\n"))
+        q = self.make_queue(gate_timeout=1)
+        q.step()
+        self.assertIsNone(self.bounce("slow", sha), "a first timeout is retried")
+        q.step()
+        self.assertEqual(self.bounce("slow", sha)["reason"], lq.GATE_TIMEOUT)
+        self.assertEqual(self.agents(), self.base)
+
+    # -- never stuck (§4) -----------------------------------------------------
+
+    def test_a_restart_records_a_batch_that_landed_and_abandons_one_that_did_not(self) -> None:
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue()
+        q.step()
+        landed = self.agents()
+        # Pretend the queue died after its push, before recording.
+        fresh = lq.Queue(lq.Config(**{**q.c.__dict__, "instance": "q-restarted"}))
+        fresh.log = lambda m: None
+        reg_store = fresh.store
+        def forget() -> list[Path]:
+            reg = reg_store.registration("feat")
+            reg.last_landed_snapshot = reg.last_landed_merge = reg.last_landed_at = None
+            path = reg_store.root / "branches" / "feat.toml"
+            path.write_text(reg.to_toml())
+            return [path]
+        reg_store.write(forget, "test: forget the landing")
+        fresh.state["in_flight"] = {"base": self.base, "tip": landed, "merged": [{"branch": "feat", "sha": sha, "session": "host-feat:feat@mgr", "merge": landed}]}
+        fresh.recover()
+        notices = self.sent("host-feat:feat@mgr")
+        self.assertEqual(len(notices), 2, "the first run's notice, then the recovered one")
+        self.assertIn("Gate: not measured (the landing was recorded after a restart).", notices[-1])
+        self.manager_store.refresh()
+        self.assertEqual(self.manager_store.registration("feat").last_landed_merge, landed)
+        # A batch whose tip never reached agents is abandoned, never pushed.
+        fresh.state["in_flight"] = {"base": landed, "tip": "f" * 40, "merged": []}
+        fresh.recover()
+        self.assertIsNone(fresh.state["in_flight"])
+        self.assertEqual(self.agents(), landed)
+
+    # -- session side (§1) --------------------------------------------------
+
+    def test_pre_push_check_refuses_agents_from_a_registered_branch_only_in_queue_mode(self) -> None:
+        s = self.session("feat")
+        sha = self.write_commit(s, {"f.rs": "x\n"}, "work")
+        records = s.parent / "ws" / ".repro" / "records"
+        records.parent.mkdir(parents=True)
+        shutil.move(str(s), str(s.parent / "ws" / "agent-harbor"))
+        repo = s.parent / "ws" / "agent-harbor"
+        self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(records))
+        env = {"PRE_COMMIT_REMOTE_BRANCH": "refs/heads/agents", "PRE_COMMIT_TO_REF": sha, "PRE_COMMIT_FROM_REF": self.base}
+        self.assertIsNone(lq.pre_push_check(env, repo), "direct mode: pushing agents is today's flow")
+        store = lq.Store(records)
+
+        def queue_mode() -> list[Path]:
+            path = store.root / "config.toml"
+            path.write_text('mode = "queue"\n')
+            return [path]
+
+        store.write(queue_mode, "test: queue mode")
+        self.assertIn("landing queue", lq.pre_push_check(env, repo))
+        # The registered branch itself may be pushed (fast-forward).
+        own = {**env, "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/feat"}
+        self.assertIsNone(lq.pre_push_check(own, repo))
+        # ...but not rewritten (R1).
+        self.run_git(repo, "reset", "-q", "--hard", self.base)
+        rewritten = self.write_commit(repo, {"g.rs": "y\n"}, "rewritten")
+        self.assertIn("R1", lq.pre_push_check({**own, "PRE_COMMIT_TO_REF": rewritten, "PRE_COMMIT_FROM_REF": sha}, repo))
+
+    def test_pre_push_check_fails_open_without_a_record_store(self) -> None:
+        s = self.session("feat")
+        sha = self.write_commit(s, {"f.rs": "x\n"}, "work")
+        env = {"PRE_COMMIT_REMOTE_BRANCH": "refs/heads/agents", "PRE_COMMIT_TO_REF": sha, "PRE_COMMIT_FROM_REF": self.base}
+        self.assertIsNone(lq.pre_push_check(env, s))
+
+    def test_registration_survives_concurrent_writers(self) -> None:
+        # Each writer has its own clone, as each manager and the queue do.
+        names = [f"r{i}" for i in range(6)]
+        stores = [lq.Store(self.clone(self.records, f"writer-{name}", "latest")) for name in names]
+        threads = [
+            threading.Thread(target=lq.register, args=(store, name, f"h:{name}", "t"))
+            for name, store in zip(names, stores)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.manager_store.refresh()
+        self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), names)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    """What a bounce names from a gate log (§3.5), in prek's indented output."""
+
+    LOG = (
+        "clippy (whole workspace).......Failed\n"
+        "  error[E0425]: cannot find function `extra` in crate `alpha`\n"
+        "   --> crates/gamma/src/lib.rs:2:12\n"
+        "    |\n"
+        "  scripts/tool.py:7: refused\n"
+        "  error: could not compile `gamma` (lib) due to 1 previous error\n"
+        "   --> /nix/store/abc-dep/src/lib.rs:1:1\n"
+    )
+
+    def test_locations_are_read_from_rustc_arrows_and_leading_paths_but_not_absolute_ones(self) -> None:
+        self.assertEqual(lq.diagnostic_paths(self.LOG), {"crates/gamma/src/lib.rs", "scripts/tool.py"})
+
+    def test_the_extract_keeps_each_error_block(self) -> None:
+        extract = lq.extract_diagnostics(self.LOG)
+        self.assertIn("error[E0425]", extract)
+        self.assertIn("--> crates/gamma/src/lib.rs:2:12", extract)
+
+    def test_a_location_inside_a_submodule_belongs_to_whoever_moved_its_pin(self) -> None:
+        self.assertTrue(lq._owned("platform/crates/x/src/lib.rs", {"platform"}))
+        self.assertFalse(lq._owned("platformx/lib.rs", {"platform"}))
+
+
+def _have(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+@unittest.skipUnless(_have("openssl"), "needs openssl (the dev shell)")
+class GitHubAppTests(unittest.TestCase):
+    """The queue's App identity (§6), against a local token endpoint (module docstring)."""
+
+    def setUp(self) -> None:
+        import http.server
+        import threading
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="land-queue-app-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.key = self.tmp / "app.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(self.key)], check=True, capture_output=True)
+        self.public = self.tmp / "app.pub"
+        subprocess.run(["openssl", "pkey", "-in", str(self.key), "-pubout", "-out", str(self.public)], check=True, capture_output=True)
+        self.clock = [1_800_000_000.0]
+        self.requests: list[dict] = []
+        self.status = 201
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - the http.server API
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.requests.append({"path": self.path, "auth": self.headers["Authorization"], "body": body})
+                reply = json.dumps({"token": f"ghs_{len(test.requests)}", "expires_at": lq._iso(test.clock[0] + 3600)}).encode()
+                self.send_response(test.status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.app = lq.GitHubApp("4242", "77", self.key, ["agent-harbor"], f"http://127.0.0.1:{self.server.server_port}", lambda: self.clock[0])
+
+    def test_the_jwt_is_signed_by_the_app_key_and_names_the_app(self) -> None:
+        header, payload, signature = self.app.jwt().split(".")
+        pad = lambda part: base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))  # noqa: E731
+        claims = json.loads(pad(payload))
+        self.assertEqual(json.loads(pad(header)), {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(claims, {"iss": "4242", "iat": 1_800_000_000 - 60, "exp": 1_800_000_000 + 540})
+        sig = self.tmp / "sig"
+        sig.write_bytes(pad(signature))
+        verified = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(self.public), "-signature", str(sig)],
+            input=f"{header}.{payload}".encode(), capture_output=True,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_a_token_is_minted_per_installation_cached_and_renewed_before_it_expires(self) -> None:
+        self.assertEqual(self.app.token(), "ghs_1")
+        request = self.requests[0]
+        self.assertEqual(request["path"], "/app/installations/77/access_tokens")
+        self.assertTrue(request["auth"].startswith("Bearer "), request)
+        self.assertEqual(request["body"], {"permissions": {"contents": "write"}, "repositories": ["agent-harbor"]})
+        self.clock[0] += 49 * 60
+        self.assertEqual(self.app.token(), "ghs_1", "cached until ten minutes before expiry")
+        self.clock[0] += 2 * 60
+        self.assertEqual(self.app.token(), "ghs_2")
+
+    def test_a_refused_token_is_an_error_not_a_push_without_one(self) -> None:
+        self.status = 401
+        with self.assertRaisesRegex(lq.LandQueueError, "HTTP 401"):
+            self.app.token()
+
+    def test_the_token_reaches_the_queue_s_repository_only(self) -> None:
+        url = "https://github.com/agent-harbor/agent-harbor.git"
+        env = self.app.git_env({**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.askPass", "GIT_CONFIG_VALUE_0": ""}, url)
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2", "appended to configuration already in the environment")
+        expected = "Authorization: Basic " + base64.b64encode(b"x-access-token:ghs_1").decode()
+
+        def header_for(target: str) -> str:
+            return subprocess.run(["git", "config", "--get-urlmatch", "http.extraHeader", target], env=env, capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(header_for(url), expected)
+        self.assertEqual(header_for("https://github.com/agent-harbor/agent-harbor-manifests.git"), "", "the record store keeps the host's credentials")
+        self.assertNotIn("ghs_1", " ".join(env.get(k, "") for k in env if not k.startswith("GIT_CONFIG_VALUE")))
+        with self.assertRaisesRegex(lq.LandQueueError, "HTTPS"):
+            self.app.git_env({}, "git@github.com:agent-harbor/agent-harbor.git")
+
+    def test_the_store_names_the_installation_per_repository(self) -> None:
+        store = self.tmp / "store"
+        (store / "landing" / "agent-harbor").mkdir(parents=True)
+        self.assertIsNone(lq.Store(store, "agent-harbor").github_app())
+        (store / "landing" / "agent-harbor" / "config.toml").write_text('mode = "direct"\n[github_app]\napp_id = 4242\ninstallation_id = 77\n')
+        self.assertEqual(lq.Store(store, "agent-harbor").github_app(), {"app_id": "4242", "installation_id": "77"})
+        self.assertIsNone(lq.Store(store, "other-repo").github_app())
+
+
+@unittest.skipUnless(_have("prek") and _have("cargo-clippy"), "needs prek and cargo clippy (the dev shell)")
+class RealGateTests(Harness, unittest.TestCase):
+    """The queue with the repository's real clippy gate (module docstring)."""
+
+    def setUp(self) -> None:
+        from scripts import test_clippy_push_gate as gate_tests
+
+        # Build the seven-crate fixture with the gate tests' own setup, then
+        # take its seeded remote as our origin.
+        fixture = type("F", (gate_tests.PushGateFixture, unittest.TestCase), {"runTest": lambda self: None})()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.gate = gate_tests
+        self.fixture = fixture
+        self.tmp = fixture.tmp
+        seed = self.tmp / "seed"
+        self.init_harness({}, seed_dir=seed)
+        self.base = self.agents()
+        self.target = self.tmp / "queue-target"
+
+    def make_queue(self) -> lq.Queue:
+        checkout = self.clone(self.origin, "queue-checkout")
+        self.fixture.sh(checkout, self.fixture.prek, "install", "--hook-type", "pre-push")
+        store = self.clone(self.records, "queue-store", "latest")
+        env = {**self.fixture.env, "CARGO_TARGET_DIR": str(self.target)}
+        config = lq.Config(
+            checkout=checkout, store=store, use_lease=False, lock_command=None, notify=None,
+            poll_seconds=0, git_timeout=120, gate_timeout=900, env=env,
+        )
+        queue = lq.Queue(config)
+        queue.log = lambda m: None
+        return queue
+
+    def last_log(self, q: lq.Queue) -> str:
+        logs = sorted(q.c.log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime)
+        return logs[-1].read_text()
+
+    def test_docs_only_is_not_linted_and_a_crate_change_is(self) -> None:
+        q = self.make_queue()
+        docs = self.push(self.session("docs"), ("README.md", "docs only\n"))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [docs])
+        output = self.last_log(q)
+        self.assertIn("changes no file a workspace member compiles -> nothing to lint", output)
+        self.assertEqual(set(self.gate.CHECKING.findall(output)), set())
+        crate = self.push(self.session("crate"), ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    3\n}\n"))
+        q.step()
+        self.assertIn(crate, self.landed_snapshots(self.base))
+        self.assertIn("alpha", self.gate.CHECKING.findall(self.last_log(q)))
+
+    def test_a_change_that_breaks_a_crate_it_never_touched_is_caught(self) -> None:
+        """The X/Y case of §3.3: disjoint files and crates, broken through a dependency."""
+
+        q = self.make_queue()
+        # Y: gamma starts calling alpha::extra (gamma's files only).
+        uses = self.push(self.session("uses"), ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    1\n}\npub fn extra() -> i32 {\n    1\n}\n"))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [uses])
+        caller = self.session("caller")
+        self.push(caller, ("crates/gamma/src/lib.rs", "pub fn twice() -> i32 {\n    alpha::extra() * 2\n}\n"))
+        # X: another branch, cut before `caller`, removes alpha::extra (alpha's files only).
+        remover = self.session("remover")
+        rsha = self.push(remover, ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    1\n}\n"))
+        csha = self.out(caller, "rev-parse", "HEAD")
+        q.state["seen"] = {"caller": {"sha": csha, "first_seen": 1}, "remover": {"sha": rsha, "first_seen": 2}}
+        q.step()
+        landed = self.landed_snapshots(self.base)
+        bounced = [n for n, s in (("caller", csha), ("remover", rsha)) if self.bounce(n, s)]
+        self.assertEqual(len(bounced), 1, f"exactly one of the two is bounced (landed {landed})")
+        self.assertEqual(len(landed), 2, "the other lands")
+        record = self.bounce(bounced[0], csha if bounced[0] == "caller" else rsha)
+        self.assertEqual(record["reason"], lq.RED)
+        self.assertIn("crates/gamma/src/lib.rs", record["detail"], Path(record["log"]).read_text())
+
+    def test_a_tip_pushed_under_rule_0_is_never_the_passed_side_of_a_merge(self) -> None:
+        """§3.3 rule 2 with rule 0: the passed side of the queue's merge is only ``A``.
+
+        The session pushes its registered branch through the real pre-push
+        hook, from a worktree of the queue's own checkout, so the two share
+        the gate's pass cache: anything rule 0 recorded there would be found
+        by the queue's gate. Rule 0 records nothing, and the queue's gate
+        lints the candidate's change against the landed tip ``A``.
+        """
+
+        q = self.make_queue()
+        first = self.push(self.session("first"), ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    4\n}\n"))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [first])
+        landed = self.agents()
+
+        lq.register(self.manager_store, "driver", "host-driver:driver@mgr", "test")
+        workspace = self.tmp / "driver-workspace"
+        workspace.mkdir()
+        self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(workspace / ".repro" / "records"))
+        driver = workspace / "agent-harbor"
+        self.run_git(q.c.checkout, "worktree", "add", "-q", "-b", "driver", str(driver), landed)
+        cache = Path(self.out(q.c.checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "ah-clippy-push-gate"  # the gate's CACHE_DIR_NAME
+        passes = lambda: sorted(p.name for p in cache.glob("*") if not p.name.startswith("report-"))  # noqa: E731
+        before = passes()
+        self.assertTrue(before, "the first landing recorded its pass")
+
+        tip = self.write_commit(driver, {"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    5\n}\n"}, "driver work")
+        pushed = self.fixture.sh(driver, "git", "push", "origin", "HEAD:refs/heads/driver", check=False,
+                                 env={**self.fixture.env, "CARGO_TARGET_DIR": str(self.tmp / "driver-target")})
+        output = pushed.stdout + pushed.stderr
+        self.assertEqual(pushed.returncode, 0, output)
+        self.assertIn("registered with the landing queue", output)
+        self.assertEqual(set(self.gate.CHECKING.findall(output)), set(), output)
+        self.assertEqual(passes(), before, "rule 0 recorded no pass")
+
+        q.step()
+        self.assertEqual(self.landed_snapshots(landed), [tip])
+        gated = self.last_log(q)
+        self.assertIn(f"is the clean merge of {landed[:12]}, which passed", gated)
+        self.assertNotIn(f"clean merge of {tip[:12]}", gated)
+        self.assertIn("beta", self.gate.CHECKING.findall(gated), gated)
+
+    def test_a_lost_race_onto_a_docs_only_interloper_reuses_the_passed_tree(self) -> None:
+        q = self.make_queue()
+        sha = self.push(self.session("feat"), ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    4\n}\n"))
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        output = self.last_log(q)
+        self.assertIn("which passed, with", output)
+        self.assertIn("the incoming change touches no lint input -> nothing to lint", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

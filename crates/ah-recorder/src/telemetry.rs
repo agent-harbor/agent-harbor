@@ -627,6 +627,17 @@ impl RecorderTelemetry {
         }
     }
 
+    /// Drop the open command `execution_id` without a span: the process was
+    /// taken for one of the agent's commands and turned out to launch the
+    /// agent (`specs/OpenTelemetry-Observability-Export.md`, `ah.command_exec`),
+    /// so no end will close it.
+    pub fn forget_command(&self, execution_id: &str) {
+        let mut state = self.lock();
+        state.commands.retain(|command| {
+            command.ended_at.is_some() || command.execution.execution_id != execution_id
+        });
+    }
+
     /// Record the reclaimable bytes of the recorder's snapshot `snapshot_id`,
     /// reported by its producer before it is registered; it lands on the
     /// commands whose post snapshot it becomes.
@@ -736,11 +747,19 @@ impl RecorderTelemetry {
         }
     }
 
+    /// Whether this session exports telemetry (it has an exporter), and so
+    /// whether its CPU and I/O are sampled
+    /// ([`crate::resource_sampler::ResourceSampler::for_session`]).
+    pub fn exports(&self) -> bool {
+        self.lock().emitter.is_some()
+    }
+
     /// Observe one resource-sampling window of the session's processes: the
     /// session's `ah.session.cpu.utilization` and `ah.session.io.bytes`
-    /// (`ah_analytics::SessionMetricsBridge::observe_resource_window`). No
-    /// production sampler calls it yet: which component samples a session's
-    /// CPU and I/O is not specified (`issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org`).
+    /// (`ah_analytics::SessionMetricsBridge::observe_resource_window`). The
+    /// recorder's [`crate::resource_sampler::ResourceSampler`] calls it once
+    /// per sample (`specs/OpenTelemetry-Observability-Export.md` §
+    /// "OpenTelemetry Metrics", "The session resource sampler").
     /// Does nothing without an exporter or after the session finished.
     pub fn observe_resource_window(
         &self,

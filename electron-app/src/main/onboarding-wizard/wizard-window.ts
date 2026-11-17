@@ -12,7 +12,7 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { WizardStateManager } from './wizard-state';
+import { WizardStateManager, type BrowserProfileBody } from './wizard-state';
 import { WizardApiClient } from './wizard-api-client';
 
 // ES module equivalent of __dirname
@@ -22,6 +22,23 @@ const __dirname = dirname(__filename);
 let wizardWindow: BrowserWindow | null = null;
 const stateManager = new WizardStateManager();
 const apiClient = new WizardApiClient();
+
+/**
+ * The local browser profiles, or none when the server cannot list them.
+ *
+ * Listing them is what decides whether the browser step runs, and a server
+ * that cannot (no endpoint, a multi-tenant deployment refusing it) has nothing
+ * the step could migrate either, so a failure skips the step instead of
+ * failing the wizard.
+ */
+async function browserProfilesOrNone(): Promise<BrowserProfileBody[]> {
+  try {
+    return await apiClient.browserProfiles();
+  } catch (error) {
+    console.warn('[wizard] Browser profiles unavailable; the browser step is skipped:', error);
+    return [];
+  }
+}
 
 /**
  * Create the wizard window
@@ -75,7 +92,7 @@ export async function showWizard(): Promise<void> {
   }
 
   // Initialize wizard state
-  await stateManager.initialize(status);
+  await stateManager.initialize(status, await browserProfilesOrNone());
 
   // Create and show window
   await createWizardWindow();
@@ -111,8 +128,9 @@ export function setupWizardIpcHandlers(): void {
   ipcMain.handle('wizard:get-state', async () => {
     try {
       const status = await apiClient.getStatus();
-      const state = await stateManager.initialize(status);
-      return { success: true, state, status };
+      const browserProfiles = await browserProfilesOrNone();
+      const state = await stateManager.initialize(status, browserProfiles);
+      return { success: true, state, status, browserProfiles };
     } catch (error) {
       console.error('[wizard] Failed to get state:', error);
       return {
@@ -125,15 +143,32 @@ export function setupWizardIpcHandlers(): void {
   // Fleet-Connect M6: the two onboarding decisions.
 
   ipcMain.handle('wizard:sign-in', async (_event, server?: string) => {
-    const connection = await apiClient.signIn(server);
-    stateManager.updateState({
-      signInAttempted: true,
-      signedIn: connection.signedIn,
-    });
-    return connection;
+    // The answer is the code to show while the grant is pending, not the
+    // outcome: whether the machine signed in is learned by polling
+    // `wizard:sign-in-status`.
+    const prompt = await apiClient.signIn(server);
+    stateManager.updateState({ signInAttempted: true });
+    return prompt;
   });
 
-  ipcMain.handle('wizard:sign-in-status', async () => apiClient.signInStatus());
+  ipcMain.handle('wizard:sign-in-status', async () => {
+    const connection = await apiClient.signInStatus();
+    // Recorded as soon as it is known, so a wizard closed during the vault
+    // pull resumes knowing the machine is signed in.
+    if (connection.signedIn) {
+      stateManager.updateState({
+        signedIn: true,
+        ...(connection.vaultSync
+          ? {
+              vaultSynced: connection.vaultSync.synced,
+              syncedAgents: connection.vaultSync.syncedAgents,
+              syncedServices: connection.vaultSync.syncedServices,
+            }
+          : {}),
+      });
+    }
+    return connection;
+  });
 
   ipcMain.handle('wizard:skip-sign-in', async () => {
     // Recorded so the next run does not ask again. Skipping is never
@@ -169,7 +204,9 @@ export function setupWizardIpcHandlers(): void {
       }
 
       stateManager.updateState({ currentStep: nextStep });
-      return { success: true, step: nextStep };
+      // The whole state, so the renderer sees what the step just saved (the
+      // agent selection the completion screen lists, for one).
+      return { success: true, step: nextStep, state: stateManager.getState() };
     } catch (error) {
       console.error('[wizard] Failed to navigate to next step:', error);
       return {
@@ -193,7 +230,9 @@ export function setupWizardIpcHandlers(): void {
       }
 
       stateManager.updateState({ currentStep: prevStep });
-      return { success: true, step: prevStep };
+      // The whole state, so the renderer sees what the step just saved (the
+      // agent selection the completion screen lists, for one).
+      return { success: true, step: prevStep, state: stateManager.getState() };
     } catch (error) {
       console.error('[wizard] Failed to navigate to previous step:', error);
       return {
@@ -299,6 +338,41 @@ export function setupWizardIpcHandlers(): void {
       return { success: true, result };
     } catch (error) {
       console.error('[wizard] Failed to import credentials:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
+  });
+
+  // Re-authenticate an agent through its provider's web login
+  ipcMain.handle(
+    'wizard:reauth-provider',
+    async (_, agent: string, accountName: string, browserProfile?: string) => {
+      try {
+        const result = await apiClient.reauthProvider({
+          agent,
+          account_name: accountName,
+          browser_profile: browserProfile,
+        });
+        return { success: true, result };
+      } catch (error) {
+        console.error('[wizard] Failed to authenticate agent:', error);
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    },
+  );
+
+  // Migrate the unsynced AI sessions of the chosen local browser profiles
+  ipcMain.handle('wizard:migrate-cookies', async (_, profilePaths: string[]) => {
+    try {
+      const result = await apiClient.migrateCookies(profilePaths);
+      return { success: true, result };
+    } catch (error) {
+      console.error('[wizard] Failed to migrate browser sessions:', error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',

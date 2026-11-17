@@ -164,8 +164,11 @@ if [[ "${AH_VM_SKIP_PREP:-0}" != "1" ]]; then
       cargo build --tests --workspace --jobs 2 -q
     # Stop any prior daemon + cleanup orphan FUSE mounts before recreating
     # the test filesystems (mirrors clean-restart-ah-fs-snapshots-daemon).
-    bash scripts/stop-ah-fs-snapshots-daemon.sh 2>/dev/null || true
-    sudo killall agentharborfs-daemon ah-fs-snapshots-daemon 2>/dev/null || true
+    # Only the daemon and children this worktree recorded are stopped; the
+    # sweep fails (and so does the prep) if an unrecorded daemon for this
+    # worktree is still running, instead of killing it by name.
+    bash scripts/stop-ah-fs-snapshots-daemon.sh || true
+    bash scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     bash scripts/cleanup-test-filesystems.sh 2>/dev/null || true
     bash scripts/create-test-filesystems.sh
     bash scripts/start-ah-fs-snapshots-daemon.sh --no-build
@@ -187,6 +190,10 @@ LOG="$LOG_DIR/$TS.log"
 echo ">>> Streaming output to $LOG"
 
 # Run inside `bash -lc` so rustup-installed cargo/rustc are on PATH.
+# AH_TEST_RESOURCE_GUARD=1 instead of scripts/run-test-suite.sh: the guest is a
+# dedicated, single-tenant VM, so the isolation the runner provides (per-worktree
+# tmux socket, cgroup cap) is supplied by the VM boundary itself: no other
+# worktree runs tests in it, and an OOM or a full disk stays inside the guest.
 # Force unbuffered stdout via `stdbuf -oL` so the host-side log stays
 # current (block-buffered stdout was a problem during early runs).
 "${SSH[@]}" "${AH_VM_USER}@${VM_IP}" \

@@ -1,0 +1,53 @@
+#+TITLE: An SDK token cannot reach the team-owned sub-sessions of its own task
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ c078dc260e9 (=agents=); found during Spend-Circuit-Breakers M4
+  :area: crates/ah-rest-server/src/middleware/tenant.rs (=request_can_access_team_scope=), the session routes' team-scope gate
+  :decision: operator
+  :END:
+
+* Observed
+
+  An SDK token's team refinement is organization-level: it carries no
+  selected team. =request_can_access_team_scope= admits a team-owned
+  resource only when the request's selected team equals the owning team.
+  So the session routes answer =404= to an SDK token for every session of a
+  team-owned task, the token's own task included. A sub-session of such a
+  task cannot =submitResult= or =readSession= through the SDK.
+
+  The Spend-Circuit-Breakers M4 test
+  =a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish=
+  (department case) runs into this: its running sibling cannot submit a
+  result. The test does not depend on it and asserts only what M4 delivers.
+  The behaviour predates M4.
+
+* Expected
+
+  The two governing specs disagree, and neither says which rule wins for an
+  SDK token:
+
+  - =specs/Task-Orchestration-SDK.md= §"Authentication and scope" authorizes
+    a token for any session whose =task_id= is the token's task.
+  - =specs/Organizations-and-Teams.md= §"Membership and Access" requires team
+    membership for any team-owned resource, and an SDK token is not a team
+    member.
+
+* Decision needed
+
+  The operator decides which rule applies to SDK tokens on team-owned tasks:
+
+  1. The task binding wins: an SDK token reaches every session of its own
+     task, whatever team owns the task. The team gate is skipped only for
+     that binding, and only for sessions of that task.
+  2. The team rule wins: an SDK token is refused a team-owned task's
+     sessions, and the SDK spec says so (team-owned tasks then cannot use
+     the orchestration SDK).
+
+  Until it is decided, neither the code nor the specs are changed.
+
+* Related
+
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend-Circuit-Breakers milestones]], M4 Implementation Details

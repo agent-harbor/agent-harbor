@@ -1,0 +1,453 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The status row as a user-configurable template of named widgets
+//! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Configuration,
+//! § Layout, § "When the row is too narrow").
+//!
+//! Each test configures `[tui.status-bar]` as the user file would (read
+//! through `ah_tui::settings::status_bar_layout`), renders the session viewer
+//! through its real renderers into a `TestBackend` and asserts the exact
+//! status row: custom order, the spacer, omitted widgets, an unknown name
+//! (the default template and a notice naming it), a duplicate name, a
+//! drop-order override at 80 and 120 columns, and that the default templates
+//! still render the rows they rendered before templates existed.
+//!
+//! Nothing is mocked. The stand-ins are the terminal (a `TestBackend`
+//! instead of a TTY) and the contributed widget of the drop-order tests,
+//! whose content is applied to the real `ContributedWidgets` model as the
+//! plugin host's messages would be; the plugin host itself is exercised by
+//! `status_row_contributed_widgets.rs`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ah_plugin_protocol::messages::{SlotForm, SlotUpsertParams};
+use ah_plugin_protocol::relay::{HostPlugin, HostStatePayload};
+use ah_recorder::TerminalState;
+use ah_rest_api_contract::types::SessionSnapshotFootprint;
+use ah_tui::theme::Theme;
+use ah_tui::view::HitTestRegistry;
+use ah_tui::view::agent_session_view::render_agent_session;
+use ah_tui::view::session_viewer::render_session_viewer;
+use ah_tui::view::status_bar::{
+    Gutter, GutterSetting, StatusBarLayout, StatusView, TEMPLATE_NOTICE_DURATION,
+};
+use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
+use ah_tui::view_model::autocomplete::AutocompleteDependencies;
+use ah_tui::view_model::context_breakdown::CostSegment;
+use ah_tui::view_model::contributed_widgets::ContributedWidgets;
+use ah_tui::view_model::session_viewer_model::{
+    LiveStatusRow, SessionViewerMode, SessionViewerMouseAction, SessionViewerViewModel,
+};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use unicode_width::UnicodeWidthStr;
+
+const MIB: u64 = 1024 * 1024;
+const HEIGHT: u16 = 12;
+
+const HALTS: &str = "\u{26E8} 3 halts prevented";
+const HALTS_SHORT: &str = "\u{26E8} 3";
+const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
+const CHANGES_SHORTEST: &str = "\u{25F3} 5";
+const COST: &str = "$3.12";
+const RATE: &str = "$4.20/h";
+const CONTEXT: &str = "45% ctx";
+const SWITCH: &str = "F4 Switch to AH TUI";
+const SWITCH_SHORT: &str = "AH TUI";
+const CAPTION: &str = "Ctrl+6 to execute AH commands";
+const DOT: &str = " \u{2022} ";
+
+/// The `[tui.status-bar]` table of a user file, read as the viewer reads it.
+fn layout(table: &str) -> StatusBarLayout {
+    let user: toml::Value = toml::from_str(&format!("[tui.status-bar]\n{table}\n")).unwrap();
+    ah_tui::settings::status_bar_layout(&user)
+}
+
+/// A native view model of `mode` at `width` with 3 halts, 5 changes of 412
+/// MB, `$3.12` at `$4.20/h`, `45% ctx`, a gutter of 1 and `layout`; the
+/// post-record viewer's switch affordance, or the live recorder's caption.
+fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> SessionViewerViewModel {
+    use ah_core::WorkspaceFilesEnumerator;
+    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(ah_repo::VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let settings = ah_tui::settings::Settings::default();
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let deps = Arc::new(AutocompleteDependencies {
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        settings,
+    });
+    let task_entry = SessionViewerViewModel::build_task_entry_view_model(
+        &deps,
+        "template",
+        None,
+        &Theme::default(),
+    );
+    let terminal = TerminalState::new_with_scrollback(HEIGHT, width, 1_000);
+    let live = mode == SessionViewerMode::LiveRecording;
+    let mut vm = SessionViewerViewModel::new(
+        task_entry,
+        Rc::new(RefCell::new(terminal)),
+        width,
+        HEIGHT,
+        deps,
+        mode,
+        Theme::default(),
+    );
+    vm.set_halts_prevented(3);
+    vm.set_snapshot_footprint(SessionSnapshotFootprint {
+        snapshot_count: 5,
+        total_nominal_bytes: 412 * MIB,
+        total_reclaimable_bytes: 0,
+        reclaimable_reportable: true,
+    });
+    vm.set_footer_cost(Some(CostSegment {
+        approximate: false,
+        total: COST.to_string(),
+        rate: RATE.to_string(),
+    }));
+    vm.set_footer_context_percent(Some(45));
+    vm.set_status_row_gutter_setting(GutterSetting::Fixed(Gutter::both(1)));
+    if live {
+        vm.live_status = Some(LiveStatusRow {
+            leader_caption: Some(CAPTION.to_string()),
+            leader_caption_short: Some("Ctrl+6 AH commands".to_string()),
+            leader_key: Some("Ctrl+6".to_string()),
+            ..LiveStatusRow::default()
+        });
+    } else {
+        vm.show_switch_affordance = true;
+        vm.switch_affordance_label = SWITCH.to_string();
+        vm.switch_affordance_short = SWITCH_SHORT.to_string();
+    }
+    vm.set_status_bar_layout(layout);
+    vm
+}
+
+/// The status row of `vm` at `width`, untrimmed, and its hit zones.
+fn row(
+    vm: &mut SessionViewerViewModel,
+    width: u16,
+) -> (
+    String,
+    Vec<(SessionViewerMouseAction, ratatui::layout::Rect)>,
+) {
+    let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
+    let mut hits = HitTestRegistry::<SessionViewerMouseAction>::new();
+    terminal
+        .draw(|f| render_session_viewer(f, vm, &mut hits, &Theme::default()))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let y = HEIGHT - 1;
+    let text = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+    let zones = hits
+        .zones()
+        .iter()
+        .filter(|zone| zone.rect.y == y)
+        .map(|zone| (zone.action.clone(), zone.rect))
+        .collect();
+    (text, zones)
+}
+
+/// A row of `width` columns: `left` after the gutter, `right` before it.
+fn laid_out(width: u16, left: &str, right: &str) -> String {
+    let fill = usize::from(width) - 2 - left.width() - right.width();
+    format!(" {left}{}{right} ", " ".repeat(fill))
+}
+
+fn post_record_row(table: &str, width: u16) -> String {
+    row(
+        &mut native(SessionViewerMode::SessionReview, width, layout(table)),
+        width,
+    )
+    .0
+}
+
+/// The default templates render exactly the rows of the views before
+/// templates existed: every built-in segment in its place, at 120 columns
+/// in the post-record viewer and the live recorder.
+#[test]
+fn the_default_templates_render_the_rows_they_always_did() {
+    let left = [HALTS, CHANGES, COST, RATE].join(DOT);
+    assert_eq!(
+        post_record_row("", 120),
+        laid_out(120, &left, &format!("{CONTEXT}  {SWITCH}"))
+    );
+    let mut live = native(
+        SessionViewerMode::LiveRecording,
+        140,
+        StatusBarLayout::default(),
+    );
+    assert_eq!(
+        row(&mut live, 140).0,
+        laid_out(140, &left, &format!("{CONTEXT}  {CAPTION}"))
+    );
+}
+
+/// The template's order is the row's order, on both sides of the spacer.
+#[test]
+fn a_template_orders_the_widgets() {
+    assert_eq!(
+        post_record_row(
+            "template = \"{cost-rate} {cost} {halts} {spacer} {switch} {context}\"",
+            120
+        ),
+        laid_out(
+            120,
+            &[RATE, COST, HALTS].join(DOT),
+            &format!("{SWITCH}  {CONTEXT}")
+        )
+    );
+}
+
+/// Widgets before `{spacer}` are the left group, those after it are
+/// right-aligned; without a spacer every widget is in the left group, and a
+/// leading spacer right-aligns them all.
+#[test]
+fn the_spacer_splits_the_groups() {
+    assert_eq!(
+        post_record_row("template = \"{halts} {cost} {context}\"", 120),
+        laid_out(120, &[HALTS, COST, CONTEXT].join(DOT), "")
+    );
+    assert_eq!(
+        post_record_row("template = \"{spacer} {halts} {cost} {context}\"", 120),
+        laid_out(120, "", &[HALTS, COST, CONTEXT].join(DOT))
+    );
+}
+
+/// A template shows only the widgets it names: `{cost} {spacer} {context}`
+/// renders exactly those two (the spec's observation), and a widget that
+/// means nothing in the view (`leader` outside the live recorder) is shown
+/// nowhere and is not an error.
+#[test]
+fn a_template_omits_the_widgets_it_does_not_name() {
+    assert_eq!(
+        post_record_row("template = \"{cost} {spacer} {context}\"", 120),
+        laid_out(120, COST, CONTEXT)
+    );
+    assert_eq!(
+        post_record_row(
+            "template = \"{cost} {leader} {runway} {spacer} {context}\"",
+            120
+        ),
+        laid_out(120, COST, CONTEXT)
+    );
+}
+
+/// A widget named twice is shown once, at its first place.
+#[test]
+fn a_widget_named_twice_is_shown_once_at_its_first_place() {
+    assert_eq!(
+        post_record_row(
+            "template = \"{cost} {halts} {cost} {spacer} {context} {halts}\"",
+            120
+        ),
+        laid_out(120, &[COST, HALTS].join(DOT), CONTEXT)
+    );
+}
+
+/// The per-view key wins over `template`, in its view only.
+#[test]
+fn the_per_view_template_wins_over_the_shared_one() {
+    let table = "template = \"{halts} {spacer} {context}\"\n\
+                 template-post-record = \"{cost} {spacer} {switch}\"";
+    assert_eq!(post_record_row(table, 120), laid_out(120, COST, SWITCH));
+    let mut live = native(SessionViewerMode::LiveRecording, 120, layout(table));
+    assert_eq!(row(&mut live, 120).0, laid_out(120, HALTS, CONTEXT));
+}
+
+/// Negative control: a template naming an unknown widget renders the
+/// view's default template, and the notice in the relay notice's place
+/// names the key and the widget. A contributed name no enabled plugin
+/// declares is unknown too (no plugin host here).
+#[test]
+fn an_unknown_widget_rejects_the_template_and_names_it() {
+    for (table, notice) in [
+        (
+            "template = \"{cost} {bogus} {spacer} {context}\"",
+            "tui.status-bar.template rejected: unknown widget `{bogus}`",
+        ),
+        (
+            "template-post-record = \"{cost} {repo-stats.ci} {spacer} {context}\"",
+            "tui.status-bar.template-post-record rejected: unknown widget `{repo-stats.ci}`",
+        ),
+    ] {
+        let row = post_record_row(table, 200);
+        let prefix = format!(" \u{26a0} {notice}");
+        assert!(row.starts_with(&prefix), "{row:?}");
+        // The rest of the row is the default template's, laid out in the
+        // room the notice leaves (each side keeps its gutter).
+        let rest = &row[prefix.len()..];
+        let left = [HALTS, CHANGES, COST, RATE].join(DOT);
+        let right = format!("{CONTEXT}  {SWITCH}");
+        let fill = rest.width() - 2 - left.width() - right.width();
+        assert_eq!(
+            rest,
+            format!(" {left}{}{right} ", " ".repeat(fill)),
+            "{row:?}"
+        );
+    }
+}
+
+/// The rejection is said once: the notice lasts its duration and is not
+/// repeated for the same template, while a different rejection is said
+/// again.
+#[test]
+fn a_rejected_template_is_said_once() {
+    let vm = native(
+        SessionViewerMode::SessionReview,
+        120,
+        layout("template = \"{bogus}\""),
+    );
+    let none = ContributedWidgets::default();
+    let t0 = Instant::now();
+    let state = vm.status_template();
+    assert!(state.resolve(StatusView::PostRecord, &none, t0).1.is_some());
+    let later = t0 + TEMPLATE_NOTICE_DURATION - Duration::from_millis(1);
+    assert!(state.resolve(StatusView::PostRecord, &none, later).1.is_some());
+    let expired = t0 + TEMPLATE_NOTICE_DURATION;
+    let (template, notice) = state.resolve(StatusView::PostRecord, &none, expired);
+    assert_eq!(notice, None, "said once");
+    assert_eq!(
+        template,
+        ah_tui::view::status_bar::StatusTemplate::default_for(StatusView::PostRecord)
+    );
+    // The live recorder's template is another rejection (another key).
+    assert!(
+        native(
+            SessionViewerMode::SessionReview,
+            120,
+            layout("template = \"{bogus}\"\ntemplate-native-live = \"{zap}\""),
+        )
+        .status_template()
+        .resolve(StatusView::NativeLive, &none, expired)
+        .1
+        .is_some()
+    );
+}
+
+/// The Agent Activity view takes its own key too.
+#[test]
+fn the_activity_view_lays_out_its_template() {
+    let settings = ah_tui::settings::Settings::default();
+    let mut vm =
+        AgentSessionViewModel::new("template", Vec::new(), 20, settings, None, Theme::default());
+    vm.set_show_switch_affordance(true);
+    vm.set_switch_affordance_label(SWITCH);
+    vm.set_switch_affordance_short(SWITCH_SHORT);
+    vm.set_halts_prevented(3);
+    vm.set_status_bar_layout(layout(
+        "template = \"{halts} {spacer} {switch}\"\ntemplate-activity = \"{switch} {spacer} {halts}\"",
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    terminal
+        .draw(|f| render_agent_session(f, &vm, &Theme::default(), None))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: String = (0..100).map(|x| buffer[(x, 19)].symbol()).collect();
+    assert_eq!(text, laid_out(100, SWITCH, HALTS));
+}
+
+// ---------------------------------------------------------------------------
+// The drop order (§ "When the row is too narrow", `tui.status-bar.drop-order`)
+// ---------------------------------------------------------------------------
+
+/// A contributed widget's forms: 90, 23 and 3 columns.
+const DEPLOY_SHORT: &str = "deploy 42: prod waiting";
+fn deploy_long() -> String {
+    let long = format!("deploy 42 {}", "abcdefghij".repeat(8));
+    assert_eq!(long.width(), 90);
+    long
+}
+
+/// The template of the drop-order tests: every built-in of the post-record
+/// viewer and a contributed widget.
+const DEPLOY_TEMPLATE: &str =
+    "template = \"{halts} {changes} {cost} {cost-rate} {ops.deploy} {spacer} {context} {switch}\"";
+
+fn with_deploy_widget(vm: &mut SessionViewerViewModel) {
+    let mut widgets = ContributedWidgets::connected();
+    widgets.apply_host_state(&HostStatePayload {
+        up: true,
+        plugins: vec![HostPlugin {
+            id: "ops".to_string(),
+            status_bar_widgets: vec!["deploy".to_string()],
+        }],
+    });
+    let form = |text: &str| SlotForm {
+        text: text.to_string(),
+        style: None,
+        extra: Default::default(),
+    };
+    assert!(widgets.apply_upsert(
+        &SlotUpsertParams {
+            contribution_id: "ops:deploy".to_string(),
+            viewer: None,
+            visible: true,
+            forms: vec![form(&deploy_long()), form(DEPLOY_SHORT), form("d42")],
+            action: None,
+            extra: Default::default(),
+        },
+        Instant::now(),
+    ));
+    vm.set_contributed_widgets(widgets);
+}
+
+fn deploy_row(table: &str, width: u16) -> String {
+    let mut vm = native(SessionViewerMode::SessionReview, width, layout(table));
+    with_deploy_widget(&mut vm);
+    row(&mut vm, width).0
+}
+
+/// Without a drop order, at 120 columns the row first takes steps 1 to 5
+/// (the switch's short form, the compact halts and changes, the changes
+/// without their size), then the contributed widget its shorter form
+/// (step 6); at 80 the same row fits. With `drop-order = ["cost-rate",
+/// "ops.deploy", "cost"]` the widgets it does not list go first, in the
+/// default order: at 120 the changes, the halts and `N% ctx` drop and the
+/// widget keeps its full form; at 80 the spending rate (the first listed)
+/// drops too, then the widget shortens.
+#[test]
+fn a_drop_order_override_at_80_and_120_columns() {
+    let default_row = |width| {
+        laid_out(
+            width,
+            &[HALTS_SHORT, CHANGES_SHORTEST, COST, RATE, DEPLOY_SHORT].join(DOT),
+            &format!("{CONTEXT}  {SWITCH_SHORT}"),
+        )
+    };
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 120), default_row(120));
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 80), default_row(80));
+
+    let table =
+        format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");
+    assert_eq!(
+        deploy_row(&table, 120),
+        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), SWITCH_SHORT),
+        "the changes, the halts and `N% ctx`, unlisted, drop first; the widget keeps its form"
+    );
+    assert_eq!(
+        deploy_row(&table, 80),
+        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), SWITCH_SHORT),
+        "then the spending rate, the first listed; then the widget shortens"
+    );
+    // At the full width nothing gives up its space, with or without it.
+    let full = laid_out(
+        200,
+        &[HALTS, CHANGES, COST, RATE, &deploy_long()].join(DOT),
+        &format!("{CONTEXT}  {SWITCH}"),
+    );
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 200), full);
+    assert_eq!(deploy_row(&table, 200), full);
+}

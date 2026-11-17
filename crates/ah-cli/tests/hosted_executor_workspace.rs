@@ -37,6 +37,8 @@
 
 #![allow(clippy::too_many_lines)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -1841,7 +1843,7 @@ fn git(directory: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "e1@example.test")
         .env("GIT_COMMITTER_NAME", "E1")
         .env("GIT_COMMITTER_EMAIL", "e1@example.test")
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -2485,11 +2487,12 @@ fn link_directory(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).expect("dir link");
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(
             made.status.success(),
@@ -2614,7 +2617,7 @@ async fn workspace_operations_run_in_the_helper_under_the_same_rules() {
         .expect("helper stdin")
         .write_all(&serde_json::to_vec(&request).unwrap())
         .expect("send the request");
-    let output = helper.wait_with_output().expect("helper output");
+    let output = helper.reliable_wait_with_output().expect("helper output");
     let reply = String::from_utf8_lossy(&output.stdout);
     let reply: WorkspaceOpReply = serde_json::from_str(
         reply.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default(),

@@ -15,6 +15,7 @@ import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import { writeE2eEvidenceSync } from './e2e-evidence.js';
+import { RESUME_COMMAND } from './session-state.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
 import { sidebarFocusCommandSequence } from './sidebar-focus.js';
 import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
@@ -377,6 +378,16 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
 
     if (method === 'stopAlwaysOnVoice') {
       return this.stopAlwaysOnVoice(args);
+    }
+
+    if (method === 'resumeTask') {
+      // The Resume button: the same command as the chat-session item's menu,
+      // which refuses a task that is not resumable and reports the outcome.
+      const [taskId] = args;
+      if (typeof taskId !== 'string' || taskId.length === 0) {
+        throw new Error('resumeTask requires a task id');
+      }
+      return vscode.commands.executeCommand(RESUME_COMMAND, taskId);
     }
 
     if (method === 'copyTextToClipboard') {

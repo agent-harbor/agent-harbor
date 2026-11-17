@@ -28,6 +28,7 @@
 //! `target/test-logs/ah-cli-plugin-host-reaper-hook/`, prints nothing on
 //! success and only the log path and size on failure.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -112,7 +113,7 @@ fn run_ah(log: &TestLog, args: &[&str]) -> Output {
         .unwrap_or_else(|error| log.fail(format!("spawn ah {args:?}: {error}")));
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
+        let _ = sender.send(child.reliable_wait_with_output());
     });
     match receiver.recv_timeout(Duration::from_secs(120)) {
         Ok(Ok(output)) => {

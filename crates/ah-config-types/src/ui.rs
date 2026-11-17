@@ -119,6 +119,26 @@ pub struct StatusBarConfig {
     /// The spending rate's trailing window, 1 to 5 minutes (default `5m`;
     /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
     pub cost_rate_window: Option<CostRateWindow>,
+    /// The blank columns at the two ends of the native views' status row:
+    /// `"auto"` (the default) measures them from the third-party agent's own
+    /// screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each,
+    /// 0 to 4.
+    pub gutter: Option<crate::status_bar_gutter::StatusBarGutter>,
+    /// The widgets the status row shows, in order, in every view: widget
+    /// names in braces separated by spaces, `{spacer}` where the
+    /// right-aligned group starts (SVSB-AREQ8). Unset: each view's default
+    /// template.
+    pub template: Option<String>,
+    /// The native live recorder's template; wins over `template`.
+    pub template_native_live: Option<String>,
+    /// The native post-record viewer's template; wins over `template`.
+    pub template_post_record: Option<String>,
+    /// The Agent Activity view's template; wins over `template`.
+    pub template_activity: Option<String>,
+    /// The order in which widgets give up their space on a narrow row,
+    /// replacing steps 6 to 12 of "When the row is too narrow"; a widget it
+    /// does not list drops before every listed one.
+    pub drop_order: Option<Vec<String>>,
 }
 
 /// `tui.status-bar.cost`.

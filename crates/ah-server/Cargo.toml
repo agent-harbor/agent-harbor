@@ -76,6 +76,7 @@ url = { workspace = true }
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-process-output = { workspace = true }
 # Self dev-dependency so `cargo test -p ah-server` compiles (and therefore runs)
 # the unit tests inside the optional `test_support` module. Without it the
 # module is cfg'd out of the test build and its regression coverage silently
@@ -123,6 +124,9 @@ tracing-subscriber = { workspace = true }
 ah-proc-inspect = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+# `spawn::spawn_in_user_unit` reads `systemd-run`'s and `systemctl`'s output
+# without `Command::output` (#681).
+ah-process-output = { workspace = true }
 libc = { workspace = true }
 
 # `tests/detached_child_reaping.rs` asks which spawned pids are still children

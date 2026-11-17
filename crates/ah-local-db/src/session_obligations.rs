@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::db_time::{conn_is_postgres, db_now_conn, db_now_plus_conn};
-use crate::dialect::portable_conn;
+use crate::dialect::{portable, portable_conn};
 use crate::resource_intents::ResourceIntentPlan;
 use crate::tenant::TenantContext;
 use crate::{Database, Error, Result};
@@ -1085,6 +1085,21 @@ struct ContinuationInsertOutcome {
     inserted: bool,
 }
 
+/// The environment variable through which a launch tells the allocator
+/// (`ah branch create --branch-id`) which SQLite ledger file holds the
+/// obligation that names the branch.
+///
+/// The obligation is committed to the ledger of the process that launches the
+/// session, and that ledger is the daemon's default database only when the
+/// launcher is the daemon's own server. The allocator is a separate process,
+/// so without this variable it could only look in the daemon's default
+/// database and would refuse every launch of a server that keeps its ledger
+/// elsewhere (`specs/Agent-Session-Supervision.md` section 3.1, rule 7). The
+/// value is a file path, never a credential, and only the `--branch-id` guard
+/// reads it, opening the file read-only. A launcher whose ledger is not a
+/// SQLite file does not set it.
+pub const WORKSPACE_RESERVATION_LEDGER_ENV: &str = "AH_WORKSPACE_RESERVATION_DB_PATH";
+
 /// Tenant-scoped SQLite/PostgreSQL obligation store.
 #[derive(Clone)]
 pub struct SessionObligationStore {
@@ -1326,6 +1341,169 @@ impl SessionObligationStore {
         ensure_admission_matches(admission, &stored)?;
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Replace the provisional launch capsule of an obligation that was
+    /// admitted before its workspace existed with the final capsule that names
+    /// the realized working directory and the complete launch command
+    /// (`specs/Agent-Session-Supervision.md` section 3.1, rule 7).
+    ///
+    /// A launch whose workspace is allocated by the launch itself cannot know
+    /// its working directory, and therefore its capsule, until the workspace
+    /// exists; SS-1 still requires the obligation (with the branch it will own)
+    /// to be durable *before* that allocation. The obligation is therefore
+    /// admitted first with a provisional capsule, and the capsule is replaced
+    /// exactly once, here, while nothing that depends on it exists yet: the
+    /// phase is still `planned`, no allocation or launch fence has been issued,
+    /// and the activation payload set is unchanged (so no pin refers to the
+    /// provisional revision). The replacement is a compare-and-swap on
+    /// `provisional_revision`; an exact replay of the same final admission
+    /// returns the stored row.
+    ///
+    /// The capability the admission records (`capability_revision`,
+    /// `agent_version_constraint`) is part of the replacement: it is decided by
+    /// probing the agent binary in the environment the launcher is handed, and
+    /// neither exists before the workspace does, so the provisional admission
+    /// records only that nothing was probed. Every other field of the admission
+    /// must equal the stored obligation: this call changes the capsule, the
+    /// capability it carries and nothing else.
+    pub async fn bind_launch_capsule(
+        &self,
+        provisional_revision: &str,
+        admission: &NewSessionObligation,
+    ) -> Result<SessionObligation> {
+        require_non_empty("provisional_revision", provisional_revision)?;
+        admission.validate()?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id).await? {
+            return Err(Error::generic(
+                "launch capsule binding source obligation does not exist",
+            ));
+        }
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+            .await?
+            .ok_or_else(|| Error::generic("obligation vanished before capsule binding"))?;
+        if ensure_admission_matches(admission, &current).is_ok() {
+            // Exact replay of an already bound capsule.
+            tx.commit().await?;
+            return Ok(current);
+        }
+        let stored_capsule = current
+            .launch_capsule
+            .as_ref()
+            .ok_or_else(|| Error::generic("managed obligation has no launch capsule to bind"))?;
+        // Only the capsule may differ from the stored admission.
+        let mut expected = admission.clone();
+        expected.launch_capsule = stored_capsule.clone();
+        expected.capability_revision = current.capability_revision.clone().unwrap_or_default();
+        expected.agent_version_constraint =
+            current.agent_version_constraint.clone().unwrap_or_default();
+        ensure_admission_matches(&expected, &current)?;
+        if current.management_mode != ObligationManagementMode::Managed
+            || stored_capsule.revision != provisional_revision
+            || current.start_phase != StartPhase::Planned
+            || current.allocation_fence.is_some()
+            || current.launch_fence.is_some()
+            || current.desired_progress() != DesiredProgress::Progressing
+            || !matches!(
+                current.payload_pin_state,
+                PayloadPinState::Unpinned | PayloadPinState::NotRequired
+            )
+        {
+            return Err(Error::generic(
+                "only a progressing planned obligation with no fence and no payload pin may \
+                 have its provisional launch capsule replaced",
+            ));
+        }
+        if stored_capsule.runtime_payload != admission.launch_capsule.runtime_payload
+            || canonical_payload_identity_set(&stored_capsule.activation_payloads)
+                != canonical_payload_identity_set(&admission.launch_capsule.activation_payloads)
+        {
+            return Err(Error::generic(
+                "the final launch capsule must name the runtime payload the provisional capsule named",
+            ));
+        }
+        let capsule_json = serde_json::to_string(&admission.launch_capsule)?;
+        let activation_payload_identity =
+            serde_json::to_string(&admission.launch_capsule.activation_payloads)?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET launch_capsule_revision = ?, \
+                 launch_capsule_json = ?, activation_payload_identity = ?, \
+                 capability_revision = ?, agent_version_constraint = ?, updated_at = ?, \
+                 revision = revision + 1 \
+                 WHERE org_id = {org_bind} AND session_id = ? AND management_mode = 'managed' \
+                   AND desired_progress = 'progressing' AND start_phase = 'planned' \
+                   AND allocation_fence_nonce IS NULL AND launch_fence_nonce IS NULL \
+                   AND launch_capsule_revision = ? AND revision = ?"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(&admission.launch_capsule.revision)
+            .bind(&capsule_json)
+            .bind(&activation_payload_identity)
+            .bind(&admission.capability_revision)
+            .bind(&admission.agent_version_constraint)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(&admission.session_id)
+            .bind(provisional_revision)
+            .bind(as_i64(current.revision, "revision")?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("bind launch capsule", &admission.session_id));
+        }
+        let bound = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+            .await?
+            .ok_or_else(|| Error::generic("obligation vanished after capsule binding"))?;
+        ensure_admission_matches(admission, &bound)?;
+        tx.commit().await?;
+        Ok(bound)
+    }
+
+    /// The branches (ownership roots) that an *open* managed obligation names.
+    ///
+    /// This is the retention guard of a launch-allocated workspace: while the
+    /// obligation is not terminal the branch it names is not an abandoned
+    /// resource, even when the process that created it (the launcher, or the
+    /// daemon that ran `ah branch create`) is gone, because supervision may
+    /// still recover the session into it (`specs/Agent-Session-Supervision.md`
+    /// SS-2 and section 3.1, rule 7). Tenant-independent on purpose: the
+    /// resource reapers that consult it know a branch id, not a tenant. The
+    /// local daemon ledger is a single-tenant database; the hosted PostgreSQL
+    /// path reads it under its own row-level security.
+    pub async fn open_obligation_branch_ids(pool: &AnyPool) -> Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT DISTINCT branch_id FROM session_obligations \
+             WHERE management_mode = 'managed' AND desired_progress <> 'terminal' \
+               AND branch_id IS NOT NULL ORDER BY branch_id",
+        )
+        .await?;
+        sqlx::query(&sql)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("branch_id").map_err(Error::from))
+            .collect()
+    }
+
+    /// Whether an open managed obligation names `branch_id`
+    /// ([`Self::open_obligation_branch_ids`]).
+    pub async fn open_obligation_names_branch(pool: &AnyPool, branch_id: &str) -> Result<bool> {
+        let sql = portable(
+            pool,
+            "SELECT 1 AS named FROM session_obligations \
+             WHERE management_mode = 'managed' AND desired_progress <> 'terminal' \
+               AND branch_id = ? LIMIT 1",
+        )
+        .await?;
+        Ok(sqlx::query(&sql).bind(branch_id).fetch_optional(pool).await?.is_some())
     }
 
     /// Load the complete activation payload set and private release capability
@@ -2962,6 +3140,16 @@ impl SessionObligationStore {
     /// status left out of that list is classified `legacy_unmanaged` /
     /// `suspended` with no terminal evidence — and the supervision layer then
     /// never closes it.
+    ///
+    /// `stopped` and `interrupted` are deliberately NOT in that list. They are
+    /// in `SessionStatus::is_terminal`'s set because no further event of that
+    /// execution arrives, but they are dormant and resumable: a deliberate stop
+    /// or a lost execution "neither ends the session nor closes the obligation"
+    /// (`specs/Agent-Session-Supervision.md` §2.1, SS-6, NI-OD5). A
+    /// legacy row with either status is therefore labelled `legacy_unmanaged`
+    /// like any other row without proven identity: open, never blindly
+    /// respawned, and closed only by a completion proof or an authorized
+    /// terminal action. A status string is not either of those (SS-2).
     pub async fn classify_legacy_sessions(&self) -> Result<u64> {
         let (org_id, mut tx) = self.begin_operation().await?;
         let selected_org = if conn_is_postgres(tx.as_mut()) {
@@ -2979,13 +3167,13 @@ impl SessionObligationStore {
              execution_epoch, start_phase, admitted_at, updated_at) \
              SELECT 'legacy:' || id, {selected_org}, id, task_id, agentharborfs_branch_id, \
              'legacy_session_projection', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
+             CASE WHEN status IN ('completed','failed','cancelled','finished','reclaimed') \
                   THEN 'legacy_terminal' ELSE 'legacy_unmanaged' END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
+             CASE WHEN status IN ('completed','failed','cancelled','finished','reclaimed') \
                   THEN 'terminal' ELSE 'suspended' END, 'absent', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
+             CASE WHEN status IN ('completed','failed','cancelled','finished','reclaimed') \
                   THEN 'legacy_status' ELSE NULL END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
+             CASE WHEN status IN ('completed','failed','cancelled','finished','reclaimed') \
                   THEN '{{\"kind\":\"legacy_status\"}}' ELSE NULL END, \
              status, 0, 0, 'planned', started_at, COALESCE(ended_at, started_at) \
              FROM sessions WHERE org_id = {org_bind} \
@@ -3467,6 +3655,32 @@ fn is_sensitive_option(value: &str) -> bool {
     )
 }
 
+/// Whether the option at `value`, followed by `next`, is an option *named for*
+/// a credential that takes one as its value, whatever its prefix:
+/// `--llm-api-key`, `--auth-token`, `--db-password`.
+///
+/// Two shapes of name are not credentials and stay out of the rule, so a
+/// legitimate argument is never refused or swallowed with its neighbour: a
+/// quantity (`--max-token 4096`; plural names such as `--max-tokens` never end
+/// in the suffix), and a boolean flag (`--show-token --model x`), recognised
+/// by being followed by another long option or by nothing. A credential value
+/// that itself begins with `--` is not a realistic secret; one that begins
+/// with a single `-` is still validated as a value.
+fn is_credential_named_option(value: &str, next: Option<&str>) -> bool {
+    if !value.starts_with('-') {
+        return false;
+    }
+    let normalized = normalized_sensitive_name(value);
+    let quantity = ["max", "min", "num", "limit", "total", "budget", "count"]
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix));
+    !quantity
+        && ["apikey", "token", "password", "passwd", "secret"]
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
+        && next.is_some_and(|next| !next.starts_with("--"))
+}
+
 fn validate_sensitive_value(value: &str, context: &str) -> Result<()> {
     if is_safe_sensitive_value(value) {
         Ok(())
@@ -3618,7 +3832,9 @@ fn validate_launch_arguments(arguments: &[String]) -> Result<()> {
             index += 1;
             continue;
         }
-        if is_sensitive_option(argument) {
+        if is_sensitive_option(argument)
+            || is_credential_named_option(argument, arguments.get(index + 1).map(String::as_str))
+        {
             let configured = arguments.get(index + 1).ok_or_else(|| {
                 Error::generic("sensitive launch option is missing its reference")
             })?;
@@ -3637,6 +3853,95 @@ fn validate_launch_arguments(arguments: &[String]) -> Result<()> {
         index += 1;
     }
     Ok(())
+}
+
+/// Project a launch command line onto the form a [`RedactedLaunchCapsule`]
+/// may store: every construct [`validate_launch_arguments`] would refuse as an
+/// inline secret is removed, so the projection is accepted by admission by
+/// construction and is returned unchanged when the input was already safe.
+///
+/// A sensitive option (`--llm-api-key`, `--token`, a `bearer` scheme, an
+/// `Authorization` header, `-u` credentials, ...) is dropped together with its
+/// value unless that value is a credential reference, a digest or an
+/// `env://` reference. An `--env NAME=value` whose value is inline keeps only
+/// `NAME`: the name is recorded, the value never. Any other argument the
+/// embedded-secret scan refuses (URL user-info, capability tokens, ...) is
+/// dropped. This is the one redaction every production launch adapter uses;
+/// secrets must stay out of the capsule by being absent, not by being masked,
+/// because a masked value would fail the validator that guards the ledger.
+pub fn redact_launch_arguments(arguments: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(arguments.len());
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].as_str();
+        let lowered = argument.to_ascii_lowercase();
+        let next = arguments.get(index + 1).map(String::as_str);
+        // Options whose following argument is their value.
+        let separate_value: Option<fn(&str) -> Result<()>> =
+            if lowered == "--header" || argument == "-H" {
+                Some(validate_header_argument)
+            } else if matches!(lowered.as_str(), "--env" | "-e") {
+                Some(validate_environment_argument)
+            } else if matches!(lowered.as_str(), "basic" | "bearer") {
+                Some(|value| validate_sensitive_value(value, "positional authorization credential"))
+            } else if is_sensitive_option(argument) || is_credential_named_option(argument, next) {
+                Some(|value| validate_sensitive_value(value, "sensitive launch option"))
+            } else {
+                None
+            };
+        if let Some(validate) = separate_value {
+            if let Some(value) = next {
+                if validate(value).is_ok() {
+                    redacted.push(argument.to_string());
+                    redacted.push(value.to_string());
+                } else if matches!(lowered.as_str(), "--env" | "-e") {
+                    // Keep the variable's name, never its value.
+                    let name = value.split_once('=').map_or(value, |(name, _)| name);
+                    if is_environment_key(name) {
+                        redacted.push(argument.to_string());
+                        redacted.push(name.to_string());
+                    }
+                }
+            }
+            index += 2;
+            continue;
+        }
+        let compact_ok = if let Some(header) = argument
+            .strip_prefix("--header=")
+            .or_else(|| argument.strip_prefix("--HEADER="))
+        {
+            validate_header_argument(header).is_ok()
+        } else if argument.starts_with("-H") && argument.len() > 2 {
+            validate_header_argument(&argument[2..]).is_ok()
+        } else if lowered.starts_with("-u") && argument.len() > 2 {
+            validate_sensitive_value(&argument[2..], "compact user credential option").is_ok()
+        } else if lowered.starts_with("--env=") {
+            let value = &argument["--env=".len()..];
+            if validate_environment_argument(value).is_ok() {
+                true
+            } else {
+                let name = value.split_once('=').map_or(value, |(name, _)| name);
+                if is_environment_key(name) {
+                    redacted.push(format!("--env={name}"));
+                }
+                index += 1;
+                continue;
+            }
+        } else if let Some((name, configured)) = argument
+            .split_once('=')
+            .filter(|(name, _)| is_sensitive_name(name.trim_start_matches('-')))
+        {
+            let _ = name;
+            validate_sensitive_value(configured, "sensitive launch option").is_ok()
+        } else {
+            validate_embedded_sensitive_text(argument, "launch argument").is_ok()
+        };
+        if compact_ok {
+            redacted.push(argument.to_string());
+        }
+        index += 1;
+    }
+    redacted
 }
 
 fn validate_continuation_redaction(
@@ -5565,5 +5870,113 @@ mod tests {
             )],
             "no intent may be attached to another owner's branch"
         );
+    }
+}
+
+/// `redact_launch_arguments` and the capsule validator are one contract: what
+/// the redactor emits, admission accepts; what admission already accepts, the
+/// redactor returns unchanged; and no inline secret survives it.
+#[cfg(test)]
+mod launch_argument_redaction_tests {
+    use super::*;
+
+    const SECRET: &str = "sk-live-planted-4f3e2d1c0b9a8f7e";
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn test_session_supervision_launch_arguments_redaction_is_admissible() {
+        let corpus = [
+            args(&["claude", "--llm-api-key", SECRET, "--model", "sonnet"]),
+            args(&["claude", &format!("--api-key={SECRET}"), "--no-sandbox"]),
+            args(&["tool", "--token", SECRET]),
+            args(&[
+                "curl",
+                "--header",
+                &format!("Authorization: Bearer {SECRET}"),
+            ]),
+            args(&["curl", &format!("-HAuthorization: Bearer {SECRET}")]),
+            args(&["curl", "bearer", SECRET]),
+            args(&[
+                "tool",
+                "--env",
+                &format!("API_TOKEN={SECRET}"),
+                "--env",
+                "PLAIN=1",
+            ]),
+            args(&["tool", &format!("--env=API_TOKEN={SECRET}")]),
+            args(&["tool", &format!("-u{SECRET}")]),
+            args(&["tool", &format!("https://user:{SECRET}@example.com/x")]),
+            args(&["tool", "--llm-api-key"]),
+        ];
+        for input in corpus {
+            let output = redact_launch_arguments(&input);
+            assert!(
+                !output.join(" ").contains(SECRET),
+                "a secret survived redaction of {input:?}: {output:?}"
+            );
+            validate_launch_arguments(&output).unwrap_or_else(|error| {
+                panic!("redacted {input:?} -> {output:?} is not admissible: {error}")
+            });
+        }
+    }
+
+    #[test]
+    fn test_session_supervision_launch_non_credential_options_are_kept() {
+        // Quantities and boolean flags that merely end like a credential name
+        // are legitimate launch arguments: kept, and not swallowing the
+        // argument that follows them.
+        let legitimate = args(&[
+            "agent",
+            "--max-tokens",
+            "4096",
+            "--max-token",
+            "4096",
+            "--show-token",
+            "--model",
+            "sonnet",
+            "--secret-shielding",
+            "--require-password",
+        ]);
+        validate_launch_arguments(&legitimate).expect("legitimate arguments are admissible");
+        assert_eq!(redact_launch_arguments(&legitimate), legitimate);
+        // A credential-named option followed by an option is a flag, not a
+        // credential carrier; followed by a value it still is one.
+        let flag_then_secret = args(&[
+            "agent",
+            "--show-token",
+            "--model",
+            "m",
+            "--db-password",
+            SECRET,
+        ]);
+        assert_eq!(
+            redact_launch_arguments(&flag_then_secret),
+            args(&["agent", "--show-token", "--model", "m"])
+        );
+    }
+
+    #[test]
+    fn test_session_supervision_launch_env_option_keeps_name_only() {
+        let output = redact_launch_arguments(&args(&["tool", "--env", "API_TOKEN=abc123xyz"]));
+        assert_eq!(output, args(&["tool", "--env", "API_TOKEN"]));
+    }
+
+    #[test]
+    fn test_session_supervision_launch_safe_arguments_unchanged() {
+        let safe = args(&[
+            "codex",
+            "--model",
+            "gpt-5",
+            "--llm-api-key",
+            "secret://provider/account",
+            "--prompt-snapshot",
+            "/tmp/prompt.json",
+            "prompt:sha256:0123",
+        ]);
+        validate_launch_arguments(&safe).expect("the fixture is admissible");
+        assert_eq!(redact_launch_arguments(&safe), safe);
     }
 }

@@ -42,7 +42,7 @@ use crate::rollup::{ActivityAverages, average_activity};
 use crate::store::{AnalyticsStore, Metric};
 use ah_domain_types::telemetry_badge::{
     BadgeLedgerCommit, BadgeLedgerPullRequest, BadgeWindow, TelemetryBadgeConfig,
-    TelemetryBadgeVisibility,
+    TelemetryBadgeVisibility, fold_message_duplicates,
 };
 use ah_rest_api_contract::SessionEvent;
 use serde::{Deserialize, Serialize};
@@ -476,7 +476,10 @@ fn bucket_field<'b>(bucket: &'b str, key: &str) -> Option<&'b str> {
 /// contributes to a window only what it did inside it; events after
 /// `evaluated_at` are outside every window. Ledger commits count at the first
 /// time any session observed them, requests at their first opening and first
-/// merge.
+/// merge. A ledger row without a patch id that duplicates another row of its
+/// repository by message is folded into it first
+/// ([`fold_message_duplicates`]), so it counts once; `commits` must therefore
+/// be every row that feeds the badge, not a window's slice of them.
 pub fn compute_user_badge_rollup(
     sessions: &[BadgeSessionInput<'_>],
     commits: &[BadgeLedgerCommit],
@@ -487,6 +490,8 @@ pub fn compute_user_badge_rollup(
         evaluated_at,
         ..UserBadgeRollup::default()
     };
+    let commits = fold_message_duplicates(commits);
+    let commits = commits.as_slice();
     // Latest inventory value per (repository, field): (timestamp, value).
     let mut inventory: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
 

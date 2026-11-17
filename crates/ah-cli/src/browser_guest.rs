@@ -23,6 +23,7 @@
 //! they can be exercised against [`ah_vm::mock::MockVmOrchestrator`] without a
 //! real hypervisor.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -205,7 +206,7 @@ fn resolve_guest_qcow2_source(image: &str) -> Result<PathBuf> {
             "--print-out-paths",
             ".#ah-linux-nixos-base-qemu-image",
         ])
-        .output()
+        .reliable_output()
         .with_context(|| "spawning `nix build` for the ah-linux-nixos-base qcow2")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

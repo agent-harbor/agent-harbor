@@ -8,6 +8,9 @@
 //! scheduling pressure: otherwise-correct PTY, editor, and rendered-TUI tests
 //! ran concurrently until host capacity was exhausted or watchdogs expired.
 
+use ah_process_output::ReliableOutput;
+#[cfg(unix)]
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -449,7 +452,7 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     ")$/)"
 );
 const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
-const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
+const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
 const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon|zero_terminal_size";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
@@ -718,6 +721,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
+        // The live recorder's leader in every spelling, written to a real
+        // `openpty` pair and read by crossterm (LRK-AREQ2).
+        path: "crates/ah-tui/tests/live_recorder_leader_decoding.rs",
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
         path: "crates/ah-tui/tests/scenario_render.rs",
         filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
@@ -956,6 +965,15 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `ah agent record --headless` types its initial input into a stand-in
+        // agent on the recorder's real PTY.
+        path: "crates/ah-cli/tests/recorder_initial_input_waits_for_the_prompt.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(recorder_initial_input_waits_for_the_prompt)",
+        ],
+    },
+    CoveredPtySource {
         // `run_ah_on_pty` drives the held-login prompts on an openpty pair.
         path: "crates/ah-cli/tests/held_login_custody_e2e.rs",
         filter_fragments: &[
@@ -1039,6 +1057,20 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // LU-M6 prepare-upgrade: `--passthrough` plus its own `openpty` pair.
         path: "crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs",
         filter_fragments: &["package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)"],
+    },
+    CoveredPtySource {
+        // The attach-viewer helper opens an `openpty` pair and runs the real
+        // `ah session attach` on it; its two users are the binaries below.
+        path: "crates/ah-cli/tests/common/attached_viewer.rs",
+        filter_fragments: &[
+            "package(ah-cli) & binary(runner_upgrade_resume_lu_m6)",
+            "package(ah-cli) & binary(viewer_runner_replacing_lu_m6)",
+        ],
+    },
+    CoveredPtySource {
+        // NI-M7: a headless `--passthrough` recorder, which allocates the PTY.
+        path: "crates/ah-cli/tests/daemon_recording.rs",
+        filter_fragments: &["package(ah-cli) & binary(daemon_recording)"],
     },
     CoveredPtySource {
         // LU-M6 resume: `--passthrough`.
@@ -4583,7 +4615,7 @@ IFS= read -r ready <"$3" || exit 1
         .arg(&runtime_evidence_file)
         .arg(temp.path().join("owned-ready.fifo"))
         .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
-        .output();
+        .reliable_output();
     let log = write_xvfb_cleanup_log(&root, &wrapper_output);
 
     let owned_pid = fs::read_to_string(&owned_pid_file)
@@ -4828,7 +4860,7 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
     let output = Command::new(root.join("scripts/cleanup-agent-harbor-test-tempdirs.sh"))
         .env("AH_TEST_TEMP_ROOT", temp.path())
         .env("AH_TEST_TEMP_CLEANUP_MINUTES", "0")
-        .output()
+        .reliable_output()
         .expect("run stale temp cleanup script");
 
     assert!(
@@ -4889,7 +4921,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
+        .reliable_output()
         .expect("run cleanup-test-processes dry run");
     let log = write_resource_config_log(
         &root,
@@ -4974,7 +5006,7 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
+        .reliable_output()
         .expect("run cleanup-test-processes dry run");
     let log = write_resource_config_log(
         &root,
@@ -5220,7 +5252,7 @@ fn cached_parent_bound_fake_ah(log: &Path) -> PathBuf {
         .arg(&fixture_source)
         .arg("-o")
         .arg(&compiled)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic_with_log(
                 &format!("failed to execute cc for the parent-bound fixture: {error}"),
@@ -5446,7 +5478,7 @@ fn process_start_identity(pid: u32) -> String {
 
     let output = Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("read process start identity for PID {pid}: {error}"));
     assert!(
         output.status.success(),
@@ -5602,7 +5634,7 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output();
+        .reliable_output();
 
     let concurrent_owned_pid = concurrent_owned.id();
     let owned_pid = owned.id();
@@ -5834,7 +5866,7 @@ fn cleanup_test_processes_respects_live_suite_owner_identity() {
             if let Some(current_tmp) = current_tmp {
                 command.env("AH_TEST_TMPDIR", current_tmp);
             }
-            command.output().unwrap_or_else(|error| {
+            command.reliable_output().unwrap_or_else(|error| {
                 panic_with_log(&format!("run suite cleanup: {error}"), &log)
             })
         };
@@ -6045,7 +6077,7 @@ fn cleanup_test_processes_registry_fallback_preserves_live_suites() {
         if let Some(current_tmp) = current_tmp {
             command.env("AH_TEST_TMPDIR", current_tmp);
         }
-        command.output().unwrap_or_else(|error| {
+        command.reliable_output().unwrap_or_else(|error| {
             panic_with_log(&format!("run registry fallback cleanup: {error}"), &log)
         })
     };
@@ -6413,7 +6445,7 @@ fi
         .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
         .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
         .env_remove("AH_TEST_CLEANUP_DRY_RUN")
-        .output()
+        .reliable_output()
         .expect("run first-scan late-child cleanup fixture");
     let signals = fs::read_to_string(&signal_log).unwrap_or_default();
     let scans = fs::read_to_string(&scan_count).unwrap_or_default();
@@ -6510,7 +6542,7 @@ esac
         .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
         .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
         .env_remove("AH_TEST_CLEANUP_DRY_RUN")
-        .output()
+        .reliable_output()
         .expect("run bounded cleanup fixture");
     let signals = fs::read_to_string(&signal_log).unwrap_or_default();
     let final_state = fs::read_to_string(&state).unwrap_or_default();
@@ -6585,7 +6617,7 @@ fn cleanup_test_processes_stops_after_the_configured_generation_bound() {
         .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
         .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
         .env_remove("AH_TEST_CLEANUP_DRY_RUN")
-        .output()
+        .reliable_output()
         .expect("run bounded immortal-process fixture");
     let signals = fs::read_to_string(&signal_log).unwrap_or_default();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6673,7 +6705,7 @@ fi
         .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
         .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
         .env_remove("AH_TEST_CLEANUP_DRY_RUN")
-        .output()
+        .reliable_output()
         .expect("run PID-reuse cleanup fixture");
     let signals = fs::read_to_string(&signal_log).unwrap_or_default();
     let log = write_resource_config_log(
@@ -6760,7 +6792,7 @@ fi
         .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
         .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
         .env_remove("AH_TEST_CLEANUP_DRY_RUN")
-        .output()
+        .reliable_output()
         .expect("run post-TERM PID-reuse cleanup fixture");
     let signals = fs::read_to_string(&signal_log).unwrap_or_default();
     let log = write_resource_config_log(
@@ -6822,7 +6854,7 @@ fn cleanup_test_processes_matches_logged_test_server_processes() {
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
+        .reliable_output()
         .expect("run cleanup-test-processes dry run");
     let log = write_resource_config_log(
         &root,
@@ -6886,7 +6918,7 @@ fn cleanup_test_processes_scans_proc_without_invoking_ps() {
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
         .env("AH_FAKE_PS_SENTINEL", &sentinel)
         .env("PATH", path)
-        .output();
+        .reliable_output();
     let log = write_cleanup_proc_scan_log(&root, &output, &sentinel);
     let output = output.unwrap_or_else(|err| {
         panic_with_log(
@@ -6935,7 +6967,7 @@ fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("run git init");
     assert!(git_init.status.success(), "git init failed: {git_init:?}");
 
@@ -6948,7 +6980,7 @@ fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
             .env("CARGO_TARGET_DIR", fake_repo.join("target"))
             .env("AH_TEST_TMPDIR_BASE", &temp_base)
             .env_remove("AH_TEST_TMPDIR")
-            .output()
+            .reliable_output()
             .expect("run test suite wrapper");
         let log = write_resource_config_log(
             &root,
@@ -7045,8 +7077,11 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
                 "base",
             ],
         ] {
-            let output =
-                Command::new("git").args(args).current_dir(repo).output().expect("run git");
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .reliable_output()
+                .expect("run git");
             assert!(output.status.success(), "git {args:?} failed: {output:?}");
         }
     }
@@ -7061,7 +7096,7 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
             .env("CARGO_TARGET_DIR", fake_repo.join("target"))
             .env("AH_TEST_TMPDIR_BASE", &temp_base)
             .env_remove("AH_TEST_TMPDIR")
-            .output()
+            .reliable_output()
             .expect("run test suite wrapper");
         let log = write_resource_config_log(
             &root,
@@ -7092,7 +7127,7 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
         .arg(&existing)
         .arg("HEAD")
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("seed an existing worktree");
     assert!(output.status.success(), "seed failed: {output:?}");
 
@@ -7171,7 +7206,10 @@ fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
 #[cfg(unix)]
 #[test]
 fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
-    let tmux_ok = Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success());
+    let tmux_ok = Command::new("tmux")
+        .arg("-V")
+        .reliable_output()
+        .is_ok_and(|o| o.status.success());
     if !tmux_ok {
         eprintln!("skipping: tmux is not installed");
         return;
@@ -7188,7 +7226,7 @@ fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
     let output = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("git init");
     assert!(output.status.success(), "git init failed: {output:?}");
 
@@ -7213,7 +7251,7 @@ fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
     let answers = |socket: &str| {
         tmux(&tmux_tmpdir, socket)
             .arg("list-sessions")
-            .output()
+            .reliable_output()
             .is_ok_and(|o| o.status.success())
     };
     /// Stops both servers and the live owner on every exit, a failed
@@ -7222,7 +7260,7 @@ fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
     impl Drop for Cleanup {
         fn drop(&mut self) {
             for socket in &self.1 {
-                let _ = tmux(&self.0, socket).arg("kill-server").output();
+                let _ = tmux(&self.0, socket).arg("kill-server").reliable_output();
             }
             let _ = self.2.kill();
             let _ = self.2.wait();
@@ -7246,7 +7284,7 @@ fn run_test_suite_stops_and_fails_on_a_tmux_server_its_test_left() {
             .env_remove("AH_TEST_TMPDIR")
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
-            .output()
+            .reliable_output()
             .expect("run test suite wrapper");
         let log = write_resource_config_log(
             &root,
@@ -7326,7 +7364,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("run git init");
     assert!(
         git_init.status.success(),
@@ -7349,7 +7387,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         .env_remove("AH_WEBUI_PID_FILE")
         .env_remove("AH_SOCKET_DIR")
         .env_remove("AH_SANDBOX_CHROOT_STAGING")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper");
     let log = write_resource_config_log(
         &root,
@@ -7417,6 +7455,74 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     );
 }
 
+/// `scripts/run-test-suite.sh` never keeps an inherited `AH_LOG_FILE`: it
+/// exports the run's own log, or the one `AH_TEST_LOG_FILE` names.
+///
+/// A suite started from an agent Agent Harbor launched inherits that
+/// session's `AH_LOG_FILE`, the developer's real
+/// `~/Library/Logs/agent-harbor.log`, and `AH_LOG_FILE` outranks every
+/// test's `HOME` and `AH_HOME` in `ah`'s log-path resolution. The in-suite
+/// check (`harness_temp_root::the_ah_log_file_is_the_runs_own`) fails only in
+/// a run that inherited one, which CI never does; this sets one, so the
+/// wrapper's replacement is exercised on every run. The inherited path names
+/// a file in this test's scratch directory, never the real log.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_replaces_an_inherited_ah_log_file() {
+    let root = workspace_root();
+    let scratch = tempfile::tempdir().expect("create scratch directory");
+    let inherited = scratch.path().join("developer-session/agent-harbor.log");
+    let named = scratch.path().join("named/suite.log");
+
+    let run = |label: &str, test_log_file: Option<&Path>| {
+        let (mut command, temp) = run_test_suite_env_probe(&root);
+        command.env("AH_LOG_FILE", &inherited);
+        match test_log_file {
+            Some(path) => command.env("AH_TEST_LOG_FILE", path),
+            None => command.env_remove("AH_TEST_LOG_FILE"),
+        };
+        let output = command.reliable_output().expect("run test suite wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-ah-log-file-{label}"),
+            format!(
+                "status={}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "run-test-suite.sh env failed ({label}); log={}",
+            log.display()
+        );
+        (stdout, log, temp)
+    };
+
+    let (stdout, log, _temp) = run("default", None);
+    let test_tmpdir = env_line(&stdout, "AH_TEST_TMPDIR").expect("AH_TEST_TMPDIR exported");
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE"),
+        Some(format!("{test_tmpdir}/ah-logs/agent-harbor.log").as_str()),
+        "an inherited AH_LOG_FILE must be replaced by the run's own log; log={}",
+        log.display()
+    );
+
+    let (stdout, log, _temp) = run("override", Some(&named));
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE").map(PathBuf::from),
+        Some(named.clone()),
+        "AH_TEST_LOG_FILE must name the suite's log; log={}",
+        log.display()
+    );
+
+    assert!(
+        !inherited.exists(),
+        "nothing may write the inherited log file"
+    );
+}
+
 /// Builds a `run-test-suite.sh` invocation over a throwaway git checkout that
 /// does nothing but print its environment, so the wrapper's pre-flight
 /// behaviour can be observed without compiling or running any test.
@@ -7451,7 +7557,7 @@ fn run_test_suite_env_probe(root: &Path) -> (Command, tempfile::TempDir) {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("run git init");
     assert!(
         git_init.status.success(),
@@ -7491,7 +7597,7 @@ fn run_test_suite_refuses_to_start_when_free_disk_is_below_threshold() {
     // deterministically without touching the host's actual free space.
     let output = command
         .env("AH_TEST_MIN_FREE_DISK_GB", "99999999")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper under an unreachable disk requirement");
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -7549,7 +7655,7 @@ fn run_test_suite_reports_free_disk_and_proceeds_when_threshold_is_met() {
     let (mut command, _temp) = run_test_suite_env_probe(&root);
     let output = command
         .env("AH_TEST_MIN_FREE_DISK_GB", "1")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper under a satisfiable disk requirement");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -7557,7 +7663,7 @@ fn run_test_suite_reports_free_disk_and_proceeds_when_threshold_is_met() {
     let (mut disabled_command, _disabled_temp) = run_test_suite_env_probe(&root);
     let disabled = disabled_command
         .env("AH_TEST_MIN_FREE_DISK_GB", "none")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper with the disk pre-flight disabled");
     let disabled_stdout = String::from_utf8_lossy(&disabled.stdout).into_owned();
 
@@ -7607,7 +7713,7 @@ fn run_test_suite_rejects_a_malformed_disk_threshold() {
     let (mut command, _temp) = run_test_suite_env_probe(&root);
     let output = command
         .env("AH_TEST_MIN_FREE_DISK_GB", "20G")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper with a malformed disk requirement");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let log = write_resource_config_log(
@@ -7641,7 +7747,7 @@ fn backdate(path: &Path) {
         .arg("-t")
         .arg("202001010000")
         .arg(path)
-        .output()
+        .reliable_output()
         .expect("run touch to backdate a fixture path");
     assert!(
         touch.status.success(),
@@ -7768,7 +7874,7 @@ fn sweep_cargo_target_prunes_stale_sessions_and_spares_live_artifacts() {
     let dry_run = Command::new(&script)
         .arg(&root_arg)
         .arg("--dry-run")
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh --dry-run");
     // Sampled BEFORE the destructive run, because that is the only moment at
     // which "--dry-run deleted something" is still observable. A dry run that
@@ -7787,7 +7893,7 @@ fn sweep_cargo_target_prunes_stale_sessions_and_spares_live_artifacts() {
 
     let sweep = Command::new(&script)
         .arg(&root_arg)
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh");
 
     let dry_stdout = String::from_utf8_lossy(&dry_run.stdout).into_owned();
@@ -7871,7 +7977,7 @@ fn sweep_cargo_target_spares_in_progress_sessions_at_a_zero_cutoff() {
     let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
         .arg(format!("--root={}", fixture.target_root.display()))
         .arg("--max-age-hours=0")
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh --max-age-hours=0");
 
     let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
@@ -7947,7 +8053,7 @@ fn sweep_cargo_target_orphan_age_is_measured_from_real_build_activity() {
         // fixture id can match a real workspace id, so both are unowned and only
         // the age test separates them.
         .current_dir(&root)
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh --orphans");
 
     let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
@@ -7997,7 +8103,7 @@ fn sweep_cargo_target_refuses_orphan_pruning_without_an_ownership_set() {
         // A temp dir is not inside any git repository, so `git worktree list`
         // yields nothing — the same state as running the script from `/`.
         .current_dir(temp.path())
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh --orphans outside a checkout");
 
     let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
@@ -8040,7 +8146,7 @@ fn sweep_cargo_target_refuses_a_root_that_is_not_a_cargo_target_root() {
         .arg(format!("--root={}", not_a_target_root.display()))
         .arg("--dry-run")
         .current_dir(&root)
-        .output()
+        .reliable_output()
         .expect("run sweep-cargo-target.sh against a non-target root");
 
     let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
@@ -8082,7 +8188,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .expect("run git init");
     assert!(
         git_init.status.success(),
@@ -8131,7 +8237,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
         .env("AH_TEST_SUITE_OWNER_START_TIME", &inherited_owner_start)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
+        .reliable_output()
         .expect("run test suite wrapper with cleanup fixture");
     let custom_home = temp.path().join("explicit custom home");
     let custom_pid = temp.path().join("explicit daemon.pid");
@@ -8160,7 +8266,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
         .env("AH_TEST_SUITE_OWNER_START_TIME", &inherited_owner_start)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
+        .reliable_output()
         .expect("run nested wrapper with custom endpoints");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let custom_stderr = String::from_utf8_lossy(&custom_output.stderr);
@@ -8361,7 +8467,7 @@ fn simultaneous_run_test_suite_exits_leave_cleanup_unblocked() {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
     assert!(
         git_init.status.success(),
@@ -8477,10 +8583,10 @@ done
         .unwrap_or_else(|error| panic_with_log(&format!("release wrappers: {error}"), &log));
 
     let output_a = wrapper_a
-        .wait_with_output()
+        .reliable_wait_with_output()
         .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-a: {error}"), &log));
     let output_b = wrapper_b
-        .wait_with_output()
+        .reliable_wait_with_output()
         .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-b: {error}"), &log));
     let stderr_a = String::from_utf8_lossy(&output_a.stderr);
     let stderr_b = String::from_utf8_lossy(&output_b.stderr);
@@ -8566,7 +8672,7 @@ fn nested_run_test_suite_preserves_outer_suite_processes() {
     let git_init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&fake_repo)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
     assert!(
         git_init.status.success(),
@@ -8648,7 +8754,7 @@ trap - EXIT
         .env_remove("AH_TEST_SUITE_OWNER_PID")
         .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
         .env_remove("AH_TEST_SUITE_REGISTRY_DIR")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic_with_log(&format!("run outer wrapper: {error}"), &log));
     let nested_output = fs::read_to_string(&nested_log)
         .unwrap_or_else(|error| panic_with_log(&format!("read nested wrapper log: {error}"), &log));
@@ -8695,7 +8801,7 @@ fn worktree_hash(root: &Path) -> String {
         .arg("printf '%s' \"$1\" | md5sum | cut -c1-8")
         .arg("bash")
         .arg(root)
-        .output()
+        .reliable_output()
         .expect("compute worktree hash");
     assert!(
         output.status.success(),
@@ -10042,7 +10148,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
                 "--manifest-path",
             ])
             .arg(&manifest)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to execute cargo metadata: {error}"));
         if !metadata_output.status.success() {
             let log = write_resource_config_log(
@@ -10087,7 +10193,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
             // root, so the manifest resolves from the working directory.
             .arg(&cargo_metadata)
             .args(nested_cargo_selection(&union_pgcrypto_cargo_args()))
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| {
                 panic!("failed to execute cargo nextest list for the shared authority: {error}")
             });
@@ -10161,7 +10267,7 @@ fn pgcrypto_authority_resolution(
         .arg("--binaries-metadata")
         .arg(&metadata.binaries_metadata)
         .args(["-P", profile, "-E", selector])
-        .output();
+        .reliable_output();
 
     let log = write_pgcrypto_nextest_resolution_log(root, profile, &output);
     let resolution = match output {
@@ -10341,7 +10447,7 @@ fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
         .arg(root.join("Cargo.toml"))
         .args(nested_cargo_selection(&["-p", "ah-cli", "--lib"]))
         .args(["-E", PRODUCTION_LAYER4_BUDGET_SELECTOR])
-        .output()
+        .reliable_output()
 }
 
 fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Result<Output> {
@@ -10361,7 +10467,7 @@ fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Res
             "agent_harbor_recipe",
         ]))
         .args(["-E", PRODUCTION_NIX_EVALUATION_SELECTOR])
-        .output()
+        .reliable_output()
 }
 
 fn run_nextest_test_group_semantics_check(
@@ -10409,7 +10515,7 @@ fn run_nextest_test_group_semantics_check(
             test_target,
         ]))
         .args(["-E", selector])
-        .output()
+        .reliable_output()
 }
 
 fn write_nextest_semantics_log(root: &Path, profile: &str, output: &io::Result<Output>) -> PathBuf {

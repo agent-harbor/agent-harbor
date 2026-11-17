@@ -36,6 +36,7 @@ use ah_credentials::{
     storage::{load_registry, read_account_credentials, save_registry, write_account_credentials},
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware, VerifyResult},
 };
+use ah_process_output::ReliableOutput;
 use assert_cmd::prelude::*;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -98,6 +99,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
@@ -447,7 +449,7 @@ fn agy_import_cmd(ah_home: &std::path::Path, user_home: &std::path::Path) -> Com
 /// Run `cmd`, log stdout and stderr to one file, and return the output and
 /// the log path.
 fn run_logged(test: &str, cmd: &mut Command) -> (std::process::Output, PathBuf) {
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     let mut log = Vec::new();
     log.extend_from_slice(format!("status={}\n--- stdout\n", output.status).as_bytes());
     log.extend_from_slice(&output.stdout);
@@ -1669,7 +1671,7 @@ fn verify_accepts_modern_claude_oauth_credentials() -> Result<(), Box<dyn std::e
         "verify",
         "modern-claude-oauth",
     ]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let mut log = Vec::new();
     log.extend_from_slice(&output.stdout);
     log.extend_from_slice(&output.stderr);
@@ -1764,7 +1766,7 @@ fn verify_rejects_expired_unrefreshable_claude_oauth_with_truthful_json()
         "verify",
         "expired-unrefreshable-claude",
     ]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let mut combined = output.stdout.clone();
     combined.extend_from_slice(&output.stderr);
     let log_path = write_test_log("verify_expired_unrefreshable_claude", &combined);
@@ -1845,7 +1847,7 @@ fn verify_rejects_structurally_invalid_codex_credentials() -> Result<(), Box<dyn
     let mut cmd = ah_bin();
     cmd.env("AH_HOME", home.path())
         .args(["credentials", "--json", "verify", "invalid-codex"]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
 
     let mut log = Vec::new();
     log.extend_from_slice(&output.stdout);
@@ -1955,7 +1957,7 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         fixture_path.to_str().expect("fixture path"),
         "--json",
     ]);
-    let refresh_output = refresh.output()?;
+    let refresh_output = refresh.reliable_output()?;
     let mut refresh_log = Vec::new();
     refresh_log.extend_from_slice(&refresh_output.stdout);
     refresh_log.extend_from_slice(&refresh_output.stderr);
@@ -2020,7 +2022,7 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         "claude-main",
         "--json",
     ]);
-    let verify_output = verify.output()?;
+    let verify_output = verify.reliable_output()?;
     let mut verify_log = Vec::new();
     verify_log.extend_from_slice(&verify_output.stdout);
     verify_log.extend_from_slice(&verify_output.stderr);
@@ -2139,6 +2141,201 @@ fn verify_encrypted_with_passphrase_succeeds() -> Result<(), Box<dyn std::error:
         panic!(
             "Verify with passphrase should report active status, got:\n{}",
             json
+        );
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// CRED-AREQ10 (specs/Credential-Automation.md), CSTI2
+// (milestones/2026-11-05-Fleet-Credential-Store-Test-Isolation.milestones.org):
+// a test/automation harness driving the real `ah` binary's `credentials`
+// subcommand, with an ordinary-looking, unredirected $HOME, must be refused
+// before it ever touches that $HOME — the shape of the real incident.
+//
+// `--service` is used throughout rather than `add <agent>` because it never
+// shells out to a real provider login (which would need `claude`/`codex` on
+// PATH and a live network/browser); the CLI's credentials-config resolution —
+// the thing under test — runs identically either way, since both arms of
+// `CredentialCommands::Add` share the same `credentials_config` computed once
+// in `CredentialsArgs::run`.
+// =============================================================================
+
+/// Runs `ah credentials add --service` with a from-scratch environment: only
+/// `HOME` and the caller's extra `vars` are set, so this process's own
+/// ambient `NEXTEST` (cargo-nextest sets it on every test process, this one
+/// included) is never accidentally inherited into a "control" case.
+fn run_add_service_with_env(home: &std::path::Path, vars: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = ah_bin();
+    cmd.env_clear().env("HOME", home).args([
+        "credentials",
+        "add",
+        "--service",
+        "cred-areq10-probe-svc",
+        "--credential",
+        "cred-areq10-probe-cred",
+        "--kind",
+        "api-key",
+        "--secret",
+        "fixture-not-a-real-secret",
+    ]);
+    for (key, value) in vars {
+        cmd.env(key, value);
+    }
+    cmd.reliable_output().expect("spawn ah credentials add --service")
+}
+
+/// A marker set bearing `NEXTEST=1` (what cargo-nextest sets on every test
+/// process, inherited by any `ah` subprocess a test harness drives) with
+/// nothing redirecting the credential-storage path must be refused before
+/// anything is written under `$HOME`.
+#[test]
+fn real_ah_credentials_add_under_nextest_marker_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let output = run_add_service_with_env(home.path(), &[("NEXTEST", "1")]);
+
+    let log_path = write_test_log(
+        "cred_areq10_cli_nextest_refused",
+        &[output.stdout.clone(), output.stderr.clone()].concat(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if output.status.success() {
+        report_log_on_failure(&log_path);
+        panic!(
+            "a NEXTEST=1 `ah credentials add` with an unredirected $HOME must be refused, got:\n{}",
+            stderr
+        );
+    }
+    if !stderr.contains("CRED-AREQ10") {
+        report_log_on_failure(&log_path);
+        panic!("refusal must name CRED-AREQ10, got:\n{}", stderr);
+    }
+    if home.path().join(".config").join("agent-harbor").exists() {
+        panic!("a refused invocation must not have created anything under $HOME");
+    }
+
+    Ok(())
+}
+
+/// The explicit `AH_TEST_HARNESS=1` marker (`scripts/run-test-suite.sh` and
+/// non-Rust harnesses) refuses identically to `NEXTEST`.
+#[test]
+fn real_ah_credentials_add_under_ah_test_harness_marker_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let output = run_add_service_with_env(home.path(), &[("AH_TEST_HARNESS", "1")]);
+
+    let log_path = write_test_log(
+        "cred_areq10_cli_ah_test_harness_refused",
+        &[output.stdout.clone(), output.stderr.clone()].concat(),
+    );
+    if output.status.success() {
+        report_log_on_failure(&log_path);
+        panic!("an AH_TEST_HARNESS=1 invocation must be refused");
+    }
+    if home.path().join(".config").join("agent-harbor").exists() {
+        panic!("a refused invocation must not have created anything under $HOME");
+    }
+
+    Ok(())
+}
+
+/// An ordinary interactive dev-shell invocation (`AH_DEV_MODE=1`, no
+/// test-harness marker) must NOT be refused by CRED-AREQ10: it proceeds far
+/// enough to reach the (unrelated) "no vault on this device" error that a
+/// fresh, un-enrolled `$HOME` always produces for a service-credential add.
+#[test]
+fn real_ah_credentials_add_in_dev_shell_is_not_refused_by_cred_areq10()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let output = run_add_service_with_env(home.path(), &[("AH_DEV_MODE", "1")]);
+
+    let log_path = write_test_log(
+        "cred_areq10_cli_dev_mode_not_refused",
+        &[output.stdout.clone(), output.stderr.clone()].concat(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("CRED-AREQ10") {
+        report_log_on_failure(&log_path);
+        panic!(
+            "an AH_DEV_MODE=1 invocation with no test-harness marker must not be refused by \
+             CRED-AREQ10, got:\n{}",
+            stderr
+        );
+    }
+    if !stderr.contains("no vault") {
+        report_log_on_failure(&log_path);
+        panic!(
+            "expected the unrelated 'no vault on this device' error past the guard, got:\n{}",
+            stderr
+        );
+    }
+
+    Ok(())
+}
+
+/// A plain invocation (no markers at all) is likewise not refused — this is
+/// not a blanket refusal of every unredirected `$HOME`, only of ones that
+/// look like a test/automation harness.
+#[test]
+fn real_ah_credentials_add_plain_is_not_refused_by_cred_areq10()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let output = run_add_service_with_env(home.path(), &[]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("CRED-AREQ10") {
+        panic!(
+            "a plain invocation with no markers must not be refused, got:\n{}",
+            stderr
+        );
+    }
+
+    Ok(())
+}
+
+/// The narrow override only lifts the CLI-level refusal when set to its exact
+/// sentinel value; a merely truthy value a harness's ambient environment might
+/// set by accident must not satisfy it.
+#[test]
+fn real_ah_credentials_add_override_requires_its_exact_sentinel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+
+    let truthy = run_add_service_with_env(
+        home.path(),
+        &[
+            ("NEXTEST", "1"),
+            ("_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST", "1"),
+        ],
+    );
+    let truthy_stderr = String::from_utf8_lossy(&truthy.stderr);
+    if truthy.status.success() || !truthy_stderr.contains("CRED-AREQ10") {
+        panic!(
+            "a merely truthy override value must not lift the refusal, got:\n{}",
+            truthy_stderr
+        );
+    }
+
+    let home2 = TempDir::new()?;
+    let exact = run_add_service_with_env(
+        home2.path(),
+        &[
+            ("NEXTEST", "1"),
+            (
+                "_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST",
+                "i-mean-the-real-on-device-credential-store",
+            ),
+        ],
+    );
+    let exact_stderr = String::from_utf8_lossy(&exact.stderr);
+    if exact_stderr.contains("CRED-AREQ10") {
+        panic!(
+            "the exact sentinel must lift the refusal, got:\n{}",
+            exact_stderr
         );
     }
 

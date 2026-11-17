@@ -2954,6 +2954,47 @@ impl FsCore {
         Ok(())
     }
 
+    /// [`Self::ensure_overlay_copy_up`] for a branch that need not be the one
+    /// `pid` is bound to. The branch-explicit metadata ops
+    /// (`set_mode_in_branch`, `set_owner_in_branch`) — the path the WinFsp
+    /// adapter and `/branches/<id>/` access take — must copy a lower-only
+    /// file up into the *operated* branch before mutating it, exactly as the
+    /// process-branch `set_mode` / `set_owner` do through
+    /// `ensure_overlay_copy_up`. Without it those ops resolve no branch node
+    /// for a not-yet-copied-up lower file and fail `NotFound` (ENOENT), so a
+    /// `chmod` / `chown` (or a Windows read-only-attribute change) on a
+    /// pristine workspace file errors "No such file or directory". `pid` only
+    /// supplies the user the copy is owned by, as in
+    /// [`Self::copy_up_from_lower_in_branch`].
+    fn ensure_overlay_copy_up_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<()> {
+        if !self.is_overlay_enabled() {
+            return Ok(());
+        }
+        // Already materialised in the operated branch — nothing to do.
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok(_) => return Ok(()),
+            // An entry present but inaccessible in the upper layer must not be
+            // overwritten by a copy-up from lower.
+            Err(FsError::AccessDenied) => return Err(FsError::AccessDenied),
+            Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
+            Err(_) => {} // NotFound, etc. — may need copy-up
+        }
+        if self.lower_visible_in_branch(branch, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                if lower_fs.stat(path).is_ok() {
+                    return self.copy_up_from_lower_in_branch(branch, pid, path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collect all upper layer files for a given branch root
     /// Returns a list of (upper_file_path, overlay_path) pairs
     fn collect_upper_layer_files(
@@ -3365,20 +3406,31 @@ impl FsCore {
         nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)
     }
 
+    /// Check that `pid`'s user may write the directory `dir_id`, and the sticky
+    /// rule for `child`.
+    ///
+    /// `scope` is the branch the *caller resolved `dir_id` in*, and the node is
+    /// looked up there. A branch-explicit caller (`*_in_branch`) passes its
+    /// operated `branch`; a plain caller passes `self.branch_for_process(pid)`.
+    /// This must not be re-derived from `pid`: a FUSE client serving
+    /// `/branches/<id>/` is registered against the mount's default branch, so a
+    /// node that exists only in the operated branch (e.g. a copied-up
+    /// subdirectory) would be looked up in the wrong branch and answer
+    /// `NotFound`, failing the operation with a spurious `ENOENT`.
     fn check_dir_permissions(
         &self,
+        scope: impl Into<crate::node_tables::Scope> + Copy,
         pid: &PID,
         dir_id: NodeId,
         child: Option<&Node>,
     ) -> FsResult<()> {
-        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
         let Some(user) = self.user_for_process(pid) else {
             return Ok(());
         };
-        let dir_node = self.get_node_clone(nscope, dir_id)?;
+        let dir_node = self.get_node_clone(scope, dir_id)?;
         if !self.allowed_for_user(&dir_node, &user, false, true, true) {
             return Err(FsError::AccessDenied);
         }
@@ -11640,12 +11692,24 @@ impl FsCore {
         dst_offset: u64,
         len: u64,
     ) -> FsResult<u64> {
-        let nscope = self.branch_for_process(pid);
         if len == 0 {
             return Ok(0);
         }
 
-        let (src_info, dst_info) = {
+        // Resolve each handle's node in the branch the HANDLE was opened in
+        // (`Handle::branch`), not in `branch_for_process(pid)`. A
+        // copy_file_range can arrive on a process other than the one that
+        // opened the handles: the shell running `cat README > tmp` opens the
+        // `tmp` write handle, then forks+execs `cat`, which inherits that fd
+        // and — as a different pid, not associated with the branch the files
+        // live in — issues the copy with its own pid. Looking the handles'
+        // nodes up in the caller's branch answered NotFound → ENOENT, which
+        // `cat` reports as "README.md: No such file or directory" and does not
+        // fall back from, so a `cmd > tmp && mv tmp file` atomic save silently
+        // replaces the file with a truncated copy. The handle already records
+        // the branch its node_id lives in; use it. (Same "operated branch, not
+        // process branch" rule as the bbc5d280c4a dirent fix.)
+        let (src_info, src_branch, dst_info, dst_branch) = {
             let handles = self.handles.lock().unwrap();
             let src_handle_ref = handles.get(&src_handle).ok_or(FsError::InvalidArgument)?;
             let dst_handle_ref = handles.get(&dst_handle).ok_or(FsError::InvalidArgument)?;
@@ -11673,11 +11737,13 @@ impl FsCore {
                     src_stream,
                     src_handle_ref.path.clone(),
                 ),
+                src_handle_ref.branch,
                 (
                     dst_handle_ref.node_id,
                     dst_stream,
                     dst_handle_ref.path.clone(),
                 ),
+                dst_handle_ref.branch,
             )
         };
 
@@ -11689,7 +11755,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(src_branch, &src_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, true, false, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -11697,7 +11763,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, false, true, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -11705,7 +11771,7 @@ impl FsCore {
 
         let src_content = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(src_branch, &src_info.0).ok_or(FsError::NotFound)?;
             match &node.kind {
                 NodeKind::File { streams } => streams
                     .get(&src_info.1)
@@ -11717,7 +11783,7 @@ impl FsCore {
 
         let dst_content = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
@@ -11741,7 +11807,7 @@ impl FsCore {
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     if let Some(stream) = streams.get_mut(&dst_info.1) {
@@ -12855,7 +12921,12 @@ impl FsCore {
                     _ => return Err(FsError::NotADirectory),
                 }
 
-                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.check_dir_permissions(
+                    self.branch_for_process(pid),
+                    pid,
+                    parent_id,
+                    Some(&node),
+                )?;
 
                 Ok((
                     expanded.clone(),
@@ -13623,14 +13694,39 @@ impl FsCore {
     // Extended attributes operations
     pub fn xattr_get(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
         let nscope = self.branch_for_process(pid);
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
-        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
+                node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+            }
+            // A file that exists only on the lower layer has the extended
+            // attributes the lower reports for it. See `xattr_list` for why a
+            // lower-only file must not surface as NotFound here.
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
+                let Some(lower_fs) = &self.lower_fs else {
+                    return Err(FsError::NotFound);
+                };
+                match lower_fs.getxattr(path, name) {
+                    Ok(value) => Ok(value),
+                    // The lower provider models no xattrs: the file exists and
+                    // simply has no such attribute (→ ENODATA, not ENOTSUP),
+                    // the same answer an in-branch file with no xattr gives.
+                    Err(FsError::Unsupported) => Err(FsError::NotFound),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up before recording an xattr on it, as the
+        // `ensure_overlay_copy_up` doc comment already lists setxattr among its
+        // callers. Without this the node lookup below finds nothing for a
+        // not-yet-copied-up lower file and setxattr fails ENOENT.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
@@ -13651,14 +13747,43 @@ impl FsCore {
 
     pub fn xattr_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
         let nscope = self.branch_for_process(pid);
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
-        Ok(node.xattrs.keys().cloned().collect())
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
+                Ok(node.xattrs.keys().cloned().collect())
+            }
+            // A file that exists only on the lower layer has no overlay node,
+            // so `resolve_path` reports NotFound — but the file plainly exists,
+            // and `listxattr(2)` on a file with no extended attributes must
+            // return an empty list, never ENOENT. Returning NotFound here made
+            // the FUSE host answer ENOENT for every lower-only entry, which GNU
+            // `ls` cannot classify and renders as a `?` in the mode column of
+            // every unmodified file in the workspace. Mirror getattr's lower
+            // fallback and report the lower's attributes (none, for most
+            // files).
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
+                let Some(lower_fs) = &self.lower_fs else {
+                    return Err(FsError::NotFound);
+                };
+                match lower_fs.listxattr(path) {
+                    Ok(names) => Ok(names),
+                    // The lower provider models no xattrs: the file still
+                    // exists and simply has none.
+                    Err(FsError::Unsupported) => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up first (as setxattr does), so removexattr
+        // resolves the file and reports "no such attribute" rather than
+        // failing ENOENT on a pristine workspace file.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
@@ -14469,7 +14594,12 @@ impl FsCore {
                 if let NodeKind::Directory { .. } = &node.kind {
                     return Err(FsError::IsADirectory);
                 }
-                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.check_dir_permissions(
+                    self.branch_for_process(pid),
+                    pid,
+                    parent_id,
+                    Some(&node),
+                )?;
                 self.remove_interpose_upper_file(path)?;
 
                 let mut handles = self.handles.lock().unwrap();
@@ -16701,7 +16831,12 @@ impl FsCore {
             self.check_rename_onto_lower_object(branch, src_is_dir, new)?;
         }
 
-        self.check_dir_permissions(pid, src_parent_id, Some(&src_node))?;
+        self.check_dir_permissions(
+            self.branch_for_process(pid),
+            pid,
+            src_parent_id,
+            Some(&src_node),
+        )?;
         if dst_parent_id != src_parent_id {
             if let NodeKind::Directory { .. } = src_node.kind {
                 if let Some(user) = self.user_for_process(pid) {
@@ -16728,7 +16863,12 @@ impl FsCore {
             }
         }
         if dst_parent_id != src_parent_id || dest_node.is_some() {
-            self.check_dir_permissions(pid, dst_parent_id, dest_node.as_ref())?;
+            self.check_dir_permissions(
+                self.branch_for_process(pid),
+                pid,
+                dst_parent_id,
+                dest_node.as_ref(),
+            )?;
         }
 
         // A directory takes everything its view holds: what it still reads
@@ -17154,6 +17294,12 @@ impl FsCore {
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // A hard link needs a real upper inode both names can share, and the
+        // lower layer is read-only, so copy a lower-only source up first (as
+        // overlayfs copies up on link). Without this the source node lookup
+        // below finds nothing for a not-yet-copied-up lower file and the link
+        // fails ENOENT.
+        self.ensure_overlay_copy_up(pid, old_path)?;
         // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
         let source_result = self.resolve_path(pid, old_path);
         let (node_id, _) = match source_result {
@@ -17557,7 +17703,7 @@ impl FsCore {
             _ => return Err(FsError::NotADirectory),
         }
 
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.check_dir_permissions(branch, pid, parent_id, Some(&node))?;
         Ok((node_id, parent_id, name))
     }
 
@@ -17595,7 +17741,7 @@ impl FsCore {
         if let NodeKind::Directory { .. } = &node.kind {
             return Err(FsError::IsADirectory);
         }
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.check_dir_permissions(branch, pid, parent_id, Some(&node))?;
 
         let has_open_handles = self.mark_handles_deleted(node_id);
         let remaining_links = self.decrement_link_count(branch, node_id);
@@ -17767,8 +17913,8 @@ impl FsCore {
         )?;
 
         // Permission checks
-        self.check_dir_permissions(pid, old_parent_id, None)?;
-        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, old_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, new_parent_id, None)?;
 
         let old_is_dir = matches!(
             self.nodes.lock().unwrap().get(branch, &old_node_id).map(|n| &n.kind),
@@ -17895,7 +18041,7 @@ impl FsCore {
 
         let parent_id =
             self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
-        self.check_dir_permissions(pid, parent_id, None)?;
+        self.check_dir_permissions(branch, pid, parent_id, None)?;
 
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
@@ -17945,13 +18091,36 @@ impl FsCore {
     /// Read a symlink in a specific branch
     pub fn readlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<String> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
-
-        match &node.kind {
-            NodeKind::Symlink { target, .. } => Ok(target.clone()),
-            _ => Err(FsError::InvalidArgument),
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
+                match &node.kind {
+                    NodeKind::Symlink { target, .. } => Ok(target.clone()),
+                    _ => Err(FsError::InvalidArgument),
+                }
+            }
+            // A symlink that was in the workspace before the session has no
+            // node in the branch, so `resolve_path_impl` reports NotFound. It
+            // is still a symlink on the lower layer, and `readlink(2)` must
+            // return its target — `getattr_in_branch` already falls through to
+            // the lower here, so a branch-relative `.git` (the `repro`/`.repo`
+            // gitlink every repo in the workspace carries) reports as a symlink
+            // under `lstat` yet failed `readlink` with ENOENT, which breaks git
+            // and every `realpath()` walk of a lower-only link. Mirror
+            // `getattr_in_branch`'s fallback (gated on lower visibility, which
+            // honours whiteouts, rather than on the Windows-only
+            // `lower_links_followed`).
+            Err(FsError::NotFound) if self.lower_visible_in_branch(branch, path) => {
+                let lower = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+                match lower.lookup(path)? {
+                    crate::LowerObject::Link { target, .. } => Ok(target),
+                    // Exists on the lower but is not a link: readlink(2) says
+                    // EINVAL, not ENOENT.
+                    _ => Err(FsError::InvalidArgument),
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -18141,6 +18310,9 @@ impl FsCore {
         uid: u32,
         gid: u32,
     ) -> FsResult<()> {
+        // Overlay: copy a lower-only file up into this branch before mutating
+        // its metadata, as the process-branch `set_owner` does.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
@@ -18175,6 +18347,9 @@ impl FsCore {
         path: &Path,
         mode: u32,
     ) -> FsResult<()> {
+        // Overlay: copy a lower-only file up into this branch before mutating
+        // its metadata, as the process-branch `set_mode` does.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
@@ -18206,6 +18381,10 @@ impl FsCore {
         path: &Path,
         length: u64,
     ) -> FsResult<()> {
+        // Copy a lower-only file up into the operated branch before truncating,
+        // as the process-branch `truncate` does. Otherwise the node lookup
+        // below fails NotFound for a not-yet-copied-up lower file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
@@ -18263,6 +18442,10 @@ impl FsCore {
         old: &Path,
         new: &Path,
     ) -> FsResult<()> {
+        // Copy a lower-only source up into the operated branch first, so both
+        // names can share one real upper inode (as the process-branch `link`
+        // does). Otherwise the source node lookup below fails NotFound.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, old)?;
         let user_opt = self.user_for_process(pid);
         let (old_node_id, _) = self.resolve_path_impl(branch, old, user_opt.clone())?;
 
@@ -18283,7 +18466,7 @@ impl FsCore {
 
         let new_parent_id =
             self.resolve_dir_for_new_name_in_branch(branch, pid, new_parent_path, user_opt)?;
-        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, new_parent_id, None)?;
         self.link_child_into_parent(branch, new_parent_id, new_name, old_node_id)?;
         self.increment_link_count(branch, old_node_id);
 
@@ -18385,6 +18568,10 @@ impl FsCore {
         name: &str,
         value: &[u8],
     ) -> FsResult<()> {
+        // Copy a lower-only file up before recording an xattr on it, as the
+        // process-branch `xattr_set` does; otherwise the node lookup fails
+        // NotFound for a not-yet-copied-up lower file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
@@ -18420,6 +18607,10 @@ impl FsCore {
         path: &Path,
         name: &str,
     ) -> FsResult<()> {
+        // Copy a lower-only file up first (as the process-branch `xattr_remove`
+        // does), so this resolves the file and reports "no such attribute"
+        // rather than failing ENOENT on a pristine workspace file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
@@ -18978,11 +19169,12 @@ mod tests {
     #[test]
     fn interpose_junction_is_classified_by_its_resolved_target_on_windows() {
         fn mklink_junction(link: &Path, target: &Path) -> bool {
+            use ah_process_output::ReliableOutput;
             std::process::Command::new("cmd")
                 .args(["/c", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         }

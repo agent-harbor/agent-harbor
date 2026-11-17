@@ -1,7 +1,7 @@
 ---
 title: Milestone Files Specification
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-11-14
 ---
 
 # Milestone Files Specification
@@ -786,38 +786,66 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                           |
-| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                           |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                         |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                     |
-| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph)           |
+| Field      | Required | Meaning                                                                                                                                                                                                    |
+| ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                    |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                  |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                          |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                              |
+| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)` or `approved <date> by <who> (relayed by <relay>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
-The value grammar is the Verification entries' (raw to end-of-line). A spec file
+The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
+Org markup, embedded colons and quotes in the stored values. For approval
+classification only, strip exactly one paired outer ASCII single or double quote,
+as for Verification pointers. A spec file
 changed in several commits of one milestone has one entry listing all of them; a
 spec changed by two milestones has an entry in each.
 
 **Approval.** A spec change the operator has not approved is not done.
-`approval: pending` is how a milestone says so, and the agent asks for the approval
-with an async feedback request that names the entry — it reaches the operator
-through the ordinary [inbox](../specs/Inbox-Prioritization.md). The response's
-feedback id is what `approved` cites, so the claim can be checked. Under
-`[milestones] spec-approval = "required"` (the default) the completion gate refuses
-a milestone with a `pending` entry; `"advisory"` reports it and closes.
+`approval: pending` records this state; it is valid during planning and active
+implementation and is not a structural lint failure. An async feedback request
+names the entry and its response supplies `(feedback <id>)`. An approval given
+outside that channel records its genuine relay as `(relayed by <relay>)`; do not
+invent a feedback id. The date is exactly ten ASCII characters in `YYYY-MM-DD`
+form — a four-digit unsigned year, two-digit month and day — naming a real
+calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
+`who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
+`approved 2026-11-04 by operator (relayed by fm-mgr)`.
+
+`[milestones] spec-approval = "required"` is the default, including when the
+section is absent. `"advisory"` is the only other value. Unknown keys, modes and
+malformed configuration values are rejected through ordinary configuration
+validation; the existing `complexity-tiers` mapping is independent of this policy.
+
+The per-entry completion gate checks **every** entry of the target milestone.
+Every list entry in each matching direct `Spec Changes` subsection, including
+headings with a suffix, is a record. Fields come from record paragraphs; nested
+source/example blocks and nested lists cannot grant approval. Unstructured list
+entries cannot imply approval. Each entry requires `spec`, `summary`, `commits`
+and `approval`; missing fields,
+duplicate fields and unknown or malformed approvals fail in either mode. An
+`approved` or `editorial` entry passes. A `pending` entry refuses completion in
+required mode; advisory mode reports each pending entry and permits completion.
+`ah milestone complete` and `ah review milestone` use this same gate, including
+for a target already recorded as completed. `ah milestone check` applies it to
+completed milestones only. Pending entries in other planned or in-progress
+milestones do not block the target. An M0/FM0 checkbox is never an approval gate.
 
 ### What the gates enforce
 
-`ah milestone check` and `ah milestone complete` take `--diff-base <REV>`, the
+The proposed diff-based extension gives `ah milestone check` and
+`ah milestone complete` a `--diff-base <REV>` option naming the
 commit the milestone's work started from (loops pass the one recorded with
 `milestone_started`; [Task-Orchestration-SDK.md → appendMilestoneEntry](../specs/Task-Orchestration-SDK.md#appendmilestoneentry)).
-With it, the completion gate adds these rules, each a deterministic comparison of
+The per-entry approval gate above does not depend on `--diff-base`. The remaining
+diff-based review-record rules are proposed. With it, the completion gate adds
+these rules, each a deterministic comparison of
 the file with `git diff <REV>..HEAD`:
 
 1. Every changed file under the project's spec roots (default `specs/`) has a
    `*** Spec Changes` entry in this milestone, and every entry names a changed file.
 2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`.
-3. No entry is `pending` when `spec-approval = "required"`.
+3. The per-entry approval gate above is satisfied.
 4. Every test file the diff adds is the `file` of at least one Verification entry of
    this milestone.
 5. Every source file the diff adds outside the spec roots and test directories is
@@ -826,7 +854,7 @@ the file with `git diff <REV>..HEAD`:
    the spec roots.
 
 A failing rule names the file and the rule, so the agent can fix the record in one
-step. Without `--diff-base` the gate checks the structure only, as before. The
+step. Without `--diff-base` structural and per-entry completion checks still apply. The
 [milestone review prompts](../ah-lib/workflows/milestone-execution/review.md) also ask each
 reviewer to check that the record says what the diff does — the part no
 comparison can check: a summary that misstates a spec change is a blocking finding.
@@ -999,11 +1027,17 @@ The `ah lint` command validates milestone files (dispatched by the `.milestones.
 
 ### Declarative Org-Document Schema & `oq` (`ah-lib/specs/milestones-file.schema.toml`)
 
-Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbor (`crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`), general-purpose Org-mode querying, lossless in-place AST mutation, and declarative schema validation belong in **`oq`** (`github.com/agent-harbor/oq` — a standalone public repository providing the `oq` CLI, `oq-core` Rust crate, and WASM/TS bindings as the `jq`/`yq`/`taplo` equivalent for Org-mode documents). Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for `.ah/manager-journal/**/*.org`), and validates and queries both via **`oq`** (`oq validate --schema <schema.toml>`, `oq query`, `oq set`):
+Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbor (`crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`), general-purpose Org-mode querying, lossless in-place AST mutation, and declarative schema validation belong in **`oq`** (`github.com/agent-harbor/oq` — a standalone public repository providing the `oq` CLI and the `oq-core` Rust crate as the `jq`/`yq`/`taplo` equivalent for Org-mode documents). Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for Manager Journal entries under the configured `manager-journal-dir`, default `.ah/manager-journal/**/*.org`), and validates and queries both via **`oq`** (`oq validate --schema <schema.toml>`, `oq query`, `oq set`):
 
 - **Clean separation between general Org tooling (`oq`) and Agent Harbor**: `oq` provides general-purpose `jq`-style path queries (`oq '.sections["Milestones"].children[] | select(.properties.status == "in_progress")'`), lossless in-place property/checkbox/list mutations (`oq -i`), and schema enforcement (`oq validate --schema`), while Agent Harbor simply supplies its domain schemas (`milestones-file.schema.toml` and `manager-journal.schema.toml`).
-- **Single source of truth across Rust, TypeScript, and agent shell commands**: Title suffixes, required/allowed top-level sections (`* Document`, `* Introduction`, `* Milestones`, `* Milestone Index`, `* Milestone Groups`, `* References`), required/optional `:PROPERTIES:` drawer keys and value patterns/enums (`:status:` in `planned | in_progress | partially_completed | completed | blocked`, `:last_updated:` `YYYY-MM-DD`, `:manager:` `@<alias>`), required milestone subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, `Goal`, `Current Reality`, `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`, `Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-entry schemas (`*** Verification` and `*** Spec Changes` fields) are declared once in `ah-lib/specs/milestones-file.schema.toml`.
-- **Workspace extensibility without recompiling Rust**: Because `ah-lib/specs/milestones-file.schema.toml` is loaded through `ah-lib-loader` and passed to `oq`, a workspace or `--ah-lib-overlay` can declare additional project-specific properties or subsection prefixes without modifying or recompiling `ah-cli`.
+- **How Agent Harbor consumes `oq`** (operator decision 2026-11-08): Rust links the `oq-core` crate as a Cargo git dependency pinned to a reviewed, published revision. TypeScript runs the `oq` CLI as a subprocess and reads its JSON output (`oq query` emits one JSON value per line; `oq validate` emits one JSON report). Agent Harbor consumes no WASM or TypeScript bindings of `oq`, so no WebAssembly toolchain is part of its build.
+  - TypeScript runs the executable named by an explicit `oqPath` option, else by the `AH_OQ_BIN` environment variable, else `oq` resolved from `PATH`; when none can be started it fails with an error that names all three. `oq` reads files only, so text held in memory is written to a private temporary file that is removed when the call returns or throws. The schema is the caller's explicit path, else `specs/<name>.schema.toml` resolved in the `ah-lib-loader` order (`AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then the checkout's `ah-lib/`), so an `--ah-lib-overlay` schema applies to the TypeScript readers as it does to `ah lint`. The Agent Harbor dev shell provides `oq` built from the revision `Cargo.lock` pins for `oq-core`.
+  - `js-libs/milestones-file` admits a document by the schema's diagnostics, in this order: `title.missing`, then `sections.execution`, then `sections.required` (skipped when a caller relaxes the prose sections). The first such error is the parse error, carrying the schema's rule ID, line and message. Every other diagnostic is left to `ah lint`, so incomplete plans stay readable to the execution loops.
+  - `packages/workflow-sdk/src/manager-journal.ts` mirrors `ah_domain_types::manager_journal`: an entry is parsed exactly when `manager-journal.schema.toml` reports no error, and a schema that cannot be loaded or evaluated is an error, never a verdict on the entry.
+- **Single source of truth across Rust, TypeScript, and agent shell commands**: Title suffixes, required top-level sections (`* Document`, `* Introduction`, and one of `* Milestones`, `* Milestone Index`, `* Milestone Groups`; split detail pages instead require `* Split Milestone Page`, `* Milestone Page` or `* Document`), required `:PROPERTIES:` drawer keys and value patterns/enums (`* Document`: `:next_steps:`, `:last_updated:` `YYYY-MM-DD`, `:current_milestone:` milestone ID, the optional `:manager:` `@<alias>`; `* Introduction`: `:initiative_goals:`, `:related_specs:`; milestone `:status:` in `planned | in_progress | partially_completed | completed | blocked | superseded`, plus the alias `done`), required milestone subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Deliverables`, `Verification`, `Implementation Details`, `Implementation Notes`, `Key Source Files`, `Modules to Study`, `Outstanding Tasks`, `Goal`, `Current Reality`, `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`, `Deferred`, `Deviations`, `Manual steps required`, `Required Test Roots`, `Supplementary verification`), and prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`) are declared once in `ah-lib/specs/milestones-file.schema.toml`. ☐ The structured list-entry schemas (`*** Verification` and `*** Spec Changes` fields) are not yet declared there: Verification entries are still checked by `ah lint`'s own rules (they are coupled to pointer classification, uniqueness and `--check-tests` resolution), and Spec Changes records by the per-entry approval gate.
+- **Document modes and diagnostics**: The schema classifies each file into one of the modes `split-detail` (a `* Milestone Content` section), `refinement-ledger` (`* Document` `:generated_by:` is `ah spec refine`, `ah research refine` or `ah plan refine`), `wiki-root` (`* Milestone Index`, `* Milestone Groups`, or `* Milestones` stubs naming `:milestone_file:`) and `inline`. Its rule IDs are `title.missing`, `title.suffix` (a warning; not applied to split pages), `sections.required`, `sections.execution`, `sections.split-metadata`, `document.properties`, `document.last-updated`, `document.current-milestone`, `document.manager` (a non-empty `:manager:` must be one `@<alias>` token), `introduction.properties`, `milestone.required` (status, then the required subsections, per milestone in document order), `milestone.recommended` (a warning: title format, then unexpected subsections), and `sections.prohibited`. `ah lint` prints the schema's diagnostics with the same lines and messages, in the same order, as before the schema existed (`document.manager` is the one rule added with it), each followed by its rule ID in brackets (`[ERROR] Line:9: Document section missing required property: :next_steps:  [document.properties]`).
+- **Agent Harbor policy outside the schema**: The `#+PROPERTY:` prohibition is evaluated by `ah lint` over `oq`'s keyword data for the document preamble, with Agent Harbor's literal-example exemption: a keyword inside an Org block (`#+begin_…` to `#+end_…`) or a fenced Markdown example (an opening ` ``` ` line up to a closing line that is exactly ` ``` `) is not reported, and a keyword after a closed fence is. `oq` itself is never asked to mask Markdown or to change Org heading semantics. Verification pointer resolution (`--check-tests`) and Key Source Files existence (`--check-paths`) also remain `ah lint` rules.
+- **Workspace extensibility without recompiling Rust**: Because `ah-lib/specs/milestones-file.schema.toml` is loaded through `ah-lib-loader` and passed to `oq`, a workspace or `--ah-lib-overlay` can declare additional project-specific properties or subsection prefixes without modifying or recompiling `ah-cli`. A malformed overlay schema is a configuration error that fails `ah lint` before any file is judged.
 
 ### Validation Rules
 
@@ -1080,7 +1114,8 @@ The `ah milestone create` command generates a new `.milestones.org` file with th
 Milestone closure goes through the **`ah milestone complete <id>`** gate rather
 than an agent hand-editing `:status:`. The command is _check-then-close_: it runs
 `ah lint` plus the `ah milestone check` gates (structural integrity, all
-deliverables marked `[x]`, and verification criteria satisfied) and **only if all
+deliverables marked `[x]`, verification criteria satisfied, and per-entry spec
+approval satisfied) and **only if all
 gates pass** flips the milestone's `:status:` to `completed`. If any gate fails it
 exits non-zero, prints the failing gate, and leaves `:status:` unchanged.
 

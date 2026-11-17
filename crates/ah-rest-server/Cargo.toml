@@ -40,6 +40,7 @@ agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
 ah-agent-activity = { workspace = true }
+ah-process-output = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
@@ -52,7 +53,7 @@ agentharborfs-core = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 # `bounded_output`: the bounded `git --version` probe of `git_invocation`.
-ah-proc-contain = { workspace = true }
+ah-proc-contain = { workspace = true, features = ["tokio"] }
 
 # AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
 # the required_executor_features set from the bound install's adapter
@@ -70,6 +71,9 @@ ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
+# APR-AREQ3 / APR-AREQ5: the guard in front of an approval request's prepared
+# surface, and the payment method Agent Harbor fills from the vault.
+ah-approval-surface = { workspace = true }
 # Breakage Ingestion BI5b: the daemon's outbox route validates events with the
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
@@ -77,6 +81,10 @@ ah-breakage-report = { workspace = true, features = ["client"] }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
+# EP14: `usd` budgets are priced from the versioned price table.
+# LRC-AREQ4: the client of a local capture's context-breakdown channel, for the
+# sessions this host's own capture serves.
+ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 # Credential-Automation M12: the local credentials REST API reuses the M1
 # taxonomy (CredentialKind), the M5 refresh orchestrator/urgency, and the M2
@@ -118,12 +126,16 @@ ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
 ah-lib-loader = { workspace = true }
-# EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
+# The wire usage record's ledger feed: the usage summary counts each request
+# once through the same conversion every other ledger reader uses.
+ah-llm-usage = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-recovery-capability = { workspace = true }
+ah-spend-gate = { workspace = true }
 ah-subscriptions = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
@@ -133,6 +145,7 @@ ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
 ah-workflows = { workspace = true }
+ah-workspace-template = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -187,6 +200,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # delivery surface searches, and its trust modes.
 ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
+# Agent Session Supervision M1: the REST executor commits a launch's capsule and
+# start fence through the coordinator before it spawns an agent.
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
 # TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
@@ -407,9 +423,13 @@ sqlx = { version = "0.8", default-features = false, features = [
 agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Agent Session Supervision M1: the REST launch tests read the live references
+# an open obligation holds on its runtime payload.
+ah-activation-store = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
@@ -433,10 +453,16 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 ah-enroll-config = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
+# Connector Tool Gateway M3: the local stub MCP server and connector manifests the
+# proposal tests drive the handlers against (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.
 ah-lib-loader = { workspace = true }
+# LRC-AREQ4: the daemon-path test builds the usage record of a captured request
+# as the proxy does.
+ah-llm-usage = { workspace = true }
 ah-migrate = { path = "../ah-migrate" }
 # Notification-Routing A.1 integration test reaches into the store
 # directly to exercise tenant scoping at the same code path the REST
@@ -448,6 +474,7 @@ ah-notification-routing = { workspace = true }
 ah-otel = { workspace = true, features = ["test-support"] }
 # NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
 ah-scenario-format = { workspace = true }
+ah-screen-activity = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the
@@ -485,6 +512,8 @@ piper = "0.2"
 # Email-Channel M1: RSA key parsing for the integration test
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
+# Public Telemetry Badges M4: the badge tests parse the served SVG as XML.
+roxmltree = "0.20"
 rsa = { version = "0.9", features = ["pem"] }
 serde_yaml = { workspace = true }
 serial_test = "3"

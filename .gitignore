@@ -12,6 +12,9 @@ test/logs/
 legacy/ruby/test/logs/
 
 # Test run artifacts
+# Per-test logs written by the Justfile test recipes, scripts/test_*.py and the
+# ah-cli integration tests (.result/test-logs/, .result/fm1-tests/)
+.result/
 logs/
 test-runs/
 tests/logs/
@@ -107,6 +110,10 @@ apps/macos/AgentHarbor/PlugIns/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# A checkout's own caches, kept out of Spotlight by the .noindex suffix
+# (PoC/voice-mode/latency/README.md, "m1-mini: everyday-use figures")
+/cache.noindex/
 
 # Temporary files
 *.tmp

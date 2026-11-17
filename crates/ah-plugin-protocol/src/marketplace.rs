@@ -48,7 +48,7 @@ pub struct HostContract {
 }
 
 impl HostContract {
-    /// The frozen v1 host contract: protocol 1.1, brokering the two promoted
+    /// The frozen v1 host contract: protocol 1.2, brokering the two promoted
     /// service interfaces at their frozen versions.
     pub fn v1() -> Self {
         let mut interfaces = BTreeMap::new();

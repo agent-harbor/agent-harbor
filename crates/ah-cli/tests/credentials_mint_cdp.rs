@@ -49,6 +49,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -262,7 +263,7 @@ fn all_output(output: &Output) -> String {
 /// Run a blocking command off the async runtime so the in-process mock keeps
 /// serving while the CLI and its browser talk to it.
 async fn run(mut cmd: Command) -> Output {
-    tokio::task::spawn_blocking(move || cmd.output().expect("run ah"))
+    tokio::task::spawn_blocking(move || cmd.reliable_output().expect("run ah"))
         .await
         .unwrap()
 }

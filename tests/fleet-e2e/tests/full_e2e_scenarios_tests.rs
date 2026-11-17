@@ -40,6 +40,7 @@
 //! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.4)
 
 use ah_domain_types::OperatingSystem;
+use ah_process_output::ReliableOutput;
 use fleet_e2e::scenarios::{
     ExpectedScenarioOutcome, HostConfig, MockResponseConfig, MockScenarioExecutorRunner,
     ScenarioConfig, happy_path_three_hosts, partial_failure, selector_filtering, timeout_handling,
@@ -1053,7 +1054,7 @@ async fn test_a_branch_and_session_can_be_created_on_a_remote_executor() {
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(scratch.path())
-        .output()
+        .reliable_output()
         .expect("run `ah session new --executor`");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1082,7 +1083,7 @@ async fn test_a_branch_and_session_can_be_created_on_a_remote_executor() {
         .env("HOME", scratch.path())
         .env("AH_HOME", scratch.path())
         .current_dir(scratch.path())
-        .output()
+        .reliable_output()
         .expect("run `ah session show`");
     let shown_stdout = String::from_utf8_lossy(&shown.stdout).to_string();
     assert!(
@@ -1116,7 +1117,7 @@ async fn test_a_branch_and_session_can_be_created_on_a_remote_executor() {
         .env("HOME", scratch.path())
         .env("AH_HOME", scratch.path())
         .current_dir(scratch.path())
-        .output()
+        .reliable_output()
         .expect("run `ah session new` with an unknown executor");
     let refusal = format!(
         "{}{}",

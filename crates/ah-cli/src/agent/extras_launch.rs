@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use ah_active_proxy::shield::{ShieldPattern, resolve_patterns};
 use ah_agents::extras_translate::{
     self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
 };
@@ -544,6 +545,12 @@ pub struct MaterializedLaunch {
     pub injected_secrets: Vec<InjectedSecret>,
     /// Honest diagnostics for pieces the target agent could not host.
     pub unsupported: Vec<String>,
+    /// The union of the effective connectors' `shield_patterns`, resolved in
+    /// the department registry ([`connector_shield_patterns`]). The launch
+    /// passes them to the session's LLM proxy
+    /// ([`export_department_shield_patterns`]); empty when no connector
+    /// declares any.
+    pub department_shield_patterns: Vec<ShieldPattern>,
 }
 
 /// Translate the resolved Extras for `(agent, version)`, materialize their
@@ -579,16 +586,57 @@ pub fn materialize_and_apply_with_options(
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<MaterializedLaunch> {
+    materialize_and_apply_for_session(
+        resolved,
+        agent,
+        version,
+        root,
+        config,
+        option_overrides,
+        None,
+    )
+}
+
+/// [`materialize_and_apply_with_options`] for the launch of `session_id`: a
+/// connector's gateway records it on every proposal it holds.
+fn materialize_and_apply_for_session(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    session_id: Option<&str>,
+) -> Result<MaterializedLaunch> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
+    // Department SaaS Connectors operator decision C (2026-11-08): a connector
+    // with write-gated tools whose credential this launch would inject into the
+    // sandbox in cleartext is refused before anything is translated or written,
+    // until credential brokering (M7) keeps the secret out of the sandbox.
+    ah_extensions::gateway_launch::refuse_cleartext_write_gated_credentials(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?;
+    // Operator decision B: a write-gated call is held only for a session the
+    // daemon knows, so a launch with none is refused before anything is written.
+    ah_extensions::gateway_launch::require_session_for_write_gated(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        session_id,
+    )?;
+    // Department SaaS Connectors M7f: every connector's `shield_patterns` name
+    // must be in the department registry. An unknown one refuses the launch
+    // here, before anything is translated or written: a pattern that silently
+    // does not run is worse than none.
+    let department_shield_patterns = connector_shield_patterns(resolved)?;
+
     // The launch takes the MCP servers through `config` (`apply_to_launch_config`
     // below); for an agent whose launcher writes them into a session-owned file
     // (Claude Code's `--mcp-config`), no MCP file is written into `root`, the
     // workspace (`extras_translate::launch_mcp_delivery`).
-    let outcome =
+    let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
             .for_launch();
@@ -598,6 +646,50 @@ pub fn materialize_and_apply_with_options(
     // BEFORE `materialize` writes anything, so a confinement violation leaves a
     // clean tree (fail-closed, no undeclared capability reaches the sandbox).
     confine_to_declared_capabilities(resolved, &outcome)?;
+
+    // CONNECTOR TOOL GATEWAY (Department SaaS Connectors M3): a connector's MCP
+    // server is launched behind `ah extensions connector-gateway`, so its
+    // `[connector_policy]` tiers are enforced on every tool call and the agent
+    // has no route to a write tool that bypasses them. Fail closed: a connector
+    // server the proxy cannot sit in front of refuses the launch. This runs
+    // before `materialize`, so a refusal leaves a clean tree.
+    let connectors = ah_extensions::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extensions::gateway_launch::gateway_executable()?;
+        ah_extensions::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            session_id,
+            // M7f: the gateway refuses a tokenized argument in a
+            // `third_party_no_store` session; it is told the class explicitly,
+            // on top of the grant marker it also reads as a floor.
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        )?;
+        // The connector proposal directory and its approver credential must
+        // exist before the sandbox this launch builds: a sandbox hides only the
+        // state paths that exist when it starts, and the daemon (which also
+        // creates them at startup) may not have run yet. Fail closed: without
+        // them, a directory created later by the agent's own first proposal
+        // would be visible to it, credential included.
+        let directory =
+            ah_rest_server::handlers::proposals::default_proposal_dir().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     cannot be resolved"
+                )
+            })?;
+        ah_rest_server::handlers::proposals::initialize_approver_credential(&directory)
+            .with_context(|| {
+                format!(
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     {} could not be initialized",
+                    directory.display()
+                )
+            })?;
+    }
 
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
@@ -612,7 +704,115 @@ pub fn materialize_and_apply_with_options(
         artifacts,
         injected_secrets: Vec::new(),
         unsupported,
+        department_shield_patterns,
     })
+}
+
+/// The union of the effective connectors' `shield_patterns`, resolved in the
+/// department registry, in first-seen order and without duplicates
+/// (Department SaaS Connectors M7f, decision E).
+///
+/// Fails closed: a name outside the registry refuses the launch, naming the
+/// connector and the pattern (`specs/Outbound-Secret-Shielding.md`
+/// § Department pattern registry). An Extension without a
+/// `[connector_policy]` contributes nothing.
+pub fn connector_shield_patterns(resolved: &[ResolvedExtra]) -> Result<Vec<ShieldPattern>> {
+    let mut names: Vec<&str> = Vec::new();
+    for item in resolved {
+        let Some(policy) = item.extra.manifest.connector_policy.as_ref() else {
+            continue;
+        };
+        resolve_patterns(&policy.shield_patterns).map_err(|unknown| {
+            anyhow!(
+                "refusing to launch: connector '{}' declares {unknown}",
+                item.extra.name()
+            )
+        })?;
+        names.extend(policy.shield_patterns.iter().map(String::as_str));
+    }
+    resolve_patterns(names).map_err(|unknown| anyhow!("refusing to launch: {unknown}"))
+}
+
+/// Whether a launch's LLM traffic passes through the session's shielding
+/// proxy (`llm-api-proxy raw-tls-mitm-launch`, the transparent-capture
+/// wrapper), which is where connector `shield_patterns` run (decision E).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmTrafficRoute {
+    /// The agent runs inside the capture wrapper: its provider traffic passes
+    /// the proxy that applies the department patterns.
+    ShieldingProxy,
+    /// The traffic does not pass a shielding proxy; `why` says what routes it
+    /// elsewhere (capture off, an endpoint override, the remote relay).
+    Unshielded {
+        /// What routes the traffic around the proxy, for the refusal.
+        why: String,
+    },
+}
+
+/// The department patterns a launch must hand its LLM proxy, after refusing a
+/// launch that cannot apply them (Department SaaS Connectors M7f).
+///
+/// Resolves the union of the connectors' `shield_patterns`
+/// ([`connector_shield_patterns`], which refuses an unknown name) and refuses
+/// the launch when any connector declares one and `route` is
+/// [`LlmTrafficRoute::Unshielded`]: connector data in the agent's context would
+/// then reach the provider untokenized while the connector appears shielded.
+/// A launch whose connectors declare no pattern is allowed on any route.
+pub fn department_shield_for_launch(
+    resolved: &[ResolvedExtra],
+    route: &LlmTrafficRoute,
+) -> Result<Vec<ShieldPattern>> {
+    let patterns = connector_shield_patterns(resolved)?;
+    if let (false, LlmTrafficRoute::Unshielded { why }) = (patterns.is_empty(), route) {
+        let declaring: Vec<&str> = resolved
+            .iter()
+            .filter(|item| {
+                item.extra
+                    .manifest
+                    .connector_policy
+                    .as_ref()
+                    .is_some_and(|policy| !policy.shield_patterns.is_empty())
+            })
+            .map(|item| item.extra.name())
+            .collect();
+        let names: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
+        bail!(
+            "refusing to launch: connector(s) {declaring:?} declare shield_patterns {names:?}, \
+             which run in the session's LLM proxy, but this launch's LLM traffic does not pass \
+             through a shielding proxy ({why}). The connectors' data would reach the provider \
+             untokenized; launch with request capture on (no --no-monitoring, no provider \
+             endpoint override, no --llm-api-proxy-url), or without these connectors"
+        );
+    }
+    Ok(patterns)
+}
+
+/// Hand `patterns` to the session's LLM proxy: they are read back by
+/// [`crate::agent_launchers::secret_shielding_launch_args`] when the capture
+/// wrapper's command line is built, one `--shield-department-pattern <name>`
+/// each. An empty list removes the variable, so a previous launch in the same
+/// process cannot leave its patterns behind.
+pub fn export_department_shield_patterns(patterns: &[ShieldPattern]) {
+    let key = crate::agent_launchers::SHIELD_DEPARTMENT_PATTERNS_ENV;
+    if patterns.is_empty() {
+        std::env::remove_var(key);
+    } else {
+        let joined: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
+        std::env::set_var(key, joined.join("\u{1f}"));
+    }
+}
+
+/// The department pattern names this process exported for the launch being
+/// prepared ([`export_department_shield_patterns`]); empty when none.
+pub fn exported_department_shield_patterns() -> Vec<String> {
+    std::env::var(crate::agent_launchers::SHIELD_DEPARTMENT_PATTERNS_ENV)
+        .map(|raw| {
+            raw.split('\u{1f}')
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Assert that every artifact/injection a [`TranslationOutcome`] would
@@ -1033,13 +1233,15 @@ pub fn materialize_apply_and_inject(
         root,
         config,
         &BTreeMap::new(),
+        None,
         inject,
     )
 }
 
 /// Like [`materialize_apply_and_inject`], but threads the per-Extra **option
 /// override map** (EX12/EX13) into the translator so option values reach the
-/// materialized artifacts.
+/// materialized artifacts. `session_id` is the launch's session, recorded on
+/// each approval proposal a connector's gateway holds (`--session`).
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_apply_and_inject_with_options(
     resolved: &[ResolvedExtra],
@@ -1048,15 +1250,17 @@ pub fn materialize_apply_and_inject_with_options(
     root: &Path,
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    session_id: Option<&str>,
     inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
 ) -> Result<MaterializedLaunch> {
-    let mut materialized = materialize_and_apply_with_options(
+    let mut materialized = materialize_and_apply_for_session(
         resolved,
         agent,
         version,
         root,
         config,
         option_overrides,
+        session_id,
     )?;
 
     match inject(config) {
@@ -2456,6 +2660,324 @@ mod tests {
         assert!(
             !root.join(".cursor").join("mcp.json").exists(),
             "injection failure left materialized artifacts behind"
+        );
+    }
+
+    /// Department SaaS Connectors operator decision C: the CLI launch path
+    /// refuses a connector with write-gated tools that declares a credential
+    /// (which this launch would inject into the sandbox in cleartext) before
+    /// anything is translated, written or injected, naming the connector and
+    /// M7. Real manifest on disk, real resolver and materializer; nothing is
+    /// a test double (the injection step is the caller's closure, and the
+    /// claim is that it never runs).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_write_gated_connector_with_cleartext_credential_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "stripe-finance",
+            &format!(
+                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                 inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
+                ah_extensions::test_support::STRIPE_FINANCE_TOML
+            ),
+        );
+        let per_scope = vec![(Scope::User, v(&["stripe-finance"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+        let injected = std::cell::Cell::new(false);
+        let err = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            Some("session-1"),
+            |_| {
+                injected.set(true);
+                Ok(CredentialInjection::default())
+            },
+        )
+        .expect_err("a write-gated connector with a cleartext credential is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("'stripe-finance'"), "{message}");
+        assert!(
+            message.contains("cleartext") && message.contains("M7"),
+            "{message}"
+        );
+        assert!(!injected.get(), "no credential was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+        assert!(
+            !config.env_vars.iter().any(|(key, _)| key == "STRIPE_API_KEY"),
+            "the credential never reached the launch configuration"
+        );
+    }
+
+    /// Department SaaS Connectors operator decision B: the CLI launch path
+    /// refuses a connector with write-gated tools when the launch has no
+    /// session id (a write-gated call could never be held), before anything is
+    /// translated or written. Same fixtures as the test above.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_write_gated_connector_without_a_session_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "stripe-finance",
+            ah_extensions::test_support::STRIPE_FINANCE_TOML,
+        );
+        let per_scope = vec![(Scope::User, v(&["stripe-finance"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+        let err = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            None,
+            |_| Ok(CredentialInjection::default()),
+        )
+        .expect_err("a write-gated connector without a session is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("'stripe-finance'"), "{message}");
+        assert!(message.contains("no Agent Harbor session id"), "{message}");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+    }
+
+    /// A read-only connector manifest (no MCP server, so nothing needs the
+    /// gateway executable) declaring `shield_patterns`.
+    fn shielded_connector(name: &str, patterns: &[&str]) -> String {
+        let list: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
+             categories = [\"saas-connector\"]\n\n[connector_policy]\n\
+             department = \"finance\"\nallowed_egress_hosts = [\"api.{name}.example\"]\n\
+             read_only_tools = [\"{name}.records.list\"]\nforbidden_tools = [\"*\"]\n\
+             shield_patterns = [{}]\n",
+            list.join(", ")
+        )
+    }
+
+    /// Resolve `names` from a real on-disk store through the real launch
+    /// resolver.
+    fn resolve_from_store(temp: &Path, manifests: &[(&str, String)]) -> Vec<ResolvedExtra> {
+        let mut store = TempStore::new(temp.join("extras"));
+        std::fs::create_dir_all(temp.join("extras")).unwrap();
+        for (name, manifest) in manifests {
+            store.add(name, manifest);
+        }
+        let names: Vec<&str> = manifests.iter().map(|(name, _)| *name).collect();
+        let per_scope = vec![(Scope::User, v(&names))];
+        resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap()
+    }
+
+    /// Department SaaS Connectors M7f (decision E): two connectors whose
+    /// `shield_patterns` overlap produce one deduplicated list, first-seen
+    /// order, on the session proxy's command line (the real
+    /// `secret_shielding_launch_args`, which builds the capture wrapper's
+    /// shielding flags, reading what the launch exported), with no
+    /// `[secret-shielding]` mode configured; and an unknown pattern name refuses
+    /// the launch before anything is materialized or injected. Real manifests
+    /// on disk, the real resolver, materializer and registry; nothing is a
+    /// test double.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy() {
+        crate::unit_test_log::logged(
+            "the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy",
+            |log| {
+                let _env = crate::test_env::EnvSnapshot::take();
+                std::env::remove_var("AH_SECRET_SHIELD_MODE");
+                std::env::remove_var("AH_THIRD_PARTY_GRANT");
+                let temp = tempfile::TempDir::new().unwrap();
+                let resolved = resolve_from_store(
+                    temp.path(),
+                    &[
+                        (
+                            "ledger-a",
+                            shielded_connector(
+                                "ledger-a",
+                                &["iban", "crm_contact_pii", "tax_id_ein_ssn"],
+                            ),
+                        ),
+                        (
+                            "crm-b",
+                            shielded_connector(
+                                "crm-b",
+                                &["crm_contact_pii", "iban", "routing_number"],
+                            ),
+                        ),
+                    ],
+                );
+                let patterns =
+                    department_shield_for_launch(&resolved, &LlmTrafficRoute::ShieldingProxy)
+                        .map_err(|e| format!("{e:#}"))?;
+                let names: Vec<&str> = patterns.iter().map(|p| p.name()).collect();
+                log.line(format!("union: {names:?}"));
+                let expected = [
+                    "iban",
+                    "crm_contact_pii",
+                    "tax_id_ein_ssn",
+                    "routing_number",
+                ];
+                log.ensure(
+                    names == expected,
+                    "the union is deduplicated, first-seen order",
+                )?;
+
+                export_department_shield_patterns(&patterns);
+                let (args, _secrets_file) = crate::agent_launchers::secret_shielding_launch_args();
+                log.line(format!("proxy shielding args: {args:?}"));
+                let carried: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--shield-department-pattern")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                log.ensure(
+                    carried == expected,
+                    "each pattern is carried once, as a --shield-department-pattern flag",
+                )?;
+                log.ensure(
+                    !args.iter().any(|arg| arg == "--shield-patterns"),
+                    "the department list is not the boolean backstop toggle",
+                )?;
+                // A later launch without connectors leaves nothing behind.
+                export_department_shield_patterns(&[]);
+                log.ensure(
+                    crate::agent_launchers::secret_shielding_launch_args().0.is_empty(),
+                    "no patterns, no mode: no proxy shielding flags",
+                )?;
+
+                // An unknown name refuses the launch before anything is written.
+                let unknown = resolve_from_store(
+                    &temp.path().join("unknown"),
+                    &[
+                        ("ledger-a", shielded_connector("ledger-a", &["iban"])),
+                        (
+                            "crm-c",
+                            shielded_connector("crm-c", &["crm_contact_pii", "customer_email"]),
+                        ),
+                    ],
+                );
+                let root = temp.path().join("workdir");
+                std::fs::create_dir_all(&root).unwrap();
+                let mut config = AgentLaunchConfig::new(&root);
+                let injected = std::cell::Cell::new(false);
+                let err = materialize_apply_and_inject_with_options(
+                    &unknown,
+                    AgentSoftware::CursorCli,
+                    "Cursor Agent 2026.04.08-a41fba1",
+                    &root,
+                    &mut config,
+                    &BTreeMap::new(),
+                    Some("session-1"),
+                    |_| {
+                        injected.set(true);
+                        Ok(CredentialInjection::default())
+                    },
+                )
+                .err()
+                .ok_or("a connector naming an unknown shield pattern must refuse the launch")?;
+                let message = format!("{err:#}");
+                log.line(format!("refusal: {message}"));
+                log.ensure(
+                    message.contains("'crm-c'")
+                        && message.contains("customer_email")
+                        && message.contains("not in the department registry"),
+                    "the refusal names the connector and the unknown pattern",
+                )?;
+                log.ensure(!injected.get(), "no credential was injected")?;
+                log.ensure(
+                    std::fs::read_dir(&root).unwrap().count() == 0,
+                    "nothing was materialized",
+                )?;
+                log.ensure(
+                    department_shield_for_launch(&unknown, &LlmTrafficRoute::ShieldingProxy)
+                        .is_err(),
+                    "the launch-level resolution refuses it too",
+                )?;
+                Ok(())
+            },
+        );
+    }
+
+    /// Department SaaS Connectors M7f: a launch whose LLM traffic does not
+    /// pass through the shielding proxy is refused when any effective
+    /// connector declares `shield_patterns`, and allowed when none does (on
+    /// either route). Real manifests, resolver and registry.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy() {
+        crate::unit_test_log::logged(
+            "a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy",
+            |log| {
+                let temp = tempfile::TempDir::new().unwrap();
+                let shielded = resolve_from_store(
+                    &temp.path().join("shielded"),
+                    &[
+                        ("plain-c", shielded_connector("plain-c", &[])),
+                        ("ledger-a", shielded_connector("ledger-a", &["iban"])),
+                    ],
+                );
+                let unshielded = resolve_from_store(
+                    &temp.path().join("unshielded"),
+                    &[("plain-c", shielded_connector("plain-c", &[]))],
+                );
+                let around = LlmTrafficRoute::Unshielded {
+                    why: "transparent request capture is off for this launch".to_string(),
+                };
+
+                let err = department_shield_for_launch(&shielded, &around)
+                    .err()
+                    .ok_or("an unshielded route with a shielded connector must refuse")?;
+                let message = format!("{err:#}");
+                log.line(format!("refusal: {message}"));
+                log.ensure(
+                    message.contains("\"ledger-a\"")
+                        && !message.contains("\"plain-c\"")
+                        && message.contains("iban")
+                        && message.contains("request capture is off"),
+                    "the refusal names the declaring connector, its patterns and the route",
+                )?;
+
+                let through =
+                    department_shield_for_launch(&shielded, &LlmTrafficRoute::ShieldingProxy)
+                        .map_err(|e| format!("{e:#}"))?;
+                log.ensure(
+                    through == vec![ShieldPattern::Iban],
+                    "through the shielding proxy the same launch is allowed",
+                )?;
+                for route in [&around, &LlmTrafficRoute::ShieldingProxy] {
+                    let patterns = department_shield_for_launch(&unshielded, route)
+                        .map_err(|e| format!("{e:#}"))?;
+                    log.ensure(
+                        patterns.is_empty(),
+                        format!("no declared pattern: allowed on {route:?}"),
+                    )?;
+                }
+                Ok(())
+            },
         );
     }
 

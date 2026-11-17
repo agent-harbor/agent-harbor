@@ -84,13 +84,17 @@ pub struct TuiDependencies {
     /// priority (Inbox-Prioritization M7): the remote server's REST API, or
     /// the local daemon's. `None` keeps the dashboard's own order.
     pub inbox: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// Where the account picker reads its items (`GET /api/v1/account-picker`,
+    /// ACCP-AREQ1): the remote server's REST API, or the local daemon's.
+    /// `None` shows an error in the picker's place and keeps the Account rows
+    /// at the default strategy.
+    pub account_picker: Option<crate::view_model::account_picker::AccountPickerSource>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod analytics_view; // Analytics screen rendering (Session-Analytics M5)
 pub mod autocomplete; // Autocomplete rendering components
 pub mod branch_creation; // Branch creation dialog for creating new branches
-pub mod branch_selector; // Branch selector widget for branch management
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
 pub mod context_breakdown; // The context breakdown popup and sidebar content (SVSB-AREQ3)
@@ -106,9 +110,9 @@ pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
+pub mod picker; // The picker: one renderer for every single-choice selection dialog
 pub mod plugin_feed; // Experimental Plugin Framework (X8b): live TUI panel/slot feed from the running host
 pub mod plugin_panel; // Experimental Plugin Framework: composite plugin TUI frames into a Rect
-pub mod repository_selector; // Repository selector widget for multi-repo support
 pub mod session_viewer; // Session viewer rendering components
 pub mod share_view; // Share popup rendering (Session-Sharing M12)
 pub mod status_bar; // Unified footer/status-bar renderer shared by both session views

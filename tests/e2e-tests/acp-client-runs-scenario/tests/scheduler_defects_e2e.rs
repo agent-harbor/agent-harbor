@@ -52,563 +52,13 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
+use acp_client_runs_scenario::scheduler_harness::*;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
-use ah_rest_server::Server;
-use ah_rest_server::config::ServerConfig;
-use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::state::AppState;
 use ah_scheduled_tasks_runtime::Clock as _;
-use ah_scheduled_tasks_runtime::stubs::StubClock;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
+use chrono::{Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-
-/// The organization of a local, single-user server.
-const ORG: &str = "00000000-0000-0000-0000-000000000000";
-
-/// The injected clock's start: Sunday 2026-10-04 12:20 UTC (minute 20, so an
-/// hourly fire jittered by up to five minutes stays within its hour).
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 4, 12, 20, 0).unwrap()
-}
-
-// ---------------------------------------------------------------------------
-// Logging, processes
-// ---------------------------------------------------------------------------
-
-/// The per-test log, reported on failure.
-struct TestLog {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl TestLog {
-    fn new(name: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/scheduler");
-        std::fs::create_dir_all(&dir).expect("log directory");
-        let path = dir.join(format!("{name}-{}.log", std::process::id()));
-        let file = std::fs::File::create(&path).expect("log");
-        Self { path, file }
-    }
-
-    fn line(&mut self, text: impl AsRef<str>) {
-        let _ = writeln!(self.file, "{}", text.as_ref());
-    }
-}
-
-impl Drop for TestLog {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-            let _ = writeln!(
-                std::io::stderr(),
-                "test log: {} ({size} bytes)",
-                self.path.display()
-            );
-        }
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git").args(args).current_dir(dir).output().expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn ah_binary() -> PathBuf {
-    PathBuf::from(ah_core::agent_executor::ah_full_path().expect("locate the ah binary"))
-}
-
-/// Whether `pid` names a live process (present and neither a zombie nor
-/// dead).
-fn process_running(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(") ")
-            .and_then(|(_, fields)| fields.chars().next())
-            .is_some_and(|state| state != 'Z' && state != 'X')
-    })
-}
-
-// ---------------------------------------------------------------------------
-// The environment and the server
-// ---------------------------------------------------------------------------
-
-/// What every test runs against: its directory, the `ah` binary and the
-/// injected clock.
-struct Environment {
-    log: TestLog,
-    temp: tempfile::TempDir,
-    ah: PathBuf,
-    clock: StubClock,
-}
-
-impl Environment {
-    /// Set the process environment (before any thread exists: nextest runs
-    /// each test in its own process).
-    fn new(name: &str) -> Self {
-        let log = TestLog::new(name);
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
-            .with_writer(std::io::stderr)
-            .try_init();
-        let temp = tempfile::tempdir().expect("temp dir");
-        let ah = ah_binary();
-        let home = temp.path().join("home");
-        for dir in [".config", ".local/share", ".local/state", ".cache", "ah"] {
-            std::fs::create_dir_all(home.join(dir)).expect("isolated home");
-        }
-        std::fs::write(
-            home.join(".gitconfig"),
-            "[user]\n\temail = scheduler@test.local\n\tname = Scheduler Test\n",
-        )
-        .expect("gitconfig");
-        std::env::set_var("GIT_CONFIG_GLOBAL", home.join(".gitconfig"));
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::set_var("GIT_TERMINAL_PROMPT", "0");
-        std::env::set_var("AH_BIN", &ah);
-        let cache = temp.path().join("cache");
-        std::fs::create_dir_all(&cache).expect("cache directory");
-        std::env::set_var("AH_CACHE_HOME", &cache);
-        std::env::set_var("XDG_CACHE_HOME", &cache);
-        std::env::set_var("HOME", &home);
-        std::env::set_var("_AH_TEST_HOME", &home);
-        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
-        std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
-        std::env::set_var("XDG_STATE_HOME", home.join(".local/state"));
-        Self {
-            log,
-            temp,
-            ah,
-            clock: StubClock::new(t0()),
-        }
-    }
-
-    fn dir(&self) -> &Path {
-        self.temp.path()
-    }
-
-    fn home(&self) -> PathBuf {
-        self.dir().join("home")
-    }
-
-    /// A one-reply scenario `mock-agent` plays to completion (see
-    /// `wa5_admission_e2e.rs` for why it declares no `sessionStart`).
-    fn reply_scenario(&self) -> PathBuf {
-        let path = self.dir().join("reply.yaml");
-        if !path.exists() {
-            std::fs::write(
-                &path,
-                "name: reply\ntimeline:\n  - baseTimeDelta: 50\n  - llmResponse:\n      - \
-                 assistant:\n          - relativeTime: 0\n            content: 'done'\n",
-            )
-            .expect("scenario");
-        }
-        path
-    }
-
-    /// The agents of a task that runs and completes: `mock-agent` playing
-    /// [`Self::reply_scenario`]. No model is named (`mock-agent` implements
-    /// no `session/set_model`).
-    fn quick_agents(&self) -> Value {
-        json!([{
-            "agent": { "software": "acp", "version": "test" },
-            "model": "",
-            "acp_stdio_launch_command": {
-                "binary": "mock-agent",
-                "args": ["--disable-follower", "--scenario", self.reply_scenario().display().to_string()],
-            },
-        }])
-    }
-
-    /// The agents of a task that is still running when the next fire comes:
-    /// a script that sleeps for up to ten minutes, appending its pid to
-    /// `<name>.pids` ([`Self::pids`]) and giving up as soon as the test
-    /// directory is gone.
-    fn slow_agents(&self, name: &str) -> Value {
-        use std::os::unix::fs::PermissionsExt as _;
-        let script = self.dir().join(format!("{name}-agent"));
-        let dir = self.dir().display().to_string();
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n# An ACP agent that is still starting ten minutes later.\necho $$ >> \
-                 '{dir}/{name}.pids'\ni=0\nwhile [ $i -lt 600 ] && [ -d '{dir}' ]; do sleep 1; \
-                 i=$((i + 1)); done\nexit 1\n"
-            ),
-        )
-        .expect("slow agent");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        json!([{
-            "agent": { "software": "acp", "version": "test" },
-            "model": "",
-            "acp_stdio_launch_command": { "binary": script.display().to_string(), "args": [] },
-        }])
-    }
-
-    /// The pids the slow agents of `name` recorded.
-    fn pids(&self, name: &str) -> Vec<i32> {
-        std::fs::read_to_string(self.dir().join(format!("{name}.pids")))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect()
-    }
-
-    /// The directory the REST-created tasks run in, in place.
-    fn launch_dir(&self) -> PathBuf {
-        let dir = self.dir().join("launch");
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir).expect("launch dir");
-            git(&dir, &["init", "--quiet", "--initial-branch=main"]);
-            std::fs::write(dir.join("README.md"), "launch\n").expect("readme");
-            git(&dir, &["add", "."]);
-            git(&dir, &["commit", "--quiet", "-m", "init"]);
-        }
-        dir
-    }
-
-    /// A `POST /api/v1/tasks` body running `agents` in place in
-    /// [`Self::launch_dir`].
-    fn task_request(&self, prompt: &str, agents: Value) -> Value {
-        json!({
-            "prompt": prompt,
-            "repo": { "mode": "none" },
-            "runtime": { "type": "local" },
-            "output": { "format": "text", "flavor": "native" },
-            "workspace_path": self.launch_dir().display().to_string(),
-            "working_copy_mode": "in_place",
-            "agents": agents,
-        })
-    }
-
-    /// Run the real `ah` with the test's isolated home in `cwd`; its stdout.
-    fn run_ah(&mut self, cwd: &Path, args: &[&str]) -> String {
-        let home = self.home();
-        let output = Command::new(&self.ah)
-            .args(args)
-            .current_dir(cwd)
-            .env("HOME", &home)
-            .env("AH_HOME", home.join("ah"))
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
-            .env("XDG_STATE_HOME", home.join(".local/state"))
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("AH_LOG_LEVEL", "error")
-            .env_remove("AH_REMOTE_SERVER")
-            .env_remove("AH_API_BASE_URL")
-            .output()
-            .expect("run ah");
-        let text = format!(
-            "ah {args:?} in {}: {}\nstdout:\n{}\nstderr:\n{}",
-            cwd.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        self.log.line(&text);
-        assert!(output.status.success(), "{text}");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    /// Move the injected clock to `at` (never backwards).
-    fn set_clock(&mut self, at: DateTime<Utc>) {
-        let now = self.clock.now();
-        assert!(
-            at >= now,
-            "the test moves its clock backwards: {now} -> {at}"
-        );
-        self.log.line(format!("clock -> {at}"));
-        self.clock.set(at);
-    }
-}
-
-struct RunningServer {
-    url: String,
-    state: AppState,
-    abort_handles: Vec<tokio::task::AbortHandle>,
-}
-
-impl Drop for RunningServer {
-    fn drop(&mut self) {
-        for handle in &self.abort_handles {
-            handle.abort();
-        }
-    }
-}
-
-impl RunningServer {
-    fn api(&self, path: &str) -> String {
-        format!("{}/api/v1{path}", self.url)
-    }
-}
-
-/// A real server whose scheduled-task clock is `clock`. `byo_executors`
-/// enables placement on enrolled executors (the single-user path that
-/// refuses a task whose `requires` no executor satisfies).
-async fn start_server(env: &Environment, byo_executors: bool) -> RunningServer {
-    let dir = env.dir();
-    let recordings_dir = dir.join("recordings");
-    std::fs::create_dir_all(&recordings_dir).expect("recordings");
-    let token_key = dir.join("token-encryption.key");
-    std::fs::write(&token_key, "5a".repeat(32)).expect("token key");
-    // A fixed port, as a deployed server has: the tasks `ah task` posts run
-    // the Agent Harbor task executor, whose manager SDK token names the
-    // server's URL, which a server bound to an ephemeral port cannot state.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port();
-    let mut config = ServerConfig {
-        token_encryption_key_path: Some(token_key),
-        bind_addr: format!("127.0.0.1:{port}").parse().expect("bind address"),
-        database_path: dir.join("server.sqlite").display().to_string(),
-        recordings_dir: Some(recordings_dir),
-        ..ServerConfig::default()
-    };
-    config.platform.byo_executor_enabled = byo_executors;
-    let deps = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("server dependencies");
-    let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
-    // The injected clock, before `with_state` spawns the Runner on it.
-    state.scheduled_tasks_clock = Arc::new(env.clock.clone());
-    let server = Server::with_state(config, state.clone()).await.expect("server");
-    let bound = server.bind().await.expect("bind");
-    let url = format!("http://{}", bound.local_addr());
-    let serving = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
-    abort_handles.push(serving.abort_handle());
-    RunningServer {
-        url,
-        state,
-        abort_handles,
-    }
-}
-
-async fn send(method: reqwest::Method, url: &str, body: Option<&Value>) -> (StatusCode, Value) {
-    let mut request = reqwest::Client::new().request(method, url);
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    let response = request.send().await.expect("request");
-    let status = response.status();
-    let text = response.text().await.expect("body");
-    (
-        status,
-        serde_json::from_str(&text).unwrap_or(Value::String(text)),
-    )
-}
-
-async fn wait_until<F, Fut>(timeout: Duration, what: &str, mut done: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = Instant::now() + timeout;
-    loop {
-        if done().await {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-fn instant(value: &Value, what: &str) -> DateTime<Utc> {
-    let text = value.as_str().unwrap_or_else(|| panic!("{what} is not a timestamp: {value}"));
-    DateTime::parse_from_rfc3339(text)
-        .unwrap_or_else(|e| panic!("{what} {text:?}: {e}"))
-        .with_timezone(&Utc)
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-}
-
-/// The scheduled-task API of one server.
-struct Schedules<'a> {
-    server: &'a RunningServer,
-}
-
-impl Schedules<'_> {
-    async fn create(&self, body: &Value) -> Value {
-        let (status, created) = send(
-            reqwest::Method::POST,
-            &self.server.api("/scheduled-tasks"),
-            Some(body),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "create {body}: {created}");
-        created
-    }
-
-    async fn get(&self, id: &str) -> Value {
-        let (status, task) = send(
-            reqwest::Method::GET,
-            &self.server.api(&format!("/scheduled-tasks/{id}")),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{task}");
-        task
-    }
-
-    async fn patch(&self, id: &str, body: &Value) -> Value {
-        let (status, task) = send(
-            reqwest::Method::PATCH,
-            &self.server.api(&format!("/scheduled-tasks/{id}")),
-            Some(body),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "PATCH {body}: {task}");
-        task
-    }
-
-    async fn post(&self, id: &str, action: &str, body: &Value) -> (StatusCode, Value) {
-        send(
-            reqwest::Method::POST,
-            &self.server.api(&format!("/scheduled-tasks/{id}/{action}")),
-            Some(body),
-        )
-        .await
-    }
-
-    async fn delete(&self, id: &str) {
-        let (status, body) = send(
-            reqwest::Method::DELETE,
-            &self.server.api(&format!("/scheduled-tasks/{id}")),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    }
-
-    async fn runs(&self, id: &str) -> Vec<Value> {
-        let (status, runs) = send(
-            reqwest::Method::GET,
-            &self.server.api(&format!("/scheduled-tasks/{id}/runs?limit=500")),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{runs}");
-        runs["items"].as_array().cloned().unwrap_or_default()
-    }
-
-    async fn run(&self, id: &str, run_id: &str) -> Value {
-        self.runs(id)
-            .await
-            .into_iter()
-            .find(|run| run["id"] == json!(run_id))
-            .unwrap_or_else(|| panic!("run {run_id} of {id} is gone"))
-    }
-
-    /// Wait (up to `secs`) for a run of `id` matching `pred`; that run.
-    async fn wait_run(
-        &self,
-        id: &str,
-        secs: u64,
-        what: &str,
-        pred: impl Fn(&Value) -> bool,
-    ) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        loop {
-            let runs = self.runs(id).await;
-            if let Some(run) = runs.iter().find(|run| pred(run)) {
-                return run.clone();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}; runs: {runs:#?}"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    /// The task a fired run created, over REST.
-    async fn task(&self, task_id: &str) -> Value {
-        let (status, task) = send(
-            reqwest::Method::GET,
-            &self.server.api(&format!("/tasks/{task_id}")),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "the run's task {task_id}: {task}");
-        task
-    }
-
-    /// The statuses of `task_id`'s sessions.
-    async fn session_statuses(&self, task_id: &str) -> Vec<String> {
-        let (_, sessions) = send(
-            reqwest::Method::GET,
-            &self.server.api(&format!("/sessions?task_id={task_id}")),
-            None,
-        )
-        .await;
-        sessions["items"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|s| s["status"].as_str().unwrap_or_default().to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// The statuses `task_id`'s sessions durably record.
-async fn durable_session_statuses(server: &RunningServer, task_id: &str) -> Vec<String> {
-    sqlx::query_scalar("SELECT status FROM sessions WHERE task_id = ?")
-        .bind(task_id)
-        .fetch_all(server.state.db.pool())
-        .await
-        .expect("the task's session rows")
-}
-
-fn every_minute() -> Value {
-    json!({ "trigger": { "kind": "interval", "every_secs": 60 }, "timezone": "UTC" })
-}
-
-/// A fired run: it names the task it created and when its dispatch began,
-/// between its due time and (once over) its end.
-fn assert_fired_run(run: &Value, clause: &str) -> String {
-    let task_id = run["target_task_id"].as_str().unwrap_or_else(|| {
-        panic!("{clause}: the fired run records no downstream task ID: {run:#}")
-    });
-    let fire_at = instant(&run["fire_at"], "fire_at");
-    let started_at = instant(
-        &run["started_at"],
-        &format!("{clause}: the run's started_at"),
-    );
-    assert!(
-        started_at >= fire_at,
-        "{clause}: started_at before fire_at: {run:#}"
-    );
-    if !run["ended_at"].is_null() {
-        let ended_at = instant(&run["ended_at"], "ended_at");
-        assert!(
-            started_at <= ended_at,
-            "{clause}: started_at after ended_at: {run:#}"
-        );
-    }
-    task_id.to_string()
-}
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // The clauses of `e2e_scheduler_defects_fixed`
@@ -1390,6 +840,169 @@ fn scheduled_run_that_cannot_be_placed_is_classified_and_notified() {
         drop(server);
         daemon.cleanup().expect("daemon cleanup");
     });
+}
+
+/// `specs/Scheduled-Tasks.md` § Run history and § Verification points →
+/// Failure surfaces, point 27 (operator decision of 2026-11-13): a crashed
+/// scheduled run still alerts. Two clauses, each a `notify_on_failure`
+/// schedule whose run must record `Failed` and publish one
+/// `ScheduledTaskFailed`:
+///
+/// - **a real crash**: the fired task's agent (`mock-agent` with no scenario
+///   file) starts and exits non-zero. On this path (an ACP agent under the
+///   server's executor) the session is recorded `failed` or `interrupted`
+///   (NI-M7's residuals: the ACP bridge reports a crash as a failure), and
+///   either must alert. Today it is `failed`, which alerted before the
+///   decision too, so this clause guards the path end to end and the next
+///   one is the regression check;
+/// - **an interrupted session**: the session of a still-running stand-in
+///   agent is recorded `interrupted`, as the daemon records a recorder's
+///   `interrupted` for a crash, a signal it did not send or a reboot. Before
+///   the decision this ended the run as the silent `Cancelled`.
+///
+/// Stand-in: the second clause writes `interrupted` to the session row
+/// directly instead of having a recorder report it. No agent this harness
+/// can launch through the server's executor reaches `interrupted` reliably
+/// (the ACP bridge reports `failed`; a recorded agent's `interrupted` races
+/// the executor's completion sweep), and the rule under test reads only the
+/// row, which is what the daemon's application of that event writes.
+#[test]
+fn test_ni_m7_a_crashed_scheduled_run_fails_and_notifies() {
+    let mut env = Environment::new("test_ni_m7_a_crashed_scheduled_run_fails_and_notifies");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        let server = start_server(&env, false).await;
+        let schedules = Schedules { server: &server };
+
+        // Clause 1: a real crash.
+        let agents = env.crashing_agents();
+        let (id, run_id, task_id) = fire_once(&mut env, &schedules, "crashing", agents).await;
+        let ended = wait_run_end(&schedules, &id, &run_id).await;
+        let statuses = durable_session_statuses(&server, &task_id).await;
+        env.log.line(format!("crashed run: {ended:#}; sessions {statuses:?}"));
+        assert!(
+            statuses.len() == 1 && matches!(statuses[0].as_str(), "failed" | "interrupted"),
+            "vacuity: the crashing agent's session did not end as a crash: {statuses:?}"
+        );
+        assert_failed_and_notified(&server, &ended, &statuses[0]).await;
+        schedules.delete(&id).await;
+
+        // Clause 2: an interrupted session.
+        let agents = env.slow_agents("interrupted");
+        let (id, run_id, task_id) = fire_once(&mut env, &schedules, "interrupted", agents).await;
+        wait_until(
+            Duration::from_secs(90),
+            "the stand-in agent's session to run",
+            || async {
+                !durable_session_statuses(&server, &task_id).await.is_empty()
+                    && !env.pids("interrupted").is_empty()
+            },
+        )
+        .await;
+        sqlx::query("UPDATE sessions SET status = 'interrupted' WHERE task_id = ?")
+            .bind(&task_id)
+            .execute(server.state.db.pool())
+            .await
+            .expect("record the session interrupted");
+        let ended = wait_run_end(&schedules, &id, &run_id).await;
+        let statuses = durable_session_statuses(&server, &task_id).await;
+        env.log.line(format!("interrupted run: {ended:#}; sessions {statuses:?}"));
+        assert_eq!(statuses, vec!["interrupted".to_string()], "{ended:#}");
+        assert_failed_and_notified(&server, &ended, "interrupted").await;
+        // The stand-in agent this test launched would otherwise sleep on.
+        for pid in env.pids("interrupted") {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        schedules.delete(&id).await;
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// Create an every-minute `notify_on_failure` schedule named `name` running
+/// `agents`, fire it once and pause it so it fires no more; its id, the
+/// fired run's id and the run's task.
+async fn fire_once(
+    env: &mut Environment,
+    schedules: &Schedules<'_>,
+    name: &str,
+    agents: Value,
+) -> (String, String, String) {
+    let created = schedules
+        .create(&json!({
+            "name": name,
+            "schedule": every_minute(),
+            "target": { "kind": "task", "task_payload_json": env.task_request(name, agents) },
+            "notify_on_failure": true,
+        }))
+        .await;
+    let id = created["id"].as_str().expect("id").to_string();
+    env.set_clock(instant(&created["next_fire_at"], "next_fire_at"));
+    let run = schedules
+        .wait_run(&id, 90, "the fire to start its task", |r| {
+            r["target_task_id"].is_string()
+        })
+        .await;
+    let (status, _) = schedules.post(&id, "pause", &json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = assert_fired_run(&run, name);
+    (id, run["id"].as_str().expect("run id").to_string(), task_id)
+}
+
+/// The run `run_id` of schedule `id`, once it has left the in-flight states.
+async fn wait_run_end(schedules: &Schedules<'_>, id: &str, run_id: &str) -> Value {
+    schedules
+        .wait_run(id, 120, "the run to end", |r| {
+            r["id"] == json!(run_id)
+                && !matches!(
+                    r["state"].as_str(),
+                    Some("Pending" | "Provisioning" | "Running")
+                )
+        })
+        .await
+}
+
+/// `ended` is `Failed` with an error naming its session's `end`, and exactly
+/// one `ScheduledTaskFailed` names it.
+async fn assert_failed_and_notified(server: &RunningServer, ended: &Value, end: &str) {
+    assert_eq!(
+        ended["state"],
+        json!("Failed"),
+        "a crashed scheduled run is a failure, not a silent Cancelled: {ended:#}"
+    );
+    assert!(
+        ended["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(&format!("session(s) {end}"))),
+        "the run's error names the {end} session: {ended:#}"
+    );
+    let run_id = ended["id"].as_str().expect("run id").to_string();
+    let published = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT CAST(payload AS TEXT) FROM notifications WHERE kind = 'ScheduledTaskFailed'",
+        )
+        .fetch_all(server.state.db.pool())
+        .await
+        .expect("notifications")
+        .into_iter()
+        .filter(|payload| payload.contains(&run_id))
+        .count()
+    };
+    wait_until(
+        Duration::from_secs(30),
+        "the ScheduledTaskFailed notification",
+        || async { published().await > 0 },
+    )
+    .await;
+    assert_eq!(
+        published().await,
+        1,
+        "one ScheduledTaskFailed per failed run"
+    );
 }
 
 /// The out-of-process [`ah_scheduled_tasks_runtime::RestFireDispatcher`]

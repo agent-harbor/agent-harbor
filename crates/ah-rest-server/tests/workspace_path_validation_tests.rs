@@ -32,6 +32,7 @@
 //! - OWASP Path Traversal: https://owasp.org/www-community/attacks/Path_Traversal
 //! - CWE-22: Improper Limitation of a Pathname: https://cwe.mitre.org/data/definitions/22.html
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write;
 use std::net::TcpListener;
@@ -161,7 +162,7 @@ fn git_cmd(repo_path: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("run git command");
 
     assert!(

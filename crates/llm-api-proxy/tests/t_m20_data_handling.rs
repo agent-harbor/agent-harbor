@@ -23,6 +23,7 @@
 //! nanosecond clock plus the pid and therefore cannot appear in any compiled
 //! artifact.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Output};
 #[cfg(unix)]
@@ -49,7 +50,7 @@ fn launch(out_dir: &Path, grant: Option<&str>, extra: &[&str]) -> Output {
         Some(v) => cmd.env("AH_THIRD_PARTY_GRANT", v),
         None => cmd.env_remove("AH_THIRD_PARTY_GRANT"),
     };
-    cmd.output().expect("the launcher binary runs")
+    cmd.reliable_output().expect("the launcher binary runs")
 }
 
 fn entries(dir: &Path) -> Vec<String> {
@@ -746,6 +747,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        spend_gate: None,
         notification_injector: None,
         task_tracker: None,
         collection_mode: None,
@@ -813,6 +815,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        spend_gate: None,
         notification_injector: None,
         task_tracker: None,
         collection_mode: None,

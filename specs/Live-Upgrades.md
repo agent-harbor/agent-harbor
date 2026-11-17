@@ -509,7 +509,7 @@ _Amended in LU-M4:_
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
   Until then a check that overlaps an agent upgrade can fail, and that viewer
   keeps its build until the next current build. _Amendment (LU-M6 viewer gap,
-  proposed by the LU-M6 session; awaiting approval):_ the wait is built for a
+  approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the wait is built for a
   viewer that sees the frame: while the placeholder of an agent upgrade
   stands, the viewer starts no upgrade of its own. A check that began before
   the frame can still fail, and then the rule above applies.
@@ -762,6 +762,20 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
   of more than three extra rows read as unknown and block (an open item,
   LU-M5).
+  _Amendment (LU-M6 dim suggestion, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ text the terminal draws dim (faint, SGR 2) in the input row of
+  an agent whose declaration's `draft` says so (`ScreenDimSuggestion`: Claude
+  Code, which can draw a suggestion after the prompt of an empty input line)
+  is that suggestion, not typed text, and is not part of the draft. The
+  runner takes the input row's cell attributes from the terminal model it
+  already keeps: an empty composer showing a suggestion reads as empty, at
+  the checkpoint and when the line is read back after it is cleared for the
+  quit (§ Stop and resume), and text typed before a dim tail is the draft
+  alone. The prompt and the composer's edges are found from the text
+  whatever its attributes, and an input row whose prompt glyph is itself dim
+  is not readable. Every other agent's input row is read as text (codex's
+  placeholder stays matched by `EmptyOnly`). The suggestion's appearance in a
+  real Claude Code is not measured yet; the rule is modelled on dim-SGR
+  rendering.
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the
@@ -856,6 +870,12 @@ from the code or the specs but not yet observed.
 >   and its sessions reach no `eager` checkpoint until one is verified. Codex
 >   and OpenCode reach one only with the takeover transport
 >   (`interactive_background` enabled, not `mode = "monitor"`).
+>   _Amendment (LU-M6 other agents, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the takeover transport is necessary, not sufficient. No
+>   declaration but Claude Code's has a `sub_agent_report`, so `sub_agents`
+>   is unobservable for every other agent (§ Safe checkpoint) and their
+>   sessions reach no `eager` checkpoint with it either, until a sub-agent
+>   signal is declared and measured
+>   (`issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org`).
 > - Only the native recorder runs the agent under the supervisor; the
 >   passthrough recorder has no tree to read, and observes neither class
 >   through it. macOS has no reader yet (`tool_executions` unobservable there
@@ -1067,7 +1087,7 @@ authoritative:
 
 | Agent       | `turn_end_report`                                                               | `resume`                           | `background_store` (watchers, schedules)                                                                                                                                                                                                                                        | Resume in code today                                                                  |
 | ----------- | ------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Claude Code | `Stop` hook; `SubagentStop` for sub-agents                                      | `claude --resume <id>`             | background shells are relay keepers (reparented to the supervisor) and Monitors are non-relayed shell children of `claude` (verified); neither survives a restart; scheduled wakeups and crons are agent state AH cannot see (assumption: readable only through the transcript) | ✓ `ah-core/src/session_forker.rs`, `ah-cli/src/session_resume_archived.rs`            |
+| Claude Code | `Stop` hook; sub-agents from the task ledger                                    | `claude --resume <id>`             | background shells are relay keepers (reparented to the supervisor) and Monitors are non-relayed shell children of `claude` (verified); neither survives a restart; scheduled wakeups and crons are agent state AH cannot see (assumption: readable only through the transcript) | ✓ `ah-core/src/session_forker.rs`, `ah-cli/src/session_resume_archived.rs`            |
 | Codex       | `notify` `agent-turn-complete`, rollout `task_complete` (pending tools tracked) | `codex resume <id>`                | assumption: background terminals in the rollout                                                                                                                                                                                                                                 | ✓ same places                                                                         |
 | Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
@@ -1128,8 +1148,8 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     manager).** A host with a driver can still be unable to exercise one
     check for one agent: agy's hooks run none against the mock, so it has no
     `turn_end_report` reading, and a declared signal that the scenario does
-    not exercise (`sub_agent_report`, `background_command`, `watcher_class`
-    for Claude Code) has no reading either. Such a check is
+    not exercise (`background_command` and `watcher_class` for Claude Code)
+    has no reading either. Such a check is
     `ProbeUnavailable` **for that check**, and the driver gives the reason. It is
     never `false` (the executable did not fail it) and never skipped (a
     declared signal that nothing observed would otherwise pass). A version
@@ -1141,6 +1161,24 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     a failure of a later one. A `turn_end_report` reading counts only when
     the turn reached the idle prompt; a hook that fires on a turn that
     never ended is not a reading.
+  - **The sub-agent check (NI-M5, 2026-11-13).** Claude Code's
+    `sub_agent_report` is the task ledger (Session-Activity-States.md
+    § The task ledger, T1 and T4), measured against real Claude Code 2.1.312
+    in the NI-M5 lab. The driver exercises it with a scenario of its own, in
+    a scratch home and against a mock of its own: the agent's main turn
+    starts a background sub-agent through its `Agent` tool, and the
+    transcripts it writes, replayed through the ledger as the recorder reads
+    them, must hold that one sub-agent after its launch, and the line that
+    first notifies its end must be the one that ends it. The check gives a
+    verdict only on a turn that ran through: the agent answered the launch
+    at its idle prompt and a task notified, so the transcripts hold what the
+    ledger is judged on. Then a sub-agent the ledger does not count, or does
+    not end at its notification, fails the check. A turn that did not get
+    that far (an agent that never drew its prompt, a dialog the lab did not
+    expect, a mock that answered otherwise) and a lab that cannot run the
+    scenario leave the check unavailable, with the reason: neither says
+    anything certain about the ledger. An agent the lab drives no sub-agent
+    for has no reading.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
@@ -1221,7 +1259,14 @@ The daemon recomputes what a **new** launch of each running session's agent
 would resolve now when it lists or shows the session: at most every 10
 minutes per session, and at once after the activation store's current
 version changes. (A recheck that runs without a read, which the `eager`
-policy needs, comes with it.) It uses the resolution every agent launch uses
+policy needs, comes with it.) _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_
+the `eager` trigger looks at each running
+session every 30 s and acts on the judgement the daemon holds. A judgement
+stands for 10 minutes, whoever asked for it (a session list or `ah upgrade
+status` read judges the session too), so an agent installed after the last
+judgement is acted on within 10 minutes and one tick of the install, not at
+once; a test that installs an agent must do so before anything reads the
+session through the daemon. It uses the resolution every agent launch uses
 (`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
 which every executor resolves its binary), fed the recorded `resolution`
 rather than the daemon's own environment: the override when one was set,
@@ -1388,8 +1433,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    step 3 does about it is for that step to say. `RunnerReplacing` goes to the
    followers connected at the fence and is not kept in the backlog replayed to
    later attachers.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ the viewer's side of the fence, for a viewer of the runner's own
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the viewer's side of the
+   fence, for a viewer of the runner's own
    session socket (the local route), is this:
    - **Placeholder.** On `RunnerReplacing` it holds the agent's output off the
      terminal (the screen model keeps following it) and draws the placeholder
@@ -1440,8 +1485,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ no `RunnerReplaced` frame exists (step 6), so the viewer reads
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no `RunnerReplaced` frame exists (step 6), so the viewer reads
    "since the last `RunnerReplaced`" as "since it last connected to a runner
    that served it", and the rule as follows. The runner tells followers the
    session ended only by its exit frame (`PtyExit` or `ExitStatus`), which it
@@ -1453,11 +1497,14 @@ from, to }`. From this frame on, viewers draw the placeholder
    after `RunnerReplacing` is the hand-over and not the session's end; with no
    `RunnerReplacing` it is a session that ended with no reported status, as
    before. A viewer that cannot reach a new runner within its reconnect window
-   (step 6) says that no new runner answered, and ends with status 75 if it is
-   a `--launched` viewer, rather than reporting the unreported-status failure
-   (1): the session may still resume or be recovered, and the viewer cannot
-   tell. A viewer that is not `--launched` has no agent status to report, so,
-   as for any ended attach, it prints the message and exits 0.
+   (step 6) says that no new runner answered, and ends with status 75, rather
+   than reporting the unreported-status failure (1): the session may still
+   resume or be recovered, and the viewer cannot tell. _Amendment (LU-M6 viewer
+   gap, approved by the operator on 2026-11-12, via the manager
+   agent-upgrades):_ this holds for every viewer, `--launched` or not; it
+   replaces "ends with status 75 if it is a `--launched` viewer ... a viewer that
+   is not `--launched` ... exits 0". The other ends of an attach that is not
+   `--launched` still exit 0.
    _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
@@ -1467,7 +1514,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      the 30 s count starts there. When it ends with the agent still running,
      the runner retires the tree with the termination its own Stop uses
      (`SIGTERM`, then `SIGKILL` after that termination's grace).
-   - **Late input** (proposed; awaiting the operator: a turn ended after 30 s). Input that reached the agent after the fence (the gate's
+   - **Late input** (a turn ended after 30 s; approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades). Input that reached the agent after the fence (the gate's
      late writes) was delivered, so the agent may be mid-turn or have text in
      its composer. The quit is typed anyway; if the agent has not exited in 30 s
      the retirement ends the turn, which resumes from the transcript like any
@@ -1475,16 +1522,53 @@ from, to }`. From this frame on, viewers draw the placeholder
    - **The exit is the hand-over.** The agent's exit while the stop is under way
      sends the followers no `PtyExit`, the daemon no `ExitStatus` or terminal
      status, and records no exit state: the followers keep the placeholder.
+     _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+     the launch that hosts the old runner (`ah <agent> --detach`, or a recorded
+     `ah <agent>`) settles the session when its recorder returns: the row's
+     status, the stored report, `session.finished` and the release of the run
+     directory. A recorder whose agent's exit was the hand-over leaves the
+     launch **nothing to settle**, whether the runner ends 0 (the new runner
+     confirmed its resume) or 75 (the rollback's runner did, § Failure and
+     rollback): the session did not end, and its row stays `running` for the
+     runner that carries it on. A rollback that failed leaves the launch the
+     terminal status `interrupted`, which it keeps as it keeps any recorder's.
+     Found by `eager_upgrade_resumes_conversation_claude`, where the old runner's
+     exit ended the row `completed`: `ah upgrade status` and `ah session list
+--running` lost the session, and `ah session prompt` tried to resume it by
+     forking its workspace. The runner that ends the session settles it
+     instead: a runner that adopted a session (the new runner, or the rollback
+     runner) takes over the launch's settlement. It writes the run directory's
+     owner marker with its own pid, so the marker names a runner that lives, and
+     when its agent ends the session it finishes the launch's report, publishes
+     `session.finished` and ends the row; a runner that stands down, or hands
+     over again, settles nothing. What is not built: the agent's final message
+     of a detached run is recovered from the launch's log, which the adopting
+     runner does not write, and a run whose adopting runner dies leaves its
+     report `running` (the daemon still ends the row `interrupted`):
+     `issues/2026-11-12-the-final-runner-of-an-upgraded-detached-launch-settles-no-report-or-finished-notification.org`.
    - **Runners that cannot be replaced** answer the daemon `aborted`, before
      the fence, with a reason: `quit-unknown` (the declaration names no quit),
      `resume-unsupported` (the runner's command is not an `ah <agent>
 --no-record` launch the resume argv can be derived from),
      `embedded-viewer` (the recorder draws its viewer in its own process: it
-     is the viewer, and a viewer is not replaced), `private-session-socket` (the
-     recorder is nested in another and serves a socket of its own) and
-     `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
-     service, which would stop the successor with it: starting the successor
-     as a unit of its own is not built yet).
+     is the viewer, and a viewer is not replaced) and `private-session-socket` (the
+     recorder is nested in another and serves a socket of its own).
+     _Amendment (LU-M6 unit-hosted runners, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the reason `unit-hosted-runner` (the runner is a
+     transient `ah-runner-*` user service, which would stop a successor that
+     is its child) is withdrawn: such a runner starts its successor as a unit
+     of its own (step 4, "Where the program comes from"), so it is replaced.
+     _Amendment (LU-M6 hand-off fields, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ and `sandbox-not-adoptable` (the launch runs its
+     agent in a sandbox, or whether it does cannot be told from the runner's
+     command). The sandbox and its mounts are provisioned by the runner's
+     command, the inner `ah <agent>` launch, and die with the agent, so the
+     resume argv of step 4 would provision a new sandbox rather than adopt
+     the old one, losing what only the old one held (an overlay's upper
+     layer). Until a backend's sandbox can be adopted (§ Open questions,
+     "Sandboxed sessions") the hand-over is refused for every sandboxed
+     launch, and the hand-off's sandbox and mount identities stay empty.
+     Agent launchers sandbox by default, so this leaves only `--no-sandbox`
+     launches (and those whose native bypass flag turns the sandbox off)
+     replaceable until then.
      _Amendment (LU-M6 slice 2b part 2 review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The composer is emptied first.** The quit is a line typed at the idle
      prompt, so text already in the composer would become part of it
@@ -1497,7 +1581,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      cleared too. When the line does not read empty the transition aborts:
      `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
      is never typed.
-     _Amendment (second review, proposed; awaiting the operator, as a product-level choice: an upgrade that aborts for a long draft):_ the keys are
+     _Amendment (second review, a product-level choice: an upgrade that aborts for a long draft; approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the keys are
      written only to a line the runner reads whole (empty, or one row of text).
      A line the screen shows only in part (more than one row, a collapsed
      paste) aborts with `draft-unreadable` **before any key is typed**, since
@@ -1515,8 +1599,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      the hand-off file and the upgrade state directory, releases the fence
      (a later `PrepareUpgrade` runs), records `session.upgrade.aborted
 { reason }` and answers the daemon `UpgradePrepared { aborted, reason }`
-     again. _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session;
-     awaiting approval):_ the followers' placeholder is lifted by
+     again. _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the followers' placeholder is lifted by
      `RunnerReplacingAborted`, which the runner sends to its followers at the
      abort (step 2), so the viewer needs no other frame. (This replaces "the
      viewer-side handling of `RunnerReplacing`, which is an open issue".)
@@ -1547,7 +1630,18 @@ from, to }`. From this frame on, viewers draw the placeholder
    (`ah claude … -- --resume <id>`), and a launch that resumes the
    conversation it pins adds neither `--session-id` nor `--fork-session`:
    Claude Code continues the session under its own id, and the launch's
-   monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
+   monitor bootstrap names that id. The new runner takes the session the
+   resume continues from that argv (`-- --resume <id>`, as the `ah claude`
+   launcher does) and has its recorder follow it (`--resume-native-session`):
+   its transcript exists before the new runner starts, so the session watcher
+   follows it only when told to (AHR-Event-Fusion, "Native Session Ownership
+   Invariant"), and while it follows no transcript the task ledger's classes
+   are unobservable (Session-Activity-States.md T0), so the resume of an
+   agent that writes nothing on resume would never be confirmed. Reading it
+   from the argv, not from a new hand-off field, serves a hand-off written by
+   the build before.
+   _Amendment (LU-M6, proposed 2026-11-13, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades; it follows from rule T0 and
+   changes no behaviour a person sees)._ _Amendment (LU-M6 slice 2): the original
    text had the runner remove the identity flag from its own argv, which does
    not hold for the inner-launch shape. Approved by the manager agent-upgrades
    on 2026-11-10, under the operator's delegation._
@@ -1562,11 +1656,40 @@ from, to }`. From this frame on, viewers draw the placeholder
      The successor is started with the detached-spawn primitive the daemon
      uses (`setsid`, no terminal, its log appended to the run directory), so it
      is in a process group of its own.
+     _Amendment (LU-M6 unit-hosted runners, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ a runner that is itself a transient `ah-runner-*`
+     user service (§ Who starts the runner) starts its successor, and a
+     rollback runner, as a unit of its own instead, named for the new
+     runner's generation (`ah-runner-<session-id>-<runner_generation>`, rule
+     1 there), with its log appended to the same file. A child of the old
+     runner would be in the old runner's unit, and the user manager stops
+     everything in a unit when its main process exits
+     (`KillMode=control-group`), which the old runner does once the new one
+     has resumed. The unit is `Type=exec`, so `systemd-run` returns once the
+     new runner is executed. Its environment is the old runner's, without
+     the variables a detached spawn drops and without those the user manager
+     sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …). It is
+     passed as the unit's `EnvironmentFile`, in systemd's format, written
+     `0600` and exclusively into the runner manifests directory and deleted
+     by the old runner once `systemd-run` has returned. That is what the
+     first launch does too (`ah-cli`, `launch_detached_run_in_user_unit`),
+     and it **diverges from rule 2**: the file is not NUL-separated, not in
+     the session's run directory, not read and deleted by the runner, and a
+     value with a line break, or one that is not UTF-8, is left out. The
+     unit's name is not recorded in the runner manifest either (rule 5).
+     Both are open: `issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org`.
+     The old runner knows the new one by its unit and its main process's
+     start time, and stops it through the user manager (`systemctl --user
+kill`), never by pid or process group: the manager reaps a unit's main
+     process at once, so its pid can name another process.
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
-     resume option and the native session id are appended after the `--`
-     (`-- --resume <id>`), after any `--` arguments the launch already had,
+     agent's own resume of the native session id, rendered from its entry in
+     the recovery capability registry
+     ([Agent-Session-Supervision.md §6](Agent-Session-Supervision.md#6-versioned-recovery-capability-contract);
+     the `resume` of its declaration, § Per-agent declarations), is appended after the `--`
+     (`-- --resume <id>` for Claude Code, `-- resume <id>` for Codex), after
+     any `--` arguments the launch already had,
      except an earlier selection of a conversation among them: the launch of
      a runner that a hand-over started carries a `--resume`, and it is replaced,
      not repeated. _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
@@ -1584,6 +1707,14 @@ from, to }`. From this frame on, viewers draw the placeholder
      names where the successor writes its generation manifest. `ah agent record --adopt
 <file>` applies them before it builds its monitor, so a flag the file
      carries needs no command line.
+   - **Its ledger** (operator decision, 2026-11-13). Before it takes a
+     transcript line of its own, the successor rebuilds Claude Code's task
+     ledger from the ledger projections its predecessors recorded in the
+     `.ahr` (Session-Activity-States.md T10). The ledger's classes are
+     unobservable until the rebuild is complete and the watcher follows the
+     resumed transcript (above), and they block the next checkpoint until
+     then. A rebuild that cannot be read keeps them unobservable until the
+     first quiescent turn end of the resumed transcript (T10).
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the
@@ -1641,8 +1772,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder and flush the keystrokes they buffered on the
    new runner's first frame, and draw its screen snapshot as it arrives.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ no frame announces the new runner to the followers (the old runner
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no frame announces the new runner to the followers (the old runner
    has released the socket, and `RunnerReplaced` reaches the old runner through
    the manifest alone), so the viewer learns of it by connecting. After
    `RunnerReplacing`, when its connection closes, a viewer of the runner's own
@@ -1679,17 +1809,25 @@ from, to }`. From this frame on, viewers draw the placeholder
      (`{id}.{generation}.upgrade/draft/`, 0600). After the confirmation the new runner types
      it back as one bracketed paste, without submitting it, and deletes the
      file. A draft that was not readable whole is not restored; the log says so.
-   - **At the resume deadline** (120 s without `resumed`) the old runner,
-     until the rollback of § Failure and rollback is built, records
-     `session.upgrade.failed { reason: "resume-not-confirmed" }`, deletes
-     nothing, and exits with status 75 (`EX_TEMPFAIL`).
+   - **At the resume deadline** (120 s without `resumed`) the old runner
+     records `session.upgrade.failed { reason: "resume-not-confirmed" }`, and
+     takes the session back (§ Failure and rollback). _Amendment (LU-M6 slice
+     3b, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ this replaces
+     "until the rollback is built, deletes nothing and exits with status 75":
+     the old runner still ends with status 75 (`EX_TEMPFAIL`; the choice
+     between 75 and 0 for a rolled-back upgrade is not made here), but only
+     after the rollback has been tried.
    - **Failure reasons.** `session.upgrade.failed { reason }` carries a code,
      from both recorders (the headless runner and the native one):
      `resume-not-confirmed` (the deadline), `successor-spawn-failed` (the new
      runner could not be started) and `successor-exited` (it ended before it
      said `resumed`). At the deadline the old runner first stops the new runner
      it started (`SIGTERM`, then `SIGKILL`), so no two runners hold the session;
-     rolling back is § Failure and rollback's.
+     rolling back is § Failure and rollback's. _Amendment (LU-M6 slice 3b,
+     approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the stop of a new
+     runner that still runs is the stand-down of § Failure and rollback (a
+     `SIGUSR1` and, after 10 s, `SIGKILL` of its process group), not `SIGTERM`,
+     which a runner reads as a request to end the session.
    - **Reading `resumed`.** The old runner accepts the new runner's manifest
      only when its `session_id`, `runner_generation` and `pid` are the ones it
      expects and the file is owned by the user running the old runner; the
@@ -1713,6 +1851,107 @@ runner generations, with the upgrade events between them), hub identity and
 priority. Event sequence numbers continue across generations: the new runner
 starts at the old runner's last emitted frame sequence plus one, read from
 the final manifest.
+_Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+the last emitted frame sequence is **exact**, not a reading taken after a
+pause: an event is numbered when the uplink queues it, before any attempt to
+send it, and the runner reads the number only after every event it handed to
+the uplink has been numbered (the hand-over waits for that, not for a fixed
+time). A number read earlier than that undercounts when an event is in flight
+(a daemon that is slow to read): the successor's first event then takes the
+number of the one still in flight, and the daemon, which drops a sequence it has
+seen, loses one of the two.
+
+**What the daemon does with the runner's frames.**
+_Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+the daemon is the authority of the session's execution epoch
+(Agent-Session-Supervision.md §7.5; the durable per-session epoch store the
+daemon's database holds, `session_execution_epochs`), and the runner, which has
+no database and cannot know whether its successor is adopted, is not. So the
+daemon reads `RunnerReplacing` and `UpgradePrepared` (it only noted them
+before) and does the following; the runner's own `session.upgrade.*`
+observations stay what they are, the runner's evidence, and the daemon's
+records are written into the same recording, between them.
+
+- **The fence advances the epoch, once.** On `RunnerReplacing` from runner
+  generation `g` the daemon advances the durable epoch by one, `e` to `e+1`,
+  and records `session.upgrade.fenced { generation, epoch, from, to }` in the
+  session's recording. The record is written **before** the advance and names
+  the epoch the advance will give, so a daemon that goes away between the two
+  leaves a record the next one makes good (below): the epoch is brought up to the
+  record at the adoption, never past it. A `RunnerReplacing` for a generation whose fence is
+  still open (a frame delivered twice) changes nothing. The epoch is not the
+  runner generation: `runner_generation` counts runner processes (a hand-over
+  adds one, a rollback's runner adds two), the epoch counts fences (each fence
+  adds one, each rollback adds one), and neither is derived from the other.
+  The event carries the epoch, the manifest carries the generation.
+- **The daemon appends the profile change, at the adoption.** The event is the
+  daemon's decision to adopt the successor (§7.5 step 6), not the runner's
+  report, so it is the daemon that appends it, when the new runner's
+  `session.upgrade.completed` (written only once the resume is confirmed,
+  step 6) reaches it. It is appended under the epoch of the fence it closes
+  (`SessionEventStore::append_session_fenced`'s admission), so that a
+  `completed` that arrives after a newer epoch exists (the transition was
+  rolled back, or fenced again) appends nothing: a successor that was
+  superseded cannot adopt itself.
+- **The replaced runner's own writes stay.** The runner's recording events, its
+  `session.upgrade.*` observations and its terminal bytes are the hand-over's
+  record and the one recording's content, so they are accepted after the fence,
+  as step 5 needs (the old runner's last events are why the final manifest
+  carries a sequence). What the epoch fences is what the daemon decides: the
+  profile change above. A runner's frames carry no epoch (a registration names
+  the session, not a generation), so a terminal status from a replaced runner
+  while its successor lives is not rejected by epoch; recorded as an open
+  issue (`issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org`).
+- **An abort after the fence withdraws it.** `UpgradePrepared { aborted }`
+  while a fence is open (the failures of step 3's amendment: the runner
+  releases the fence and stays) closes the fence: the source was never stopped,
+  so the epoch the fence granted is the source's again, and the epoch is not
+  advanced a second time (§7.5 has no abort between the fence and the stop; this
+  reads it as the degenerate rollback to the same checkpoint). No profile change
+  is appended, since no version changed. The next `RunnerReplacing` is a new
+  fence and advances the epoch again. Epochs therefore count fences, and
+  `SessionExecutionProfileChanged` events count completed transitions and
+  rollbacks: an upgrade that aborted twice and then completed leaves three
+  epochs and one event.
+- **`UpgradePrepared { aborted, reason }` is shown on the session** (product-level, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades: that an aborted preparation reads
+  `failed (<reason>)` until the pending change changes, and that `input` does
+  not). The daemon
+  keeps the latest answer of each session's runner and carries a reason that is
+  not the retried `input` on the session's detail and list responses as
+  `agent_upgrade_failed: "<reason>"` (additive, absent when none), so the
+  `UPGRADE` column and `ah upgrade status` print `failed (<reason>)` over
+  `pending agent …`. `input` is not a failure: the runner waits for its next
+  checkpoint and answers again, so the session reads `pending` as before. The
+  mark is cleared by a new `PrepareUpgrade`, by a fence, and when the session
+  ends. The clearing is done where the daemon sends the request
+  (`VersionTransitions::note_requested`), so every sender clears it: the eager
+  trigger, which sends only when the pending change changed, and `ah upgrade
+<agent>` when it is built (it is not yet: it must send through that path, and
+  it is not held back by the trigger's once-per-change rule). The eager trigger already asks once per
+  pending change, so an aborted change is not asked again; nothing else needs
+  de-duplicating. The mark lives in the daemon's memory: after a daemon restart
+  it is rebuilt by the single request the trigger sends again for each pending
+  change, which the runner answers with the same reason.
+- **A daemon that restarts between the fence and `resumed`.** The epoch is
+  durable and the fence is recorded in the recording, so the new daemon needs no
+  memory of the old one: when `completed` arrives and the daemon holds no fence
+  for the session it reads the last `session.upgrade.fenced` of the recording
+  that no later record closed, and appends the profile change under its epoch,
+  advancing the durable epoch only if it is behind the record. What closes a
+  fence is `session.upgrade.aborted`, `session.upgrade.rolled_back` or the
+  daemon's own `session.execution_profile_changed`; the runner's
+  `session.upgrade.completed` closes nothing by itself (it is what the daemon
+  adopts on), and `session.upgrade.failed` leaves the fence open for the rollback
+  that follows it. A recording the daemon cannot read leaves the session's fence
+  unknown: it decides nothing about it until the recording reads, and does not
+  read it as "never fenced". When there is none (the `RunnerReplacing` frame went while no daemon was there, and is
+  not resent), the `completed` itself fences and adopts: one advance and one
+  event.
+- **A resume that is not confirmed** (`session.upgrade.failed`) appends no
+  profile change, and nothing is adopted under that fence any more (a later
+  `completed` of the failed successor appends nothing); the fence stays open only
+  for the rollback that follows it (`session.upgrade.rolled_back`: § Failure and
+  rollback), which is accepted once. The epoch stays advanced.
 
 **Known behaviour: concurrent resumes of one conversation.** Because the
 resume goes through the inner launch with the agent's own resume option
@@ -1750,6 +1989,105 @@ Both upgrade policies authorize an automatic rollback ([OD-11](#od-11-automatic-
   manifest and the hand-off file, and performs step 4 itself with the
   capsule's environment (allowlist plus secret references), recording that
   the environment was reconstructed.
+
+_Amendment (LU-M6 slice 3b, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+the rollback as built, which the first two bullets above leave open. It is the
+old runner's, in both recorders, and it runs after the old runner has recorded
+`session.upgrade.failed { reason }` (the reasons of step 6, "Failure reasons").
+
+- **Stand down.** The old runner asks a new runner that still runs to stand
+  down with `SIGUSR1`. A new runner reads that only until its resume is
+  confirmed (afterwards the signal is ignored, as nothing may take a confirmed
+  session back). It retires its agent's tree, tells no follower and no daemon
+  that the session ended, closes the `.ahr`, releases the session socket
+  without removing it, writes its manifest `final` with
+  `last_emitted_frame_seq`, and exits. The same stand-down is what a new runner
+  does **by itself** when the resumed agent exits before `resumed` and nothing
+  asked it to (a Stop, a termination signal or the daemon's shutdown still end
+  the session normally): the exit of an agent that never reached its idle
+  prompt is a failed resume and not the session's end, so a new agent that dies
+  at once sends no terminal status. After 10 s the old runner kills the new
+  runner's tree. _Amendment (LU-M6 slice 3b review fixes, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ the tree is **not** the new runner's process
+  group: the recorder starts the agent on a pseudo-terminal as the leader of a
+  session of its own, so a `SIGKILL` of the runner's group leaves a live agent
+  behind. The old runner therefore keeps the descendants of the new runner it
+  has seen (their pid with start time, read from `/proc` while it waits and
+  again before it kills), and after the kill checks that every one of them, and
+  the group, is gone (for up to 3 s). Processes that are still there fail the
+  rollback with `new-agent-still-running` **before** any file is restored, so no
+  second agent is ever started beside a live one. Where the platform offers no
+  process tree to read (anything but Linux for now), only the group is known.
+  The manifest of a new runner is read again before every signal that kills:
+  one that says `resumed` by then confirmed in time, is not killed, and the
+  upgrade has succeeded (the same for the rollback runner). A new runner that
+  has ended, or was never started, is not asked to stand down.
+- **Restore.** The old runner copies every file saved at step 1 back over its
+  original, each through a temporary file in the original's directory and a
+  rename, and never over a link; the temporary file is created exclusively, so
+  a link planted at its name is not followed. A session file that the store
+  names through a link (a Stow or Nix-linked store) is resolved when it is
+  saved, and the file it leads to is what is saved and restored (the link stays
+  a link). A new runner that was never started never ran the new executable, so
+  nothing is restored for it. Files the new executable added are not
+  deleted. A file that cannot be restored fails the rollback
+  (`native-files-not-restored`): starting the previous executable on a
+  half-restored session would be worse than stopping.
+- **Start.** The previous agent is the executable the old runner's agent file
+  recorded; the old runner reads the record when it plans the stop, before a
+  new runner can overwrite the file. The rollback pins the recorded canonical
+  path through the agent's override variable (for Claude Code
+  `AH_CLAUDE_BINARY`, the record's `override_env_var`), which the new runner's
+  inner launch resolves before anything else, so the resume runs that file and
+  not what a new launch would resolve. A previous executable that is gone, or
+  that is not the file the record identified (an install overwrote it in
+  place), or a record that names no override variable to pin it through, fails
+  the rollback (`previous-executable-unusable`); a Nix store
+  path never changes in place, so it is always the recorded one. The runner is
+  the old runner's own executable, the previous build. The hand-off is the
+  step-4 hand-off rewritten for the rollback: generation `+2` (the failed
+  new runner held `+1`), the old runner's final manifest as predecessor (whose
+  generation is two behind, which the adoption accepts for a hand-off that
+  names a rollback reason), the same resume argv, and `rollback_reason`. The
+  rollback runner's frame numbering continues after the highest number the old
+  runner (which sent `failed` first) or the stood-down new runner (its final
+  manifest) used; when the new runner had to be killed and so could not say,
+  the numbering skips 1,000,000 (also when this runner has used no number of
+  its own), so the daemon, which drops a number it has
+  seen, loses none of the rollback runner's events.
+- **Confirm.** The rollback runner confirms its resume as step 6 says (the same
+  120 s), restores the draft the old runner kept (§ Safe checkpoint), moves its
+  manifest to `resumed`, and then records `session.upgrade.rolled_back {
+reason }`, where `reason` is the code of the failure that led to the rollback.
+  It writes no `session.upgrade.completed`, so the daemon never reads a
+  rollback as an adoption. On `resumed` the old runner deletes what the
+  transition left (the hand-off, the upgrade state directory, the failed new
+  runner's manifest and claim) and ends.
+- **The rollback fails too.** A rollback that cannot restore the files, whose
+  previous executable is unusable, whose runner cannot be started, ends before
+  `resumed` or is not confirmed in time (`native-files-not-restored`,
+  `previous-executable-unusable`, `rollback-spawn-failed`, `rollback-exited`,
+  `rollback-not-confirmed`, `new-agent-still-running`) ends the session `interrupted`: after the rollback
+  runner (if any) has been stood down, the old runner records
+  `session.upgrade.rollback_failed { reason, resume_command }` (the command is
+  the agent's own, for Claude Code `claude --resume <native id>`, and is
+  written to the runner's log too), sends the daemon the terminal status
+  `interrupted`, and ends with status 75. The viewers that were waiting see no
+  runner and end as step 3's viewer amendment says.
+- **No retry.** The pending upgrade that failed is not asked again: the trigger
+  asks once for each pending change. _(Product-level, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades: that a rolled-back session reads `failed (<reason>)` in the
+  `UPGRADE` column and in `ah upgrade status`, as an aborted preparation does,
+  until a new `PrepareUpgrade` or a fence clears it.)_ The daemon sets the
+  mark when it reads `session.upgrade.rolled_back`, with the reason the event
+  carries.
+- **Not built in this slice.** The pin of the previous executable (the launch
+  override and its note of the original) is in the environment of the rollback
+  runner's resume launch and is inherited by what the agent starts, so a nested
+  `ah <agent>` inside the session resolves the pinned executable; scoping it to
+  the resume launch needs a launcher-level pin parameter, because the agents
+  re-resolve their executable from the override in several places. The viewer does not print the native resume
+  command (it learns of the rollback's failure only as a runner that never
+  answers); the hub and the WebUI carry neither `failed (<reason>)` nor the
+  `interrupted` attention; the runner-dies-mid-upgrade recovery by the daemon.
 
 ## Which Binaries a Restart Uses
 
@@ -1834,6 +2172,28 @@ Agent-Session-Supervision.md §7.5 with three differences.
    `kind: "version"`, `from` and `to` (executable identity and version for
    the agent, installed version for the runner).
 
+   _Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+   the event is the activity observation `session.execution_profile_changed`
+   in the session's recording, appended by the daemon at the adoption (§ Stop
+   and resume, "What the daemon does with the runner's frames"), with this JSON
+   payload:
+
+   ```json
+   { "kind": "version", "subject": "agent" | "runner",
+     "from": { "version": "2.1.312" | null, "executable": "/…/claude" | null },
+     "to":   { "version": "2.1.320" | null, "executable": "/…/claude" | null },
+     "epoch": 1, "rollback": true, "reason": "resume-not-confirmed" }
+   ```
+
+   `rollback` and `reason` are present only on a rollback. A version the
+   daemon does not know is `null`, never a guess (the daemon judges a pending
+   upgrade without running the new executable, and the runner reports `?` when
+   it has no version). One transition appends one event with `subject: "agent"`,
+   and a second with `subject: "runner"` when the runner's installed build
+   (its runtime root, `version`) is not the one the new runner starts from
+   (`executable`: its `ah` launcher); both carry the epoch of the fence they
+   close. A runner that was never asked for a runner move appends none.
+
 Everything else is §7.5: the epoch advances at the fence, the source's
 runtime references are retired only after their cleanup predicates are
 proven, and a failure after the fence leaves the obligation open.
@@ -1845,6 +2205,17 @@ transition's rollback
 checkpoint" §7.5 allows, authorized in advance by the session's upgrade
 policy, and it appends `SessionExecutionProfileChanged { kind: "version",
 rollback: true }`. Both policies authorize it.
+
+_Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+the rollback adds, on the daemon, one epoch and one event. When the runner that
+rolled the session back reports `session.upgrade.rolled_back { reason }`
+(LU-M6 slice 3b builds the rollback; the daemon's half is built now), the daemon
+advances the epoch again (`e+1` to `e+2`: the rollback is "yet another epoch
+from the same checkpoint") and appends `session.execution_profile_changed` with
+`rollback: true`, `reason`, `from` the version the failed transition moved to
+and `to` the version of the source it restored, under the new epoch. The
+successor that failed is thereby stale: a `completed` of it that arrives later
+appends nothing (§ Stop and resume).
 
 ### When an old version may be collected
 
@@ -1988,6 +2359,12 @@ Serves: LU-AREQ3, LU-AREQ6.
     `policy` line, and the policy reads `-`. The states that follow from a
     policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
     the version transitions.
+    _Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+    `failed (<reason>)` is built: the daemon carries a session's aborted
+    preparation as `agent_upgrade_failed` (§ Stop and resume, "What the daemon
+    does with the runner's frames"), and the `UPGRADE` column and this line print
+    it before `pending agent …`. `waiting for checkpoint` and `upgrading` are
+    not shown yet.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
@@ -2571,6 +2948,23 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `eager_upgrade_resumes_conversation_<agent>_windows` / `checkpoint_not_blocked_by_watcher_windows` | Windows: the agent upgrade and checkpoint rules hold under a Job object                                                                                                                                                                                                                                                                                                                                                         | LU-W3     |
 | `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ai --ah-lite`-shaped sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                                 | LU-M7     |
 
+_Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
+`eager_upgrade_resumes_conversation_claude` is built end to end against the
+real daemon (`crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs`): the
+daemon's own eager trigger asks the runner of a session started by a real `ah
+claude --detach`, and the test reads the result where a consumer reads it (the
+runner manifests, the agent's launches, the native session file, the daemon's
+recording and durable epoch, `ah upgrade status`, an attached viewer, `ah
+session prompt`). It differs from the row above in one respect: the agent is a
+stand-in whose transcript plays the model's request body (no provider is
+reachable from the test world), so "the earlier turns reach the first request
+after the upgrade" is read from what the stand-in sends in place of a request;
+the scenario mock of the row arrives with the real agents. Its companion
+`eager_upgrade_rolls_back_when_the_new_agent_cannot_resume` is the same world
+with a new agent that migrates the native session file and exits: the
+session stays on the agent it had, running, with the file restored, the epoch
+advanced twice and the profile change in its rollback form.
+
 ## Fleet Test Plan
 
 Serves: LU-AREQ5, LU-AREQ6.
@@ -2950,3 +3344,6 @@ Recorded so that no milestone claims them silently:
   of § Stop and resume). Whether every sandbox backend can be adopted by a
   second process, and what happens when one cannot, needs a per-backend
   answer before LU-M6 enables `eager` for sandboxed sessions.
+  _Amendment (LU-M6 hand-off fields, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ until then a sandboxed session refuses the
+  hand-over with `sandbox-not-adoptable` (§ Stop and resume, "Runners that
+  cannot be replaced"): no backend is adopted yet.

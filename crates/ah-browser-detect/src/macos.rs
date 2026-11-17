@@ -5,6 +5,7 @@ use crate::{
     BrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey, BrowserSurveyEntry,
     CookieStoreScheme, DetectError, ImportBlocker, ImportCapability,
 };
+use ah_process_output::ReliableOutput;
 use glob::glob;
 use serde_json::Value;
 use std::fs;
@@ -32,7 +33,7 @@ impl DefaultBrowserProbe for SystemDefaultBrowserProbe {
             .env_clear()
             .args(["-convert", "json", "-o", "-"])
             .arg(&plist_path)
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -326,11 +327,12 @@ fn detect_version(binary_path: &Path) -> Result<String, DetectError> {
 
 #[cfg(target_os = "macos")]
 fn probe_plist_version_with_plutil(plist_path: &Path) -> Result<String, DetectError> {
+    use ah_process_output::ReliableOutput;
     let output = Command::new("/usr/bin/plutil")
         .env_clear()
         .args(["-convert", "json", "-o", "-"])
         .arg(plist_path)
-        .output()
+        .reliable_output()
         .map_err(DetectError::Io)?;
     if !output.status.success() {
         return Err(DetectError::Config(format!(

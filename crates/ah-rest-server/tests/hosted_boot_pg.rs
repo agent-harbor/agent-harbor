@@ -183,6 +183,7 @@
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
 //! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File, metadata};
 use std::io::Write;
 use std::process::Command;
@@ -488,6 +489,10 @@ async fn assert_hosted_parity_store_paths(url: &str, org_id: &str) {
         notify_on_failure: true,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     let scheduled = ScheduledTasksStore::new(database.pool());
     scheduled.create_task(&task).await.expect("create PostgreSQL scheduled task");
@@ -1319,7 +1324,7 @@ fn run_git(repo_root: &std::path::Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo_root)
-        .output()
+        .reliable_output()
         .expect("run git command for hosted repository fixture");
     assert!(
         output.status.success(),
@@ -1766,6 +1771,10 @@ fn due_worker_task(
         notify_on_failure: false,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 
@@ -13003,7 +13012,7 @@ fn bundle_manager_harness(
         .args(["--bundle", "--platform=node", "--format=esm"])
         .arg(format!("--outfile={}", script.display()))
         .current_dir(&repository)
-        .output()
+        .reliable_output()
         .expect("run esbuild");
     assert!(
         output.status.success() && script.is_file(),
@@ -13433,7 +13442,7 @@ fn server_git_checkout() -> tempfile::TempDir {
                 "commit.gpgsign=false",
             ])
             .args(args)
-            .output()
+            .reliable_output()
             .expect("run git on the server checkout");
         assert!(output.status.success(), "git {args:?}: {output:?}");
     };
@@ -13473,7 +13482,7 @@ fn git_refs(dir: &std::path::Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .output()
+        .reliable_output()
         .expect("list the checkout's refs");
     assert!(output.status.success(), "git for-each-ref: {output:?}");
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -17582,4 +17591,404 @@ async fn hosted_workflow_run_progress_driver_acts_under_rls() {
         .filter_map(|run| run["id"].as_str())
         .collect();
     assert_eq!(listed_ids, vec![run_a.as_str()]);
+}
+
+/// Insert one channel row of `org` through the migration identity, for a
+/// `chat_org_installs.channel_id` to reference.
+async fn seed_install_channel(seed: &AnyPool, org: &str, label: &str) -> String {
+    let channel_id = format!("chan-{label}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO channels (id, tenant_id, org_id, channel_type, status, config_json, \
+           created_at, updated_at) \
+         VALUES ($1, $2, $2, 'github', 'active', '{}', 'now', 'now')",
+    )
+    .bind(&channel_id)
+    .bind(org)
+    .execute(seed)
+    .await
+    .expect("seed the install's channel");
+    channel_id
+}
+
+/// Public-Telemetry-Badges M3 (operator decision 2026-11-15) and
+/// issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org:
+/// `chat_org_installs` on the real-hosted plane, through the restricted
+/// request login and the served hosted server.
+///
+/// * The request-scoped store (`ChatOrgInstallStore::for_database`, what the
+///   real-hosted boot wires) creates each organization's GitHub install in that
+///   organization's signed transaction, and reads, updates and revokes only
+///   its own: org B's transaction gets `None` for org A's install, updates
+///   nothing (`NotFound`) and revokes nothing.
+/// * Forced row security, not the store's filter, is the boundary: raw
+///   statements in org B's signed transaction see and update none of org A's
+///   rows and cannot insert one; an unsigned statement sees none; the request
+///   login has no DELETE at all.
+/// * The store refuses every lookup that names no organization (the webhook
+///   routing secret, an id alone) on that plane.
+/// * `GET /api/v1/chat-installs/{id}/placement-info` answers org A's member
+///   for org A's install (200; the install has no adapter manifest) and
+///   answers org B's member for it exactly as for a missing install (404).
+/// * The signed GitHub delivery to org A's install URL does not reach the
+///   install on that plane: the route is not tenant-exempt, so the tenant
+///   middleware answers 401 before the handler, and the handler's resolution
+///   by the routing secret alone would be refused by the store (above). Both
+///   are the open decision of Hosted-Tenant-Isolation.md "Open decisions";
+///   nothing in the install changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
+    use ah_bot_manager::adapters::github::signature::{
+        GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER, compute_signature,
+    };
+    use ah_bot_manager::{ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams};
+
+    let mut log = TestLog::new("chat-org-installs-hosted");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedinstalls_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let raw_request = admin_pool(&request_url).await;
+    let request_db = Arc::new(
+        Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+            .await
+            .expect("connect as the prepared request login")
+            .with_tenant_transaction_context(Arc::new(SignedOrgContext {
+                signer: test_support::org_context_signer_for_names(&names),
+            })),
+    );
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let email_a = format!("installs-alice-{suffix}@hb.test");
+    let email_b = format!("installs-bob-{suffix}@hb.test");
+    let alice = create_user(&seed, &email_a).await;
+    let bob = create_user(&seed, &email_b).await;
+    let org_a = create_org(&seed, &format!("hb-installs-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-installs-b-{suffix}"), &bob).await;
+    let channel_a = seed_install_channel(&seed, &org_a, "a").await;
+    let channel_b = seed_install_channel(&seed, &org_b, "b").await;
+
+    // ── the request-scoped store ──
+    let store = ChatOrgInstallStore::for_database(Arc::clone(&request_db));
+    let routing_secret_a = format!("route-a-{suffix}");
+    let signing_secret_a = format!("sign-a-{suffix}");
+    let install =
+        |org: &str, channel: &str, account: &str, route: &str, sign: &str| CreateOrgInstallParams {
+            channel_id: channel.to_string(),
+            channel_type: "github".to_string(),
+            platform_org_id: account.to_string(),
+            platform_base_url: None,
+            access_token_enc: b"installation-token-minted-on-demand".to_vec(),
+            org_id: org.to_string(),
+            installed_by_ah_user_id: account.to_string(),
+            install_metadata: Some(serde_json::json!({
+                "installation_id": 4242,
+                "webhook_secret": route,
+                "signing_secret": sign,
+            })),
+            enterprise_id: None,
+        };
+    let created_a = store
+        .create(install(
+            &org_a,
+            &channel_a,
+            "acme",
+            &routing_secret_a,
+            &signing_secret_a,
+        ))
+        .await
+        .expect("org A's install is created in its signed transaction");
+    let created_b = store
+        .create(install(&org_b, &channel_b, "acme", "route-b", "sign-b"))
+        .await
+        .expect("org B's install (the same forge account) is created in its own");
+    let mut observed = vec![format!(
+        "created: A in A={} B in B={} distinct ids={}",
+        created_a.org_id == org_a,
+        created_b.org_id == org_b,
+        created_a.id != created_b.id
+    )];
+
+    let own = store.get_in_org(&org_a, created_a.id).await.expect("A reads its own");
+    let foreign = store.get_in_org(&org_b, created_a.id).await.expect("B reads A's id");
+    observed.push(format!(
+        "get: A's own={} B for A's id={:?}",
+        own.as_ref().map(|i| i.id == created_a.id).unwrap_or(false),
+        foreign.map(|i| i.id)
+    ));
+    let listed_a = store.list_active_for_tenant("github", &org_a).await.expect("list A");
+    observed.push(format!(
+        "list A: {:?}",
+        listed_a.iter().map(|i| i.id == created_a.id).collect::<Vec<_>>()
+    ));
+    let cross_update = store
+        .update_install_metadata_in_org(&org_b, created_a.id, &serde_json::json!({"x": 1}))
+        .await;
+    observed.push(format!(
+        "B updates A's metadata: not found={}",
+        matches!(cross_update, Err(ChatOrgInstallError::NotFound))
+    ));
+    store.revoke_in_org(&org_b, created_a.id).await.expect("B's revoke is a no-op");
+    let still_active = store
+        .get_in_org(&org_a, created_a.id)
+        .await
+        .expect("re-read A")
+        .map(|i| i.is_active());
+    observed.push(format!("after B's revoke A's is active: {still_active:?}"));
+    let scope = |result: Result<String, ChatOrgInstallError>| match result {
+        Err(ChatOrgInstallError::Scope(_)) => "refused".to_string(),
+        other => format!("{other:?}"),
+    };
+    observed.push(format!(
+        "unscoped: by secret {} by id {} by installation id {}",
+        scope(
+            store
+                .find_by_webhook_secret("github", &routing_secret_a)
+                .await
+                .map(|found| format!("{:?}", found.map(|i| i.id)))
+        ),
+        scope(
+            store
+                .get_by_id(created_a.id)
+                .await
+                .map(|found| format!("{:?}", found.map(|i| i.id)))
+        ),
+        scope(
+            store
+                .find_by_installation_id("github", 4242)
+                .await
+                .map(|found| format!("{:?}", found.map(|i| i.id)))
+        ),
+    ));
+
+    // ── forced row security is the boundary ──
+    let outcome = |result: Result<sqlx::any::AnyQueryResult, sqlx::Error>| match result {
+        Ok(done) => format!("ok:{}", done.rows_affected()),
+        Err(error) if error.to_string().contains("row-level security") => "rls".to_string(),
+        Err(error) if error.to_string().contains("permission denied") => {
+            "permission denied".to_string()
+        }
+        Err(error) => error.to_string(),
+    };
+    let mut signed_b = request_db.begin_tenant_tx(&org_b).await.expect("sign org B");
+    let visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_org_installs WHERE id = $1")
+        .bind(created_a.id)
+        .fetch_one(&mut *signed_b)
+        .await
+        .expect("count A's install in B");
+    let updated = sqlx::query("UPDATE chat_org_installs SET install_metadata = '{}' WHERE id = $1")
+        .bind(created_a.id)
+        .execute(&mut *signed_b)
+        .await;
+    observed.push(format!(
+        "B sees A's: {visible}; B updates A's: {}",
+        outcome(updated)
+    ));
+    let forged = sqlx::query(
+        "INSERT INTO chat_org_installs (channel_id, channel_type, platform_org_id, \
+           access_token_enc, org_id, installed_by_ah_user_id, installed_at) \
+         VALUES ($1, 'github', 'forged', '\\x00'::bytea, $2, 'mallory', 'now')",
+    )
+    .bind(&channel_a)
+    .bind(&org_a)
+    .execute(&mut *signed_b)
+    .await;
+    drop(signed_b);
+    observed.push(format!("B inserts a row of A: {}", outcome(forged)));
+    let mut signed_a = request_db.begin_tenant_tx(&org_a).await.expect("sign org A");
+    let deleted = sqlx::query("DELETE FROM chat_org_installs WHERE id = $1")
+        .bind(created_a.id)
+        .execute(&mut *signed_a)
+        .await;
+    drop(signed_a);
+    observed.push(format!("A deletes its own: {}", outcome(deleted)));
+    let unsigned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_org_installs")
+        .fetch_one(&raw_request)
+        .await
+        .expect("unsigned count");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_org_installs")
+        .fetch_one(&seed)
+        .await
+        .expect("count through the migration identity");
+    observed.push(format!("unsigned sees {unsigned}; stored {stored}"));
+
+    // ── the served hosted server ──
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept the restricted principals");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    for (who, user, email, org) in [
+        ("A", &alice, &email_a, &org_a),
+        ("B", &bob, &email_b, &org_b),
+    ] {
+        let response = client
+            .get(format!(
+                "{base}/api/v1/chat-installs/{}/placement-info",
+                created_a.id
+            ))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                bearer_for_org(user, email, org),
+            )
+            .header("X-AH-Tenant", org.as_str())
+            .send()
+            .await
+            .expect("send the placement-info request");
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        observed.push(format!(
+            "{who} placement-info of A's install: {status} error={} manifest_registered={}",
+            body["error"], body["manifest_registered"]
+        ));
+    }
+
+    let delivery = serde_json::json!({
+        "action": "closed",
+        "number": 7,
+        "pull_request": { "number": 7, "merged": true },
+        "installation": { "id": 4242 },
+    })
+    .to_string();
+    let webhook = client
+        .post(format!(
+            "{base}/api/v1/chat/github/webhook/{routing_secret_a}"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(GITHUB_DELIVERY_HEADER, format!("delivery-{suffix}"))
+        .header(GITHUB_EVENT_HEADER, "pull_request")
+        .header(
+            GITHUB_SIGNATURE_HEADER,
+            compute_signature(signing_secret_a.as_bytes(), delivery.as_bytes()),
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(delivery)
+        .send()
+        .await
+        .expect("send the GitHub delivery");
+    observed.push(format!(
+        "signed GitHub delivery to A's install URL: {}",
+        webhook.status().as_u16()
+    ));
+    let metadata_after: Option<String> =
+        sqlx::query_scalar("SELECT install_metadata FROM chat_org_installs WHERE id = $1")
+            .bind(created_a.id)
+            .fetch_one(&seed)
+            .await
+            .expect("read A's metadata");
+
+    shutdown_tx.send(()).expect("signal the production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| relabel(line, &[(&org_a, "<org-a>"), (&org_b, "<org-b>")]))
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+    drop(store);
+    drop(request_db);
+    raw_request.close().await;
+    seed.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "created: A in A=true B in B=true distinct ids=true".to_string(),
+            "get: A's own=true B for A's id=None".to_string(),
+            "list A: [true]".to_string(),
+            "B updates A's metadata: not found=true".to_string(),
+            "after B's revoke A's is active: Some(true)".to_string(),
+            "unscoped: by secret refused by id refused by installation id refused".to_string(),
+            "B sees A's: 0; B updates A's: ok:0".to_string(),
+            "B inserts a row of A: rls".to_string(),
+            "A deletes its own: permission denied".to_string(),
+            "unsigned sees 0; stored 2".to_string(),
+            "A placement-info of A's install: 200 error=null manifest_registered=false".to_string(),
+            "B placement-info of A's install: 404 error=\"install_not_found\" \
+             manifest_registered=null"
+                .to_string(),
+            "signed GitHub delivery to A's install URL: 401".to_string(),
+        ],
+        "org-scoped installs on the hosted plane"
+    );
+    assert_eq!(
+        metadata_after.map(|text| serde_json::from_str::<serde_json::Value>(&text).ok()),
+        Some(Some(serde_json::json!({
+            "installation_id": 4242,
+            "webhook_secret": routing_secret_a,
+            "signing_secret": signing_secret_a,
+        }))),
+        "no request changed org A's install"
+    );
 }

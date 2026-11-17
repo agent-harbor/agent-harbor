@@ -546,6 +546,100 @@ fn replaying_the_records_twice_does_not_change_the_total() {
     );
 }
 
+/// The figures of this replayed session as literals, the same ones the REST
+/// server's usage summary is asserted against
+/// (`crates/ah-rest-server/tests/usage_summary_fixture/mod.rs`,
+/// `EXPECTED_*`), so the browser and the TUI show equal figures for equal
+/// records (`specs/LLM-Request-Capture.md` LRC-AREQ2, LRC-AREQ3;
+/// `specs/REST-Service/API.md` § Session Usage Summary). Like
+/// `expected_usd`, the literals were computed outside the code under test:
+/// from the price table's rows and the records' token fields, in exact
+/// rational arithmetic, in millionths of a dollar.
+#[test]
+fn the_figures_equal_the_rest_servers_literals() {
+    let (events, expected) = resumed_session();
+    let mut session = live_session(Settings::default(), 202);
+    for event in &events {
+        session.feed_contract_session_event(event.clone());
+    }
+    let usage = session.activity().session_usage();
+    let micro = |usd: f64| (usd * 1e6).round() as u64;
+
+    // The totals (an API-key session: its real cost is exact).
+    assert_eq!(micro(expected), 608_200, "the independent sum agrees");
+    for choice in [CostChoice::ApiEquivalent, CostChoice::Real] {
+        assert_eq!(micro(usage.cost().total(choice).usd), 608_200);
+    }
+    let by_role: Vec<(&str, u64)> = usage
+        .cost()
+        .by_role()
+        .iter()
+        .map(|(role, pair)| (*role, micro(pair.api_equivalent)))
+        .collect();
+    assert_eq!(
+        by_role,
+        [
+            ("auxiliary", 700),
+            ("compaction", 83_200),
+            ("main", 475_800),
+            ("subagent", 48_500)
+        ]
+    );
+    let by_model: Vec<(&str, u64)> = usage
+        .cost()
+        .by_model()
+        .iter()
+        .map(|(model, pair)| (model.as_str(), micro(pair.api_equivalent)))
+        .collect();
+    assert_eq!(
+        by_model,
+        [
+            ("claude-haiku-4-5", 700),
+            ("claude-opus-5-5", 559_000),
+            ("claude-sonnet-5-5", 48_500)
+        ]
+    );
+    let kinds = usage.cost().by_kind();
+    assert_eq!(
+        [
+            micro(kinds.uncached_input),
+            micro(kinds.cache_read),
+            micro(kinds.cache_write_5m),
+            micro(kinds.cache_write_1h),
+            micro(kinds.output)
+        ],
+        [22_600, 12_000, 287_500, 96_000, 190_100]
+    );
+
+    // The spending rate at NOW_MS: req_06, req_07 and req_08 are wholly inside
+    // the 5-minute window, (700 + 168_000 + 39_200) over 5 minutes, per hour.
+    assert_eq!(
+        micro(usage.rate_per_hour(CostChoice::ApiEquivalent)),
+        2_494_800
+    );
+    assert_eq!(micro(usage.rate_per_hour(CostChoice::Real)), 2_494_800);
+
+    // The context: req_08, the last main request (33_400 of 1_000_000
+    // tokens), across the subagent call, the `/clear` and the compaction,
+    // which has 1% before it (req_04) and 3% after it (req_07).
+    assert_eq!(usage.percent(), 3);
+    let breakdown = usage.breakdown();
+    let occupancy = breakdown.occupancy.as_ref().expect("occupancy");
+    assert_eq!(
+        (
+            occupancy.request_id.as_str(),
+            occupancy.tokens,
+            occupancy.window.tokens
+        ),
+        ("req_08", 33_400, 1_000_000)
+    );
+    assert_eq!(breakdown.compactions.len(), 1);
+    let compaction = &breakdown.compactions[0];
+    assert_eq!(compaction.request_id, "req_05");
+    assert_eq!(compaction.before.as_ref().map(|c| c.percent), Some(1));
+    assert_eq!(compaction.after.as_ref().map(|c| c.percent), Some(3));
+}
+
 // ---------------------------------------------------------------------------
 // The segments in the row (SVSB-AREQ6, SVSB-AREQ10, § Layout)
 // ---------------------------------------------------------------------------
@@ -970,4 +1064,51 @@ fn usage_event_for(index: u64, role: &str) -> SessionEvent {
             NOW_MS - 3_600_000 + index * 100 + 50,
         ),
     )
+}
+
+/// § Cost popup, LRK-AREQ2: the leader followed by `$`
+/// (`keys:show-cost-breakdown`) opens the cost popup, typed with or without
+/// Shift (a kitty-protocol terminal reports Shift with `$`); a bare `$` is the
+/// agent's, and the palette names the follower.
+#[test]
+fn the_leader_and_dollar_open_the_cost_popup() {
+    let mut session = live_session(Settings::default(), 202);
+    let mut switch = NoSwitch;
+    let leader = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
+    let dollar = key(KeyCode::Char('$'));
+    assert!(
+        matches!(
+            session.handle_live_key(dollar, false, &mut switch).expect("bare $"),
+            LiveKeyOutcome::Forward(_)
+        ),
+        "a bare $ is the agent's"
+    );
+    assert!(!session.cost_popup_open());
+    for (label, follower) in [
+        ("$", dollar),
+        (
+            "Shift+$",
+            KeyEvent::new(KeyCode::Char('$'), KeyModifiers::SHIFT),
+        ),
+    ] {
+        session.handle_live_key(leader, false, &mut switch).expect("leader");
+        let outcome = session.handle_live_key(follower, false, &mut switch).expect("$");
+        assert_eq!(outcome, LiveKeyOutcome::Consumed, "{label}");
+        assert!(
+            session.cost_popup_open(),
+            "leader {label} opened the cost popup"
+        );
+        session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+        assert!(!session.cost_popup_open());
+    }
+    session.handle_live_key(leader, false, &mut switch).expect("leader");
+    session.handle_live_key(key(KeyCode::Char('h')), false, &mut switch).expect("h");
+    let keys = session
+        .palette()
+        .expect("leader h opened the palette")
+        .entries()
+        .into_iter()
+        .find(|entry| entry.name == "Show the session cost")
+        .map(|entry| entry.keys.clone());
+    assert_eq!(keys.as_deref(), Some("Ctrl+6 $"));
 }

@@ -136,6 +136,7 @@
 //!   duplicate `create_vm`, so it maps to [`VmError::OperationFailed`], not
 //!   [`VmError::AlreadyExists`].
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader};
@@ -453,7 +454,7 @@ impl GostiOrchestrator {
     }
 
     fn run_local(&self, binary: &Path, argv: &[String]) -> Result<CrudReply, VmError> {
-        let output = match Command::new(binary).args(argv).output() {
+        let output = match Command::new(binary).args(argv).reliable_output() {
             Ok(output) => output,
             // A missing binary is the orchestrator being unavailable, not an
             // I/O fault the caller should treat as a backend error.

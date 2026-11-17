@@ -61,6 +61,7 @@ use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
 use crate::recorder_handle::{RecorderHandle, RecorderOptions};
 use crate::version_matrix::ResolvedAgentLaunch;
+use ah_process_output::ReliableOutput;
 
 /// Wrapper for std::process::Child that implements portable_pty::Child trait.
 ///
@@ -2018,7 +2019,7 @@ impl NativeTuiHarness {
         for (key, value) in copilot_isolated_environment(&self.working_dir)? {
             command.env(key, value);
         }
-        let output = command.output().context("run packaged Copilot --version")?;
+        let output = command.reliable_output().context("run packaged Copilot --version")?;
         let reported = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

@@ -14,11 +14,17 @@
  *   - =scheduled-task-cancel-run-{run_id}= — per-run cancel button.
  *   - =scheduled-task-pause-action= / =-resume-action= / =-trigger-action= /
  *     =-delete-action= — page-level action buttons.
+ *   - =scheduled-task-managed= — the "Managed by practice <title>" panel of a
+ *     practice-owned task, with =scheduled-task-control-{field}= per field an
+ *     option controls and =scheduled-task-owner-error= for the part's latest
+ *     reconciliation failure.
+ *   - =scheduled-task-detail-error= — also relays the server's refusal of an
+ *     action (deleting a practice-owned task).
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { ScheduledTaskDetailVM } from '../../viewmodel/scheduled-task-detail-vm.js';
-import type { ScheduledTaskRunDto } from '../../services/scheduled-tasks-client.js';
+import { managedByLabel, type ScheduledTaskRunDto } from '../../services/scheduled-tasks-client.js';
 import { describeScheduleSpec } from './ScheduledTasksList.jsx';
 
 export interface ScheduledTaskDetailProps {
@@ -99,6 +105,36 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                 </button>
               </div>
             </header>
+
+            <Show when={task().owner}>
+              {owner => (
+                <section
+                  data-testid="scheduled-task-managed"
+                  class="space-y-1 rounded-lg border border-blue-500/30 bg-blue-900/10 p-4 text-sm"
+                >
+                  <p class="font-medium text-heading">Managed by {managedByLabel(task())}</p>
+                  <p class="text-secondary">
+                    Extension {owner().extension}, part {owner().part_id}. Change its schedule,
+                    target or concurrency through the practice's options; pause and resume stay
+                    available here.
+                  </p>
+                  <For each={Object.entries(owner().controls ?? {})}>
+                    {([field, option]) => (
+                      <p data-testid={`scheduled-task-control-${field}`} class="text-secondary">
+                        {field.replace('_', ' ')}: option {option}
+                      </p>
+                    )}
+                  </For>
+                  <Show when={owner().error}>
+                    {error => (
+                      <p data-testid="scheduled-task-owner-error" class="text-red-400" role="alert">
+                        {error()}
+                      </p>
+                    )}
+                  </Show>
+                </section>
+              )}
+            </Show>
 
             <dl class="grid grid-cols-1 gap-4 rounded-lg border border-bdr bg-surface-overlay p-4 sm:grid-cols-2">
               <FieldRow label="Schedule" value={describeScheduleSpec(task().schedule)} />

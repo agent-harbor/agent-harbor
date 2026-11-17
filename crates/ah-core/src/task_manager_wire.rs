@@ -276,6 +276,60 @@ pub enum TaskManagerMessage {
     /// followers connected now and is not kept in the backlog. Appended last
     /// to keep every prior SSZ union selector stable.
     RunnerReplacingAborted(RunnerReplacingAbortedPayload),
+    /// Remote-session daemon → recorder, on the command-exec channel: how
+    /// the child that the [`Self::PtyExit`] just sent ended, sent right
+    /// **after** that `PtyExit`, after which the daemon closes the channel
+    /// (`specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 4; `specs/SSH-Remote-Sessions.md` §4.5). `PtyExit` carries
+    /// only a code, and a signal death's code is `1`, so without this frame
+    /// a remote signal death reads as a crash.
+    ///
+    /// It comes after `PtyExit`, not before, because a recorder that
+    /// predates it stops reading at `PtyExit` and so never sees it; a frame
+    /// before `PtyExit` would end that recorder's remote reader, which stops
+    /// at the first frame it cannot decode, and cost it the exit. A reader
+    /// ignores a payload whose `version` it does not know. Appended last to
+    /// keep every prior SSZ union selector stable.
+    PtyExitSignal(PtyExitSignalPayload),
+}
+
+/// The version of [`PtyExitSignalPayload`] this build sends and understands.
+///
+/// The payload is a fixed SSZ container, so the version can only tell apart
+/// payloads of the same layout; a change of its fields needs a new variant.
+/// A payload of another layout fails to decode, which the reader takes as no
+/// signal known, as it does for an unknown version.
+pub const PTY_EXIT_SIGNAL_VERSION_CURRENT: u8 = 1;
+
+/// Payload of [`TaskManagerMessage::PtyExitSignal`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PtyExitSignalPayload {
+    /// [`PTY_EXIT_SIGNAL_VERSION_CURRENT`].
+    pub version: u8,
+    /// `1` if the child died by a signal, `0` if it exited (or the sender
+    /// cannot tell).
+    pub signaled: u8,
+    /// The signal number, `0` when the sender's platform does not say which
+    /// (the remote daemon's PTY backend reports only that it was a signal).
+    pub signal: u32,
+}
+
+impl PtyExitSignalPayload {
+    /// The payload for an exit, `signaled` or not, with an unknown signal
+    /// number.
+    pub fn for_exit(signaled: bool) -> Self {
+        Self {
+            version: PTY_EXIT_SIGNAL_VERSION_CURRENT,
+            signaled: u8::from(signaled),
+            signal: 0,
+        }
+    }
+
+    /// Whether the child died by a signal, or `None` for a payload whose
+    /// version this build does not know (read as if no frame had come).
+    pub fn signaled(&self) -> Option<bool> {
+        (self.version == PTY_EXIT_SIGNAL_VERSION_CURRENT).then_some(self.signaled != 0)
+    }
 }
 
 /// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
@@ -1688,6 +1742,8 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     /// A session id is one file name in the runners directory whatever it
@@ -1802,7 +1858,7 @@ mod tests {
                 Ok(())
             });
         }
-        let output = command.output().expect("re-execute the test in a user namespace");
+        let output = command.reliable_output().expect("re-execute the test in a user namespace");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),

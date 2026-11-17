@@ -48,6 +48,18 @@ alternate within each repeat (`plan()`): for each question, late, early and
 early-facts back to back, the first one rotating from repeat to repeat, so
 the comparisons between them see the same load. The results are everyday-use
 figures (guard.EVERYDAY_LABEL), not comparable with an m4 export.
+
+A provider usage-limit refusal (brain.usage_limit: the adapter's errorKind
+"rate_limit", or Claude Code's "You've hit your ... limit · resets ..."
+notice in place of an answer) is not an answer and not an unanswered result:
+the run failed outright. It is rejected with its reason, and the bench stops
+at once, because the limit will not clear within the run: exit 5
+(EXIT_PROVIDER_LIMIT), printing the provider's reset time when it gave one,
+and writing no export. The warm-up is checked the same way, right after each
+brain starts, so a limit already hit stops the bench before its first
+measured turn. Exit codes: 0 done, 2 another bench holds the lock, 3 the
+hosts did not become ready (or m1-mini's memory pressure turned critical),
+4 a run was rejected --attempts times, 5 the provider's usage limit.
 """
 
 # cspell:ignore utts getloadavg ncpu
@@ -71,7 +83,7 @@ HERE = Path(__file__).resolve().parent
 BRAIN_RUN = HERE.parent / "brain" / "run.sh"
 sys.path.insert(0, str(HERE.parent / "brain"))
 sys.path.insert(0, str(bench.CONDUCTOR))
-from brain import head_branch  # noqa: E402  (the brain's own reading of a checkout's branch)
+from brain import head_branch, usage_limit  # noqa: E402  (the brain's reading of a branch and of a limit refusal)
 from transcripts import normalize  # noqa: E402
 SCHEMA = "voice-poc.latency.brain.v1"
 
@@ -85,6 +97,9 @@ VARIANTS = {"late": (False, False), "early": (True, False), "early-facts": (True
 CASES = [(v, u) for v in VARIANTS for u in UTTERANCES]
 PARTIALS = 0.5
 WORKSPACE = Path.home() / "ah" / "dev"
+# The bench's exit when the provider refused a turn for its usage limit
+# (bench_runs); 2-4 are taken (main, bench_runs).
+EXIT_PROVIDER_LIMIT = 5
 
 
 def expected_answer(utt, workspace):
@@ -132,6 +147,7 @@ def start_brain(facts, log_path, port_file, args):
             "--cwd", str(args.workspace)]
     if facts:
         argv.append("--prefetch-facts")
+    argv += brain_agent_argv(args)
     started = time.time()
     log = open(log_path, "w")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -141,6 +157,75 @@ def start_brain(facts, log_path, port_file, args):
             raise RuntimeError(f"the brain did not start (exit {proc.poll()}); log: {log_path}")
         time.sleep(0.2)
     return proc, f"http://127.0.0.1:{port_file.read_text().strip()}", time.time() - started
+
+
+def brain_agent_argv(args):
+    """How the brain reaches its agent, passed through to brain/run.sh: nothing
+    by default (brain.py runs its --agent's ACP adapter itself);
+    --brain-ah-acp-server runs it through Agent Harbor's foreground ACP
+    server, which selects the account before starting the adapter
+    (agent-harbor specs/ACP.md, "Credentials"); --brain-agent-command names
+    another ACP agent command (brain.py --agent-command)."""
+    argv = []
+    if getattr(args, "brain_ah_acp_server", False):
+        argv.append("--ah-acp-server")
+    command = getattr(args, "brain_agent_command", None)
+    if command:
+        argv += ["--agent-command", command]
+    return argv
+
+
+# The brain's route (brain_route) when it runs through Agent Harbor's ACP server.
+AH_ACP_ROUTE = "ah-acp-server"
+
+
+def ah_build(env=None):
+    """The Agent Harbor build brain/run.sh --ah-acp-server runs: its `ah`
+    (AH_BIN, else `ah` on PATH, as run.sh picks it), that binary's
+    `ah --version` (None when it cannot be run), the commit it was built from
+    when the bench is told (AH_COMMIT; None otherwise), and the adapter the
+    server runs (AH_ACP_ADAPTER, run.sh's default claude-code-acp)."""
+    env = os.environ if env is None else env
+    ah = env.get("AH_BIN") or "ah"
+    try:
+        done = subprocess.run([ah, "--version"], capture_output=True, text=True, timeout=60, env=dict(env))
+        version = done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired):
+        version = None
+    return {"bin": ah, "version": version, "commit": env.get("AH_COMMIT") or None,
+            "adapter": env.get("AH_ACP_ADAPTER") or "claude-code-acp"}
+
+
+def brain_route(args, env=None):
+    """How the brain reached its agent, for the export: `brain_route`
+    (AH_ACP_ROUTE through Agent Harbor's ACP server, which selected the
+    session's account; "agent-command" for --brain-agent-command; "adapter"
+    when brain.py ran its --agent's adapter itself), `brain_agent_argv` (what
+    brain_agent_argv gave brain/run.sh) and, on AH_ACP_ROUTE, `ah_build`
+    (ah_build). check_brain_results.py requires them on AH_ACP_ROUTE, so the
+    results can state that the bench ran through ah's account selection."""
+    argv = brain_agent_argv(args)
+    if getattr(args, "brain_ah_acp_server", False):
+        route = AH_ACP_ROUTE
+    elif getattr(args, "brain_agent_command", None):
+        route = "agent-command"
+    else:
+        route = "adapter"
+    return {"brain_route": route, "brain_agent_argv": argv,
+            "ah_build": ah_build(env) if route == AH_ACP_ROUTE else None}
+
+
+def route_line(body):
+    """The markdown's line naming the brain's route (check_brain_results.py
+    requires it on AH_ACP_ROUTE)."""
+    route = body.get("brain_route")
+    if route == AH_ACP_ROUTE:
+        build = body.get("ah_build") or {}
+        return (f"- Brain route: {AH_ACP_ROUTE}: the brain ran through Agent Harbor's ACP server "
+                f"(`{' '.join(body.get('brain_agent_argv') or [])}`), which selected each session's account "
+                f"before starting its adapter ({build.get('adapter')}); ah build `{build.get('version')}`, "
+                f"commit {build.get('commit') or 'not given'}.")
+    return f"- Brain route: {route} (`{' '.join(body.get('brain_agent_argv') or []) or 'no extra arguments'}`)."
 
 
 def stop_brain(proc):
@@ -157,9 +242,37 @@ def stop_brain(proc):
             proc.wait(timeout=20)
 
 
-def fetch_trace(url):
+def fetch_trace(url, part="requests"):
+    """GET /v1/brain/trace: its "requests" (each request's trace) or its
+    "warmup" (the warm-up turn's outcome, with brain.usage_limit's "limit")."""
     with urllib.request.urlopen(url + "/v1/brain/trace", timeout=30) as r:
-        return json.loads(r.read())["requests"]
+        return json.loads(r.read()).get(part)
+
+
+def run_limit(trace, requests=()):
+    """The provider's usage-limit refusal among a run's brain requests, or
+    None (brain.usage_limit). From the brain's trace when it has one: the
+    turn's reply text and its ACP error (message and errorKind); otherwise,
+    and for a request missing from it, from the note the conductor got."""
+    traced = set()
+    for t in trace or []:
+        traced.add(t.get("id"))
+        result = next((e for e in reversed(((t.get("turn") or {}).get("trace")) or [])
+                       if e.get("what") == "prompt_result"), {})
+        found = usage_limit(t.get("raw") or t.get("note"), result.get("error_kind"), result.get("error"))
+        if found:
+            return dict(found, request=t.get("id"))
+    for r in requests or []:
+        if r.get("id") not in traced:
+            found = usage_limit(r.get("note"))
+            if found:
+                return dict(found, request=r.get("id"))
+    return None
+
+
+def limit_reason(limit):
+    resets = f", resets {limit['resets']}" if limit.get("resets") else ""
+    return f"the provider refused the brain's turn for its usage limit{resets}: {limit['message']!r}"
 
 
 def conductor_argv(early, utt, report, brain_url, args):
@@ -182,14 +295,27 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     before, server_before, health_before = ready
     record = {"name": name, "variant": variant, "utt": utt, "repeat": k, "load_before": before,
               "server_before": server_before, "talker_health_before": health_before, "rc": None,
-              "expected": expected_answer(utt, args.workspace)}
+              "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args)}
     trace = []
+    warm_limit = None
     try:
         proc, url, record["brain_start_secs"] = start_brain(facts, out_dir / f"{name}.brain.log",
                                                             out_dir / f"{name}.port", args)
     except RuntimeError as e:
         record.update(rc="brain failed to start", error=str(e))
         proc = None
+    if proc is not None:
+        # The warm-up turn is part of the brain's start: refused for the
+        # provider's usage limit, the run is not measured at all.
+        try:
+            record["warmup"] = fetch_trace(url, "warmup")
+            warm_limit = (record["warmup"] or {}).get("limit")
+        except OSError as e:
+            record["warmup_error"] = str(e)
+        if warm_limit:
+            record["rc"] = "provider usage limit at the warm-up"
+            stop_brain(proc)
+            proc = None
     if proc is not None:
         try:
             with open(out_dir / f"{name}.log", "w") as f:
@@ -201,7 +327,7 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
                     record["rc"] = "timeout"
             time.sleep(1.0)  # the last telemetry batch (exported every 0.25 s)
             try:
-                trace = fetch_trace(url)
+                trace = fetch_trace(url) or []
             except OSError as e:
                 record["trace_error"] = str(e)
         finally:
@@ -214,8 +340,12 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     data = json.loads(report.read_text()) if report.exists() else {"utterances": []}
     record["talker_recovery"] = guard.talker_recovery(data)
     record["threshold"] = threshold.as_dict()
-    record["rejected"] = (threshold.run_reasons(record, data.get("meta"))
-                          + measurement_reasons(data, trace, early, record["expected"]))
+    # A refused turn is in measurement_reasons (the checker applies it too);
+    # a refused warm-up is in no record the checker sees, so it is added here.
+    record["limit"] = (dict(warm_limit, request="warm-up") if warm_limit
+                       else run_limit(trace, data.get("brain_requests")))
+    record["rejected"] = ([limit_reason(warm_limit)] if warm_limit else []) + (
+        threshold.run_reasons(record, data.get("meta")) + measurement_reasons(data, trace, early, record["expected"]))
     record["accepted"] = not record["rejected"]
     data["brain_trace"] = trace
     data["bench"] = record
@@ -230,6 +360,9 @@ def measurement_reasons(data, trace, early, expected):
     if m is None:
         return ["no utterance in the report"]
     out = []
+    limit = run_limit(trace, data.get("brain_requests"))
+    if limit:
+        out.append(limit_reason(limit))
     if not m["requests"]:
         out.append("the brain was never asked")
     elif m["breakdown"] is None:
@@ -296,11 +429,15 @@ def measure(data, trace, expected):
 # --------------------------------------------------------------------------
 
 def accepted_runs(out, stamp):
-    """name -> report of every accepted run of `stamp`."""
+    """name -> report of every accepted run of `stamp`. A run the bench
+    accepted although the provider refused its turn for its usage limit (a
+    bench before EXIT_PROVIDER_LIMIT accepted those) is not one: resuming
+    the stamp runs it again."""
     found = {}
     for path in sorted((out / "runs").glob(f"{stamp}-brain-*.json")):
         data = json.loads(path.read_text())
-        if data.get("bench", {}).get("accepted"):
+        if data.get("bench", {}).get("accepted") and not run_limit(data.get("brain_trace"),
+                                                                   data.get("brain_requests")):
             found[path.stem] = data
     return found
 
@@ -349,21 +486,36 @@ def bench_runs(args):
             print(f"{name} (attempt {attempt}): load {ready[0]['loadavg'][0]:.2f}", flush=True)
             report, data = run_one(name, variant, utt, k, args, env, threshold, ready)
             m = measure(data, data["brain_trace"], data["bench"]["expected"]) or {}
+            limit = data["bench"].get("limit")
+            if limit:
+                # Rejected (measurement_reasons), and not worth another
+                # attempt or another run: the limit holds until it resets.
+                reject(args.out, name, attempt)
+                print(f"  rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
+                print(f"STOPPED: the provider's usage limit ({limit['request']}): {limit['message']!r}; "
+                      f"{'resets ' + limit['resets'] if limit.get('resets') else 'no reset time given'}. "
+                      f"Rerun when it has reset (exit {EXIT_PROVIDER_LIMIT}).", flush=True)
+                return EXIT_PROVIDER_LIMIT
             if data["bench"]["accepted"]:
                 print(f"  accepted: first useful {m.get('first_useful')} s from the end of speech "
                       f"(answered {m.get('answered')}), sent {m.get('sent')}, note {str(m.get('note'))[:80]!r}",
                       flush=True)
                 break
             print(f"  rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
-            rejected = args.out / "runs" / "rejected"
-            rejected.mkdir(parents=True, exist_ok=True)
-            for f in (args.out / "runs").glob(f"{name}.*"):
-                f.rename(rejected / f"{name}-a{attempt}{f.suffix}" if f.suffix != ".log" or ".brain" not in f.name
-                         else rejected / f"{name}-a{attempt}.brain.log")
+            reject(args.out, name, attempt)
         else:
             print(f"BLOCKED: {name} rejected {args.attempts} times", flush=True)
             return 4
     return 0
+
+
+def reject(out, name, attempt):
+    """Move run `name`'s files to runs/rejected/, as attempt `attempt`."""
+    rejected = out / "runs" / "rejected"
+    rejected.mkdir(parents=True, exist_ok=True)
+    for f in (out / "runs").glob(f"{name}.*"):
+        f.rename(rejected / f"{name}-a{attempt}{f.suffix}" if f.suffix != ".log" or ".brain" not in f.name
+                 else rejected / f"{name}-a{attempt}.brain.log")
 
 
 def cases_of(args):
@@ -432,7 +584,7 @@ def run_line(name, data):
             "feed_lag_max": data.get("meta", {}).get("feed_lag_max"), "rc": b["rc"],
             "brain_start_secs": b.get("brain_start_secs"), "expected": b["expected"],
             "brain_trace": data.get("brain_trace", []), "brain_requests": data.get("brain_requests", []),
-            "utterance": (data.get("utterances") or [None])[0],
+            "utterance": (data.get("utterances") or [None])[0], "brain_agent_argv": b.get("brain_agent_argv"),
             "measured": measure(data, data.get("brain_trace", []), b["expected"])}
 
 
@@ -444,6 +596,13 @@ def export(args, stem):
         runs.append(run_line(path.stem, json.loads(path.read_text())))
     for path in sorted((args.out / "runs" / "rejected").glob(f"{args.stamp}-brain-*.json")):
         rejected.append(run_line(path.stem, json.loads(path.read_text())))
+    # A run accepted by a bench that did not yet recognise the provider's
+    # usage-limit refusal counts as rejected (run_limit), as on a resume.
+    for r in runs:
+        limit = r["accepted"] and run_limit(r["brain_trace"], r["brain_requests"])
+        if limit:
+            r.update(accepted=False, rejected=r["rejected"] + [limit_reason(limit)])
+            rejected.append(r)
     runs = [r for r in runs if r["accepted"]]
     control = json.loads(Path(args.control).read_text()) if args.control else None
     body = {"schema": SCHEMA, "stamp": args.stamp, "host": os.uname().nodename, "workspace": str(args.workspace),
@@ -451,7 +610,8 @@ def export(args, stem):
                                                     for v, (e, f) in VARIANTS.items()},
             "partials_secs": PARTIALS, "repeat": args.repeat, "threshold": threshold_of(args).as_dict(),
             "host_mode": bench.host_mode_of(threshold_of(args)),
-            "load_control": control, "runs": runs, "rejected": rejected, "summary": summary(runs)}
+            "load_control": control, **brain_route(args), "runs": runs, "rejected": rejected,
+            "summary": summary(runs)}
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     stem.with_suffix(".json").write_text(json.dumps(body, indent=1, default=str) + "\n")
@@ -538,6 +698,8 @@ def markdown(body):
                   f"- Accepted runs: {len(body['runs'])}; rejected attempts: {len(body['rejected'])}. m4 load of the "
                   f"accepted runs (before and after): {fmt(min(loads) if loads else None)}–"
                   f"{fmt(max(loads) if loads else None)}."]
+    if body.get("brain_route"):
+        lines.append(route_line(body))
     if body.get("load_control"):
         c = body["load_control"]
         lines.append(f"- Load control: {c.get('decision')} ({c.get('summary', '')}). Criterion, fixed before "
@@ -604,6 +766,11 @@ def main():
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
     ap.add_argument("--max-wait", type=float, default=120, help="conductor --max-wait (default %(default)s)")
     ap.add_argument("--brain-start-wait", type=float, default=240)
+    ap.add_argument("--brain-ah-acp-server", action="store_true",
+                    help="run the brain's agent through Agent Harbor's foreground ACP server (brain/run.sh "
+                         "--ah-acp-server), so the session's account is selected by Agent Harbor")
+    ap.add_argument("--brain-agent-command", metavar="CMD",
+                    help="the brain's ACP agent command (brain/run.sh --agent-command; default: its --agent's)")
     ap.add_argument("--idle-wait", type=float, default=900)
     ap.add_argument("--attempts", type=int, default=3)
     ap.add_argument("--talker-ssh")
@@ -636,6 +803,11 @@ def main():
         rc = bench_runs(args)
     finally:
         lock.release()
+    if rc == EXIT_PROVIDER_LIMIT:
+        if args.export:
+            print(f"not exported: the bench stopped on the provider's usage limit; resume with the same --stamp "
+                  "once it has reset", flush=True)
+        return rc
     if args.export:
         print("exported", *export(args, args.export))
     return rc

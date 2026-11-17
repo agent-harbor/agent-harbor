@@ -450,20 +450,34 @@ macro_rules! unproven {
     };
 }
 
+/// An agent whose registry entry `$key` the native resume history matrix
+/// proves (`ah_recovery_capability::NATIVE_RESUME_HISTORY_MATRIX`, M2).
+macro_rules! supported {
+    ($software:ident, $key:literal) => {
+        AgentRecoveryInventoryEntry {
+            software: AgentSoftware::$software,
+            evidence: CapabilityEvidence::Supported {
+                capability_key: $key,
+                evidence_test: "test_session_supervision_native_resume_history_matrix",
+            },
+        }
+    };
+}
+
 pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
-    unproven!(Codex),
-    unproven!(Claude),
-    unproven!(Copilot),
-    unproven!(Gemini),
-    unproven!(Opencode),
-    unproven!(Qwen),
-    unproven!(CursorCli),
+    supported!(Codex, "codex/native_cli@0.154.0..=0.154.0"),
+    supported!(Claude, "claude/native_cli@2.1.312..=2.1.312"),
+    supported!(Copilot, "copilot/native_cli@1.0.40..=1.0.40"),
+    supported!(Gemini, "gemini/native_cli@0.40.1..=0.40.1"),
+    supported!(Opencode, "opencode/native_cli@1.14.31..=1.14.31"),
+    supported!(Qwen, "qwen/native_cli@0.23.4..=0.23.4"),
+    supported!(CursorCli, "cursor-cli/native_cli@2026.9.28..=2026.9.28"),
     unproven!(Cursor),
-    unproven!(Goose),
-    unproven!(Grok),
+    supported!(Goose, "goose/native_cli@1.50.1..=1.50.1"),
+    supported!(Grok, "grok/native_cli@0.2.82..=0.2.82"),
     unproven!(Amp),
-    unproven!(Muse),
-    unproven!(AntiGravity),
+    supported!(Muse, "muse/native_cli@1.4.14..=1.4.14"),
+    supported!(AntiGravity, "agy/native_cli@1.2.3..=1.2.3"),
     unproven!(Antigravity),
     unproven!(Acp),
     unproven!(CloudCodex),
@@ -542,39 +556,11 @@ pub fn validate_agent_inventory(entries: &[AgentRecoveryInventoryEntry]) -> Resu
     Ok(())
 }
 
-/// Generate the developer-facing report directly from executable admission
-/// evidence; no hand-maintained support table participates.
+/// Generate the developer-facing report from the versioned recovery
+/// capability registry (`crate::recovery_registry_report`); no
+/// hand-maintained support table participates.
 pub fn render_capability_report_markdown() -> String {
-    let mut report = String::from(
-        "# Agent Session Supervision Recovery Capabilities\n\n\
-         Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`.\n\n\
-         | Agent | Canonical key | Admission evidence | Recovery capability |\n\
-         |---|---|---|---|\n",
-    );
-    for software in AgentSoftware::all() {
-        let entry = AGENT_RECOVERY_INVENTORY
-            .iter()
-            .find(|entry| entry.software == *software)
-            .expect("validated inventory contains every AgentSoftware");
-        let (evidence, capability) = match entry.evidence {
-            CapabilityEvidence::Supported {
-                capability_key,
-                evidence_test,
-            } => (
-                format!("supported by `{evidence_test}`"),
-                format!("`{capability_key}`"),
-            ),
-            CapabilityEvidence::Unproven => ("unproven".to_string(), "—".to_string()),
-        };
-        report.push_str(&format!(
-            "| {} | `{}` | {} | {} |\n",
-            software.display_name(),
-            software.cli_arg(),
-            evidence,
-            capability
-        ));
-    }
-    report
+    crate::recovery_registry_report::render_registry_capability_report_markdown()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -617,7 +603,7 @@ pub const CURRENT_BEHAVIOR_CHARACTERIZATIONS: &[CurrentBehaviorCharacterization]
     CurrentBehaviorCharacterization {
         kind: CurrentBehaviorKind::RecorderDisconnect,
         fixture_file: "crates/ah-server/src/recorder.rs",
-        fixture_test: "closed_running_recorder_is_marked_stopped_after_grace",
+        fixture_test: "closed_running_recorder_is_marked_interrupted_after_grace",
         production_evidence: &[],
         verdict: CurrentBehaviorVerdict::Gap,
     },

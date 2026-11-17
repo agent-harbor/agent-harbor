@@ -74,6 +74,9 @@ pub mod assertions_matrix;
 pub mod claude_safety_catalogue;
 pub mod client;
 pub mod config_gen;
+/// Agent Session Supervision M2: the Cursor native-id resume arm of the
+/// native resume history matrix.
+pub mod cursor_native_id;
 pub mod filesystem;
 pub mod fs_verification;
 pub mod full_stack_orchestrator;
@@ -90,8 +93,11 @@ pub mod proxy_handle;
 pub mod recorder_handle;
 pub mod rest_multi_participant_harness;
 pub mod rest_task_harness;
+pub mod resume_cells;
 pub mod sandbox_verification;
 pub mod sandboxed_matrix_runner;
+#[cfg(unix)]
+pub mod scheduler_harness;
 pub mod session_seeding;
 pub mod terminal;
 mod test_credentials;

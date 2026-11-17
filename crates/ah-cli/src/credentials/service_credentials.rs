@@ -773,6 +773,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
@@ -919,6 +920,7 @@ mod tests {
 /// Every secret is a labelled dummy.
 #[cfg(all(test, unix))]
 mod oauth_tests {
+    use ah_process_output::ReliableOutput;
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -951,6 +953,7 @@ mod oauth_tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
@@ -1481,7 +1484,8 @@ mod oauth_tests {
             json!([
                 "www.googleapis.com",
                 "docs.googleapis.com",
-                "drive.googleapis.com"
+                "drive.googleapis.com",
+                "sheets.googleapis.com"
             ])
         );
         // Two polls: one pending, one success.
@@ -1591,7 +1595,7 @@ mod oauth_tests {
                 "printf '%s\\n' {}",
                 command.replace("ah credentials add", "x")
             ))
-            .output()
+            .reliable_output()
             .expect("run sh");
         let words: Vec<String> =
             String::from_utf8(echoed.stdout).unwrap().lines().map(str::to_string).collect();

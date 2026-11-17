@@ -57,6 +57,10 @@ EXPECTED_GIT_HASHES = {
     # branch-and-revision form the other git dependencies use, and its Nix
     # fixed-output hash is pinned here like every other.
     "openssl-src-300.6.1+3.6.3": "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=",
+    # agent-harbor #679: tokio 1.52.3 plus three commits on the
+    # `blocksense-network/tokio` fork (`agent-harbor-1.52.3`), pinned by exact
+    # revision like openssl-src, through `[patch.crates-io]`.
+    "tokio-1.52.3": "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=",
 }
 SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (

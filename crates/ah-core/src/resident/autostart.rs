@@ -40,6 +40,7 @@
 //! * launchctl(1) `print-disabled` — <https://ss64.com/mac/launchctl.html>
 //! * Run and RunOnce registry keys — <https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys>
 
+use ah_process_output::ReliableOutput;
 use std::{
     env, fs,
     path::{Component, Path, PathBuf},
@@ -240,18 +241,61 @@ pub struct AutostartSpec {
     /// only a crash is restarted — the parity of the unit's
     /// `Restart=on-failure`.
     pub keep_alive_after_failure: bool,
-    /// A path that must exist for the supervisor to start the registration at
-    /// all (`ConditionPathExists=`, systemd.unit(5)). Linux only.
+    /// A path that must be an executable regular file for the supervisor to
+    /// start the registration at all (`ConditionFileIsExecutable=`,
+    /// systemd.unit(5)). Linux only.
     ///
     /// A packaged AppImage registers the image itself, whose file the user may
-    /// move or delete; with this condition systemd skips the unit at login
-    /// with one journal line instead of failing it five times
+    /// move, delete or replace; with this condition systemd skips the unit at
+    /// login with one journal line instead of failing it five times with
+    /// `203/EXEC`, also when the file at that path has lost its execute bit
     /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
-    /// AppImage", rule 4). launchd and the Windows Run key have no
+    /// AppImage", rules 1 and 4). launchd and the Windows Run key have no
     /// equivalent, so their renderers refuse a spec that sets it rather than
     /// drop it. Absolute; part of the artifact, so a different one is stale.
-    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionPathExists=>
-    pub condition_path_exists: Option<PathBuf>,
+    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionFileIsExecutable=>
+    pub condition_file_is_executable: Option<PathBuf>,
+    /// Whether the `systemd --user` unit belongs to the graphical session.
+    /// Linux only; the launchd and Run-key renderers ignore it.
+    ///
+    /// Such a unit carries `PartOf=graphical-session.target`, so it stops with
+    /// the session, and is installed into `graphical-session.target` when the
+    /// user's session has one, so it starts once the session's display is
+    /// exported. A session without that target (Ubuntu 24.04's own sway, Xfce,
+    /// MATE, ...) keeps `default.target`
+    /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    /// AppImage", rule 4; systemd.special(7), `graphical-session.target`:
+    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html#graphical-session.target>).
+    /// The engine decides which target with [`LinuxStartTarget`]. Part of the
+    /// artifact, so a unit in the other target is stale.
+    pub graphical_session: bool,
+}
+
+/// The target a `systemd --user` registration is installed into (`WantedBy=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxStartTarget {
+    /// `default.target`: reached as soon as the user manager starts.
+    Default,
+    /// `graphical-session.target`: started by a desktop's session target with
+    /// `BindsTo=` once its display is up (systemd.special(7)).
+    GraphicalSession,
+}
+
+impl LinuxStartTarget {
+    /// The target's unit name.
+    pub fn unit_name(self) -> &'static str {
+        match self {
+            Self::Default => "default.target",
+            Self::GraphicalSession => "graphical-session.target",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Default => Self::GraphicalSession,
+            Self::GraphicalSession => Self::Default,
+        }
+    }
 }
 
 impl AutostartSpec {
@@ -264,22 +308,39 @@ impl AutostartSpec {
             success_exit_statuses: Vec::new(),
             start_now: true,
             keep_alive_after_failure: false,
-            condition_path_exists: None,
+            condition_file_is_executable: None,
+            graphical_session: false,
         }
     }
 
-    /// See [`AutostartSpec::condition_path_exists`].
+    /// See [`AutostartSpec::graphical_session`].
     #[must_use]
-    pub fn with_condition_path_exists(mut self, path: impl Into<PathBuf>) -> Self {
-        self.condition_path_exists = Some(path.into());
+    pub fn with_graphical_session(mut self) -> Self {
+        self.graphical_session = true;
+        self
+    }
+
+    /// The target this spec asks for when the session has a graphical one.
+    pub fn preferred_linux_start_target(&self) -> LinuxStartTarget {
+        if self.graphical_session {
+            LinuxStartTarget::GraphicalSession
+        } else {
+            LinuxStartTarget::Default
+        }
+    }
+
+    /// See [`AutostartSpec::condition_file_is_executable`].
+    #[must_use]
+    pub fn with_condition_file_is_executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.condition_file_is_executable = Some(path.into());
         self
     }
 
     /// Refuse a spec whose condition a non-systemd renderer cannot express.
     fn ensure_no_condition(&self, mechanism: &str) -> anyhow::Result<()> {
-        match &self.condition_path_exists {
+        match &self.condition_file_is_executable {
             Some(path) => Err(anyhow!(
-                "{mechanism} cannot express ConditionPathExists={}",
+                "{mechanism} cannot express ConditionFileIsExecutable={}",
                 path.display()
             )),
             None => Ok(()),
@@ -603,8 +664,18 @@ impl AutostartPaths {
     /// login. Writing it directly means enablement works on a host where the
     /// user bus is not reachable from this process.
     pub fn linux_wants_symlink_path(&self, app: &AutostartApp) -> PathBuf {
+        self.linux_wants_symlink_path_for(app, LinuxStartTarget::Default)
+    }
+
+    /// The `<target>.wants` symlink for `target` (what `systemctl --user
+    /// enable` creates from the unit's `WantedBy=`).
+    pub fn linux_wants_symlink_path_for(
+        &self,
+        app: &AutostartApp,
+        target: LinuxStartTarget,
+    ) -> PathBuf {
         self.linux_user_unit_dir()
-            .join("default.target.wants")
+            .join(format!("{}.wants", target.unit_name()))
             .join(app.systemd_unit_name)
     }
 
@@ -782,7 +853,7 @@ impl CommandRunner for SystemCommandRunner {
     fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
         let output = Command::new(&command.program)
             .args(&command.args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to execute {}", command.rendered()))?;
         Ok(CommandOutput {
             code: output.status.code(),
@@ -1023,9 +1094,30 @@ pub enum AutostartError {
 
 /// Render a `systemd --user` service following systemd.service(5).
 pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String> {
-    let condition = match &spec.condition_path_exists {
+    render_linux_systemd_unit_for(spec, spec.preferred_linux_start_target())
+}
+
+/// [`render_linux_systemd_unit`] installed into `target`, which the engine
+/// chooses for the session it runs in ([`AutostartSpec::graphical_session`]).
+pub fn render_linux_systemd_unit_for(
+    spec: &AutostartSpec,
+    target: LinuxStartTarget,
+) -> anyhow::Result<String> {
+    // systemd.unit(5) `PartOf=`: stopping or restarting graphical-session.target
+    // stops or restarts this unit too, so Tier 1 stops at logout while the
+    // session's display still exists. Harmless when the session never starts
+    // that target (the default.target fallback).
+    let part_of = if spec.graphical_session {
+        "PartOf=graphical-session.target\n"
+    } else {
+        ""
+    };
+    let condition = match &spec.condition_file_is_executable {
         None => String::new(),
-        Some(path) => format!("ConditionPathExists={}\n", systemd_condition_path(path)?),
+        Some(path) => format!(
+            "ConditionFileIsExecutable={}\n",
+            systemd_condition_path(path)?
+        ),
     };
     let exec = spec
         .argv()?
@@ -1062,6 +1154,7 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
          Description={description}\n\
          Documentation=https://github.com/agent-harbor/agent-harbor\n\
          After=graphical-session.target\n\
+         {part_of}\
          StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}\n\
          StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}\n\
          {condition}\
@@ -1075,8 +1168,9 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
          RestartSec=5s\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
+         WantedBy={wanted_by}\n",
         description = spec.app.description,
+        wanted_by = target.unit_name(),
     ))
 }
 
@@ -1162,11 +1256,28 @@ pub fn parse_linux_unit_argv(unit: &str) -> Option<Vec<String>> {
     Some(systemd_split_exec(line))
 }
 
-/// The `ConditionPathExists=` an existing systemd user unit carries, if any.
-pub fn parse_linux_unit_condition_path_exists(unit: &str) -> Option<PathBuf> {
+/// The `ConditionFileIsExecutable=` an existing systemd user unit carries, if
+/// any. A unit with the first implementation's `ConditionPathExists=` has
+/// none, so it reads as stale and is rewritten.
+pub fn parse_linux_unit_condition_file_is_executable(unit: &str) -> Option<PathBuf> {
     unit.lines()
-        .find_map(|line| line.trim().strip_prefix("ConditionPathExists="))
+        .find_map(|line| line.trim().strip_prefix("ConditionFileIsExecutable="))
         .map(|value| PathBuf::from(value.replace("%%", "%")))
+}
+
+/// The `WantedBy=` target of an existing systemd user unit, if it is one of
+/// the two Agent Harbor installs into.
+pub fn parse_linux_unit_start_target(unit: &str) -> Option<LinuxStartTarget> {
+    match unit.lines().find_map(|line| line.trim().strip_prefix("WantedBy="))?.trim() {
+        "default.target" => Some(LinuxStartTarget::Default),
+        "graphical-session.target" => Some(LinuxStartTarget::GraphicalSession),
+        _ => None,
+    }
+}
+
+/// Whether an existing systemd user unit is `PartOf=graphical-session.target`.
+pub fn parse_linux_unit_part_of_graphical_session(unit: &str) -> bool {
+    unit.lines().any(|line| line.trim() == "PartOf=graphical-session.target")
 }
 
 /// The environment an existing systemd user unit carries.
@@ -1391,6 +1502,39 @@ impl<'r> AutostartEngine<'r> {
         self.runner.capture(command)
     }
 
+    /// The target `spec`'s unit is installed into in this session.
+    ///
+    /// A graphical-session unit goes into `graphical-session.target` when the
+    /// user manager reports that target active (or starting): the session the
+    /// registering program runs in is one whose desktop starts it, as GNOME's
+    /// `gnome-session.target` and Plasma's `plasma-workspace.target` do with
+    /// `BindsTo=graphical-session.target`. Otherwise (a desktop that never
+    /// starts it, or no reachable user bus) it keeps `default.target`, because a
+    /// unit wanted only by a target nothing starts would never run
+    /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    /// AppImage", rule 4). Every registration asks again, so the unit follows
+    /// the desktop the user last started the app from.
+    pub fn linux_start_target(&self, spec: &AutostartSpec) -> LinuxStartTarget {
+        if !spec.graphical_session {
+            return LinuxStartTarget::Default;
+        }
+        // `is-active` prints the state and exits non-zero unless it is active;
+        // the word on stdout is what counts (systemctl(1)).
+        match self.capture(&CommandSpec::new(
+            "systemctl",
+            [
+                "--user",
+                "is-active",
+                LinuxStartTarget::GraphicalSession.unit_name(),
+            ],
+        )) {
+            Ok(output) if matches!(output.stdout.trim(), "active" | "activating" | "reloading") => {
+                LinuxStartTarget::GraphicalSession
+            }
+            _ => LinuxStartTarget::Default,
+        }
+    }
+
     fn guard_elevation(&self, command: &CommandSpec) -> anyhow::Result<()> {
         match elevation_reason(command) {
             None => Ok(()),
@@ -1457,7 +1601,6 @@ impl<'r> AutostartEngine<'r> {
 
     fn status_linux(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
         let unit_path = self.paths.linux_unit_path(&self.app);
-        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
 
         // Lingering is reported whatever the registration state is: the user
         // asking "will this start at boot?" deserves an answer before they
@@ -1514,21 +1657,30 @@ impl<'r> AutostartEngine<'r> {
         status.stale = status.managed_by.is_none()
             && (!registration_matches(desired, &argv, &environment)
                 || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses
-                || parse_linux_unit_condition_path_exists(&unit) != desired.condition_path_exists);
+                || parse_linux_unit_condition_file_is_executable(&unit)
+                    != desired.condition_file_is_executable
+                || parse_linux_unit_part_of_graphical_session(&unit) != desired.graphical_session
+                || parse_linux_unit_start_target(&unit) != Some(self.linux_start_target(desired)));
 
-        // The `default.target.wants` symlink is what `systemctl --user enable`
+        // The `<target>.wants` symlink is what `systemctl --user enable`
         // creates and what systemd consults at login, so its presence is the
         // on-disk truth. `systemctl --user is-enabled` is preferred when the
         // user bus answers, because it also sees a masked or runtime-disabled
         // unit that the symlink alone cannot express.
+        // The link lives under the target the unit itself names.
+        let wants_dir = format!(
+            "{}.wants",
+            parse_linux_unit_start_target(&unit)
+                .unwrap_or(LinuxStartTarget::Default)
+                .unit_name()
+        );
         let symlink_enabled = match &system_dir {
-            None => wants_path.symlink_metadata().is_ok(),
-            Some(dir) => dir
-                .join("default.target.wants")
-                .join(self.app.systemd_unit_name)
-                .symlink_metadata()
-                .is_ok(),
-        };
+            None => self.paths.linux_user_unit_dir().join(&wants_dir),
+            Some(dir) => dir.join(&wants_dir),
+        }
+        .join(self.app.systemd_unit_name)
+        .symlink_metadata()
+        .is_ok();
         match self.capture(&CommandSpec::new(
             "systemctl",
             ["--user", "is-enabled", self.app.systemd_unit_name],
@@ -1545,17 +1697,16 @@ impl<'r> AutostartEngine<'r> {
                 // An empty answer means the command did not run usefully at
                 // all (no user bus, no systemd), which is the fallback case.
                 "" => {
-                    status.notes.push(
+                    status.notes.push(format!(
                         "systemd did not answer whether this unit is enabled; reporting the \
-                         default.target.wants symlink, which is what systemd reads at login"
-                            .to_owned(),
-                    );
+                         {wants_dir} symlink, which is what systemd reads at login"
+                    ));
                     status.state = enabled_if(symlink_enabled);
                 }
                 other => {
                     status.notes.push(format!(
                         "systemctl --user is-enabled answered {other:?}; falling back to the \
-                         default.target.wants symlink, which is what systemd reads at login"
+                         {wants_dir} symlink, which is what systemd reads at login"
                     ));
                     status.state = enabled_if(symlink_enabled);
                 }
@@ -1563,7 +1714,7 @@ impl<'r> AutostartEngine<'r> {
             Err(err) => {
                 status.notes.push(format!(
                     "could not ask systemd about this unit ({err:#}); reporting the \
-                     default.target.wants symlink, which is what systemd reads at login"
+                     {wants_dir} symlink, which is what systemd reads at login"
                 ));
                 status.state = enabled_if(symlink_enabled);
             }
@@ -1907,14 +2058,20 @@ impl<'r> AutostartEngine<'r> {
             return Ok(AutostartAction::ManagedElsewhere);
         }
         let unit_path = self.paths.linux_unit_path(&self.app);
-        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
-        let unit = render_linux_systemd_unit(spec)?;
+        let target = self.linux_start_target(spec);
+        let wants_path = self.paths.linux_wants_symlink_path_for(&self.app, target);
+        // The link an earlier registration made under the other target, e.g.
+        // `default.target.wants` from before the unit was bound to the
+        // graphical session: left behind it would start the unit there too.
+        let other_wants_path = self.paths.linux_wants_symlink_path_for(&self.app, target.other());
+        let unit = render_linux_systemd_unit_for(spec, target)?;
 
         let existing = fs::read_to_string(&unit_path).ok();
         let wants_present = wants_path.symlink_metadata().is_ok();
+        let other_present = other_wants_path.symlink_metadata().is_ok();
         let action = classify(
             before,
-            existing.as_deref() == Some(unit.as_str()) && wants_present,
+            existing.as_deref() == Some(unit.as_str()) && wants_present && !other_present,
         );
 
         let unit_dir =
@@ -1937,6 +2094,9 @@ impl<'r> AutostartEngine<'r> {
         recreate_symlink(&unit_path, &wants_path)
             .with_context(|| format!("link {} -> {}", wants_path.display(), unit_path.display()))
             .map_err(AutostartError::Other)?;
+        remove_file_if_exists(&other_wants_path)
+            .with_context(|| format!("remove {}", other_wants_path.display()))
+            .map_err(AutostartError::Other)?;
 
         // Best effort, and deliberately so: the symlink above *is* the
         // enablement systemd reads at login. These two only make it take effect
@@ -1958,17 +2118,24 @@ impl<'r> AutostartEngine<'r> {
             return Ok(AutostartAction::ManagedElsewhere);
         }
         let unit_path = self.paths.linux_unit_path(&self.app);
-        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
-        let present = unit_path.exists() || wants_path.symlink_metadata().is_ok();
+        let wants_paths = [
+            LinuxStartTarget::Default,
+            LinuxStartTarget::GraphicalSession,
+        ]
+        .map(|target| self.paths.linux_wants_symlink_path_for(&self.app, target));
+        let present =
+            unit_path.exists() || wants_paths.iter().any(|path| path.symlink_metadata().is_ok());
         let _ = before;
 
         let _ = self.exec(&CommandSpec::new(
             "systemctl",
             ["--user", "stop", self.app.systemd_unit_name],
         ));
-        remove_file_if_exists(&wants_path)
-            .with_context(|| format!("remove {}", wants_path.display()))
-            .map_err(AutostartError::Other)?;
+        for wants_path in &wants_paths {
+            remove_file_if_exists(wants_path)
+                .with_context(|| format!("remove {}", wants_path.display()))
+                .map_err(AutostartError::Other)?;
+        }
         remove_file_if_exists(&unit_path)
             .with_context(|| format!("remove {}", unit_path.display()))
             .map_err(AutostartError::Other)?;
@@ -2338,7 +2505,7 @@ fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
     Ok(quoted)
 }
 
-/// A `ConditionPathExists=` value. systemd takes the rest of the line as the
+/// A `ConditionFileIsExecutable=` value. systemd takes the rest of the line as the
 /// path, unquoted, and expands `%` specifiers in it, so `%` is doubled; a path
 /// must be absolute and a newline cannot be written at all.
 ///
@@ -2351,7 +2518,7 @@ fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
 fn systemd_condition_path(path: &Path) -> anyhow::Result<String> {
     let value = path.to_str().ok_or_else(|| {
         anyhow!(
-            "ConditionPathExists path is not valid UTF-8: {}",
+            "ConditionFileIsExecutable path is not valid UTF-8: {}",
             path.display()
         )
     })?;
@@ -2362,7 +2529,7 @@ fn systemd_condition_path(path: &Path) -> anyhow::Result<String> {
         || not_normalized
     {
         return Err(anyhow!(
-            "invalid path for systemd ConditionPathExists: {value:?}"
+            "invalid path for systemd ConditionFileIsExecutable: {value:?}"
         ));
     }
     // A leading `!` or `|` would change the condition's meaning; an absolute
@@ -2419,6 +2586,13 @@ fn systemd_split_exec(line: &str) -> Vec<String> {
 }
 
 /// Escape one half of a systemd `Environment="K=V"` assignment.
+///
+/// systemd.exec(5) `Environment=`: the value is quoted with C-style escapes,
+/// `%` specifiers are expanded, and "variable expansion is not performed
+/// inside the strings and the `$` character has no special meaning". So `"`
+/// and `\` are escaped and `%` is doubled, and `$` is written as it is
+/// (unlike in `ExecStart=`, which does expand `$VAR`).
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=>
 fn systemd_escape_env(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -2426,7 +2600,6 @@ fn systemd_escape_env(value: &str) -> String {
             '"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
             '%' => escaped.push_str("%%"),
-            '$' => escaped.push_str("$$"),
             _ => escaped.push(ch),
         }
     }
@@ -2451,10 +2624,9 @@ fn systemd_unescape_env(value: &str) -> String {
                 chars.next();
                 out.push('%');
             }
-            '$' if chars.peek() == Some(&'$') => {
-                chars.next();
-                out.push('$');
-            }
+            // `$$` stays `$$`: that is what systemd passes on, so a unit
+            // written by the earlier escaping, which doubled `$`, reads back
+            // as different from the desired value and is rewritten.
             c => out.push(c),
         }
     }

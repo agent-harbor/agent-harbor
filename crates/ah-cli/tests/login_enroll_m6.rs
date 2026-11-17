@@ -18,13 +18,6 @@
 //!   the registry, the certificate, the hub's issued SVIDs and the live
 //!   connection are byte-for-byte and epoch-for-epoch the same, even with the
 //!   spent token file gone.
-//! * `test_login_m6_an_api_key_file_enrolls_the_host` — in the unattended
-//!   form, `ah login --api-key-file` mints the bootstrap token itself against
-//!   the hub with the operator's API key (Self-Hosted-Fleet.md §3.2), records
-//!   the fleet URL the hub returned when no `--fleet-url` is given, and the
-//!   host connects with the SVID that token redeems; a second run with
-//!   `--unless-enrolled` keeps that identity. Neither the key nor the minted
-//!   token appears in the command's output.
 //! * `test_login_m6_an_enrollment_outlives_the_sign_in` — a person signs in
 //!   (`ah login --server <name>`), so the per-user daemon enrolls the machine
 //!   automatically; `ah login status` answers that automatic enrollment from
@@ -55,6 +48,7 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 #[path = "common/oss_hub_harness.rs"]
@@ -257,42 +251,10 @@ impl UnattendedHost {
             .args(["--enrollment", "hub", "--default", "--unless-enrolled"])
             .arg("--bootstrap-token-file")
             .arg(token_file)
-            .output()
+            .reliable_output()
             .context("run ah login --bootstrap-token-file")?;
         log.record(format!(
             "$ ah login --bootstrap-token-file …\nstatus={:?}\nstdout={}\nstderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-        Ok(output)
-    }
-
-    /// `ah login --api-key-file … --unless-enrolled`, with no `--fleet-url`:
-    /// the unattended form minting its own bootstrap token.
-    fn login_with_api_key(
-        &self,
-        hub: &oss_hub_harness::Hub,
-        key_file: &Path,
-        log: &mut oss_hub_harness::TestLog,
-    ) -> Result<Output> {
-        let output = self
-            .command()
-            .arg("login")
-            .arg("--state-dir")
-            .arg(&self.host.state_dir)
-            .arg("--control-socket")
-            .arg(&self.host.control_sock)
-            .arg("--server")
-            .arg(hub.rest_base())
-            .args(["--enrollment", "hub", "--default", "--unless-enrolled"])
-            .arg("--api-key-file")
-            .arg(key_file)
-            .env_remove("AH_API_KEY")
-            .output()
-            .context("run ah login --api-key-file")?;
-        log.record(format!(
-            "$ ah login --api-key-file …\nstatus={:?}\nstdout={}\nstderr={}",
             output.status.code(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -307,7 +269,7 @@ impl UnattendedHost {
             .arg(&self.host.state_dir)
             .arg("--control-socket")
             .arg(&self.host.control_sock)
-            .output()
+            .reliable_output()
             .context("run ah login status --json")?;
         log.record(format!(
             "$ ah login status --json\nstatus={:?}\nstdout={}\nstderr={}",
@@ -449,108 +411,6 @@ async fn test_login_m6_an_unattended_bootstrap_token_enrolls_the_host() -> Resul
     ensure!(
         std::fs::read(host.cert_path())? == cert_before,
         "--unless-enrolled must keep the identity; {}",
-        log.context()
-    );
-    ensure!(
-        issued_svid_count(&hub.db_path, &executor_id).await? == 1,
-        "--unless-enrolled must not redeem another SVID; {}",
-        log.context()
-    );
-    let row = gateway_row(&hub.db_path, &executor_id).await?;
-    ensure!(
-        matches!(&row, Some((Some(_), Some(s), e)) if *s == serial && *e == epoch),
-        "the live connection is untouched (serial {serial}, epoch {epoch}): {row:?}; {}",
-        log.context()
-    );
-    Ok(())
-}
-
-// =============================================================================
-// test_login_m6_an_api_key_file_enrolls_the_host
-// =============================================================================
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
-async fn test_login_m6_an_api_key_file_enrolls_the_host() -> Result<()> {
-    let mut log =
-        oss_hub_harness::TestLog::create(SUITE, "test_login_m6_an_api_key_file_enrolls_the_host")?;
-    let tmp = tempfile::tempdir().context("tempdir")?;
-    let hub = oss_hub_harness::Hub::new(tmp.path().join("hub-home"), "m6-api-key")?;
-    let _server = hub.start(&[], &mut log, "hub start").await?;
-
-    let host = UnattendedHost {
-        host: oss_hub_harness::ExecutorHost::under(tmp.path(), "executor")?,
-        no_daemon_pid_file: tmp.path().join("no-daemon.pid"),
-    };
-    let key_file = tmp.path().join("operator.apikey");
-    write_secret(&key_file, &format!("{}\n", hub.api_key))?;
-
-    // --- The unattended form mints, enrolls, and signs nobody in ----------
-    let first = host.login_with_api_key(&hub, &key_file, &mut log)?;
-    let stdout = String::from_utf8_lossy(&first.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&first.stderr).to_string();
-    ensure!(
-        first.status.success() && stdout.contains("enrollment 'hub' installed"),
-        "ah login --api-key-file must install the enrollment: {stdout}; {}",
-        log.context()
-    );
-    let sessions = find_files(&host.host.home, "session.json");
-    ensure!(
-        sessions.is_empty(),
-        "an unattended enrollment must not store a sign-in session: {sessions:?}; {}",
-        log.context()
-    );
-    let registry =
-        EnrollmentRegistry::load_or_default(&host.host.state_dir.join("enrollments.toml"))?;
-    let row = registry.get("hub").context("the registry holds the enrollment")?;
-    ensure!(
-        row.source == EnrollmentSource::Operator
-            && row.remote_server == hub.rest_base()
-            && row.fleet_url.as_deref() == Some(hub.fleet_url().as_str())
-            && registry.default.as_deref() == Some("hub"),
-        "with no --fleet-url the row records the fleet URL the hub's mint returned: {row:?}; {}",
-        log.context()
-    );
-
-    // The executor id is the one the minted token names; read it from the
-    // staged payload before the agent redeems it.
-    let staged: Value = serde_json::from_slice(&std::fs::read(
-        host.host.state_dir.join("hub").join("bootstrap.json"),
-    )?)?;
-    let executor_id = staged["vm_id"].as_str().context("staged vm_id")?.to_string();
-    let token = staged["enrollment"]["token"].as_str().context("staged token")?.to_string();
-    for secret in [hub.api_key.as_str(), token.as_str()] {
-        ensure!(
-            !stdout.contains(secret) && !stderr.contains(secret),
-            "neither the API key nor the minted token may be printed; {}",
-            log.context()
-        );
-    }
-
-    // --- The host's enrollment-agent connects with the redeemed SVID -------
-    let _agent = host.host.spawn_daemon(&mut log, "enrollment-agent", &[])?;
-    let (serial, epoch) =
-        oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, &mut log).await?;
-
-    // --- A second run keeps the identity ------------------------------------
-    let registry_before = host.registry_bytes();
-    let cert_before = std::fs::read(host.cert_path())?;
-    ensure!(
-        issued_svid_count(&hub.db_path, &executor_id).await? == 1,
-        "one SVID was issued; {}",
-        log.context()
-    );
-    let second = host.login_with_api_key(&hub, &key_file, &mut log)?;
-    let stdout = String::from_utf8_lossy(&second.stdout);
-    ensure!(
-        second.status.success()
-            && stdout.contains("enrollment 'hub' already holds an identity; left unchanged"),
-        "the second run must leave the enrollment as it is: {stdout}; {}",
-        log.context()
-    );
-    ensure!(
-        host.registry_bytes() == registry_before && std::fs::read(host.cert_path())? == cert_before,
-        "--unless-enrolled must keep the registry and the identity; {}",
         log.context()
     );
     ensure!(
@@ -957,7 +817,7 @@ fn test_login_m6_status_reports_identity_and_dial_target_offline() -> Result<()>
             .env("AH_DAEMON_PID_FILE", tmp.path().join("no-daemon.pid"))
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .context("run ah")?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\nstdout={}\nstderr={}",
@@ -1121,7 +981,7 @@ fn test_login_m6_ah_enroll_is_unknown() -> Result<()> {
             .env("AH_DAEMON_PID_FILE", tmp.path().join("no-daemon.pid"))
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .context("run ah")?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\nstdout={}\nstderr={}",

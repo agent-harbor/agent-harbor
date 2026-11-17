@@ -80,6 +80,13 @@ pub struct AgentInitConfig {
     /// Used for command tracing and other platform integrations.
     pub env_vars: Vec<(String, String)>,
 
+    /// Variables the agent subprocess must not inherit from this process,
+    /// removed after [`Self::env_vars`] are applied. A launch that selected an
+    /// account removes every other spelling of the account's credential here,
+    /// so an ambient credential cannot displace it (`specs/ACP.md`
+    /// § "Credentials").
+    pub env_remove: Vec<String>,
+
     /// Optional working directory for the agent subprocess.
     ///
     /// When set, the agent subprocess will be spawned with this directory
@@ -90,6 +97,12 @@ pub struct AgentInitConfig {
     /// For other working copy modes (git_worktree, overlay, snapshot), the server
     /// provisions the workspace and this field may be set to the provisioned path.
     pub working_dir: Option<std::path::PathBuf>,
+
+    /// The executable that serves the agent group's watchdog
+    /// ([`crate::agent_process_group::watchdog`]), when the agent's group is
+    /// to be retired even if this process is killed. `None` (the default)
+    /// starts no watchdog. Unix only; ignored elsewhere.
+    pub group_watchdog: Option<std::path::PathBuf>,
 }
 
 impl AgentInitConfig {
@@ -119,7 +132,9 @@ impl AgentInitConfig {
             }),
             request_id: None,
             env_vars: Vec::new(),
+            env_remove: Vec::new(),
             working_dir: None,
+            group_watchdog: None,
         }
     }
 
@@ -147,6 +162,13 @@ impl AgentInitConfig {
         self
     }
 
+    /// Set the variables the agent subprocess must not inherit
+    /// ([`Self::env_remove`]).
+    pub fn env_remove(mut self, names: Vec<String>) -> Self {
+        self.env_remove = names;
+        self
+    }
+
     /// Set the working directory for the agent subprocess.
     ///
     /// When set, the agent subprocess will be spawned with this directory
@@ -154,6 +176,15 @@ impl AgentInitConfig {
     /// with relative paths (like `.fs_test_marker`) are resolved correctly.
     pub fn working_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.working_dir = Some(dir.into());
+        self
+    }
+}
+
+impl AgentInitConfig {
+    /// Start a group watchdog from `program` beside the agent
+    /// ([`Self::group_watchdog`]).
+    pub fn group_watchdog(mut self, program: impl Into<std::path::PathBuf>) -> Self {
+        self.group_watchdog = Some(program.into());
         self
     }
 }
@@ -184,6 +215,12 @@ pub struct AgentInitResult {
     /// group; keep it for as long as the agent is owned.
     #[cfg(unix)]
     pub process_group: crate::agent_process_group::ProcessGroupRegistration,
+
+    /// The armed watchdog of the agent's group, when
+    /// [`AgentInitConfig::group_watchdog`] asked for one. Dropping it retires
+    /// the group.
+    #[cfg(unix)]
+    pub group_watchdog: Option<crate::agent_process_group::watchdog::GroupWatchdog>,
 
     /// The parsed initialize response (as JSON)
     /// This contains the agent's capabilities and protocol version
@@ -304,8 +341,11 @@ pub async fn spawn_and_initialize(
         use std::os::unix::process::CommandExt as _;
         cmd.as_std_mut().arg0(argv0);
     }
-    cmd.args(&launch.args)
-        .envs(config.env_vars.iter().cloned())
+    cmd.args(&launch.args).envs(config.env_vars.iter().cloned());
+    for name in &config.env_remove {
+        cmd.env_remove(name);
+    }
+    cmd
         // The command-trace passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`)
         // may be set on THIS wrapper process (`ah tui acp-client`) so the shim
         // does not rewrite/consume the one-shot passthrough on OUR launch of the
@@ -418,6 +458,30 @@ pub async fn spawn_and_initialize(
     #[cfg(not(unix))]
     let mut child = spawned;
 
+    // The group's watchdog starts right after the agent, before the
+    // handshake, so the window in which this process's death would leave the
+    // agent unwatched is one spawn wide. It is armed (awaited) after the
+    // handshake, which its own start-up overlaps.
+    #[cfg(unix)]
+    let mut group_watchdog = match &config.group_watchdog {
+        Some(program) => {
+            match crate::agent_process_group::watchdog::GroupWatchdog::spawn(
+                program,
+                &process_group,
+            ) {
+                Ok(watchdog) => Some(watchdog),
+                Err(error) => {
+                    process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "start the group watchdog of agent {}",
+                        command.to_command_string()
+                    )));
+                }
+            }
+        }
+        None => None,
+    };
+
     // Extract stdin/stdout from the child process
     let stdin = child.stdin.take().context("Failed to get agent stdin")?;
     let stdout = child.stdout.take().context("Failed to get agent stdout")?;
@@ -470,12 +534,27 @@ pub async fn spawn_and_initialize(
 
     let agent_capabilities = AcpAgentCapabilities::from_initialize_response(&init_response);
 
+    #[cfg(unix)]
+    if let Some(watchdog) = group_watchdog.as_mut() {
+        if let Err(error) = watchdog.armed(crate::agent_process_group::watchdog::ARM_TIMEOUT).await
+        {
+            // The agent must not run unwatched: retire it now.
+            process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+            return Err(anyhow::Error::new(error).context(format!(
+                "arm the group watchdog of agent {}",
+                command.to_command_string()
+            )));
+        }
+    }
+
     Ok(AgentInitResult {
         stdin_writer,
         stdout_reader,
         child,
         #[cfg(unix)]
         process_group,
+        #[cfg(unix)]
+        group_watchdog,
         init_response,
         agent_capabilities,
     })

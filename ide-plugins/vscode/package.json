@@ -38,6 +38,7 @@
     "onCommand:agentHarbor.openDocumentation",
     "onCommand:agentHarbor.uri.open",
     "onCommand:agentHarbor.sidebar.focus",
+    "onCommand:agentHarbor.chatSessions.resume",
     "onFileSystem:agentharborfs",
     "onView:agentHarbor.sidebar"
   ],
@@ -98,8 +99,22 @@
         "command": "agentHarbor.scopeSearchToFocused",
         "title": "Agent Harbor: Scope to Focused Task",
         "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.chatSessions.resume",
+        "title": "Agent Harbor: Resume Session",
+        "category": "Agent Harbor"
       }
     ],
+    "menus": {
+      "chat/chatSessions": [
+        {
+          "command": "agentHarbor.chatSessions.resume",
+          "when": "chatSessionType == agent-harbor",
+          "group": "navigation@10"
+        }
+      ]
+    },
     "chatSessions": [
       {
         "type": "agent-harbor",

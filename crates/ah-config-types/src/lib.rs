@@ -16,6 +16,7 @@ pub mod ask;
 pub mod branch;
 pub mod breakage_reports;
 pub mod bundles;
+pub mod captcha_solver;
 pub mod command_execution;
 pub mod credential_storage;
 pub mod custom_llm_providers;
@@ -54,6 +55,8 @@ pub mod session_trust;
 pub mod sharing;
 pub mod spend;
 pub mod starting_point;
+pub mod status_bar_gutter;
+pub mod status_bar_template;
 pub mod sudo;
 pub mod telemetry;
 pub mod ui;
@@ -140,6 +143,10 @@ mod manager_config_tests {
             30_000
         );
         assert_eq!(
+            defaults.manager_agent.campaign.manager_journal_retain_tokens,
+            15_000
+        );
+        assert_eq!(
             defaults.manager_agent.campaign.conversation_stickiness_secs,
             1_800
         );
@@ -160,6 +167,7 @@ mod manager_config_tests {
         );
         assert_eq!(defaults.fleet_manager.context_token_budget, 200_000);
         assert_eq!(defaults.fleet_manager.manager_journal_window_tokens, 40_000);
+        assert_eq!(defaults.fleet_manager.manager_journal_retain_tokens, 20_000);
         assert_eq!(defaults.fleet_manager.conversation_stickiness_secs, 1_800);
         assert_eq!(defaults.fleet_manager.agent, "claude");
         assert_eq!(defaults.fleet_manager.model, "opus");
@@ -176,6 +184,7 @@ track-concurrent-sessions = false
 [manager_agent.campaign]
 context-token-budget = 160000
 manager-journal-window-tokens = 31000
+manager-journal-retain-tokens = 16000
 conversation-stickiness-secs = 1900
 [manager_agent.distillation]
 mode = "inline"
@@ -186,6 +195,7 @@ workspaces = ["work"]
 manager-journal-dir = "fleet-journal"
 context-token-budget = 210000
 manager-journal-window-tokens = 41000
+manager-journal-retain-tokens = 21000
 conversation-stickiness-secs = 2000
 agent = "codex"
 model = "custom"
@@ -213,6 +223,7 @@ model = "custom"
             CampaignManagerConfig {
                 context_token_budget: 160_000,
                 manager_journal_window_tokens: 31_000,
+                manager_journal_retain_tokens: 16_000,
                 conversation_stickiness_secs: 1_900
             }
         );
@@ -232,6 +243,7 @@ model = "custom"
                 manager_journal_dir: Some("fleet-journal".into()),
                 context_token_budget: 210_000,
                 manager_journal_window_tokens: 41_000,
+                manager_journal_retain_tokens: 21_000,
                 conversation_stickiness_secs: 2_000,
                 agent: "codex".into(),
                 model: "custom".into()

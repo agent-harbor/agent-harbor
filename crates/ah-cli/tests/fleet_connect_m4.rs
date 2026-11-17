@@ -13,6 +13,7 @@
 //! record an escalation if one happened, and the packaging test **executes** the
 //! maintainer scripts against an isolated profile rather than grepping them.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -110,6 +111,13 @@ impl CommandRunner for RecordingSupervisor {
         };
         match (command.program.as_str(), args.as_slice()) {
             ("loginctl", ["show-user", _, "--property=Linger"]) => ok("Linger=no\n".to_owned()),
+            // A desktop session that starts graphical-session.target (GNOME,
+            // Plasma), so the Background Process unit is installed there
+            // (specs/Agent-Harbor-GUI.md § "Background Process Login Start From
+            // an AppImage", rule 4).
+            ("systemctl", ["--user", "is-active", "graphical-session.target"]) => {
+                ok("active\n".to_owned())
+            }
             ("reg", ["add", _, "/v", name, "/t", _, "/d", data, "/f"]) => {
                 self.run_key
                     .lock()
@@ -322,7 +330,7 @@ fn test_resident_mode_toggles_never_elevate() {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah")
     };
 
@@ -491,7 +499,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         let real_rm = String::from_utf8(
             Command::new("sh")
                 .args(["-c", "command -v rm"])
-                .output()
+                .reliable_output()
                 .expect("locate rm")
                 .stdout,
         )
@@ -530,7 +538,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env("AH_NFPM_SYSTEMD_SERVICE_FILE", &systemd_unit)
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run postinstall.sh");
     log.record(format!(
         "postinstall status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -612,22 +620,35 @@ fn test_package_postinstall_activates_no_resident_mode() {
     fs::write(&program, b"#!/bin/sh\nexit 0\n").expect("write program");
 
     let mut staged: Vec<PathBuf> = Vec::new();
-    for (platform, app) in [
-        (AutostartPlatform::Linux, DAEMON_APP),
-        (AutostartPlatform::Linux, BACKGROUND_APP),
-        (AutostartPlatform::Macos, DAEMON_APP),
-        (AutostartPlatform::Macos, BACKGROUND_APP),
+    // The Linux Background Process unit is staged as the product registers it:
+    // bound to the graphical session, so its enable link is in
+    // graphical-session.target.wants, not default.target.wants (rule 4).
+    for (platform, app, graphical_session) in [
+        (AutostartPlatform::Linux, DAEMON_APP, false),
+        (AutostartPlatform::Linux, BACKGROUND_APP, true),
+        (AutostartPlatform::Macos, DAEMON_APP, false),
+        (AutostartPlatform::Macos, BACKGROUND_APP, false),
     ] {
         let paths = AutostartPaths::for_test(uninstall_home.clone(), None);
         let runner = RecordingSupervisor::default();
         let engine = AutostartEngine::new(platform, paths, app, &runner).with_uid(501);
         let spec = AutostartSpec::new(app, &program);
+        let spec = if graphical_session {
+            spec.with_graphical_session()
+        } else {
+            spec
+        };
         let outcome = engine.enable(&spec).expect("stage a real registration");
         staged.push(PathBuf::from(
             outcome.status.registration.expect("a registration path"),
         ));
     }
     log.record(format!("staged registrations: {staged:?}"));
+    let staged_graphical_link = uninstall_home
+        .join(".config/systemd/user/graphical-session.target.wants")
+        .join(BACKGROUND_APP.systemd_unit_name)
+        .symlink_metadata()
+        .is_ok();
     assert!(
         staged.iter().all(|path| path.exists()),
         "the fixture must really have written registrations, or the removal assertion is \
@@ -644,7 +665,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run preremove.sh");
     log.record(format!(
         "preremove status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -707,16 +728,34 @@ fn test_package_postinstall_activates_no_resident_mode() {
             log.hint()
         );
     }
-    // The enable symlink goes too, or systemd is left with a dangling wants
-    // entry that logs an error on every login.
-    let wants = uninstall_home
-        .join(".config")
-        .join("systemd")
-        .join("user")
-        .join("default.target.wants");
-    let leftovers: Vec<PathBuf> = fs::read_dir(&wants)
-        .map(|dir| dir.filter_map(Result::ok).map(|entry| entry.path()).collect())
-        .unwrap_or_default();
+    // The enable symlinks go too, or systemd is left with a dangling wants
+    // entry that logs an error on every login. The Background Process unit's
+    // is under graphical-session.target.wants; the fixture must really have
+    // put one there, or this half is vacuous for it.
+    let unit_dir = uninstall_home.join(".config").join("systemd").join("user");
+    let graphical_link = unit_dir
+        .join("graphical-session.target.wants")
+        .join(BACKGROUND_APP.systemd_unit_name);
+    assert!(
+        staged_graphical_link,
+        "the fixture must have enabled the Background Process unit through \
+         graphical-session.target.wants; {}",
+        log.hint()
+    );
+    let leftovers: Vec<PathBuf> = ["default.target.wants", "graphical-session.target.wants"]
+        .iter()
+        .flat_map(|wants| {
+            fs::read_dir(unit_dir.join(wants))
+                .map(|dir| dir.filter_map(Result::ok).map(|entry| entry.path()).collect())
+                .unwrap_or_else(|_| Vec::new())
+        })
+        .collect();
+    assert!(
+        graphical_link.symlink_metadata().is_err(),
+        "uninstall left {}; {}",
+        graphical_link.display(),
+        log.hint()
+    );
     assert!(
         leftovers.is_empty(),
         "uninstall left dangling enable symlinks: {leftovers:?}; {}",
@@ -738,7 +777,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_UNINSTALL_HOME", &uninstall_home)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run preremove.sh upgrade");
     assert!(
         upgrade.status.success(),

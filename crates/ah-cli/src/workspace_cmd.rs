@@ -12,6 +12,7 @@ use crate::workspace_template as template;
 use ah_core::workspace::{self, WorkspaceConfig, WorkspaceUid};
 use ah_core::workspace_source::{SourceOutcome, WorkspaceSourceDecl, WorkspaceSourceKind};
 use ah_local_db::{AcceptedSource, CatalogWorkspace, EnrollmentState, SourceKind};
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{EnrollWorkspaceRequest, WorkspaceSourceRef};
 use ah_workspace_delta::{DeltaApplicationResult, WorkspaceDelta, apply_delta};
@@ -1021,7 +1022,12 @@ fn vcs_of(repo: &Path) -> &'static str {
 /// error, because one repository without a remote or on a detached HEAD must
 /// not hide the others.
 fn git_field(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .reliable_output()
+        .ok()?;
     output
         .status
         .success()
@@ -1464,7 +1470,7 @@ pub fn init_with(
         // A bare init: the marker and nothing else.
         let marker = template::plan_marker(&root, args.name.as_deref())?;
         if !args.dry_run {
-            template::write_marker(&root, &marker)?;
+            template::write_marker(&root, &marker, template::Anchor::CreateIfMissing)?;
         }
         let verb = match (&marker, args.dry_run) {
             (template::MarkerPlan::Create { .. }, true) => "Would create",
@@ -1498,12 +1504,13 @@ pub fn init_with(
         credentials: probe,
         pins,
     };
-    let plan = template::plan_workspace_template(&context, &root, &request)?;
-    let report = if args.dry_run {
-        None
-    } else {
-        Some(template::apply_plan(&plan, pins)?)
-    };
+    let (plan, report) = template::plan_and_apply(
+        &context,
+        &root,
+        &request,
+        args.dry_run,
+        template::Anchor::CreateIfMissing,
+    )?;
     if args.json {
         writeln!(
             out,
@@ -1681,8 +1688,30 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    //! Tests of the workspace commands.
+    //!
+    //! Test doubles, and why each is needed:
+    //!
+    //! - `test_approving_proposal_executes_effect_once_with_idempotency_receipt`
+    //!   (Department SaaS Connectors M3) runs the real REST server
+    //!   (`RestHarness`, real handlers over a real database), the Extension
+    //!   store on disk (`$AH_HOME/extensions`), the workspace, the proposal
+    //!   store and artifact, the CLI command functions and the REST client
+    //!   between them. Two things stand in. The connector's HTTP endpoint is a
+    //!   local stub MCP server (`ah_extensions::test_support`) that records
+    //!   every `tools/call` and honours `Idempotency-Key`, because "executed
+    //!   once" and "never executed" are claims about the receiver's side of the
+    //!   boundary and only a recording receiver can show them; no SaaS account
+    //!   or external network is involved. And the in-process server is
+    //!   advertised as this home's daemon by a PID file written the way the
+    //!   daemon writes its own, because `ah proposals` presents the approver
+    //!   credential only to the server this machine's daemon PID file names, and
+    //!   a real daemon process would change nothing under test.
+    //! - The other tests describe their own fixtures where they are set up.
+
     use super::*;
     use ah_config_types::policy_floor::ConfigScopeTier;
+    use ah_process_output::ReliableOutput;
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
@@ -1858,7 +1887,12 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str], log: &mut TestLog) {
         log.record(&format!("git -C {} {}", repo.display(), args.join(" ")));
-        let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("run git");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .reliable_output()
+            .expect("run git");
         if !output.status.success() {
             log.record(&format!("status: {}", output.status));
             log.record(&format!(
@@ -1903,7 +1937,7 @@ mod tests {
             .arg("-C")
             .arg(&source)
             .args(["rev-parse", "HEAD"])
-            .output()
+            .reliable_output()
             .expect("git rev-parse");
         assert!(ancestor.status.success());
         let ancestor = String::from_utf8(ancestor.stdout).expect("utf8 commit");
@@ -2959,11 +2993,28 @@ mod tests {
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
+        // Every connector a built-in template recommends is built in since
+        // M6, so an installed template recommends one no store holds
+        // (`acme-clm-legal`).
+        let template = store_root.path().join("acme-legal-desk");
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::write(
+            template.join("extension.toml"),
+            "name = \"acme-legal-desk\"\nversion = \"1.0.0\"\ndescription = \"legal desk\"\n\
+             categories = [\"workspace-template\"]\n\n[workspace_template]\n\
+             autonomy_mode = \"department-owner\"\n\
+             recommended_connectors = [\"stripe-finance\", \"acme-clm-legal\"]\n\n\
+             [[workspace_template.roles]]\nid = \"legal_owner\"\ntitle = \"Legal owner\"\n\
+             department = \"legal\"\ngrants = [\"legal.approve\"]\n\n\
+             [workspace_template.escalation]\ndefault = [\"legal_owner\"]\n\
+             \"legal.approve\" = [\"legal_owner\"]\n",
+        )
+        .unwrap();
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
         let dir = tempfile::tempdir().unwrap();
-        let args = init_args("solo-full-company", |a| {
-            a.with = vec!["stripe-finance".into(), "mercury-brex-treasury".into()];
+        let args = init_args("acme-legal-desk", |a| {
+            a.with = vec!["stripe-finance".into(), "acme-clm-legal".into()];
         });
         let output =
             run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
@@ -2973,7 +3024,7 @@ mod tests {
             Some(true)
         );
         assert!(
-            config["extensions"].get("mercury-brex-treasury").is_none(),
+            config["extensions"].get("acme-clm-legal").is_none(),
             "an uninstalled connector is not enabled"
         );
         let recorded: Vec<&str> = at(&config, &["workspace_template", "connectors"])
@@ -2982,13 +3033,13 @@ mod tests {
             .iter()
             .filter_map(toml::Value::as_str)
             .collect();
-        assert_eq!(recorded, ["mercury-brex-treasury", "stripe-finance"]);
+        assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
             output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
-            output.contains("connector 'mercury-brex-treasury' is not installed"),
+            output.contains("connector 'acme-clm-legal' is not installed"),
             "{output}"
         );
 
@@ -3030,10 +3081,12 @@ mod tests {
              [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
+        // `netsuite-accounting` is a connector no store holds (the packaged
+        // finance connectors are built in, so they would resolve).
         install(
             "finance-suite",
             "categories = [\"department-preset\"]\n\
-             depends_on = [\"stripe-finance\", \"quickbooks-accounting\"]\n",
+             depends_on = [\"stripe-finance\", \"netsuite-accounting\"]\n",
         );
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
@@ -3046,7 +3099,7 @@ mod tests {
             .expect_err("a preset with an uninstalled member");
         let message = format!("{error:#}");
         assert!(
-            message.contains("'finance-suite' depends on 'quickbooks-accounting'"),
+            message.contains("'finance-suite' depends on 'netsuite-accounting'"),
             "{message}"
         );
         assert!(message.contains("known Extensions:"), "{message}");
@@ -3055,7 +3108,7 @@ mod tests {
         // Install the missing member: the whole stack is enabled, and the
         // credentials of the connectors in it are reported.
         install(
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
         );
         let dir = tempfile::tempdir().unwrap();
@@ -3065,7 +3118,7 @@ mod tests {
         for name in [
             "finance-suite",
             "stripe-finance",
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "accounting-operations",
         ] {
             assert_eq!(
@@ -3435,5 +3488,278 @@ mod tests {
         assert!(parse(&["templates", "list", "--json"]).is_ok());
         assert!(parse(&["templates", "show", "solo-full-company", "--json"]).is_ok());
         assert!(parse(&["templates", "show"]).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Department SaaS Connectors M3: `ah proposals approve` executes a held
+    // tool call once.
+    //
+    // The department workspace commands and the proposals queue meet here: the
+    // proposal is written into the workspace's `departments/<dept>/outbox/`
+    // and approving it executes the held call against the connector.
+    //
+    // Real: the REST server (`RestHarness`, real handlers over a real
+    // database), the Extension store on disk (`$AH_HOME/extensions`), the
+    // workspace, the proposal store and artifact, the CLI command functions and
+    // the REST client between them. The test doubles, and why each is needed,
+    // are in this module's header.
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn test_approving_proposal_executes_effect_once_with_idempotency_receipt() {
+        use crate::proposals_cmd::{
+            ApproveArgs, ListArgs, ProposalsCommands, RejectArgs, ShowArgs,
+            handle_proposals_command,
+        };
+        use ah_extensions::test_support::{STRIPE_FINANCE_TOML, StubMcpServer};
+        use ah_rest_api_contract::{CreateProposalRequest, ProposalStatus};
+        use ah_rest_server::ServerConfig;
+        use ah_rest_server::config::AcpConfig;
+        use ah_rest_server::operation_registry::{
+            ActionMethod, DEFAULT_MAX_RESPONSE_BYTES, RegisteredIntegrationAction,
+        };
+        use ah_rest_server::test_harness::rest_harness::RestHarness;
+        use ah_rest_server::test_harness::test_controller::TestTaskController;
+
+        // The server resolves the connector's policy from the Extension store.
+        let home = tempfile::tempdir().expect("home");
+        let extension_dir = home.path().join("extensions").join("stripe-finance");
+        std::fs::create_dir_all(&extension_dir).unwrap();
+        std::fs::write(extension_dir.join("extension.toml"), STRIPE_FINANCE_TOML).unwrap();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => unsafe { std::env::set_var("AH_HOME", previous) },
+                    None => unsafe { std::env::remove_var("AH_HOME") },
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("AH_HOME"));
+        unsafe { std::env::set_var("AH_HOME", home.path()) };
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let connector = StubMcpServer::start();
+        let mut server_config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            api_key: None,
+            enable_cors: true,
+            acp: AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..AcpConfig::default()
+            },
+            // The connector proposal directory `ah proposals` itself resolves
+            // (beside the daemon database), where it looks for the approver
+            // credential.
+            connector_proposals_dir: ah_rest_server::handlers::proposals::default_proposal_dir(),
+            ..ServerConfig::default()
+        };
+        server_config.operations.integration_actions.insert(
+            "stripe.refunds.create".to_string(),
+            RegisteredIntegrationAction {
+                url: url::Url::parse(&format!("{}/mcp", connector.url())).unwrap(),
+                method: ActionMethod::Post,
+                headers: Default::default(),
+                bearer_token_env: None,
+                idempotency_key_header: Some("Idempotency-Key".to_string()),
+                idempotent: false,
+                reconcile_url: None,
+                timeout: std::time::Duration::from_secs(5),
+                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+                description: None,
+                input_schema: None,
+                output_schema: None,
+            },
+        );
+        let harness = RestHarness::start_with_config(
+            std::sync::Arc::new(TestTaskController::new()),
+            server_config,
+        )
+        .await;
+        // Advertise the server as this home's daemon (see the module header):
+        // `ah proposals approve|reject` present the approver credential only
+        // to the server the daemon PID file names.
+        struct RestorePidFile(Option<std::ffi::OsString>);
+        impl Drop for RestorePidFile {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => unsafe { std::env::set_var("AH_DAEMON_PID_FILE", previous) },
+                    None => unsafe { std::env::remove_var("AH_DAEMON_PID_FILE") },
+                }
+            }
+        }
+        let _restore_pid_file = RestorePidFile(std::env::var_os("AH_DAEMON_PID_FILE"));
+        let pid_file = home.path().join("daemon.pid");
+        unsafe { std::env::set_var("AH_DAEMON_PID_FILE", &pid_file) };
+        let advertised = url::Url::parse(&harness.rest_url).expect("server URL");
+        ah_server::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &ah_server::pidfile::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: "2026-11-07T00:00:00Z".to_string(),
+                control_sock: home.path().join("daemon.sock"),
+                rest: Some(ah_server::pidfile::RestEndpoint {
+                    host: advertised.host_str().expect("host").to_string(),
+                    port: advertised.port().expect("port"),
+                }),
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+                commit: None,
+                log_file: None,
+                database: ah_local_db::Database::default_daemon_path().ok(),
+                build: None,
+            },
+        )
+        .expect("PID file");
+        let target = || RestTargetArgs {
+            server: Some(harness.rest_url.clone()),
+            ..RestTargetArgs::default()
+        };
+        let config: crate::config::Config =
+            serde_json::from_value(serde_json::json!({})).expect("default config");
+
+        // The requesting session, registered with the server the way a launch
+        // registers it with the daemon: the server takes the proposal's
+        // workspace from this record (operator decision B).
+        let mut session =
+            ah_local_db::SessionRecord::new("session-ws", "running", "2026-11-08T00:00:00Z");
+        session.workspace_path = Some(workspace.path().to_string_lossy().into_owned());
+        ah_local_db::SessionStore::for_database(
+            &harness.db,
+            &ah_local_db::TenantContext::default(),
+        )
+        .insert(&session)
+        .await
+        .expect("session row");
+
+        // The gateway holds the refund: the connector is not called.
+        let client = ah_rest_client::RestClient::from_url(
+            &harness.rest_url,
+            ah_rest_client::AuthConfig::default(),
+        )
+        .expect("client");
+        let held = client
+            .create_proposal(&CreateProposalRequest {
+                extension: "stripe-finance".to_string(),
+                tool: "stripe.refunds.create".to_string(),
+                arguments: serde_json::json!({ "amount_usd": 150, "charge": "ch_ws" }),
+                session_id: "session-ws".to_string(),
+                supporting_documents: vec![],
+            })
+            .await
+            .expect("held");
+        assert_eq!(held.status, "proposal_queued");
+        let id = held.proposal_id.clone();
+        assert!(
+            held.artifact_path.starts_with("departments/finance/outbox/refunds/prop_"),
+            "{}",
+            held.artifact_path
+        );
+        let artifact = workspace.path().join(&held.artifact_path);
+        assert!(artifact.is_file());
+        assert!(connector.calls().is_empty(), "a held call is not executed");
+
+        // `ah proposals list|show` read it without running anything.
+        handle_proposals_command(
+            ProposalsCommands::List(ListArgs {
+                rest: target(),
+                department: Some("finance".to_string()),
+                status: Some("pending".to_string()),
+                json: true,
+            }),
+            &config,
+            false,
+        )
+        .await
+        .expect("list");
+        handle_proposals_command(
+            ProposalsCommands::Show(ShowArgs {
+                rest: target(),
+                id: id.clone(),
+            }),
+            &config,
+            false,
+        )
+        .await
+        .expect("show");
+        assert!(connector.calls().is_empty());
+
+        // `ah proposals approve` executes the held call once, with the proposal
+        // id as the idempotency key.
+        handle_proposals_command(
+            ProposalsCommands::Approve(ApproveArgs {
+                rest: target(),
+                id: id.clone(),
+                note: Some("verified against the charge".to_string()),
+            }),
+            &config,
+            false,
+        )
+        .await
+        .expect("approve");
+        let calls = connector.calls();
+        assert_eq!(calls.len(), 1, "executed exactly once: {calls:?}");
+        assert_eq!(calls[0].tool, "stripe.refunds.create");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({ "amount_usd": 150, "charge": "ch_ws" })
+        );
+        assert_eq!(calls[0].idempotency_key.as_deref(), Some(id.as_str()));
+        assert_eq!(connector.effect_count(), 1);
+
+        // The receipt is in the proposal artifact and in the record.
+        let text = std::fs::read_to_string(&artifact).unwrap();
+        assert!(
+            text.contains("## Decision") && text.contains("## Execution receipt"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`effect_performed`")
+                && text.contains(&format!("- Idempotency key: `{id}`")),
+            "{text}"
+        );
+        let record = client.get_proposal(&id).await.expect("show");
+        assert_eq!(record.status, ProposalStatus::Approved);
+        assert_eq!(record.execution.state, "executed");
+        let receipt = record.execution.receipt.expect("receipt");
+        assert_eq!(
+            (receipt.outcome.as_str(), receipt.status, receipt.attempts),
+            ("effect_performed", Some(200), 1)
+        );
+        assert_eq!(receipt.idempotency_key, id);
+
+        // A duplicate replay is refused and runs nothing, as is a late reject.
+        let replay = handle_proposals_command(
+            ProposalsCommands::Approve(ApproveArgs {
+                rest: target(),
+                id: id.clone(),
+                note: None,
+            }),
+            &config,
+            false,
+        )
+        .await
+        .expect_err("a replay is refused");
+        assert!(replay.to_string().contains("already executed"), "{replay}");
+        let late = handle_proposals_command(
+            ProposalsCommands::Reject(RejectArgs {
+                rest: target(),
+                id: id.clone(),
+                note: "too late".to_string(),
+            }),
+            &config,
+            false,
+        )
+        .await
+        .expect_err("a late rejection is refused");
+        assert!(late.to_string().contains("already approved"), "{late}");
+        assert_eq!(connector.calls().len(), 1, "the effect was not repeated");
+        assert_eq!(connector.effect_count(), 1);
+
+        harness.shutdown();
     }
 }

@@ -13,6 +13,12 @@
 //! positional `prompt` and `--prompt-file` are found where clap would find them
 //! and an option's value that looks like a prompt is not mistaken for one.
 //!
+//! The agent's resume arguments are the recovery capability registry's
+//! (`ah_recovery_capability`, `LaunchRecipe::passthrough_args`): `--resume
+//! <id>` for Claude Code, `resume <id>` for Codex, `--resume --session-id
+//! <id>` for goose. An agent the registry has no native resume recipe for is
+//! refused, so the upgrade aborts before it fences.
+//!
 //! This lives in `ah-cli` because the definition does; the runner, which is
 //! lower in the crate graph, is handed [`resume_args`] as a function pointer
 //! (`ah_tui::runner_handover::ResumeLaunchFn`).
@@ -21,19 +27,18 @@ use clap::CommandFactory;
 
 use crate::agent_launchers::{separate_values_taken, subcommand_path_end};
 
-/// The agent's own resume option, appended after `--`.
-pub const RESUME_OPTION: &str = "--resume";
-
 /// The arguments of the resumed launch: `args` (the runner's command line
 /// after the `ah` program, as the launch was started with it) without the
-/// launch's initial prompt, followed by `--resume <native_session_id>` after
-/// the `--`, which is added when the launch had none.
+/// launch's initial prompt, followed by the agent's resume of
+/// `native_session_id` after the `--`, which is added when the launch had
+/// none.
 ///
 /// # Errors
 ///
 /// A description of why `args` is not an `ah <agent> --no-record` launch this
-/// can resume: the first word is no agent launcher, or the launch is not the
-/// unrecorded child of a runner.
+/// can resume: the first word is no agent launcher, the launch is not the
+/// unrecorded child of a runner, or the agent has no native resume recipe
+/// that can take `native_session_id`.
 pub fn resume_args(args: &[String], native_session_id: &str) -> Result<Vec<String>, String> {
     let args = args.to_vec();
     let id = native_session_id.to_string();
@@ -51,6 +56,66 @@ pub fn resume_args(args: &[String], native_session_id: &str) -> Result<Vec<Strin
             .join()
             .map_err(|_| "the argument parser panicked".to_string())?
     })
+}
+
+/// The sandbox the launch `args` (the runner's command line after the `ah`
+/// program) runs its agent in: its `--sandbox-type` when the sandbox is on,
+/// `None` when `--no-sandbox` or a native bypass flag (before or after `--`)
+/// turns it off. The launch is parsed with the `ah` command's own definition,
+/// as the launch itself was, so the answer is the launch's own
+/// ([`crate::common_agent_flags::CommonAgentFlags::launches_sandboxed`]).
+///
+/// # Errors
+///
+/// A description of why `args` is not an `ah <agent>` launch whose flags
+/// can be read.
+pub fn launch_sandbox(args: &[String]) -> Result<Option<String>, String> {
+    let args = args.to_vec();
+    // On a thread with the entrypoint's stack, as in `resume_args`.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("ah-launch-sandbox".to_string())
+            .stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                launch_sandbox_with(&<crate::Cli as CommandFactory>::command(), &args)
+            })
+            .map_err(|error| format!("could not start the argument parser: {error}"))?
+            .join()
+            .map_err(|_| "the argument parser panicked".to_string())?
+    })
+}
+
+/// [`launch_sandbox`] against `command`, the `ah` command definition.
+fn launch_sandbox_with(command: &clap::Command, args: &[String]) -> Result<Option<String>, String> {
+    let matches = command
+        .clone()
+        .try_get_matches_from(std::iter::once("ah".to_string()).chain(args.iter().cloned()))
+        .map_err(|error| format!("the runner's command does not parse: {error}"))?;
+    let mut word = None;
+    let mut leaf = &matches;
+    while let Some((name, sub)) = leaf.subcommand() {
+        word = Some(name);
+        leaf = sub;
+    }
+    let word =
+        word.ok_or_else(|| "the runner's command is not an `ah <agent>` launch".to_string())?;
+    let agent = word
+        .parse::<ah_domain_types::AgentSoftware>()
+        .map_err(|_| format!("`{word}` is not an agent launcher"))?;
+    let common =
+        <crate::common_agent_flags::CommonAgentFlags as clap::FromArgMatches>::from_arg_matches(
+            leaf,
+        )
+        .map_err(|error| format!("`{word}` takes no agent launcher flags: {error}"))?;
+    let extra_args: Vec<String> = leaf
+        .try_get_many::<String>("extra_args")
+        .ok()
+        .flatten()
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
+    Ok(common
+        .launches_sandboxed(agent, &extra_args)
+        .then(|| common.sandbox_type.clone()))
 }
 
 /// [`resume_args`] against `command`, the `ah` command definition.
@@ -141,12 +206,28 @@ fn resume_args_with(
                 .to_string(),
         );
     }
+    let resume = agent_resume_args(word, native_session_id)?;
     if !separated {
         kept.push("--".to_string());
     }
-    kept.push(RESUME_OPTION.to_string());
-    kept.push(native_session_id.to_string());
+    kept.extend(resume);
     Ok(kept)
+}
+
+/// The resume of `native_session_id` that the `ah <launcher>` command hands
+/// its agent after `--`: the registry recipe of the agent the launcher word
+/// names (canonicalised by `ah_recovery_capability::canonical_software`, the
+/// one name rule of every policy-selecting path).
+fn agent_resume_args(launcher: &str, native_session_id: &str) -> Result<Vec<String>, String> {
+    let software = ah_recovery_capability::canonical_software(launcher)
+        .map_err(|refusal| format!("`{launcher}` names no resumable agent: {refusal}"))?;
+    ah_recovery_capability::registry()
+        .native_resume(software)
+        .map_err(|refusal| format!("`{launcher}` cannot be resumed: {refusal}"))?
+        .passthrough_args(native_session_id)
+        .map_err(|error| {
+            format!("`{launcher}` cannot resume session {native_session_id:?}: {error}")
+        })
 }
 
 /// `agent_args` without the options that choose which conversation the agent
@@ -184,6 +265,76 @@ mod tests {
     }
 
     const ID: &str = "0b7e6c1e-aaaa-bbbb-cccc-123456789abc";
+
+    /// A launcher's sandbox is on by default: a launch that does not turn it
+    /// off runs in one, of the type it names, and the hand-over must know.
+    #[test]
+    fn a_launch_runs_in_a_sandbox_unless_a_flag_turns_it_off() {
+        let sandbox = |words: &[&str]| launch_sandbox(&argv(words)).unwrap();
+        assert_eq!(
+            sandbox(&["claude", "--no-record", "--cwd", "/ws", "fix it"]),
+            Some("local".to_string())
+        );
+        assert_eq!(
+            sandbox(&["claude", "--no-record", "--sandbox-type", "vm", "fix it"]),
+            Some("vm".to_string())
+        );
+        assert_eq!(
+            sandbox(&["--config", "/c.toml", "codex", "--no-record", "go"]),
+            Some("local".to_string())
+        );
+        assert_eq!(
+            sandbox(&["claude", "--no-record", "--no-sandbox", "fix it"]),
+            None
+        );
+        assert_eq!(
+            sandbox(&["claude", "--no-record", "--dangerously-skip-permissions"]),
+            None
+        );
+        assert_eq!(
+            sandbox(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--dangerously-skip-permissions"
+            ]),
+            None
+        );
+    }
+
+    /// A command that is no agent launch cannot be judged, and says so.
+    #[test]
+    fn a_command_that_is_no_agent_launch_has_no_sandbox_answer() {
+        assert!(launch_sandbox(&argv(&["session", "list"])).is_err());
+        assert!(launch_sandbox(&argv(&["--not-an-option"])).is_err());
+    }
+
+    /// A runner asks whether its launch can be resumed with a probe id before
+    /// it knows the agent's own; every agent's id format must accept it, or
+    /// that agent's runner can never be replaced.
+    #[test]
+    fn the_runners_resume_probe_id_is_accepted_by_every_agents_id_format() {
+        let probe = ah_tui::runner_handover::RESUME_PROBE_NATIVE_ID;
+        for entry in ah_recovery_capability::registry().entries() {
+            assert_eq!(
+                entry.identity.format.validate(probe),
+                Ok(()),
+                "the id format of {:?}",
+                entry.key
+            );
+        }
+        resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--cwd",
+                "/ws",
+                "fix the failing test",
+            ]),
+            probe,
+        )
+        .expect("a Claude Code launch can be resumed with the probe id");
+    }
 
     /// The runner's command is the unrecorded child of the launch; resuming it
     /// drops the positional prompt and adds the resume option after `--`.
@@ -333,7 +484,8 @@ mod tests {
     }
 
     /// Global options before the agent word are found by the definition, not
-    /// by position.
+    /// by position; Codex resumes with its `resume <id>` subcommand, the
+    /// registry's recipe, not Claude Code's option.
     #[test]
     fn global_options_before_the_agent_word_stay() {
         let resumed = resume_args(
@@ -349,10 +501,44 @@ mod tests {
                 "codex",
                 "--no-record",
                 "--",
-                "--resume",
+                "resume",
                 ID
             ])
         );
+    }
+
+    /// Each agent gets its own registry recipe after `--`; an agent with no
+    /// native resume recipe is refused instead of handed `--resume`.
+    #[test]
+    fn each_agent_gets_its_registry_resume_and_one_without_is_refused() {
+        for (agent, expected) in [
+            ("goose", vec!["--resume", "--session-id", ID]),
+            ("opencode", vec!["--session", ID]),
+            ("qwen", vec!["-r", ID]),
+            ("agy", vec![&format!("--conversation={ID}") as &str]),
+            ("amp", vec!["threads", "continue", ID]),
+        ] {
+            let resumed = resume_args(&argv(&[agent, "--no-record"]), ID).unwrap();
+            let mut want = argv(&[agent, "--no-record", "--"]);
+            want.extend(argv(&expected));
+            assert_eq!(resumed, want, "{agent}");
+        }
+        let refused = resume_args(&argv(&["cursor-gui", "--no-record"]), ID);
+        assert!(refused.is_err(), "{refused:?}");
+        let claude_needs_a_uuid = resume_args(&argv(&["claude", "--no-record"]), "not-a-uuid");
+        assert!(claude_needs_a_uuid.is_err(), "{claude_needs_a_uuid:?}");
+    }
+
+    /// Codex and Grok resume with their registry recipes: `codex resume <id>`,
+    /// a subcommand whose id is positional (codex rust-v0.165.0,
+    /// `codex-rs/cli/src/main.rs:359-364`, `ResumeCommand::session_id`), with
+    /// the launch's prompt dropped, and `grok --resume <id>`.
+    #[test]
+    fn codex_and_grok_resume_by_their_registry_recipes() {
+        let codex = resume_args(&argv(&["codex", "--no-record", "go"]), ID).unwrap();
+        assert_eq!(codex, argv(&["codex", "--no-record", "--", "resume", ID]));
+        let grok = resume_args(&argv(&["grok", "--no-record"]), ID).unwrap();
+        assert_eq!(grok, argv(&["grok", "--no-record", "--", "--resume", ID]));
     }
 
     /// The launch of a runner started by an earlier hand-over already resumes

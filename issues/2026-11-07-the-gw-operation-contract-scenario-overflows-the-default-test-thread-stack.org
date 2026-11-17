@@ -1,0 +1,55 @@
+#+TITLE: The GW operation contract scenario overflows the default 2 MiB test-thread stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ fda5079d5
+  :area: crates/ah-rest-server/tests/gw_operations.rs
+  :specs: [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]] GW2
+  :END:
+
+* Observed
+
+  =e2e_gw_operation_contract_and_idempotency= aborts on every run:
+
+  #+begin_example
+  thread 'e2e_gw_operation_contract_and_idempotency' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  It passes when the test thread is given a little more stack: with
+  =RUST_MIN_STACK= at 2048 KiB (the default) it overflows, at 2112 KiB it
+  passes. The scenario therefore runs within 64 KiB of the default limit, and
+  any small growth of a frame on its path tips it over.
+
+* Expected
+
+  =ba26684e2= ("run the GW scenarios on the default test stack") split this
+  scenario into per-section futures moved to the heap (=on_heap=) precisely so
+  that "no single unoptimized frame approaches the 2 MiB test thread stack".
+  That property no longer holds.
+
+* Evidence
+
+  - =just test-rust-package-focused ah-rest-server -E 'binary(gw_operations)'=
+    on the Department SaaS Connectors M3 tree: overflow; the same with
+    =RUST_MIN_STACK=2162688= (2112 KiB): 2 passed.
+  - Not caused by the M3 server additions: with the five =/proposals= routes,
+    the =ServerConfig::connector_proposals_dir= field and the ledger
+    initialization in =DefaultServerDependencies::build= all removed (a
+    temporary experiment, reverted), it still overflows at the default stack.
+  - Which change since =ba26684e2= grew the frames is not established: no
+    debugger is installed on the host that observed it, and the
+    =origin/agents= tip without M3 was not built for comparison.
+
+* Suggested direction
+
+  Find the frame that grew (a backtrace under gdb at the overflow, or
+  =-Z emit-stack-sizes=) and move it to the heap the way =ba26684e2= did, rather
+  than raising =RUST_MIN_STACK= for the test runner.
+
+* Related
+
+  - =ba26684e2= (the earlier fix of the same symptom).
+  - [[file:../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org][Department-SaaS-Connectors milestones]], M3 investigations.

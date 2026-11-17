@@ -37,6 +37,7 @@
 //! git's own ownership check (`safe.directory`) is left in force: a repository
 //! the invoking identity does not own is refused, never waved through.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -188,7 +189,7 @@ impl GitInvocation {
                     r"^(filter|diff)\.",
                 ],
             )
-            .output()
+            .reliable_output()
             .ok()
             .filter(|output| output.status.success())
             .map(|output| output.stdout)
@@ -221,17 +222,7 @@ impl GitInvocation {
     /// The version of the `git` this invocation runs, `(major, minor)`;
     /// `None` when it cannot be run or does not answer `git --version`.
     pub fn version(&self) -> Option<(u32, u32)> {
-        let mut command = std::process::Command::new(&self.program);
-        command.arg("--version");
-        self.apply(
-            &mut command,
-            |command, name, value| {
-                command.env(name, value);
-            },
-            |command, name| {
-                command.env_remove(name);
-            },
-        );
+        let command = self.version_command();
         // Bounded: a `git` wrapper that never answers must not hang the
         // caller; it is killed (with its process group) and treated as an
         // unknown version.
@@ -273,7 +264,9 @@ impl GitInvocation {
         }
         let holder = tempfile::Builder::new().prefix("ah-git-index-").tempdir()?;
         let private = holder.path().join("index");
-        let output = self.std_command(repo, &["rev-parse", "--git-path", "index"]).output()?;
+        let output = self
+            .std_command(repo, &["rev-parse", "--git-path", "index"])
+            .reliable_output()?;
         if output.status.success() {
             let index = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let index = repo.join(index);
@@ -305,9 +298,28 @@ impl GitInvocation {
         }
     }
 
+    /// `git --version`, with this invocation's environment.
+    fn version_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        ah_core::server_secrets::scrub_std(&mut command);
+        command.arg("--version");
+        self.apply(
+            &mut command,
+            |command, name, value| {
+                command.env(name, value);
+            },
+            |command, name| {
+                command.env_remove(name);
+            },
+        );
+        command
+    }
+
     /// An async command for `git <leading args> <args>` in `cwd`.
     pub fn tokio_command(&self, cwd: &Path, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
+        // A repository's hooks and configured helpers run under Git.
+        ah_core::server_secrets::scrub_tokio(&mut command);
         command.args(&self.leading_args).args(args).current_dir(cwd);
         self.apply(
             &mut command,
@@ -324,6 +336,8 @@ impl GitInvocation {
     /// A blocking command for `git <leading args> <args>` in `cwd`.
     pub fn std_command(&self, cwd: &Path, args: &[&str]) -> std::process::Command {
         let mut command = std::process::Command::new(&self.program);
+        // A repository's hooks and configured helpers run under Git.
+        ah_core::server_secrets::scrub_std(&mut command);
         command.args(&self.leading_args).args(args).current_dir(cwd);
         self.apply(
             &mut command,
@@ -376,6 +390,24 @@ fn driver_of(name: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of the three ways this builds a Git command, one by one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn git_commands_inherit_no_server_secret() {
+        use ah_core::server_secrets::command_is_scrubbed;
+        let git = GitInvocation::plain();
+        let cwd = std::path::Path::new(".");
+        assert!(command_is_scrubbed(&git.version_command()), "version");
+        assert!(
+            command_is_scrubbed(&git.std_command(cwd, &["status"])),
+            "std"
+        );
+        assert!(
+            command_is_scrubbed(git.tokio_command(cwd, &["status"]).as_std()),
+            "tokio"
+        );
+    }
 
     #[test]
     #[serial_test::parallel(env)]

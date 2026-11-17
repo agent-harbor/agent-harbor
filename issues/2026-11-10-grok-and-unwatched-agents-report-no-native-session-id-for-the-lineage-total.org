@@ -39,9 +39,10 @@
   JSON and SQLite stores, and =opencode --session= / =-s= / =--continue= /
   =-c= are recognised as resumes. A continued session that the launch's
   arguments name (=opencode --session <id>=, =codex resume <uuid>=) is
-  reported from the arguments; =opencode --continue= and =codex resume
-  --last= are a separate, blocked gap:
-  issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org.)
+  reported from the arguments; since 2026-11-11 (M5b, the operator-approved
+  exception in specs/AHR-Event-Fusion.md § Native Session Ownership
+  Invariant, rule 4) =opencode --continue= and =codex resume --last= are
+  named before spawn and reported from the followed session's header.)
 
 * Expected
 
@@ -62,6 +63,26 @@
   directory survives a resume; if it does, the watcher can emit a header
   named by it. The unwatched agents need a decision on which store names
   their session.
+
+* Resolution (Grok watcher, 2026-11-12, on =agents=)
+
+  The Grok half is implemented. Grok's =--resume <id>= / =--continue= reopen
+  the same =<session-uuid>= directory; only =--fork-session= copies the history
+  to a new id (=docs/research/Grok-Session-File-Format.md= § "Resume
+  Semantics"), so the directory name identifies the conversation across
+  launches. =crates/ah-agents/src/session_watchers/grok.rs= now has
+  =session_header_event(path)=, which returns a =SessionHeader= whose
+  =session_id= is the UUID parent directory of =chat_history.jsonl= (=None=
+  when that directory name is not a UUID); =watch_loop= sends it first, before
+  any entries, whether or not =start_from_end= is set. A unit test
+  =session_header_is_named_by_the_session_uuid_directory= covers it. The
+  lineage total then resolves through =agent_session_report_from_header=
+  unchanged.
+
+  Still open: the watcher-less agents (Cursor, Copilot Chat, Windsurf, Zed,
+  Muse, the mock agent) report no native session id; and a =--fork-session=
+  launch starts a new directory with no link to its parent (joining them would
+  need the fork source from =summary.json= or the launch arguments).
 
 * Related
 

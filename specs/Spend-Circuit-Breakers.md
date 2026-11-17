@@ -8,7 +8,9 @@ last_updated: 2026-10-22
 
 # Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
 
-> **Status:** ☐ Planned. Milestones M0–M5 in
+> **Status:** 🚧 In Progress. ✓ M1 (policy schema and layered resolution) and
+> ✓ M2 (spend ledger, window rollups, subscription quota equivalence and the
+> pre-turn admission decision); ☐ M3–M5. Milestones M0–M5 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -142,6 +144,18 @@ coding-agent fleet**:
 | Org spend authority (`crates/ah-org-context/src/lib.rs`)                          | Parses `[org.spend]` per-role monthly USD envelopes and resolves `spend.approve` grants and `[org.escalation]` chains.                | Connected to live budget-override approvals (`--approve-budget`) and Smart Inbox escalation items.                                                                  |
 | Delegated-agent cost gate (`crates/ah-delegated-agent-session/src/quota_gate.rs`) | Monthly cent ledger (`delegated_agent_cost_ledger`) and `paused_due_to_cost_budget` flag for outbound AMPA bots.                      | Unified with the fleet-wide spend ledger so coding sessions, Manager loops, and delegated agents share one hierarchical budget model.                               |
 | Session lifecycle (`crates/ah-rest-api-contract`)                                 | `SessionStatus` covers `Starting`, `Running`, `AwaitingInput`, `Completed`, `Failed`, `Cancelled`.                                    | Adds `SessionStatus::PausedByBudget` (`paused_by_budget`) and `SessionEvent::BudgetCircuitBreakerTripped` / `SessionEvent::SpendWarning`.                           |
+
+**Delegated agents in the shared ledger (M2).** `QuotaGate::record_llm_turn`
+records a delegated agent's settled LLM turn in the spend ledger
+(`DelegatedAgentsStore::record_llm_turn_spend`), under the role
+`delegated_agent` and the campaign `delegated-agent:<agent_id>`, which groups
+every turn of the agent across its sessions. The agent's monthly cost
+(`DelegatedAgentsStore::read_cost_total_cents`, read by the gate and by
+`GET /api/v1/delegated-agents/{id}/cost-status`) is that campaign's `monthly`
+rollup in cents, rounded up so the gate never under-counts, plus whatever the
+pre-ledger cents ledger (`delegated_agent_cost_ledger`, still written by
+`add_cost_cents` for callers that know only a cents figure) holds for the
+month. Reaching `cost_budget_per_month_usd` pauses the agent as before
 
 ---
 
@@ -289,6 +303,12 @@ product-owner = { monthly_usd = 500 }
    **Unpinned values.** Where no pin applies, the most local explicit value wins,
    so a developer's unpinned override may raise a default.
 
+   **Role and department caps.** A `[spend.departments.<slug>]` cap or an
+   `[[org.roles]]` budget cap is the smallest value that any layer declaring it
+   sets (`min`). The same holds for its `soft_warn_percent` and
+   `hard_limit_percent`; when no layer sets them, the organization's effective
+   thresholds apply. No layer can raise these caps, and pins do not change them.
+
    **Built-in defaults.** The least-trusted layer carries `soft_warn_percent = 80`,
    `hard_limit_percent = 100`, `subscription_accounting = "api_equivalent"` and
    `unpriced_model_policy = "refuse"`. A pin that overrides a built-in default is
@@ -355,7 +375,11 @@ product-owner = { monthly_usd = 500 }
    The spend ledger converts `CostBreakdown::total()` from `ah_llm_cost::PriceTable`
    into exact integer **microdollars** (`1 USD = 1_000_000 microdollars`, matching
    `PER_MILLION` in `crates/ah-llm-cost/src/prices.rs`) when persisting and comparing
-   against ceilings.
+   against ceilings. The conversion is `CostBreakdown::total_microdollars`
+   (`PriceTable::cost_microdollars`): one turn's `f64` total rounded to the
+   nearest microdollar, once, so rounding never accumulates beyond half a
+   microdollar per turn. Every later sum and comparison is integer arithmetic;
+   a limit trips when `spent × 100 >= limit × hard_limit_percent`.
 2. **Full prompt-cache and reasoning token fidelity**:
    Every turn's cost is computed from `ah_llm_cost::UsageBreakdown`:
    - `uncached_input`: billed at `ResolvedRates::input` (including long-context
@@ -373,9 +397,29 @@ product-owner = { monthly_usd = 500 }
    - the API-equivalent microdollar cost from `PriceTable` (enforced against USD
      caps when `subscription_accounting` is `"api_equivalent"` or `"both"`), and
    - the latest live window utilization (`used_percent`) from
-     `ah_account_limits::AccountLimitStore` (enforced against
+     `ah_local_db::AccountLimitStore` (enforced against
      `subscription_window_max_percent` when `subscription_accounting` is
      `"quota_only"` or `"both"`).
+
+   **The primary window.** `AccountLimitStore::subscription_window_used_percent`
+   reads the account's most used account-wide plan window: of its latest
+   window rows with scope `""` and a period kind (`rolling_5h`, `daily`,
+   `weekly`, `monthly`), the highest `used_percent` as shown at the time of
+   the check, where a window that has rolled over reads 0
+   (`ah_account_limits::peak_used_percent`). Per-model and per-feature
+   windows, per-minute API windows, balances, overage and load reports are
+   not counted. A turn trips the cap when that reading is at or above
+   `subscription_window_max_percent`.
+
+   **No reading.** When the window cap applies but the account limits store
+   holds no percentage for the account, the turn is admitted with a
+   `subscription_window_unknown` notice. A percentage is never estimated
+   (§"Non-Goals").
+
+   Under `"quota_only"` a subscription-backed turn is not held to any USD cap,
+   so the unpriced-model rule below does not apply to it either. Token caps
+   apply in every mode.
+
 4. **Unpriced model handling**:
    If `PriceTable::cost` returns `None` (unknown model ID or prompt exceeding
    `max_prompt_tokens`), and any active scope enforces a USD cap:
@@ -383,7 +427,16 @@ product-owner = { monthly_usd = 500 }
      refuses the request before calling the upstream provider (using the request's
      `model` field) with error `unpriced_model_under_usd_budget`.
    - Under `unpriced_model_policy = "allow_if_token_capped"`, the turn is allowed
-     only if the session/campaign has an active finite token ceiling.
+     only if every scope that carries a USD cap also carries a finite token cap
+     (on any window).
+5. **Order of the pre-turn checks** (`SpendEnforcer::check_turn_admission` in
+   `crates/ah-llm-cost/src/spend.rs`, a pure function over committed spend and
+   the live reading the caller passes in): first every USD and token cap (the
+   most used tripped cap is reported, `budget_exhausted`), then the
+   subscription window cap (`budget_exhausted`, unit
+   `subscription_window_percent`), then the unpriced-model rule
+   (`unpriced_model_under_usd_budget`). An admitted turn carries a soft warning
+   for each cap at or above its `soft_warn_percent`.
 
 ### Boundary 1: `llm-api-proxy` and `ah-active-proxy` Turn Gate
 
@@ -420,7 +473,11 @@ role, team_id, org_id)`:
        ```
      - Signal the local recorder / supervisor via the notification socket so the
        agent harness parks cleanly in `PausedByBudget` rather than entering a blind
-       exponential backoff retry loop.
+       exponential backoff retry loop. The signal is the breaker-armed signal of
+       the refused limit, with that limit's thresholds, and it is raised for a
+       refused USD or token cap. It is forwarded on every proxy path: the base-URL
+       Anthropic Messages, Chat Completions, Gemini, Cursor and Responses
+       routes, and the TLS MITM HTTP/1.1, HTTP/2 and WebSocket paths.
 2. **In-flight turn completion**:
    Once `check_turn_admission` admits a request, the upstream response stream (and
    any `ah-active-proxy` deterministic output correction transaction on that turn)
@@ -449,6 +506,59 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
      evaluates `SpendEnforcer::check_dispatch_admission(scope, role_reservation)`.
    - Combines **committed spend** across all scopes with **active reservations** for
      in-flight sibling sub-sessions (`remaining - reserved >= required`).
+
+   **The check, exactly** (`crates/ah-llm-cost/src/spend.rs`). The signature is
+   `fn check_dispatch_admission(&self, scope, role_reservation)`, where `scope`
+   is a `&DispatchScope`, `role_reservation` a `&RoleReservation`, and the result
+   a `DispatchAdmission`. `DispatchScope` carries two slices of
+   `ScopeSpend` rows: `committed` (the ledger's window rollups) and `reserved`
+   (the in-flight reservations, in the same shape). `RoleReservation` is the work's
+   `role`, `model`, `usd_microdollars` (`None` when the model is unpriced) and
+   `tokens`. For every limit and unit, the work fits when
+   `committed + reserved + required <= cap × hard_limit_percent / 100`, in exact
+   integers. When several limits refuse, the most used one is reported
+   (`Refused { refusal, reserved, required }`). An unpriced reservation under a usd
+   cap is refused under `unpriced_model_policy`, as at the turn gate.
+
+   **The scopes a dispatch is weighed against.** The organization's calendar
+   windows, the campaign's `per_campaign` window, and the calendar and
+   `per_campaign` windows of the campaign's department and of the work's role.
+   The campaign's department is the owning team of its task, keyed by the team's
+   slug in `[spend.departments.<slug>]` and in the ledger. A dispatch also starts
+   a branch, so its reservation must fit the `per_branch` caps of its role, its
+   department and the organization's `[spend]` default. Nothing is reserved or
+   committed on a new branch, so those caps refuse work whose reservation alone
+   exceeds them.
+
+   **Which reservations count.** A reservation is held by a sub-session that a
+   dispatch admitted (one carrying an `sdk.role`) and that has not finished,
+   anywhere in the organization. It holds `estimate - spent`, floored at zero,
+   against the organization's calendar windows and the calendar windows of its
+   role and department. Its `per_campaign` reservation counts only against its
+   own campaign's caps. A campaign's root session and interactive sessions
+   reserve nothing; their spend counts once the ledger commits it. An `ask` and a
+   Manager turn are weighed with their estimate when they are admitted, but hold
+   no reservation while they run: an ask is recorded as a finished session once
+   it is answered, and a Manager turn is not a sub-session. Their spend, too,
+   counts once the ledger commits it. Hierarchical
+   admission is serialized per organization by an in-process lock. Like the
+   task-level lock, two daemons serving one organization can each over-admit by
+   one reservation.
+
+   **A Manager turn.** The server's evaluation scheduler admits every Manager turn
+   before the Manager is asked. The turn is a dispatch of the `manager` role into
+   the campaign of the session it evaluates. It needs the `manager` role's token
+   estimate and no USD. The turn runs on the Manager agent's model, which the
+   server does not price at dispatch, and the turn gate (Boundary 1) prices each of
+   its requests. So a usd cap refuses a Manager turn only once committed spend and
+   reservations have already filled it. A refused turn ends the evaluation as
+   deferred, with `budget_exhausted`: the Manager is not asked and nothing is
+   delivered. The gate is the `DispatchAdmitter` trait of `ah-manager-agent`. A
+   `ManagerAgentToolRegistry` given one (`set_dispatch_admitter`) admits every tool
+   call through it before the tool runs, so a refused call has no side effect. The
+   Manager's own SDK calls (`spawnSession`, `ask`, graph nodes) are dispatches in
+   their own right and pass the checks above.
+
 2. **Soft warning injection into Manager context**:
    - When any scope serving the campaign is between `soft_warn_percent` (80%) and
      `hard_limit_percent` (100%), the Manager's context reconstruction and
@@ -457,6 +567,29 @@ remainingUsd, remainingTokens }`.
    - The Manager receives a structured system notice instructing it to avoid
      speculative parallel forks, prefer targeted verification, or ask the human for
      a budget top-up early.
+
+   The warning is the most used scope-window at or above its `soft_warn_percent`
+   and below its hard threshold. In the Manager's decision prompt the notice comes
+   **last**, under a `# Spend notice` heading. The prompt's start is the cache key
+   of its prefix and the part a spawned Manager session's seed strips, so a notice
+   placed first would change both whenever a warning came or went.
+
+   `sdk.budget()` returns the task-level snapshot of
+   [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md) §"Spend budget" with
+   three more fields:
+   - `scopes`: one row per configured cap and unit of the organization, the
+     campaign, the department and each role the campaign's sessions run as, and a
+     `per_branch` row for each in-flight sub-session of the campaign. Each row has
+     the fields `scope`, `window`, `sessionId?`, `unit`, `limit`, `spent`,
+     `reserved`, `usedPercent` and `status` (`"ok"`, `"warning"` or `"tripped"`).
+     `sessionId` appears on `per_branch` rows only. `spent` is committed spend and `reserved` counts the
+     organization's in-flight reservations against that cap.
+   - `warning`: the warning above, or `null`.
+   - `cache`: the fields `cacheReadTokens`, `cacheWriteTokens`,
+     `uncachedInputTokens` and `hitRatio`, over the campaign's captured requests. `hitRatio` is
+     `cacheRead / (cacheRead + cacheWrite + uncachedInput)`, and `null` before
+     any input.
+
 3. **Campaign-wide coordination on hard trip**:
    - When a campaign, role, department, or org hard cap trips while multiple sibling
      sub-sessions are running:
@@ -467,6 +600,17 @@ remainingUsd, remainingTokens }`.
      - One consolidated Smart Inbox approval item is created for the campaign (or
        higher scope) so the operator approves once to resume the campaign rather
        than playing whack-a-mole across ten sub-sessions.
+
+   **What pauses the graph.** A campaign, role, department or org cap that refuses
+   a graph node pauses the campaign's graph. The refused node and every node still
+   `pending` become `deferred`, each with the graph contract's typed error beside
+   its `reason`: an `error` object whose `error` is `"budget_exhausted"`, with its
+   `detail` and `budget`.
+   Running nodes are not stopped. A node refused only by the task-level ceiling, by
+   a new branch's `per_branch` cap or by an unpriced model is deferred alone,
+   because another node may still fit. The `PausedByBudget` transition of the
+   running sub-sessions and the consolidated approval item are specified below
+   (§"Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
 
 ---
 
@@ -490,6 +634,35 @@ as `"paused_by_budget"`):
   - `spent_value`: observed cumulative spend that tripped the breaker.
   - `suggested_top_up`: default top-up amount (e.g., `+25%` of the cap or `+$50`).
 
+**M5 status (round A).** `SessionStatus::PausedByBudget` is appended last to the
+SSZ tag enum and spelled `paused_by_budget`. It is not terminal, its liveness is
+`dormant`, and it projects onto `TaskState::Paused`. `BudgetPauseState` is
+serialized in camelCase (`trippedAtMs`, `scope`, `window`, `unit`, `limitValue`,
+`spentValue`, `suggestedTopUp`). Amounts are the unit's integer, as in the ledger
+(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the overshoot
+plus a quarter of the cap, rounded up and at least one unit:
+`max(spent - limit, 0) + ceil(limit / 4)`. Approving it leaves the window a
+quarter of its cap of headroom instead of re-tripping on the next turn.
+
+The pause is persisted in the session's event log. The recorder writes
+`SessionEvent::BudgetCircuitBreakerTripped` from the proxy's breaker signal
+(kind 1 on the notification socket), and the event carries the scope, window,
+unit, limit, spent, hard threshold, suggested top-up and trip time.
+`SessionBudgetCircuitBreakerTrippedEvent::budget_pause()` gives the
+`BudgetPauseState`. Two cases raise the signal. In the first, a settled turn takes
+a cap to its hard threshold. In the second, the turn gate refuses a turn because
+a cap already stands there. A campaign's running sibling is paused through the
+second case: it finishes its current turn, and its next turn is refused. A
+subscription-window refusal or an unpriced-model refusal raises no signal,
+because no budget approval clears it. When the REST server stores the event, it
+moves the session to `PausedByBudget`: it writes the row's status and appends a
+status event. It does nothing when the session has ended, is already paused, or
+when a later `BudgetOverrideApproved` or `SessionResumed` in its timeline already
+released the trip. `SessionEvent::BudgetOverrideApproved` (the `override_id`, the
+scope, window and unit, the `delta`, the `new_limit`, `approved_by` and `reason`)
+is in the contract, and round B emits it. Round A does not stop the agent process
+of a paused session.
+
 ### Smart Inbox Escalation & Notification Routing
 
 When a session or campaign enters `PausedByBudget`:
@@ -506,6 +679,23 @@ $25.00 / $25.00 cap`). - Cost breakdown by category (`uncached_input`, `cache_re
      `output`) and top sessions/models that consumed the budget. - Prompt-cache expiry countdown (`Cache warm for 3m 40s — $0.42 saved if
 resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve +$50**, **Custom
      Top-Up…**, and **Cancel Session**.
+
+   **M5 status (round A).** All the sessions paused on one cap are a single item.
+   The cap's key is its scope and window, plus the branch for a `per_branch`
+   window or the `branch` scope, plus the campaign for a `per_campaign` window or
+   the `campaign` scope. A calendar window of a role, a department or the
+   organization therefore spans campaigns. The item stands for the earliest paused
+   session: its id (`<session>@<millis>`), its wait start and its cache warmth are
+   the item's. The item's priority is `urgent` when any of its sessions is urgent,
+   and `high` otherwise. The cache boost raises it as for any parked item, and,
+   as for any item, never to `urgent`. `InboxItem.budget` carries the earliest
+   session's `pause`, the `campaignId`, the `pausedSessions` (earliest first) and
+   `cacheExpiresInSecs`: the seconds from `generatedAt` to the cache deadline,
+   absent when the cache is not warm or expiring. Only an approval
+   (`BudgetOverrideApproved`), a resume, or a final status other than `stopped`
+   and `interrupted` releases a budget pause. The tool calls of the in-flight
+   turn and the recorder's published states do not release it.
+
 2. **Escalation Chain Routing (`[org.escalation]."spend.approve"`)**:
    - `NotificationRouter` resolves `[org.escalation]."spend.approve"` through
      `ah_org_context::OrgContext::escalation_people(RequestCategory::SpendApprove)`.
@@ -513,6 +703,34 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
      remaining authority for the suggested top-up.
    - Delivers an actionable notification to the primary approver's preferred channel
      (WebUI, TUI, Slack/Telegram via AMPA, or CLI notification channel).
+
+   **M5 status (round A).** The REST server resolves the organization context
+   the same way for every session-scoped decision: the org and team database
+   layers, merged with the `[org]` sections of the session's workspace.
+   "Remaining" authority is the envelope minus the USD top-ups the person
+   approved since the start of the calendar month (UTC), summed from
+   `spend_budget_overrides.approved_by_person_id`. An `"unlimited"` envelope
+   always covers. An amount covers a USD top-up no larger than what is left of
+   it. A token or subscription-window top-up has no USD figure. The envelope
+   check already defers a spend of unspecified amount to a human: a fixed-amount
+   envelope authorizes only a specified amount up to its cap
+   ([Organizational-Context.md](Organizational-Context.md) § "Escalation and
+   spend-envelope consumption",
+   implemented by `MonthlyUsd::covers(None)`). So only an unlimited envelope is
+   known to cover such a top-up. The primary approver is the first person, in
+   chain order, who covers the top-up and is bound to an account
+   (`ah_user_ids`). The page goes to that account (`NotificationRecipient::User`)
+   through the server's `NotificationRouter`. Its kind is `QuotaExceeded`, with
+   `extras.type = "budget_approval_required"`, the session, the campaign, the
+   person and the pause. Its urgency is `high`, or `critical` for an urgent
+   session. Its correlation id is the cap's key. Its idempotency key adds the
+   calendar window the trip fell in and the cap it tripped at, so every
+   sibling's trip of one pause pages once, and a later window or a re-trip after
+   an approval pages again. Three cases page nobody, and each is logged: a solo
+   workspace (no `[org]`), whose operator holds every grant and is prompted by the
+   inbox item; a chain in which nobody covers the top-up; and a server with no
+   notification store. The approve-budget surfaces of round B decide; the page
+   expects no response.
 
 ### Resuming via CLI, REST, and WebUI
 
@@ -571,9 +789,28 @@ a single database transaction:
 
 ### Database Tables (`crates/ah-local-db`)
 
+**M2 status.** Migration `20261107000500_spend_ledger` creates the three
+tables on SQLite and PostgreSQL, and `ah_local_db::SpendLedgerStore` records a
+turn (`record_turn`) and reads the rollups (`rollup`, `turn_rollups`). The
+store takes the turn's cost as an argument, computed by the caller with
+`PriceTable::cost_microdollars`, and its tokens as
+`ah_domain_types::spend::SpendTurnUsage`, the six categories of
+`ah_llm_cost::UsageBreakdown` (`impl From<UsageBreakdown>`). `ah-local-db`
+has no normal dependency on `ah-llm-cost` (its tests alone use it as a
+dev-dependency), because the platform workspace resolves `ah-local-db` by path
+and a normal dependency would change that workspace's lock file. The scope, window, unit and mode names are defined once, in
+`ah_domain_types::spend`, and re-exported by `ah-config-types` and
+`ah-llm-cost`.
+
+**Hosted posture.** Every table is keyed by `org_id`. No hosted serving path
+reads or writes them yet, so `ah-migrate` converges them to the forced tenant
+floor (`ah_tenant_isolation` on `org_id`) with no serving authority
+(class U, `UNSERVED_TENANT_TABLES`; [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)).
+The milestone that first serves them on the hosted plane designs their grants.
+
 1. **`spend_ledger_entries`** (append-only per-turn fact table, with rollups in
    `spend_window_rollups`):
-   - `entry_id TEXT PRIMARY KEY` (ULID)
+   - `entry_id TEXT PRIMARY KEY` (a time-ordered UUIDv7)
    - `org_id TEXT NOT NULL`
    - `team_id TEXT NULL`
    - `campaign_id TEXT NULL` (task ID)
@@ -586,22 +823,50 @@ a single database transaction:
      `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
    - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
    - `recorded_at_ms BIGINT NOT NULL`
-   - `UNIQUE (session_id, request_id)` for idempotent replay.
+   - `UNIQUE (session_id, request_id)` for idempotent replay. The insert is
+     `ON CONFLICT (session_id, request_id) DO NOTHING`, and the rollups are
+     updated only when it wrote a row, so a replayed turn changes nothing,
+     whatever its other values.
+   - `team_id` holds the team's key, the department scope's id (the key that
+     `[spend.departments.<key>]` names).
 2. **`spend_window_rollups`** (materialized fast-lookup counters updated in the same
    transaction as `spend_ledger_entries`):
    - `org_id TEXT NOT NULL`, `scope_kind TEXT NOT NULL` (`org`, `department`, `role`,
      `campaign`, `branch`), `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`
      (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
-     `window_start_ms BIGINT NOT NULL`
+     `window_id TEXT NOT NULL DEFAULT ''`, `window_start_ms BIGINT NOT NULL`
    - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
    - `spent_tokens BIGINT NOT NULL DEFAULT 0`
    - `unpriced_requests BIGINT NOT NULL DEFAULT 0`
    - `last_warned_percent INT NOT NULL DEFAULT 0`
    - `breaker_tripped_at_ms BIGINT NULL`
-   - `PRIMARY KEY (org_id, scope_kind, scope_id, window_kind, window_start_ms)`
+   - `PRIMARY KEY (org_id, scope_kind, scope_id, window_kind, window_id, window_start_ms)`
+
+   **Windows.** Calendar windows are UTC: `daily` starts at 00:00 UTC,
+   `weekly` on Monday 00:00 UTC (ISO 8601 weeks), `monthly` on the first of
+   the month at 00:00 UTC. Their `window_start_ms` is that start and their
+   `window_id` is `''`. A lifecycle window has `window_start_ms = 0` and is
+   identified by `window_id`: the branch (session id) for `per_branch`, the
+   campaign (task id) for `per_campaign`. A role's `per_branch` row is
+   therefore the role's spend within that branch, and its `per_campaign` row
+   the role's spend within that campaign, which is what a role's
+   `per_branch_usd` and `per_campaign_usd` caps mean.
+
+   **Rows per turn.** A turn updates, in the transaction that inserts its
+   entry, every scope it falls under (`branch`, `campaign` when the session
+   has a task, `role`, `department` when it runs for a team, `org`) on every
+   window: the three calendar windows containing its `recorded_at_ms`, the
+   `per_branch` window of its session and the `per_campaign` window of its
+   task. That is 25 rows for a turn with a task and a team. The rows are
+   written in key order, so concurrent turns on PostgreSQL lock shared rows
+   in the same order. `spent_tokens` counts all six token categories; an
+   unpriced turn adds its tokens, no microdollars and one
+   `unpriced_requests`.
+
 3. **`spend_budget_overrides`** (immutable audit log of human top-ups):
    - `override_id TEXT PRIMARY KEY`, `org_id TEXT NOT NULL`, `team_id TEXT NULL`,
      `scope_kind TEXT NOT NULL`, `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`,
+     `window_id TEXT NOT NULL DEFAULT ''` (as in `spend_window_rollups`),
      `window_start_ms BIGINT NOT NULL`, `unit TEXT NOT NULL`,
      `delta_microdollars BIGINT NULL`, `delta_tokens BIGINT NULL`,
      `approved_by_user_id TEXT NULL`, `approved_by_person_id TEXT NULL`,

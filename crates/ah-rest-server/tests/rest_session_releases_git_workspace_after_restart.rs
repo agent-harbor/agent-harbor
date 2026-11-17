@@ -20,12 +20,26 @@
 //! `XDG_CACHE_HOME`, the sockets), so no worktree is ever registered outside
 //! the scratch repository and nothing of the operator's is touched.
 //!
+//! The same file also holds the regression guard for Agent Session Supervision
+//! section 3.1, rule 7 (`test_session_supervision_rest_workspace_obligation_*`
+//! below): the obligation a REST launch commits before it provisions its
+//! workspace lives in the REST server's own ledger, which is not the daemon's
+//! default database, and the real `ah branch create --branch-id` allocator must
+//! find it there. The negative cases run that same real allocator against
+//! ledgers seeded with real SQLite rows.
+//!
+//! Nothing of `ah`, Git, the server or the ledger is mocked: the stand-in agent
+//! is the real `mock-agent` executable replaying a scenario, because the
+//! subject is the workspace allocation and not a vendor agent.
+//!
 //! @tag session-lifecycle
 //! @tag integration
 //! @spec specs/REST-Service/API.md
+//! @spec specs/Agent-Session-Supervision.md
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,7 +145,7 @@ fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
         ])
         .args(args)
         .current_dir(dir)
-        .output()?;
+        .reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {args:?} in {}: {}",
@@ -468,4 +482,232 @@ async fn rest_session_releases_its_git_workspace_on_stop_without_a_restart() -> 
         false,
     )
     .await
+}
+
+/// `ah branch create --branch-id <id>` as a launch's allocator runs it, in a
+/// fresh scratch repository, under the scratch roots, with the reservation
+/// ledger the launcher names (`None`: the launcher named none).
+fn real_allocator(
+    ah: &Path,
+    scratch: &Scratch,
+    repo: &Path,
+    branch_id: &str,
+    reservation_ledger: Option<&Path>,
+) -> anyhow::Result<std::process::Output> {
+    let mut command = Command::new(ah);
+    command
+        .envs(scratch.env(ah))
+        .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
+        .env_remove(ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV);
+    if let Some(ledger) = reservation_ledger {
+        command.env(ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV, ledger);
+    }
+    Ok(command
+        .args(["branch", "create", "--json", "--working-copy", "worktree"])
+        .args(["--fs-snapshots", "git", "--branch-id", branch_id])
+        .arg("--cwd")
+        .arg(repo)
+        .current_dir(repo)
+        .reliable_output()?)
+}
+
+/// Commit a managed obligation that names `branch_id` to the SQLite ledger at
+/// `path` with a real insert, the way the launch's write-ahead step leaves it.
+/// `open` false leaves it terminal (a closed obligation).
+async fn commit_obligation_naming(
+    path: &Path,
+    session_id: &str,
+    branch_id: &str,
+    open: bool,
+) -> anyhow::Result<()> {
+    let db =
+        ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default()).await?;
+    let (desired, evidence) = if open {
+        ("progressing", "NULL")
+    } else {
+        ("terminal", "'completed'")
+    };
+    sqlx::query(&format!(
+        "INSERT INTO session_obligations (obligation_id, org_id, session_id, branch_id, owner_id, \
+         launch_surface_id, desired_progress, terminal_evidence_kind, observed_execution, \
+         launch_capsule_revision, launch_capsule_json, activation_payload_identity, \
+         payload_release_authority, start_effect_root_id, admitted_at, updated_at, last_event_id) \
+         VALUES ('ob-{session_id}', '{org}', '{session_id}', '{branch_id}', '{branch_id}', \
+         'rest-task', '{desired}', {evidence}, 'absent', 'rev', '{{}}', '[]', 'authority', 'root', \
+         '2026-11-15T00:00:00.000Z', '2026-11-15T00:00:00.000Z', 'event')",
+        org = ah_local_db::DEFAULT_TENANT_ID
+    ))
+    .execute(db.pool())
+    .await?;
+    db.close().await;
+    Ok(())
+}
+
+/// A REST server whose ledger is not the daemon's default database launches a
+/// `git_worktree` session: the obligation it commits before provisioning is
+/// found by the real `ah branch create --branch-id` allocator, so the session
+/// reaches its stand-in agent. The obligation is in the server's ledger and
+/// not in the daemon's, which is what would make the allocator refuse it if it
+/// looked in the wrong one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator()
+-> anyhow::Result<()> {
+    let mut log = FailureLog::new(
+        "rest_session_releases_git_workspace_after_restart",
+        "test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator",
+    );
+    let scratch = Scratch::new()?;
+    let ah = PathBuf::from(
+        ah_core::agent_executor::ah_full_path().map_err(|error| anyhow::anyhow!(error))?,
+    );
+    let env = scratch.env(&ah);
+    isolate_process_env(&env);
+    let repo = scratch_repository(scratch.root.path())?;
+    let rest_ledger = scratch.path("rest.sqlite");
+    let daemon_ledger = scratch.path("ah-home").join("daemon.sqlite");
+    anyhow::ensure!(
+        rest_ledger != daemon_ledger,
+        "the two ledgers are different files"
+    );
+
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: rest_ledger.to_string_lossy().into_owned(),
+        recordings_dir: Some(scratch.path("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    config.execution.agent_env_overrides = env;
+
+    let server = RunningServer::start(&config).await?;
+    let client = server.client()?;
+    let task = client.create_task(&task_request(&repo, stand_in_agent(&ah, &scratch)?)).await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+    let ended = wait_for_terminal(&client, &session_id).await?;
+    let session = client.get_session(&session_id).await?;
+    log.record(format_args!(
+        "session {session_id} ended {ended:?}: {session:?}"
+    ));
+    server.stop().await;
+    anyhow::ensure!(
+        ended == SessionStatus::Completed,
+        "the allocator accepts the branch the launch reserved and the session reaches its agent: {ended:?}"
+    );
+
+    // Where the reservation lives: the server's ledger names the branch (the
+    // session's obligation), the daemon's default database does not.
+    let branch_id = ah_session_supervision::workspace_branch_id(&session_id);
+    let rest_pool = ah_local_db::connection::open_sqlite_read_only(&rest_ledger).await?;
+    let in_rest: bool = sqlx::query(
+        "SELECT 1 FROM session_obligations WHERE branch_id = ? AND management_mode = 'managed'",
+    )
+    .bind(&branch_id)
+    .fetch_optional(&rest_pool)
+    .await?
+    .is_some();
+    anyhow::ensure!(
+        in_rest,
+        "the REST server's ledger holds the obligation naming {branch_id}"
+    );
+    if daemon_ledger.is_file() {
+        let daemon_pool = ah_local_db::connection::open_sqlite_read_only(&daemon_ledger).await?;
+        let in_daemon: bool = sqlx::query("SELECT 1 FROM session_obligations WHERE branch_id = ?")
+            .bind(&branch_id)
+            .fetch_optional(&daemon_pool)
+            .await?
+            .is_some();
+        anyhow::ensure!(
+            !in_daemon,
+            "the daemon's default database does not hold {branch_id}"
+        );
+    }
+    Ok(())
+}
+
+/// The guard stays meaningful when the launcher names its ledger: an id no
+/// open obligation names is refused, another session's open id is refused when
+/// the caller cannot point at the ledger that names it, and a closed
+/// obligation does not count. Nothing is allocated for a refusal. The same
+/// real allocator accepts the id an open obligation of the named ledger names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_workspace_obligation_guard_still_refuses_unreserved_ids()
+-> anyhow::Result<()> {
+    let mut log = FailureLog::new(
+        "rest_session_releases_git_workspace_after_restart",
+        "test_session_supervision_rest_workspace_obligation_guard_still_refuses_unreserved_ids",
+    );
+    let scratch = Scratch::new()?;
+    let ah = PathBuf::from(
+        ah_core::agent_executor::ah_full_path().map_err(|error| anyhow::anyhow!(error))?,
+    );
+    isolate_process_env(&scratch.env(&ah));
+    let repo = scratch_repository(scratch.root.path())?;
+    let ledger = scratch.path("rest.sqlite");
+    let other_ledger = scratch.path("another-server.sqlite");
+
+    let open_id = "branch-123e4567-e89b-12d3-a456-426614174001";
+    let closed_id = "branch-123e4567-e89b-12d3-a456-426614174002";
+    let unnamed_id = "branch-123e4567-e89b-12d3-a456-426614174003";
+    commit_obligation_naming(&ledger, "session-open", open_id, true).await?;
+    commit_obligation_naming(&ledger, "session-closed", closed_id, false).await?;
+    // Another server's ledger, with a different session's obligation.
+    commit_obligation_naming(&other_ledger, "session-elsewhere", unnamed_id, true).await?;
+
+    let mut refused = |id: &str, named: Option<&Path>| -> anyhow::Result<String> {
+        let output = real_allocator(&ah, &scratch, &repo, id, named)?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        log.record(format_args!(
+            "{id} ledger={named:?}: {:?} {stderr}",
+            output.status
+        ));
+        anyhow::ensure!(
+            !output.status.success(),
+            "`--branch-id {id}` must be refused with ledger {named:?}: {stderr}"
+        );
+        anyhow::ensure!(
+            stderr.contains("not named by an open session obligation"),
+            "the refusal names its reason: {stderr}"
+        );
+        Ok(stderr)
+    };
+    let worktrees = || git_worktree_footprint(&scratch.path("cache"), &repo);
+
+    // An id no obligation of the named ledger names.
+    refused(unnamed_id, Some(&ledger))?;
+    // Another session's open id, from a caller that names a different ledger
+    // (the other server's) or none (so the daemon's default database, which is
+    // not the REST server's), cannot take over the branch.
+    refused(open_id, Some(&other_ledger))?;
+    refused(open_id, None)?;
+    // A closed obligation no longer protects or reserves its branch.
+    refused(closed_id, Some(&ledger))?;
+    // A named ledger file that does not exist is refused, and not created.
+    let missing = scratch.path("missing.sqlite");
+    let output = real_allocator(&ah, &scratch, &repo, open_id, Some(&missing))?;
+    anyhow::ensure!(
+        !output.status.success() && !missing.exists(),
+        "a missing ledger is refused, not created"
+    );
+    let (left, registered) = worktrees()?;
+    anyhow::ensure!(
+        left.is_empty() && registered == 1,
+        "nothing is allocated for a refused id: left={left:?} registered_worktrees={registered}"
+    );
+
+    // The id an open obligation of the named ledger names is accepted.
+    let accepted = real_allocator(&ah, &scratch, &repo, open_id, Some(&ledger))?;
+    log.record(format_args!("accepted: {accepted:?}"));
+    anyhow::ensure!(
+        accepted.status.success(),
+        "the reserved id is created: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&accepted.stdout)?;
+    anyhow::ensure!(
+        json["branch_id"] == open_id,
+        "the allocator used the id it was handed: {json}"
+    );
+    Ok(())
 }

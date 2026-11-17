@@ -22,9 +22,13 @@ ssz = ["dep:ssz", "dep:ssz_derive"]
 # request types in this crate and the cadence math in ah-automation-pacing
 # stay one source of truth.
 ah-automation-pacing = { workspace = true }
+ah-process-output = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 once_cell = "1.19"
+# Manager Journal entries are validated by the oq engine against the
+# ah-lib/specs/manager-journal.schema.toml schema (`manager_journal`).
+oq-core = { workspace = true }
 regex = "1"
 rusqlite = { workspace = true, optional = true }
 # Capability advertisement (M8.a): canonical FeatureSetHash is a 64-bit
@@ -42,8 +46,12 @@ shell-words = "1.1"
 ssz = { package = "ethereum_ssz", version = "0.8", optional = true }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8", optional = true }
 strum = { version = "0.26", features = ["derive"] }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 utoipa = { version = "5", optional = true }
+# The Manager feed spec's baseline conversation is a Claude Code session id
+# (a UUID), canonicalized on validation (`manager_feed`).
+uuid = { workspace = true }
 validator = { version = "0.18", features = ["derive"] }
 
 # The build script computes the checkout id (SHA-256), see build.rs.
@@ -51,6 +59,9 @@ validator = { version = "0.18", features = ["derive"] }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The manager_journal tests resolve the real schema assets, including an
+# overlay directory, through the loader `ah lint` uses.
+ah-lib-loader = { workspace = true }
 jsonschema = "0.29"
 # Capability advertisement (M8.a): the integration test in
 # tests/executor_features_round_trip.rs round-trips a FeatureDescriptor

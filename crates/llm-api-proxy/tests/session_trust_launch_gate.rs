@@ -62,6 +62,7 @@
 //! writes, but because that invocation stops at the `--route` check first. That
 //! failure is what produced the two-control split rather than one.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 /// The child command the launcher would run. Never reached in any case below —
@@ -101,7 +102,7 @@ fn launch_with(
         // removed rather than merely not set.
         None => cmd.env_remove("AH_THIRD_PARTY_GRANT"),
     };
-    cmd.output().expect("the launcher binary runs")
+    cmd.reliable_output().expect("the launcher binary runs")
 }
 
 /// A refused trust class must fail the launch, and must do so **before** the

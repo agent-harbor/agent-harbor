@@ -14,6 +14,7 @@ ah-lib/
 │   ├── spec-refinement/        # Step templates for `ah spec refine`
 │   ├── milestone-execution/    # Step templates for `ah implement`
 │   ├── design/                 # Step templates for `ah design`
+│   ├── issue-hunting/          # Hunt, check, confirm and campaign templates for issue hunting
 │   └── fragments/              # Reusable template components
 ├── review-agents/               # [Category 1] 12 Reviewer prompts + Shared-Review-Harness
 ├── agents/                      # [Category 1] Agent role specs & Manager decision prompts
@@ -56,7 +57,9 @@ These assets are consumed directly by AI agents working on software implementati
     - `Content-Authoring-Guide.md`: Universal engineering guide for user-facing documentation (Diátaxis + progressive disclosure), READMEs, technical marketing copy (Claim–Mechanism–Proof), CLI `--help`, `/llms.txt` & `/llms-full.txt` agent discovery, anti-AI-slop rules, and blind agent verification.
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
     - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
+    - `Provisional-Issues.md`: The lifecycle of a finding recorded from reading rather than measured — filed `provisional` after an independent check, confirmed by an adversarial test that makes the claimed failure happen, and fixed against that same test, which stays as the regression test. Covers findings with no behaviour to test, keeping filing behind confirmation, third-party projects and hosted trackers.
     - `Configuring-Issue-Filing.md`: Making a workspace's issue-filing process persistent — the supported backends, inferring a proposal from workspace evidence, and writing a house guide pointed at by path. Cited by `ah agent issue new`'s unconfigured error.
+    - `Acquiring-Compute.md`: The situations and options to weigh when a fleet is short of compute, and the workspace-specific compute acquisition document (template `templates/Compute-Acquisition.md`) that names the measurements and the agentic and human procedures an acquisition review follows.
 - **Specifications (`specs/`)**:
   - Formal machine-parseable format specifications (e.g. `Milestones-Files.md`, `Feature-Catalog.md`).
 

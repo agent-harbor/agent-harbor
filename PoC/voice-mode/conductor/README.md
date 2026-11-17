@@ -152,7 +152,7 @@ and `turn_retracted`.
 
 Chosen turn-end configuration (m1-mini, everyday use): `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), final (decided 2026-11-07 by Zahary Karadjov). Measured on m1-mini, where the feature will be used, under its everyday load on 2026-11-05 ([../latency/results/2026-11-05-m1-mini-turn-end.md](../latency/results/2026-11-05-m1-mini-turn-end.md); `../latency/README.md` "Turn end on m1-mini"): 0.62 s median and 0.68 s p90 from the true end of speech, 13 of 44 pauses cut, 3 of 50 fallback ends, and the criterion picks it. One decision there differed between runs: in vad0.2-gate's first run the event loop stalled 0.44 s while Smart Turn judged h300a's 300 ms pause, its "complete" verdict arrived 0.07 s after speech resumed and was ignored as stale, so that run cut 24 pauses, not 25. The operator's ruling counts a disagreement a measured stall explains, in m1-mini mode only, and `check_turn_results.py --host-mode m1-mini` prints the stall beside the result.
 
-Chosen turn-end configuration (m4, idle host): `vad0.6-veto`, provisional on m4's own export: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end"). The choice above does not wait for it.
+Chosen turn-end configuration (m4, idle host): `vad0.6-veto`, provisional on m4's own export: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end"). The choice above does not wait for it: VMP-M4 is completed on the m1-mini measurement (the operator retired its m4 idle-latency check as superseded by the m1-mini result, decided 2026-11-08 by Zahary Karadjov). No idle-m4 latency is measured, so this line stays provisional.
 
 Why. On 50 `say` utterances with 44 mid-sentence pauses no configuration
 met the bounds fixed before the runs (false cut-offs ≤ 10 %, fallback ends
@@ -170,13 +170,15 @@ against 0.71 s, measured), where Smart Turn's step takes 81-88 ms. Its 16 retrac
 long before the talker's first audible audio. The cost of the 0.6 s window
 is 0.4 s more than 0.2 s on every turn.
 
-The default stays `--smart-turn gate --vad-stop-secs 0.2` for now: the
-VMP-M3 and VMP-M5 benches still have runs to take, and changing the default
-under them would mix two turn-end gates in one export. Since the gate
-itself is not the inline gate VMP-M2 measured (above), their resumed runs
-come from a worktree at c580f4809, the inline gate, not from this code
-(VMP-M4 in the milestone file has the policy). Switch the default once
-they and this choice's idle latency have landed.
+The default stays `--smart-turn gate --vad-stop-secs 0.2` for now. It was
+kept while the VMP-M3 and VMP-M5 benches had runs to take, because changing
+the default under them would mix two turn-end gates in one export. Since the
+gate itself is not the inline gate VMP-M2 measured (above), their runs came
+from a tree at c580f4809, the inline gate, not from this code (VMP-M4 in
+the milestone file has the policy). Both have run (VMP-M3 on 2026-11-06,
+VMP-M5 on 2026-11-14), so they no longer hold the default back. The other
+condition, this choice's idle latency on m4, was retired with VMP-M4's m4
+entry (Q8), so when to switch is open.
 
 ## The brain protocol
 
@@ -385,7 +387,7 @@ while the talker plays).
 ./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
 ./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
-./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY or the Keychain key (../keys/README.md)
+./run.sh --talker gemini                         # Gemini Live, the dev-credentials key file (../keys/README.md)
 ./run.sh --fake-talker                           # fake_talker.py on a free port
 ./run.sh --fake-ga                               # the fake in OpenAI's GA dialect, via --talker openai --openai-url
 
@@ -545,16 +547,18 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
 - OpenAI Realtime and Gemini Live are untested live (no keys): the OpenAI
   client is tested against the fake in the GA dialect (session shape, event
   names, truncate), Gemini against a mock exchange. `tests/test_live_cloud.py`
-  runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set. Model names
+  runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set (for Gemini, run it
+  as `../keys/with-gemini-key ./run.sh pytest tests/test_live_cloud.py`,
+  which sets `GEMINI_API_KEY` from the key file). Model names
   (`gpt-realtime`, `gemini-2.5-flash-native-audio-preview-09-2025`) may need
   `--talker-model`. The Gemini key is read from the environment only and
   sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
   handshake error or log that repeats the URL carries it. Keep the key in
-  the process environment for one run; do not write it to a file here.
-  `just voice-gemini-key-setup` seals one in the macOS login Keychain, and
-  `./run.sh --talker gemini` loads it from there when the environment has
-  none; `../keys/with-gemini-key -- <cmd>` does the same for any command
-  (`../keys/README.md`; VMP-M8 in
+  the process environment for one run; never write it into this repository.
+  `./run.sh --talker gemini` loads it from the dev-credentials key file,
+  `~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key`,
+  its only source; `../keys/with-gemini-key -- <cmd>` does the same for any
+  command (`../keys/README.md`, which says how the file gets there; VMP-M8 in
   `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s

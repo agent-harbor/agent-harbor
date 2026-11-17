@@ -270,6 +270,17 @@ pub struct CredentialSwitchingConfig {
     /// `401` never marks an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_failure_min_count: Option<u32>,
+    /// How often the remote LLM proxy re-checks an account its provider
+    /// refuses because its organization does not allow the subscription login
+    /// (RLP-AREQ7, `specs/Remote-LLM-Proxy-Account-Selection.md` § Tracking a
+    /// refusal to its resolution): the first re-check this long after the
+    /// refusal, then one per interval while it stands. Same syntax as
+    /// `wait-out-session-limit-up-to`; default `"1h"`, clamped to 10 minutes -
+    /// 24 hours. A re-check that finds the account served spends one request
+    /// of at most one output token of its quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub organization_refusal_recheck_interval: Option<WaitOutThreshold>,
 }
 
 /// `[credentials.interventions]`: where the proxies may change an agent's
@@ -346,9 +357,7 @@ pub enum CloakingMode {
 /// configuration schema, so the schema that validates a layer and
 /// `ah_credentials::config::CredentialsConfig`, which reads it, share one closed
 /// set: a misspelled strategy fails the layer instead of reading as `default`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum SelectionStrategy {
@@ -377,15 +386,51 @@ pub enum SelectionStrategy {
     /// health-probe back-off", strictly stronger than `RoundRobin`.
     /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
     /// collect operational data on which policy to keep.
-    Auto,
+    ///
+    /// This is the strategy `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// ASTR-AREQ1 names `balanced` (the default automatic strategy of the
+    /// account picker and of REST launches). `balanced` is its canonical
+    /// spelling; `auto` is still accepted everywhere a strategy name is, as an
+    /// alias of it (`#[serde(alias)]` here, [`std::str::FromStr`] for the
+    /// command line).
+    #[serde(alias = "auto")]
+    Balanced,
+}
+
+/// The schema lists every spelling a layer may carry, `auto` (the alias of
+/// `balanced`, ASTR-AREQ1) included: a derived schema names only the canonical
+/// spellings, because `schemars` does not read `#[serde(alias)]`, and a layer
+/// that says `selection-strategy = "auto"` would then fail validation.
+impl schemars::JsonSchema for SelectionStrategy {
+    fn schema_name() -> String {
+        "SelectionStrategy".to_string()
+    }
+
+    fn json_schema(_generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            enum_values: Some(
+                Self::CLI_VALUES
+                    .iter()
+                    .map(|name| serde_json::Value::String((*name).to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+    }
 }
 
 impl SelectionStrategy {
     /// The set of human-readable strategy names accepted by the CLI flag
     /// parser. Kept here (rather than on the clap side) so the spec, the
     /// help text, and the parser stay in sync.
-    pub const CLI_VALUES: &'static [&'static str] =
-        &["default", "round-robin", "highest-limit", "auto"];
+    pub const CLI_VALUES: &'static [&'static str] = &[
+        "default",
+        "round-robin",
+        "highest-limit",
+        "balanced",
+        "auto",
+    ];
 
     /// Render the strategy as the same kebab-case string the CLI parser
     /// accepts. Useful for `--help` text, log lines, and round-trip tests.
@@ -394,7 +439,7 @@ impl SelectionStrategy {
             SelectionStrategy::Default => "default",
             SelectionStrategy::RoundRobin => "round-robin",
             SelectionStrategy::HighestLimit => "highest-limit",
-            SelectionStrategy::Auto => "auto",
+            SelectionStrategy::Balanced => "balanced",
         }
     }
 }
@@ -411,7 +456,7 @@ impl std::str::FromStr for SelectionStrategy {
             "highest-limit" | "highest_limit" | "highestlimit" => {
                 Ok(SelectionStrategy::HighestLimit)
             }
-            "auto" => Ok(SelectionStrategy::Auto),
+            "balanced" | "auto" => Ok(SelectionStrategy::Balanced),
             other => Err(format!(
                 "unknown selection strategy {other:?}; expected one of {:?}",
                 SelectionStrategy::CLI_VALUES
@@ -428,11 +473,282 @@ impl std::str::FromStr for SelectionStrategy {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CredentialSelectionConfig {
     /// Hard cap on the live sessions one account serves under
-    /// `SelectionStrategy::Auto` (default 2). The remote LLM proxy host
+    /// `SelectionStrategy::Balanced` (default 2). The remote LLM proxy host
     /// applies it across every device's capture sessions
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_per_account: Option<u32>,
+
+    /// `[credentials.selection.overdue-boost]`: the depletion target `N`, time
+    /// constant `τ` and scale `B` of the expiry-weighted ordering, per agent,
+    /// and the target per account (`MAS-AREQ7`,
+    /// `specs/Credentials-Management.md` § Expiry-weighted ordering). Unset,
+    /// the defaults apply: 2 days, 1 day and the dominant scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue_boost: Option<OverdueBoostConfig>,
+}
+
+/// `[credentials.selection.overdue-boost]`: operator settings of the exponential
+/// overdue boost `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)`
+/// (`specs/Credentials-Management.md` § Expiry-weighted ordering).
+///
+/// ```toml
+/// [credentials.selection.overdue-boost.agents.claude]
+/// target = "3d"          # N: how far into the weekly window the account should be depleted
+/// time-constant = "12h"  # τ: how sharply the boost grows after the target
+/// scale = 4000           # B: the boost at the reset (raised, never lowered, to dominate)
+///
+/// [credentials.selection.overdue-boost.accounts."claude:work"]
+/// target = "4d"          # N of this account only; it uses its agent's τ and B
+/// ```
+///
+/// The account key is `<agent>:<name>`, the spelling the account limits use
+/// everywhere (`ah_account_limits::account_id`), so two agents' accounts of one
+/// name never collide.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct OverdueBoostConfig {
+    /// Settings per agent, keyed by the agent's `cli_arg` spelling (`claude`,
+    /// `codex`, …).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agents: std::collections::BTreeMap<String, OverdueBoostAgentConfig>,
+    /// The target of single accounts, keyed `<agent>:<name>`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub accounts: std::collections::BTreeMap<String, OverdueBoostAccountConfig>,
+}
+
+/// One agent's overdue-boost settings: `N`, `τ` and `B`. A missing key keeps
+/// its default.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct OverdueBoostAgentConfig {
+    /// `N`: how far into the 7-day weekly window the account should have been
+    /// depleted (default `2d`). From this point the boost grows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub target: Option<DepletionDuration>,
+    /// `τ`: the time constant of the boost's exponential growth (default
+    /// `1d`). Positive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub time_constant: Option<DepletionDuration>,
+    /// `B`: the boost an overdue account reaches at its weekly reset. Finite
+    /// and positive. A value below the combined spread of the other score
+    /// terms is raised to just above it, so the boost always dominates
+    /// (`MAS-INV28`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<f64>))]
+    pub scale: Option<OverdueScale>,
+}
+
+/// One account's overdue-boost setting: only the target `N`; the account keeps
+/// its agent's `τ` and `B`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct OverdueBoostAccountConfig {
+    /// `N` of this account (see [`OverdueBoostAgentConfig::target`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub target: Option<DepletionDuration>,
+}
+
+/// A span of days, hours, minutes and seconds as the depletion settings write
+/// it: `"2d"`, `"36h"`, `"1d12h"`, `"90m"`, `"3600s"`. One or more
+/// `<digits><unit>` groups with units `d`, `h`, `m`, `s` in that order, each at
+/// most once. At most 366 days, which is longer than any limit window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct DepletionDuration(pub Duration);
+
+impl DepletionDuration {
+    /// The longest span accepted: a year, far past every limit window, so a
+    /// typo such as `"2000d"` is refused instead of silently disabling the boost.
+    pub const MAX_SECONDS: u64 = 366 * 86_400;
+
+    /// The span as a [`Duration`].
+    pub const fn duration(self) -> Duration {
+        self.0
+    }
+
+    /// The span in seconds.
+    pub fn as_secs_f64(self) -> f64 {
+        self.0.as_secs_f64()
+    }
+
+    /// Parse the string form.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("empty duration".to_string());
+        }
+        let mut total: u64 = 0;
+        let mut digits = String::new();
+        // Units must appear at most once and in descending order.
+        let mut last_rank = 0u8;
+        for ch in text.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+                continue;
+            }
+            let (rank, unit_secs) = match ch {
+                'd' => (1u8, 86_400u64),
+                'h' => (2, 3_600),
+                'm' => (3, 60),
+                's' => (4, 1),
+                other => {
+                    return Err(format!(
+                        "{raw:?}: unexpected {other:?}; expected a duration such as \"2d\", \"36h\" or \"1d12h\""
+                    ));
+                }
+            };
+            if digits.is_empty() || rank <= last_rank {
+                return Err(format!(
+                    "{raw:?}: expected <digits><unit> groups in d, h, m, s order"
+                ));
+            }
+            last_rank = rank;
+            let value: u64 = digits.parse().map_err(|e| format!("{raw:?}: {e}"))?;
+            digits.clear();
+            total = value
+                .checked_mul(unit_secs)
+                .and_then(|secs| total.checked_add(secs))
+                .ok_or_else(|| format!("{raw:?} is too large"))?;
+        }
+        if !digits.is_empty() {
+            return Err(format!("{raw:?}: trailing digits without a unit"));
+        }
+        if total > Self::MAX_SECONDS {
+            return Err(format!("{raw:?} is longer than 366 days"));
+        }
+        Ok(Self(Duration::from_secs(total)))
+    }
+
+    /// The canonical string form (`"2d"`, `"1d12h"`, `"0s"`).
+    pub fn render(self) -> String {
+        let secs = self.0.as_secs();
+        if secs == 0 {
+            return "0s".to_string();
+        }
+        let (d, h, m, s) = (
+            secs / 86_400,
+            (secs % 86_400) / 3_600,
+            (secs % 3_600) / 60,
+            secs % 60,
+        );
+        let mut out = String::new();
+        for (value, unit) in [(d, 'd'), (h, 'h'), (m, 'm'), (s, 's')] {
+            if value > 0 {
+                out.push_str(&format!("{value}{unit}"));
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Display for DepletionDuration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl Serialize for DepletionDuration {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+impl<'de> Deserialize<'de> for DepletionDuration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl schemars::JsonSchema for DepletionDuration {
+    fn schema_name() -> String {
+        "DepletionDuration".to_string()
+    }
+
+    fn json_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::{InstanceType, Schema, SchemaObject, StringValidation};
+        let mut schema = SchemaObject {
+            instance_type: Some(InstanceType::String.into()),
+            string: Some(Box::new(StringValidation {
+                pattern: Some(r"^\s*([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?\s*$".to_string()),
+                ..StringValidation::default()
+            })),
+            ..SchemaObject::default()
+        };
+        schema.metadata().description = Some(
+            "A duration of d, h, m and s groups in that order, such as \"2d\", \"36h\" or \"1d12h\"."
+                .to_string(),
+        );
+        Schema::Object(schema)
+    }
+}
+
+/// `B`, the scale of the overdue boost: a finite number above zero. A TOML
+/// `inf` or `nan`, zero or a negative number is refused where the layer is
+/// read, with this message, rather than reaching the scoring (`MAS-INV10`: the
+/// boost is finite).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverdueScale(f64);
+
+// A value is never NaN (`new` refuses it), so equality is reflexive.
+impl Eq for OverdueScale {}
+
+impl OverdueScale {
+    /// `value` as a scale, or why it is not one.
+    pub fn new(value: f64) -> Result<Self, String> {
+        if !value.is_finite() {
+            return Err(format!("the overdue scale must be finite, got {value}"));
+        }
+        if value <= 0.0 {
+            return Err(format!("the overdue scale must be above zero, got {value}"));
+        }
+        Ok(Self(value))
+    }
+
+    /// The scale.
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Serialize for OverdueScale {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for OverdueScale {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl schemars::JsonSchema for OverdueScale {
+    fn schema_name() -> String {
+        "OverdueScale".to_string()
+    }
+
+    fn json_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::{InstanceType, NumberValidation, Schema, SchemaObject};
+        let mut schema = SchemaObject {
+            instance_type: Some(InstanceType::Number.into()),
+            number: Some(Box::new(NumberValidation {
+                exclusive_minimum: Some(0.0),
+                ..NumberValidation::default()
+            })),
+            ..SchemaObject::default()
+        };
+        schema.metadata().description =
+            Some("A finite number above zero: the scale `B` of the overdue boost.".to_string());
+        Schema::Object(schema)
+    }
 }
 
 /// A wait-out threshold: `wait-out-session-limit-up-to`.
@@ -631,6 +947,54 @@ pub fn workspace_repository_llm_policy(
 mod tests {
     use super::*;
 
+    /// ASTR-AREQ1 (`specs/Remote-LLM-Proxy-Account-Selection.md`): `balanced`
+    /// is the scored selection's name and `auto` is accepted wherever a strategy
+    /// name is, as its alias; the other names are unchanged.
+    #[test]
+    fn t_balanced_is_the_name_and_auto_its_alias() {
+        for spelling in ["balanced", "auto", " balanced "] {
+            assert_eq!(
+                spelling.parse::<SelectionStrategy>(),
+                Ok(SelectionStrategy::Balanced),
+                "{spelling:?}"
+            );
+        }
+        assert_eq!("default".parse(), Ok(SelectionStrategy::Default));
+        assert_eq!("round-robin".parse(), Ok(SelectionStrategy::RoundRobin));
+        assert_eq!("highest_limit".parse(), Ok(SelectionStrategy::HighestLimit));
+        // The canonical spelling is `balanced`, and it round-trips.
+        assert_eq!(SelectionStrategy::Balanced.as_cli_str(), "balanced");
+        assert_eq!(
+            SelectionStrategy::Balanced.as_cli_str().parse(),
+            Ok(SelectionStrategy::Balanced)
+        );
+        let error = "fastest".parse::<SelectionStrategy>().expect_err("not a strategy");
+        assert!(
+            error.contains("balanced") && error.contains("auto"),
+            "{error}"
+        );
+
+        // In a configuration file: written as `balanced`, read from either.
+        #[derive(Deserialize, Serialize)]
+        struct Doc {
+            #[serde(rename = "selection-strategy")]
+            strategy: SelectionStrategy,
+        }
+        for text in [
+            "selection-strategy = \"auto\"",
+            "selection-strategy = \"balanced\"",
+        ] {
+            let doc: Doc = toml::from_str(text).expect("parses");
+            assert_eq!(doc.strategy, SelectionStrategy::Balanced, "{text}");
+            assert_eq!(
+                toml::to_string(&doc).expect("serializes").trim(),
+                "selection-strategy = \"balanced\"",
+                "{text}"
+            );
+        }
+        assert!(toml::from_str::<Doc>("selection-strategy = \"fastest\"").is_err());
+    }
+
     #[test]
     fn t_sections_parse_with_spec_spellings() {
         let text = r#"
@@ -802,5 +1166,74 @@ wait-out-session-limit-up-to = "15m"
         assert_eq!(workspace_repository_llm_policy(&layer, "absent"), Ok(None));
         let err = workspace_repository_llm_policy(&layer, "broken").expect_err("malformed");
         assert!(err.contains("repositories.broken.llm-policy"), "{err}");
+    }
+
+    /// Operator settings of the overdue boost (`MAS-AREQ7`): durations in days
+    /// to seconds, an account key of `<agent>:<name>`, and refusals that name
+    /// the problem.
+    #[test]
+    fn t_overdue_boost_config_parses_durations_and_refuses_bad_values() {
+        let parsed: CredentialSelectionConfig = toml::from_str(
+            r#"
+            max-concurrent-per-account = 3
+            [overdue-boost.agents.claude]
+            target = "3d"
+            time-constant = "12h"
+            scale = 4000
+            [overdue-boost.accounts."claude:work"]
+            target = "1d12h"
+            "#,
+        )
+        .expect("a valid table");
+        let boost = parsed.overdue_boost.expect("overdue-boost");
+        let claude = &boost.agents["claude"];
+        assert_eq!(
+            claude.target.map(DepletionDuration::as_secs_f64),
+            Some(259_200.0)
+        );
+        assert_eq!(
+            claude.time_constant.map(DepletionDuration::as_secs_f64),
+            Some(43_200.0)
+        );
+        assert_eq!(claude.scale.map(OverdueScale::get), Some(4000.0));
+        assert_eq!(
+            boost.accounts["claude:work"].target.map(DepletionDuration::as_secs_f64),
+            Some(129_600.0)
+        );
+        // The canonical spelling round-trips.
+        assert_eq!(DepletionDuration::parse("36h").unwrap().render(), "1d12h");
+        assert_eq!(DepletionDuration::parse("0s").unwrap().render(), "0s");
+
+        for (text, needle) in [
+            (
+                "[overdue-boost.agents.claude]\ntarget = \"2 days\"",
+                "unexpected",
+            ),
+            (
+                "[overdue-boost.agents.claude]\ntarget = \"1h1d\"",
+                "d, h, m, s order",
+            ),
+            (
+                "[overdue-boost.agents.claude]\ntarget = \"400d\"",
+                "366 days",
+            ),
+            ("[overdue-boost.agents.claude]\ntarget = \"\"", "empty"),
+            ("[overdue-boost.agents.claude]\nscale = 0", "above zero"),
+            ("[overdue-boost.agents.claude]\nscale = -5", "above zero"),
+            ("[overdue-boost.agents.claude]\nscale = inf", "finite"),
+            ("[overdue-boost.agents.claude]\nscale = nan", "finite"),
+            (
+                "[overdue-boost.agents.claude]\ntau = \"1d\"",
+                "unknown field",
+            ),
+            (
+                "[overdue-boost.accounts.\"claude:a\"]\ntime-constant = \"1d\"",
+                "unknown field",
+            ),
+        ] {
+            let error = toml::from_str::<CredentialSelectionConfig>(text)
+                .expect_err(&format!("{text} must be refused"));
+            assert!(error.to_string().contains(needle), "{text}: {error}");
+        }
     }
 }

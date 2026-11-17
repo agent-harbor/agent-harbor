@@ -22,7 +22,7 @@ use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_cre
 use ah_config_types::fleetctl::FleetFollowers;
 use ah_connectivity::control_messages::{
     ControlMessage, FeaturesReannounceRequest, FeaturesReannounceResponse, Hello, HelloAck,
-    OpenTunnel,
+    HelloRefusal, OpenTunnel,
 };
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
@@ -66,6 +66,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent::access_point_session_ids::AdapterSessionIds;
 use crate::agent::workspace::WorkspaceCleanupArgs;
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
@@ -82,15 +83,175 @@ struct AgentProcess {
 
     /// Shared agent process (handles stdin/stdout, session tracking, etc.)
     shared_process: Arc<SharedAgentProcess>,
+
+    /// The client-facing id of each session this adapter serves, mapped to
+    /// the adapter's own id, both ways (`specs/ACP.md` § "Session ids").
+    /// A `std` lock: it is never held across an `.await`.
+    session_ids: std::sync::Mutex<AdapterSessionIds>,
+
+    /// The adapter's key in its pool.
+    key: AdapterPoolKey,
+
+    /// The pool the adapter belongs to, told when its last session leaves.
+    /// Weak: the pool owns its adapters.
+    pool: std::sync::Weak<PoolShared>,
+
+    /// Changed by every session that joins or leaves the adapter: an idle
+    /// retirement scheduled when the last session left proceeds only if it
+    /// has not changed since (`specs/ACP.md` § "Adapter Process Lifetime").
+    session_generation: std::sync::atomic::AtomicU64,
+
+    /// The adapter's process group and its watchdog, until the adapter is
+    /// retired; `take`n by whichever retires it, so it is retired once.
+    #[cfg(unix)]
+    group: std::sync::Mutex<Option<AdapterGroup>>,
 }
+
+/// The process group an adapter leads, and the watchdog that retires it if
+/// the access point is killed (`ah_agents::agent_process_group::watchdog`).
+#[cfg(unix)]
+struct AdapterGroup {
+    registration: ah_agents::agent_process_group::ProcessGroupRegistration,
+    watchdog: Option<ah_agents::agent_process_group::watchdog::GroupWatchdog>,
+}
+
+#[cfg(unix)]
+impl AdapterGroup {
+    /// Retire the group: through its watchdog, which waits
+    /// [`ah_agents::agent_process_group::INPUT_CLOSE_GRACE`] for the leader,
+    /// then `SIGTERM`, [`ah_agents::agent_process_group::TERMINATION_GRACE`],
+    /// `SIGKILL`; directly if the watchdog does not finish in that bound (its
+    /// group is then `SIGTERM`ed and `SIGKILL`ed from here, which reaches it
+    /// only while the leader is unreaped). A group started without a
+    /// watchdog gets the same escalation from here, the input grace
+    /// included.
+    async fn retire(mut self) {
+        use ah_agents::agent_process_group::{
+            INPUT_CLOSE_GRACE, RETIREMENT_BOUND, TERMINATION_GRACE,
+        };
+        if let Some(mut watchdog) = self.watchdog.take() {
+            if watchdog.retire(RETIREMENT_BOUND + WATCHDOG_RETIREMENT_SLACK).await {
+                return;
+            }
+            warn!(
+                group = self.registration.group_id(),
+                "the adapter's group watchdog did not finish; retiring the group directly"
+            );
+            watchdog.kill().await;
+        } else {
+            // The leader's input is already closed (`AgentProcess::retire`):
+            // give it its grace to exit on its own before any signal.
+            let deadline = tokio::time::Instant::now() + INPUT_CLOSE_GRACE;
+            while self.registration.leader_running() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.registration.retire(TERMINATION_GRACE).await;
+    }
+}
+
+/// What a group watchdog may take beyond its own retirement bound before the
+/// access point retires the group itself: the watchdog's start-up and polling.
+#[cfg(unix)]
+const WATCHDOG_RETIREMENT_SLACK: Duration = Duration::from_secs(2);
 
 impl AgentProcess {
     /// Create a new agent process entry with a shared process
-    fn new(agent: AgentDescriptor, shared_process: Arc<SharedAgentProcess>) -> Self {
+    fn new(
+        agent: AgentDescriptor,
+        shared_process: Arc<SharedAgentProcess>,
+        key: AdapterPoolKey,
+        pool: std::sync::Weak<PoolShared>,
+    ) -> Self {
         Self {
             agent,
             shared_process,
+            session_ids: std::sync::Mutex::new(AdapterSessionIds::default()),
+            key,
+            pool,
+            session_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(unix)]
+            group: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Keep the adapter's process group (and watchdog) for its retirement.
+    #[cfg(unix)]
+    fn keep_group(&self, group: AdapterGroup) {
+        *self.group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(group);
+    }
+
+    /// Retire the adapter (`specs/ACP.md` § "Adapter Process Lifetime"):
+    /// close its standard input, then retire its process group. Returns once
+    /// the group is gone, at most about
+    /// [`ah_agents::agent_process_group::RETIREMENT_BOUND`] later. Retiring
+    /// an adapter twice does nothing the second time.
+    async fn retire(&self) {
+        // Counted among the pool's retirements in flight, so a concurrent
+        // stop waits for this one ([`PoolShared::retirements`]).
+        let pool = self.pool.upgrade();
+        let _in_flight = match &pool {
+            Some(pool) => Some(pool.retirements.read().await),
+            None => None,
+        };
+        self.retire_counted().await;
+    }
+
+    /// [`Self::retire`] for a caller that already holds a read guard of its
+    /// pool's [`PoolShared::retirements`] (taken before it removed the
+    /// adapter from the pool). A second read guard is never taken: Tokio's
+    /// lock queues a reader behind a waiting writer, which would deadlock.
+    async fn retire_counted(&self) {
+        self.shared_process.close_input().await;
+        #[cfg(unix)]
+        {
+            let group = self.group.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            if let Some(group) = group {
+                group.retire().await;
+            }
+        }
+    }
+
+    /// The adapter's session ids, recovered when a holder panicked: the map
+    /// is consistent after each of its own methods returns.
+    fn session_ids(&self) -> std::sync::MutexGuard<'_, AdapterSessionIds> {
+        self.session_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Expect the adapter's answer to the `session/new` forwarded with
+    /// `request_id`, for the client-facing session `client_id`: the router
+    /// learns the adapter's id from it ([`Self::learn_session_id`]).
+    fn expect_session_new(&self, request_id: &str, client_id: &str) {
+        self.session_ids().expect_session_new(request_id, client_id);
+    }
+
+    /// Record the adapter's own session id from `line`, when it answers a
+    /// `session/new` this adapter expects. Runs in the adapter's message
+    /// router before the next line is read, so a notification sent right
+    /// after the answer is routed to its session.
+    fn learn_session_id(&self, line: &str) {
+        let Ok(response) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some((client_id, adapter_id)) =
+            self.session_ids().record_session_new_response(&response)
+        {
+            if client_id != adapter_id {
+                info!(
+                    prefix = %self.agent.prefix,
+                    session_id = %client_id,
+                    adapter_session_id = %adapter_id,
+                    "the adapter chose its own session id; translating between the two"
+                );
+            }
+        }
+    }
+
+    /// The client-facing session id of the adapter's id or client-facing id
+    /// `session_id`: the adapter's messages carry its own, and a response
+    /// routed by its request id carries the client-facing one.
+    fn client_session_id(&self, session_id: &str) -> String {
+        self.session_ids().to_client(session_id).unwrap_or(session_id).to_string()
     }
 
     /// Register a pending request that expects a response
@@ -127,15 +288,28 @@ impl AgentProcess {
         self.shared_process.take_request_session(request_id).await
     }
 
+    /// Count `session_id` among the adapter's sessions. Called under the
+    /// pool's spawn lock when a session joins (`AgentProcessPool::get_or_spawn`),
+    /// so an idle retirement, which decides under the same lock, sees it.
     async fn add_session(&self, session_id: String) {
         self.shared_process.add_session(session_id).await;
+        self.session_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    async fn remove_session(&self, session_id: &str) {
-        self.shared_process.remove_session(session_id).await;
+    /// The session `session_id` left the adapter; when it was the last, the
+    /// adapter's idle retirement is scheduled.
+    async fn remove_session(self: &Arc<Self>, session_id: &str) {
+        let last = self.shared_process.remove_session(session_id).await;
+        self.session_ids().forget(session_id);
+        let generation =
+            self.session_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if last {
+            if let Some(pool) = self.pool.upgrade() {
+                PoolShared::schedule_idle_retirement(pool, self.clone(), generation);
+            }
+        }
     }
 
-    #[allow(dead_code)]
     async fn session_count(&self) -> usize {
         self.shared_process.session_count().await
     }
@@ -150,62 +324,198 @@ impl AgentProcess {
     }
 }
 
+/// The key of a pooled adapter process: the agent (its prefix) and the account
+/// it carries. Sessions on different accounts never share one adapter
+/// (`specs/ACP.md` § "Credentials").
+type AdapterPoolKey = (String, crate::agent::launch_credentials::AccountKey);
+
 /// Pool of shared agent processes
 ///
 /// Manages agent process instances, allowing multiple sessions to share
-/// the same agent process. Each agent binary (e.g., opencode, goose) has
-/// at most one running process at a time.
+/// the same agent process. Each (agent binary, account) pair has at most one
+/// running process at a time (`specs/ACP.md` § "Credentials"). The pool owns
+/// the lifetime of every adapter it starts (`specs/ACP.md` § "Adapter Process
+/// Lifetime"): it retires an adapter whose last session left once
+/// [`PoolShared::idle_timeout`] passes with no session joining, one whose
+/// process exited on its own, and every adapter when the access point stops
+/// ([`Self::retire_all`]).
 ///
 /// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
 /// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
 /// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
-    /// Map of agent prefix to agent process (descriptor + shared process)
-    processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
+    shared: Arc<PoolShared>,
+}
 
-    /// Idle timeout for agent processes with no active sessions
-    ///
-    /// This is stored for potential future cleanup logic.
-    #[allow(dead_code)]
+/// The state an [`AgentProcessPool`] shares with its adapters' idle timers.
+struct PoolShared {
+    /// Map of (agent prefix, account) to agent process (descriptor + shared process)
+    processes: RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>,
+
+    /// Held while a session selects its account and finds or starts the
+    /// adapter for it, so two sessions selecting the same account start one
+    /// adapter, and an account's login is prepared (a claude.ai token
+    /// refreshed) by one start at a time. An idle retirement decides under it
+    /// too, so a session joins an adapter either before the retirement
+    /// decides (and keeps it) or after it is out of the pool (and starts a
+    /// fresh one).
+    spawn_lock: tokio::sync::Mutex<()>,
+
+    /// How long an adapter with no sessions is kept before it is retired.
     idle_timeout: Duration,
+
+    /// Set when the access point stops: no adapter is started or pooled after
+    /// it.
+    stopping: std::sync::atomic::AtomicBool,
+
+    /// Held for the whole of [`AgentProcessPool::retire_all`], so a second
+    /// call returns only once the first has retired every adapter.
+    retiring: tokio::sync::Mutex<()>,
+
+    /// Read-held by every adapter retirement while it runs, whoever started
+    /// it (an idle timer, the exit of the adapter's process, a refused
+    /// start); [`AgentProcessPool::retire_all`] takes it for writing last, so
+    /// a stop also waits for retirements that began outside it and the access
+    /// point exits only once every adapter it retired is gone.
+    retirements: tokio::sync::RwLock<()>,
+
+    /// The executable that serves the adapters' group watchdogs (this
+    /// process's own; `None` starts none).
+    group_watchdog: Option<PathBuf>,
+}
+
+impl PoolShared {
+    /// Retire `adapter` once `idle_timeout` has passed since its last session
+    /// left (`generation`), if no session joined or left it meanwhile.
+    fn schedule_idle_retirement(pool: Arc<Self>, adapter: Arc<AgentProcess>, generation: u64) {
+        tokio::spawn(async move {
+            tokio::time::sleep(pool.idle_timeout).await;
+            let decide = pool.spawn_lock.lock().await;
+            let unchanged =
+                adapter.session_generation.load(std::sync::atomic::Ordering::Acquire) == generation;
+            if !unchanged || adapter.session_count().await != 0 {
+                return;
+            }
+            // Counted as in flight before it leaves the pool, so a stop that
+            // drains the pool after this point waits for it.
+            let _in_flight = pool.retirements.read().await;
+            let retired = pool.remove_if_pooled(&adapter).await;
+            drop(decide);
+            if retired {
+                info!(
+                    prefix = %adapter.agent.prefix,
+                    account = %adapter.key.1,
+                    idle_timeout_secs = pool.idle_timeout.as_secs(),
+                    "retiring an adapter with no sessions"
+                );
+                adapter.retire_counted().await;
+            }
+        });
+    }
+
+    /// Remove `adapter` from the pool if the pool still holds it (and not a
+    /// newer adapter under its key); whether it did.
+    async fn remove_if_pooled(&self, adapter: &Arc<AgentProcess>) -> bool {
+        let mut processes = self.processes.write().await;
+        let pooled =
+            processes.get(&adapter.key).is_some_and(|current| Arc::ptr_eq(current, adapter));
+        if pooled {
+            processes.remove(&adapter.key);
+        }
+        pooled
+    }
 }
 
 impl AgentProcessPool {
-    fn new(idle_timeout: Duration) -> Self {
+    fn new(idle_timeout: Duration, group_watchdog: Option<PathBuf>) -> Self {
         Self {
-            processes: Arc::new(RwLock::new(HashMap::new())),
-            idle_timeout,
+            shared: Arc::new(PoolShared {
+                processes: RwLock::new(HashMap::new()),
+                spawn_lock: tokio::sync::Mutex::new(()),
+                idle_timeout,
+                stopping: std::sync::atomic::AtomicBool::new(false),
+                retiring: tokio::sync::Mutex::new(()),
+                retirements: tokio::sync::RwLock::new(()),
+                group_watchdog,
+            }),
         }
     }
 
-    /// Get or spawn an agent process for the given agent descriptor
+    /// Get or spawn the agent process that serves a new session, and count
+    /// the session among its sessions.
     ///
-    /// This method ensures only one process per agent binary is running.
-    /// The session_registry is used for message routing.
+    /// The session's account is selected first, in every case
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// already carrying that account is reused; otherwise a new one is
+    /// started with that account's credentials. A selection that fails fails
+    /// the session and starts nothing. The session_registry is used for
+    /// message routing.
     async fn get_or_spawn(
         &self,
         agent: &AgentDescriptor,
         init_params: &Value,
         session_registry: &SessionRegistry,
+        cwd: Option<&Path>,
+        session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
         let prefix = &agent.prefix;
+        let pool = &self.shared;
+        let _spawning = pool.spawn_lock.lock().await;
+        if pool.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("the access point is stopping; no session is started");
+        }
 
-        // Check if agent already exists in pool
-        {
-            let processes = self.processes.read().await;
-            if let Some(agent_proc) = processes.get(prefix) {
-                debug!(prefix = %prefix, "reusing existing agent process from pool");
-                return Ok(agent_proc.clone());
-            }
+        let selection = crate::agent::launch_credentials::select_for_adapter(
+            crate::agent::launch_credentials::AdapterSelectionRequest {
+                adapter: &agent.cmd,
+                cwd,
+                session_id,
+            },
+        )
+        .await?;
+        let key: AdapterPoolKey = (prefix.clone(), selection.pool_key().clone());
+
+        // Check if an adapter of this account already exists in the pool
+        let pooled = pool.processes.read().await.get(&key).cloned();
+        if let Some(agent_proc) = pooled {
+            // The session's account, recorded where an access-point
+            // session is recorded: it has no session row
+            // (`specs/ACP.md` § "Credentials").
+            info!(
+                session_id = %session_id,
+                prefix = %prefix,
+                account = %key.1,
+                "access-point session joins the adapter of its account"
+            );
+            // Counted under the spawn lock: an idle retirement of this
+            // adapter, which decides under it, now keeps it.
+            agent_proc.add_session(session_id.to_string()).await;
+            return Ok(agent_proc);
         }
 
         // Spawn new agent process using shared initialization logic
-        info!(prefix = %prefix, "spawning new agent process");
+        info!(prefix = %prefix, account = %key.1, "spawning new agent process");
 
-        let init_config = AgentInitConfig::new().client_capabilities(init_params.clone());
+        let launch = selection.prepare_launch().await?;
+        info!(
+            session_id = %session_id,
+            prefix = %prefix,
+            mode = %key.1.mode.as_str(),
+            selected = %key.1,
+            account = %launch.account.as_deref().unwrap_or("<agent's own login>"),
+            "access-point session starts an adapter on its account"
+        );
 
-        let init_result = spawn_and_initialize(&agent.cmd, &init_config)
+        let mut init_config = AgentInitConfig::new()
+            .client_capabilities(init_params.clone())
+            .env_vars(launch.env_vars)
+            .env_remove(launch.env_remove);
+        if let Some(program) = &pool.group_watchdog {
+            init_config = init_config.group_watchdog(program);
+        }
+
+        let init_result = spawn_and_initialize(&launch.command, &init_config)
             .await
             .context("spawn and initialize agent")?;
 
@@ -219,7 +529,19 @@ impl AgentProcessPool {
         ));
 
         // Wrap SharedAgentProcess with AgentDescriptor
-        let agent_process = Arc::new(AgentProcess::new(agent.clone(), shared_process.clone()));
+        let agent_process = Arc::new(AgentProcess::new(
+            agent.clone(),
+            shared_process.clone(),
+            key.clone(),
+            Arc::downgrade(pool),
+        ));
+        // The adapter's group stays registered, with its watchdog, until the
+        // adapter is retired (`specs/ACP.md` § "Adapter Process Lifetime").
+        #[cfg(unix)]
+        agent_process.keep_group(AdapterGroup {
+            registration: init_result.process_group,
+            watchdog: init_result.group_watchdog,
+        });
 
         // Spawn message router task for this agent using the stdout_reader from initialization
         // (stdout was already taken and framed during spawn_and_initialize)
@@ -229,19 +551,66 @@ impl AgentProcessPool {
             session_registry.clone(),
         );
 
-        // Register in pool so subsequent sessions can reuse this agent
+        // Register in pool so subsequent sessions on this account reuse this
+        // agent, unless the access point began stopping meanwhile: its
+        // retirement drains the pool after setting `stopping`, so an adapter
+        // pooled before it is retired with the rest, and one refused here is
+        // retired now.
         {
-            let mut processes = self.processes.write().await;
-            processes.insert(prefix.clone(), agent_process.clone());
+            let mut processes = pool.processes.write().await;
+            if pool.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                drop(processes);
+                agent_process.retire().await;
+                bail!("the access point is stopping; no session is started");
+            }
+            processes.insert(key, agent_process.clone());
         }
+        agent_process.add_session(session_id.to_string()).await;
 
         Ok(agent_process)
     }
 
+    /// Retire every adapter the pool holds, concurrently, and start no other
+    /// (`specs/ACP.md` § "Adapter Process Lifetime"). Returns once every
+    /// adapter's group is gone, at most about
+    /// [`ah_agents::agent_process_group::RETIREMENT_BOUND`] later.
+    async fn retire_all(&self) -> usize {
+        let _retiring = self.shared.retiring.lock().await;
+        let started = Instant::now();
+        self.shared.stopping.store(true, std::sync::atomic::Ordering::Release);
+        let adapters: Vec<Arc<AgentProcess>> = self
+            .shared
+            .processes
+            .write()
+            .await
+            .drain()
+            .map(|(_, adapter)| adapter)
+            .collect();
+        let count = adapters.len();
+        futures_util::future::join_all(adapters.iter().map(|adapter| adapter.retire())).await;
+        // Retirements that began elsewhere (an idle timer, an adapter that
+        // exited) took their adapters out of the pool before this drained
+        // it; wait for them too. One that begins later belongs to an adapter
+        // whose start the stop refused, and its group watchdog finishes it if
+        // the process exits first.
+        drop(self.shared.retirements.write().await);
+        // Logged while the stop still holds `retiring`, so a concurrent
+        // stop that waited for this one returns (and the process may exit)
+        // only after the line is written.
+        if count > 0 {
+            info!(
+                adapters = count,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "retired the access point's adapters"
+            );
+        }
+        count
+    }
+
+    /// The number of adapter processes the pool holds.
     #[allow(dead_code)]
-    async fn remove(&self, prefix: &str) -> Option<Arc<AgentProcess>> {
-        let mut processes = self.processes.write().await;
-        processes.remove(prefix)
+    async fn len(&self) -> usize {
+        self.shared.processes.read().await.len()
     }
 }
 
@@ -269,6 +638,9 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        // A `session/new` answer names the adapter's own session id; record it
+        // before the router reads the adapter's next line.
+        self.agent_process.learn_session_id(&line);
         self.agent_process.try_complete_pending_request(response_id, line).await
     }
 
@@ -277,35 +649,29 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
-        // Look up session in registry
-        // First try with the sessionId as-is
-        let mut session_entry = self.session_registry.get(session_id).await;
-
-        // If not found, the agent might be using its original sessionId
-        // Search ONLY this agent's sessions for one with matching agent_session_id
-        if session_entry.is_none() {
-            let active_sessions = self.agent_process.shared_process.active_sessions.read().await;
-            for our_session_id in active_sessions.iter() {
-                if let Some(potential_session) = self.session_registry.get(our_session_id).await {
-                    if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
-                        if *agent_sid == session_id {
-                            session_entry = Some(potential_session);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let session_entry = match session_entry {
-            Some(entry) => entry,
-            None => {
-                anyhow::bail!("Session not found: {}", session_id);
-            }
+        // The adapter's messages carry its own session id, which may differ
+        // from the client-facing one the registry is keyed by
+        // (`specs/ACP.md` § "Session ids"). Only this adapter's map is
+        // consulted to translate it.
+        let session_id = self.agent_process.client_session_id(session_id);
+        let session_id = session_id.as_str();
+        // The registry holds every adapter's sessions. A session another
+        // adapter serves (another agent, or another account) is unknown to
+        // this one: an adapter that names its id, by accident or not, must
+        // not reach that session's client.
+        let Some(session_entry) = self
+            .session_registry
+            .get(session_id)
+            .await
+            .filter(|entry| Arc::ptr_eq(&entry.agent_process, &self.agent_process))
+        else {
+            anyhow::bail!("Session not found: {}", session_id);
         };
 
         // Parse message for access_point-specific processing
-        let val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        let mut val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        // Present the session to the client under the id the client knows.
+        let session_id_rewritten = self.agent_process.session_ids().rewrite_to_client(&mut val);
 
         // Track state changes based on message content
         let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
@@ -401,7 +767,7 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 
         // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
         let mut broadcast_line = line.clone();
-        let mut needs_serialization = terminal_create_rewritten;
+        let mut needs_serialization = terminal_create_rewritten || session_id_rewritten;
 
         // Use MessageRewriter to handle agent->client message rewriting
         // This handles both sessionId rewriting and request ID translation
@@ -518,6 +884,8 @@ fn spawn_agent_message_router(
                             let _ = session_entry.agent_broadcast.send(error_msg);
                         }
                     }
+                    drop(sessions);
+                    retire_exited_adapter(&agent_process).await;
 
                     return;
                 }
@@ -561,9 +929,31 @@ fn spawn_agent_message_router(
             }
         }
 
+        drop(sessions);
+        retire_exited_adapter(&agent_process).await;
+
         // Notify via exit notifier
         let _ = agent_process.shared_process.exit_notifier().send(());
     });
+}
+
+/// An adapter whose process exited on its own: out of the pool, so the next
+/// session of its account starts a fresh one, and its process group retired,
+/// which ends whatever the exited leader left in it (`specs/ACP.md`
+/// § "Adapter Process Lifetime").
+async fn retire_exited_adapter(adapter: &Arc<AgentProcess>) {
+    let pool = adapter.pool.upgrade();
+    // Counted as in flight before it leaves the pool, so a stop that drains
+    // the pool after this point waits for it ([`PoolShared::retirements`]).
+    let _in_flight = match &pool {
+        Some(pool) => {
+            let in_flight = pool.retirements.read().await;
+            pool.remove_if_pooled(adapter).await;
+            Some(in_flight)
+        }
+        None => None,
+    };
+    adapter.retire_counted().await;
 }
 
 /// Registry tracking active agent sessions for multi-client support
@@ -732,12 +1122,6 @@ impl SessionEntry {
 
     async fn get_state(&self) -> SessionState {
         self.entry.state().await
-    }
-
-    /// Check if the agent is using a different sessionId than ours
-    /// Returns the agent's session ID if it differs from our session ID
-    async fn get_agent_session_id(&self) -> Option<String> {
-        self.entry.get_agent_session_id().await
     }
 
     async fn set_state(&self, new_state: SessionState) -> Result<()> {
@@ -1125,18 +1509,36 @@ impl ExecutorRegistry {
 struct FleetServerTls {
     server_config: ServerConfig,
     rotator: Option<ServerTlsRotator>,
+    /// The leaf certificate the listener serves, kept current across
+    /// rotations; cloud launches derive their guests' server TLS pin from it
+    /// (`crate::agent::cloud_callbacks`).
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+}
+
+/// A [`ServerLeafCertificate`](crate::agent::cloud_callbacks::ServerLeafCertificate)
+/// holding `chain`'s leaf (its first certificate).
+fn leaf_of(chain: &[CertificateDer<'_>]) -> crate::agent::cloud_callbacks::ServerLeafCertificate {
+    let leaf = crate::agent::cloud_callbacks::ServerLeafCertificate::default();
+    leaf.set(chain.first().map(|c| c.as_ref().to_vec()));
+    leaf
 }
 
 struct ServerTlsRotator {
     provider: Arc<dyn IdentityProvider>,
     peer_policy: PeerPolicy,
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 impl ServerTlsRotator {
-    fn new(provider: Arc<dyn IdentityProvider>, peer_policy: PeerPolicy) -> Self {
+    fn new(
+        provider: Arc<dyn IdentityProvider>,
+        peer_policy: PeerPolicy,
+        leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    ) -> Self {
         Self {
             provider,
             peer_policy,
+            leaf,
         }
     }
 
@@ -1153,6 +1555,8 @@ impl ServerTlsRotator {
                                     "server TLS materials rotated successfully"
                                 );
                                 endpoint.set_server_config(Some(config));
+                                self.leaf
+                                    .set(materials.cert_chain.first().map(|c| c.as_ref().to_vec()));
                             }
                             Err(err) => {
                                 warn!(
@@ -1376,6 +1780,7 @@ fn build_server_tls_from_shared_issuer_inner(
     Ok(FleetServerTls {
         server_config,
         rotator: None,
+        leaf: leaf_of(&materials.cert_chain),
     })
 }
 
@@ -2127,6 +2532,36 @@ impl AccessPointArgs {
     }
 
     async fn open_fleet_database(&self) -> Result<Option<Arc<Database>>> {
+        // Single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`): the fleet
+        // service's durable state (`executor_gateways`, `issued_svids`, ...)
+        // shares the hub's own database, as it shares `--db-path`'s file on the
+        // SQLite hub, so one database holds the hub's state whichever backend
+        // it is. The shared fleet-gateway URL is a different database for a
+        // different deployment; the two are not combined.
+        let hub_database = crate::daemon::hub_database::HubDatabase::from_process_env(
+            self.db_path.clone().unwrap_or_else(ah_server::recorder::default_daemon_db_path),
+        )
+        .context("resolving the hub database")?;
+        if hub_database.is_single_owner_postgres() {
+            if self.db_url.is_some() {
+                bail!(
+                    "--db-url (the shared fleet-gateway database) cannot be combined with {} \
+                     (the hub's own PostgreSQL database)",
+                    crate::daemon::hub_database::HUB_POSTGRES_URL_ENV
+                );
+            }
+            let db = hub_database.open().await.with_context(|| {
+                format!(
+                    "open the hub's single-owner PostgreSQL database {}",
+                    hub_database.redacted_url()
+                )
+            })?;
+            info!(
+                database = %hub_database.redacted_url(),
+                "Fleet state shares the hub's single-owner PostgreSQL database"
+            );
+            return Ok(Some(Arc::new(db)));
+        }
         match (&self.db_url, &self.db_path) {
             (Some(url), None) => {
                 let db = Database::connect_existing_postgres(url, &PoolConfig::default())
@@ -2212,12 +2647,34 @@ impl AccessPointArgs {
         let idx = Arc::new(Mutex::new(0usize));
 
         // Create session registry for multi-client session support
-        let registry = SessionRegistry::new(Duration::from_secs(300)); // 5 minute idle timeout
-        info!("Session registry initialized with 5 minute idle timeout");
+        let session_idle_timeout =
+            timeout_from_env(SESSION_IDLE_TIMEOUT_ENV, DEFAULT_SESSION_IDLE_TIMEOUT);
+        let registry = SessionRegistry::new(session_idle_timeout);
+        info!(
+            idle_timeout_secs = session_idle_timeout.as_secs(),
+            "Session registry initialized"
+        );
 
-        // Create agent process pool for sharing agent processes across sessions
-        let agent_pool = AgentProcessPool::new(Duration::from_secs(600)); // 10 minute idle timeout
-        info!("Agent process pool initialized with 10 minute idle timeout");
+        // Create agent process pool for sharing agent processes across
+        // sessions. Each adapter's group gets a watchdog, served by this very
+        // executable, that retires it if this process is killed
+        // (`specs/ACP.md` § "Adapter Process Lifetime").
+        let adapter_idle_timeout =
+            timeout_from_env(ADAPTER_IDLE_TIMEOUT_ENV, DEFAULT_ADAPTER_IDLE_TIMEOUT);
+        #[cfg(unix)]
+        let group_watchdog = Some(
+            ah_proc_contain::command_supervisor::executable()
+                .context("locate this executable to serve the adapters' group watchdogs")?,
+        );
+        #[cfg(not(unix))]
+        let group_watchdog = None;
+        let agent_pool = AgentProcessPool::new(adapter_idle_timeout, group_watchdog);
+        info!(
+            idle_timeout_secs = adapter_idle_timeout.as_secs(),
+            "Agent process pool initialized"
+        );
+        // Every adapter is retired however the access point stops below.
+        let adapters_to_retire = agent_pool.clone();
 
         // Spawn cleanup task for stale sessions
         let registry_cleanup = registry.clone();
@@ -2310,6 +2767,27 @@ impl AccessPointArgs {
                 }
             });
 
+            // The unified runtime stops in order on SIGTERM and SIGINT; a
+            // hang-up stops it the same way (`specs/ACP.md` § "Adapter
+            // Process Lifetime").
+            #[cfg(unix)]
+            forward_hangup_as_terminate();
+            // The adapters are retired as soon as a stop is requested, while
+            // the unified runtime drains, so their retirement overlaps the
+            // drain instead of following it; whatever ends the runtime, they
+            // are retired again (a no-op once done) before this returns.
+            {
+                let pool = adapters_to_retire.clone();
+                tokio::spawn(async move {
+                    let signal = termination_requested().await;
+                    info!(
+                        signal,
+                        "server told to stop; retiring the access point's adapters"
+                    );
+                    retire_adapters_on_stop(&pool).await;
+                });
+            }
+
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
             let server_tls = self
@@ -2324,7 +2802,7 @@ impl AccessPointArgs {
             // file) alongside the ACP and fleet services. Honors
             // `--no-rest` (the resulting config skips the REST bind +
             // legacy `webui.pid` shim but still publishes the PID file).
-            let unified_config = self
+            let mut unified_config = self
                 .unified_server_config(
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
@@ -2332,6 +2810,7 @@ impl AccessPointArgs {
                     Some(shared_host_registry.clone()),
                 )
                 .await?;
+            unified_config.fleet_server_leaf = server_tls.leaf.clone();
             let pid_file_path = unified_config.pid_file_path.clone();
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2395,10 +2874,25 @@ impl AccessPointArgs {
                 }
             };
             fleet_endpoint.close_gracefully(FLEET_SHUTDOWN_DRAIN_TIMEOUT).await;
+            retire_adapters_on_stop(&adapters_to_retire).await;
             result
         } else {
-            // ACP-only mode (backward compatible)
-            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+            // ACP-only mode (backward compatible). A termination signal stops
+            // it in order: the adapters are retired and their projections
+            // released before the process exits (status 0).
+            let result = tokio::select! {
+                result = self.run_acp_loop(listener, agents, idx, registry, agent_pool) => result,
+                signal = termination_requested() => {
+                    info!(signal, "access point told to stop; retiring its adapters");
+                    Ok(())
+                }
+            };
+            retire_adapters_on_stop(&adapters_to_retire).await;
+            // Re-import what the adapters refreshed and remove the
+            // projection homes made for them (`specs/ACP.md`
+            // § "Credentials"); a home left behind is reclaimed later.
+            crate::agent::launch_credentials::release_adapter_projections().await;
+            result
         }
     }
 
@@ -2498,6 +2992,8 @@ impl AccessPointArgs {
             // refresh scheduler (AL10, spec § Refresh scheduler).
             account_limits_scheduler: false,
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2619,6 +3115,8 @@ impl AccessPointArgs {
             // roles that reuse daemon mode do not.
             account_limits_scheduler: self.is_device_daemon(),
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2680,7 +3178,7 @@ impl AccessPointArgs {
                 Some(fleet_listen_addr.as_str()),
             )
             .await?;
-        let unified_config = self
+        let mut unified_config = self
             .unified_server_config_for_daemon_mode(
                 Some(shared_svid_issuer.clone()),
                 Some(shared_executor_presence.clone()),
@@ -2688,6 +3186,7 @@ impl AccessPointArgs {
                 Some(shared_host_registry.clone()),
             )
             .await?;
+        unified_config.fleet_server_leaf = server_tls.leaf.clone();
         let pid_file_path = unified_config.pid_file_path.clone();
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2865,6 +3364,7 @@ impl AccessPointArgs {
         let FleetServerTls {
             server_config,
             rotator,
+            leaf: _,
         } = server_tls;
 
         // Create QUIC server endpoint. With a persistent hub key, the endpoint's
@@ -3392,10 +3892,11 @@ impl AccessPointArgs {
                     .context("SC3: derive fleet QUIC server cert from shared SvidIssuer")?;
                     return Ok(server_tls);
                 }
-                let (server_config, _) = gen_fleet_server_config();
+                let (server_config, cert_der) = gen_fleet_server_config();
                 Ok(FleetServerTls {
                     server_config,
                     rotator: None,
+                    leaf: leaf_of(std::slice::from_ref(&cert_der)),
                 })
             }
             FleetServerIdentityMode::Files => {
@@ -3453,9 +3954,11 @@ impl AccessPointArgs {
                     .await
                     .context("load TLS materials from --server-cert/--server-key/--server-ca")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
             FleetServerIdentityMode::Spiffe => {
@@ -3476,9 +3979,11 @@ impl AccessPointArgs {
                 let materials =
                     provider.load().await.context("load SPIFFE TLS materials from Workload API")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
         }
@@ -4139,36 +4644,60 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
 }
 
 /// How long the access point waits for an executor to acknowledge receipt of a
-/// `HelloAck` that refused its identity.
+/// `HelloAck` that refused its `Hello`.
 ///
-/// Refusing an identity is the one control message whose *delivery* matters: it
-/// is the executor's only signal to re-run the §2.4.2 mint rather than retry
-/// forever with material the server will never accept again. `finish()` only
-/// queues the FIN, so dropping the `quinn::Connection` on the very next line —
-/// which is what returning an error from `handle_executor_connection` does —
-/// can close the connection before the refusal is on the wire, downgrading a
-/// precise "your identity is not active" into a generic transport error. The
-/// bound is short because a peer that is not reading is not going to recover
-/// from this connection anyway.
-const SVID_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// A refusing `HelloAck` is a control message whose *delivery* matters: the
+/// SVID refusal is the executor's only signal to re-run the §2.4.2 mint rather
+/// than retry forever with material the server will never accept again, and
+/// every other refusal's message is what the executor reports. `finish()` only
+/// queues the FIN, and closing the connection (which [`refuse_hello`] does
+/// next) abandons whatever is still unsent, so the refusal could be lost and
+/// the precise answer downgraded to a bare close. The bound is short because a
+/// peer that is not reading is not going to recover from this connection
+/// anyway.
+const HELLO_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Send the shared [`HELLO_ACK_SVID_NOT_ACTIVE`] refusal and give it a bounded
-/// chance to reach the executor before the caller drops the connection.
+/// Refuse an executor's `Hello` (`specs/Executor-Enrollment.md` §4.2.1).
 ///
-/// [`HELLO_ACK_SVID_NOT_ACTIVE`]: ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE
-async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
-    let nack = HelloAck {
+/// When `nack` is given (a stream to answer on and the refusing `HelloAck`),
+/// it is sent first and given a bounded chance ([`HELLO_REFUSAL_ACK_TIMEOUT`])
+/// to be acknowledged by the executor. Then the connection is closed with the
+/// refusal's application close code and fixed reason
+/// ([`HelloRefusal::close_code`], [`HelloRefusal::close_reason`]), so the
+/// executor sees *which* refusal it met even when it never reads the
+/// `HelloAck`. Before this, a refused connection was simply dropped, which
+/// closes it with code 0 and no reason whatever the cause.
+///
+/// Closing explicitly, rather than relying on the drop when the handler
+/// returns, also ends the connection at once: a clone held elsewhere would
+/// otherwise keep it open.
+async fn refuse_hello(
+    connection: &quinn::Connection,
+    refusal: HelloRefusal,
+    nack: Option<(&mut quinn::SendStream, HelloAck)>,
+) {
+    if let Some((send, nack)) = nack {
+        if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_ok() {
+            // `stopped()` resolves once the peer has acknowledged every byte of
+            // the finished stream (or stopped it); either way the refusal has
+            // been seen.
+            let _ = tokio::time::timeout(HELLO_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
+        }
+    }
+    connection.close(
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
+    );
+}
+
+/// A refusing `HelloAck` for `org_id`, carrying `message`.
+fn refusing_hello_ack(org_id: &str, message: String) -> HelloAck {
+    HelloAck {
         org_id: org_id.to_string(),
         authorized: false,
-        message: Some(ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string()),
+        message: Some(message),
         authorized_at: Utc::now(),
-    };
-    if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_err() {
-        return;
     }
-    // `stopped()` resolves once the peer has acknowledged every byte of the
-    // finished stream (or stopped it); either way the refusal has been seen.
-    let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
 }
 
 /// What the issuance store says about the SVID a connection presented.
@@ -4182,6 +4711,38 @@ pub struct LiveSvid {
     /// that session's work. `None` for an executor of the fleet, and for a
     /// serial the local store does not know.
     pub session: Option<ah_local_db::SvidSessionScope>,
+}
+
+/// When the organization of the SVID with serial `serial_hex` enrolled the
+/// executor it names: the first SVID that organization issued to that
+/// executor id ([`ah_local_db::IssuedSvidStore::first_issued_at_for_tenant_and_vm`]).
+/// A rotation or renewal adds a later row, so a machine that reconnects keeps
+/// its first instant. `None` when the issuance store does not hold the serial
+/// (a workstation gateway admits such an executor under its local tenant) or
+/// cannot be read: an unknown enrollment verifies no compute order.
+async fn executor_enrolled_at(
+    database: &Database,
+    serial_hex: &str,
+) -> Option<chrono::DateTime<Utc>> {
+    let store = ah_local_db::IssuedSvidStore::new(database.pool());
+    let presented = match store.get_by_serial(serial_hex).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the SVID issuance store could not be read for the enrollment instant");
+            return None;
+        }
+    };
+    match store
+        .first_issued_at_for_tenant_and_vm(&presented.tenant, &presented.vm_id)
+        .await
+    {
+        Ok(first) => first.and_then(|seconds| chrono::DateTime::<Utc>::from_timestamp(seconds, 0)),
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the first SVID issuance could not be read");
+            None
+        }
+    }
 }
 
 /// Check the SVID a connection presents (or, after a renewal, answers for)
@@ -4291,9 +4852,12 @@ pub async fn recheck_live_identity(
 /// every stream on it at once: a delivery task still holding the connection
 /// (a long-running `ExecuteAgent`) would otherwise keep it open.
 pub fn close_for_inactive_svid(connection: &quinn::Connection) {
+    // The same code and reason a `Hello` presenting an inactive SVID is
+    // refused with, so both say the same thing about the identity.
+    let refusal = HelloRefusal::SvidNotActive;
     connection.close(
-        quinn::VarInt::from_u32(ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE),
-        ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.as_bytes(),
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
     );
 }
 
@@ -4687,18 +5251,48 @@ pub async fn handle_executor_connection(
     let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
 
+    // Every refusal below closes the connection with its own application
+    // close code and fixed reason (`refuse_hello`; Executor-Enrollment
+    // §4.2.1), after delivering the refusing `HelloAck` where there is one.
+
     // Accept the first bidirectional stream (control stream)
-    let (mut send, mut recv) = connection.accept_bi().await.context("accept control stream")?;
+    let (mut send, mut recv) = match connection.accept_bi().await {
+        Ok(streams) => streams,
+        Err(err) => {
+            // In practice the connection is already lost, and closing it is a
+            // no-op; done anyway so that no refusal path leaves it to a drop.
+            refuse_hello(&connection, HelloRefusal::NoControlStream, None).await;
+            return Err(err).context("accept control stream");
+        }
+    };
 
     // Read the Hello message from the executor
-    let hello = read_control_message(&mut recv).await.context("read Hello message")?;
+    let hello = match read_control_message(&mut recv).await {
+        Ok(message) => message,
+        Err(err) => {
+            warn!(
+                remote = %remote_addr,
+                error = %format!("{err:#}"),
+                refusal = HelloRefusal::Unreadable.name(),
+                "rejecting executor connection: its first control message is unreadable"
+            );
+            refuse_hello(&connection, HelloRefusal::Unreadable, None).await;
+            return Err(err).context("read Hello message");
+        }
+    };
 
     // Validate that we received a Hello message
     let hello_data = match hello {
         ControlMessage::Hello(h) => h,
         other => {
             let err_msg = format!("expected Hello, got {:?}", std::mem::discriminant(&other));
-            warn!(remote = %remote_addr, error = %err_msg, "invalid enrollment message");
+            warn!(
+                remote = %remote_addr,
+                error = %err_msg,
+                refusal = HelloRefusal::NotHello.name(),
+                "invalid enrollment message"
+            );
+            refuse_hello(&connection, HelloRefusal::NotHello, None).await;
             bail!("{}", err_msg);
         }
     };
@@ -4722,6 +5316,7 @@ pub async fn handle_executor_connection(
                 error = %format!("{err:#}"),
                 "rejecting executor connection: could not establish identity from verified peer SVID cert"
             );
+            refuse_hello(&connection, HelloRefusal::IdentityUnreadable, None).await;
             bail!("executor SVID identity required: {err:#}");
         }
     };
@@ -4735,16 +5330,21 @@ pub async fn handle_executor_connection(
             "rejecting executor connection: Hello.executor_id does not match verified SVID identity (impersonation attempt)"
         );
         // Mirror the existing rejection shape so the executor sees a NACK.
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!(
+        // Both ids are the executor's own: the one it claimed and the one its
+        // own certificate names.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!(
                 "executor_id '{}' does not match verified SVID identity '{}'",
                 hello_data.executor_id, cert_identity.vm_id
-            )),
-            authorized_at: Utc::now(),
-        };
-        let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+            ),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::Impersonation,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!(
             "executor impersonation rejected: Hello.executor_id '{}' != SVID vm_id '{}'",
             hello_data.executor_id,
@@ -4767,7 +5367,16 @@ pub async fn handle_executor_connection(
                     error = %err,
                     "rejecting executor connection: SVID is not active in the issuance store"
                 );
-                deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+                let nack = refusing_hello_ack(
+                    &hello_data.authz_context.org_id,
+                    ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string(),
+                );
+                refuse_hello(
+                    &connection,
+                    HelloRefusal::SvidNotActive,
+                    Some((&mut send, nack)),
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -4783,14 +5392,18 @@ pub async fn handle_executor_connection(
             error = %err,
             "tenant validation failed"
         );
-        // Send rejection via HelloAck
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!("tenant validation failed: {}", err)),
-            authorized_at: Utc::now(),
-        };
-        send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await?;
+        // Send rejection via HelloAck. The message names the organization
+        // the executor claimed and the one its own SVID authorizes.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!("tenant validation failed: {}", err),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::TenantMismatch,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!("tenant validation failed: {}", err);
     }
 
@@ -4887,15 +5500,16 @@ pub async fn handle_executor_connection(
                     Some((db.clone(), node_id, claim.epoch))
                 }
                 Ok(claim) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some(
-                            "executor connection is owned by another gateway".to_string(),
-                        ),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor connection is owned by another gateway".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimHeld,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     bail!(
                         "executor gateway ownership is held by {:?} at epoch {}",
                         claim.owner_node,
@@ -4903,13 +5517,16 @@ pub async fn handle_executor_connection(
                     );
                 }
                 Err(err) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some("executor gateway ownership is unavailable".to_string()),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor gateway ownership is unavailable".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimUnavailable,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     return Err(err).context("claim durable executor-gateway ownership");
                 }
             }
@@ -4938,6 +5555,25 @@ pub async fn handle_executor_connection(
         org_id = %authoritative_tenant_id,
         "the gateway accepted an executor connection"
     );
+
+    // A machine a compute order bought may have enrolled: record it on the
+    // approved order it matches (AQ8, FBAL-AREQ9). The facts are what its
+    // verified connection reported, and its enrollment instant is the first
+    // SVID its organization issued it (the issuance store, never the Hello),
+    // so a machine enrolled before an order's approval, or one that merely
+    // reconnects, verifies nothing. The check never affects the connection.
+    if let Some(db) = database.as_deref() {
+        let enrolled_at = executor_enrolled_at(db, &cert_identity.serial_hex).await;
+        let facts = ah_rest_server::compute_orders::ExecutorFacts::from_hello(
+            &executor_id,
+            &hello_data.labels,
+            &hello_data.resources,
+            &hello_data.features,
+            enrolled_at,
+        );
+        ah_rest_server::compute_orders::report_enrollment(db, &authoritative_tenant_id, &facts)
+            .await;
+    }
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor
@@ -5982,6 +6618,121 @@ fn unique_agent_prefix(seen: &mut HashMap<String, usize>, base: &str) -> String 
     prefix
 }
 
+/// The default of [`ADAPTER_IDLE_TIMEOUT_ENV`]: how long an adapter with no
+/// sessions is kept before it is retired (`specs/ACP.md` § "Adapter Process
+/// Lifetime").
+const DEFAULT_ADAPTER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Seconds an adapter with no sessions is kept before it is retired.
+const ADAPTER_IDLE_TIMEOUT_ENV: &str = "AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS";
+
+/// The default of [`SESSION_IDLE_TIMEOUT_ENV`]: how long a session with no
+/// client activity is kept before it is cleaned up.
+const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Test hook: seconds a session with no client activity is kept before it is
+/// cleaned up, so a test can make a session leave its adapter in seconds
+/// (`specs/ACP.md` § "Adapter Process Lifetime"). Not an operator setting.
+const SESSION_IDLE_TIMEOUT_ENV: &str = "AH_ACCESS_POINT_SESSION_IDLE_TIMEOUT_SECS";
+
+/// The timeout `name` gives in whole seconds, or `default` when it is unset
+/// or not a number (logged).
+fn timeout_from_env(name: &str, default: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => {
+                warn!(variable = name, %value, default_secs = default.as_secs(), "not a number of seconds; using the default");
+                default
+            }
+        },
+        Err(_) => default,
+    }
+}
+
+/// Retire every adapter of the stopping access point (`specs/ACP.md`
+/// § "Adapter Process Lifetime").
+async fn retire_adapters_on_stop(pool: &AgentProcessPool) {
+    pool.retire_all().await;
+}
+
+/// Resolve once the access point is told to stop: `SIGTERM`, `SIGINT` or
+/// `SIGHUP` (Ctrl-C on Windows), with the signal's name. A signal this
+/// process inherited as ignored (`nohup`'s `SIGHUP`, a background job's
+/// `SIGINT`) stays ignored and is not listened for. Never resolves if no
+/// listener could be installed (the signals then keep their default action).
+async fn termination_requested() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut listeners = Vec::new();
+        for (kind, number, name) in [
+            (SignalKind::terminate(), libc::SIGTERM, "SIGTERM"),
+            (SignalKind::interrupt(), libc::SIGINT, "SIGINT"),
+            (SignalKind::hangup(), libc::SIGHUP, "SIGHUP"),
+        ] {
+            match ah_agents::agent_process_group::inherited_ignored(number) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(signal = name, %error, "cannot read the signal's disposition; listening for it");
+                }
+            }
+            match signal(kind) {
+                Ok(listener) => listeners.push((listener, name)),
+                Err(error) => warn!(signal = name, %error, "cannot listen for the signal"),
+            }
+        }
+        if listeners.is_empty() {
+            return std::future::pending().await;
+        }
+        std::future::poll_fn(|cx| {
+            for (listener, name) in &mut listeners {
+                if listener.poll_recv(cx).is_ready() {
+                    return std::task::Poll::Ready(*name);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "Ctrl-C",
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+/// Make a hang-up stop the unified runtime the way `SIGTERM` does, by
+/// raising `SIGTERM` on this process when `SIGHUP` arrives. The unified
+/// runtime's shutdown handles `SIGTERM` and `SIGINT` only; without this a
+/// hang-up would end the server by its default action, skipping the
+/// retirement of its adapters. An inherited `SIG_IGN` (`nohup`) stays.
+#[cfg(unix)]
+fn forward_hangup_as_terminate() {
+    use tokio::signal::unix::{SignalKind, signal};
+    if !matches!(
+        ah_agents::agent_process_group::inherited_ignored(libc::SIGHUP),
+        Ok(false)
+    ) {
+        return;
+    }
+    match signal(SignalKind::hangup()) {
+        Ok(mut hangup) => {
+            tokio::spawn(async move {
+                if hangup.recv().await.is_some() {
+                    info!("hang-up received; stopping as for SIGTERM");
+                    // SAFETY: signalling this process itself.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                }
+            });
+        }
+        Err(error) => warn!(%error, "cannot listen for SIGHUP"),
+    }
+}
+
 async fn handle_connection(
     stream: BoxedIpcStream,
     agents: Arc<Vec<AgentDescriptor>>,
@@ -6211,6 +6962,12 @@ async fn create_new_session(
     // chain fails would silently discard the requested isolation boundary.
     let mut workspace_dir: Option<PathBuf> = None;
     let mut workspace_cleanup: Option<WorkspaceCleanupArgs> = None;
+    // The directory the client named, whose governed repositories' LLM
+    // policy narrows the session's account (`specs/ACP.md` § "Credentials").
+    let requested_cwd = session_params_readonly
+        .and_then(|p| p.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
         let prepared = require_access_point_workspace(
@@ -6236,12 +6993,15 @@ async fn create_new_session(
         }
     }
 
-    // Generate a unique session ID to prevent collisions with pooled agents
-    // Some agents (like mock-agent with fixed scenarios) may return the same sessionId,
-    // so we inject a unique one via meta. The agent should use this sessionId for routing.
+    // The client-facing session id: unique across every pooled adapter, which
+    // the adapter's own ids need not be (`mock-agent` with a fixed scenario
+    // returns the same one every time).
     let generated_session_id = uuid::Uuid::new_v4().to_string();
 
-    // Inject sessionId into session/new _meta field (required by multi-session agents)
+    // Offer the adapter that id in `_meta.sessionId`. An adapter may adopt it
+    // (`mock-agent` does) or choose its own, as ACP lets it
+    // (`claude-agent-acp` does); either way the access point maps the
+    // adapter's id to this one (`specs/ACP.md` § "Session ids").
     // Note: The schema uses "_meta" as the JSON field name (serde rename from "meta")
     if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         // Add _meta with sessionId if not present
@@ -6251,14 +7011,32 @@ async fn create_new_session(
         }
     }
 
-    // Get or spawn agent from pool
+    // Select the session's account, then get or spawn the adapter of that
+    // account from the pool (`specs/ACP.md` § "Credentials").
     let agent_process = match agent_pool
-        .get_or_spawn(chosen_agent, &init_params, &registry)
+        .get_or_spawn(
+            chosen_agent,
+            &init_params,
+            &registry,
+            requested_cwd.as_deref(),
+            &generated_session_id,
+        )
         .await
         .context("get or spawn agent from pool")
     {
         Ok(agent_process) => agent_process,
         Err(error) => {
+            // The client is told why its session was not created; no adapter
+            // was started for it.
+            if let Err(send_error) = send_session_failure(
+                &mut client_writer,
+                session_msg.get("id").cloned(),
+                &format!("{error:#}"),
+            )
+            .await
+            {
+                warn!(error = %send_error, "could not report a failed session/new to the client");
+            }
             let cleanup = cleanup_access_point_workspace(workspace_cleanup.take()).await;
             return combine_access_point_failure_and_cleanup(error, cleanup);
         }
@@ -6270,19 +7048,20 @@ async fn create_new_session(
     // IMPORTANT: Register the session entry BEFORE sending session/new to the agent.
     // The agent may send notifications (historical updates) during new_session processing,
     // so the session must be registered before those notifications arrive.
-    // We set agent_session_id to None initially; it will typically remain None since
-    // we inject our sessionId into the request meta and the agent should use it.
+    // The adapter's own session id is not known until it answers; the
+    // adapter's map (`AgentProcess::session_ids`), not the entry, holds it.
     let session_entry = SessionEntry::new(
         new_session_id.clone(),
         agent_process.clone(),
         chosen_agent.clone(),
         workspace_dir.clone(),
         workspace_cleanup.take(),
-        None, // agent_session_id - will be None since we inject sessionId via meta
+        None, // the adapter's id lives in the adapter's map
     );
 
+    // The session already counts among the adapter's sessions: the pool
+    // counted it under its spawn lock (`AgentProcessPool::get_or_spawn`).
     registry.insert(new_session_id.clone(), session_entry).await;
-    agent_process.add_session(new_session_id.clone()).await;
 
     // Get the entry back from registry
     let session_entry = registry.get(&new_session_id).await.expect("session just inserted");
@@ -6299,6 +7078,8 @@ async fn create_new_session(
     // This prevents collisions when multiple connections send requests with the same ID
     let internal_request_id =
         agent_process.register_pending_request(session_id.clone(), response_tx).await;
+    // The router learns the adapter's own id from this request's answer.
+    agent_process.expect_session_new(&internal_request_id, &new_session_id);
 
     debug!(
         session_id = %new_session_id,
@@ -6369,7 +7150,8 @@ async fn create_new_session(
 
     // Apply model prefix rewriting and workspace metadata to the response
     if let Some(result) = response_val.get_mut("result") {
-        // Ensure the sessionId in the response matches what we're using
+        // The client knows the session by the access point's id, whatever
+        // id the adapter chose.
         if let Some(obj) = result.as_object_mut() {
             obj.insert("sessionId".to_string(), json!(new_session_id));
         }
@@ -6399,49 +7181,8 @@ async fn create_new_session(
     }
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = new_session_id.clone();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent =
+        forward_client_messages(client_reader, session_entry.clone(), new_session_id.clone());
 
     // Bridge agent messages to client
     let agent_to_client = async {
@@ -6454,6 +7195,61 @@ async fn create_new_session(
 
     let _ = try_join(client_to_agent, agent_to_client).await;
     debug!(session_id = %new_session_id, "client disconnected from session");
+    Ok(())
+}
+
+/// Forward a client's messages on the session `session_id` to its adapter
+/// until the client disconnects.
+///
+/// Each message is rewritten for the shared adapter: a request's id becomes an
+/// internal one (registered so its answer routes back to this session), an
+/// answer to an adapter's request gets back the id the adapter sent, and a
+/// `params.sessionId` names the adapter's own id of the session
+/// (`specs/ACP.md` § "Session ids") — on `session/prompt`, `session/cancel`,
+/// `session/set_mode`, `session/set_model`, `session/set_config_option` and
+/// any other session-scoped method, whichever the client sends.
+async fn forward_client_messages(
+    mut reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    session_entry: Arc<SessionEntry>,
+    session_id: String,
+) -> Result<()> {
+    let agent_process = session_entry.agent_process.clone();
+    while let Some(line) = reader.next().await {
+        let line = line?;
+        session_entry.update_activity().await;
+
+        let mut rewritten_line = line.clone();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+            let mut changed = agent_process.session_ids().rewrite_to_adapter(&mut val);
+
+            let rewriter_arc = session_entry.entry.rewriter();
+            let mut rewriter = rewriter_arc.lock().await;
+            // Check if this is a client request that needs ID rewriting
+            if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                // Also register in agent process for response routing (responses may not have sessionId)
+                agent_process.register_request_session(uuid, session_id.clone()).await;
+                changed = true;
+            } else if val.get("method").is_none() {
+                // This is a RESPONSE from client to agent (e.g., permission response)
+                // Restore original request ID that the agent sent
+                if let Some(response_id) = val.get("id") {
+                    let original_id = rewriter.try_restore_request_id(response_id);
+                    if original_id != *response_id {
+                        // ID was a UUID that we generated for agent's request, restore it
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), original_id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                rewritten_line = serde_json::to_string(&val).unwrap_or(line);
+            }
+        }
+
+        agent_process.send_message(rewritten_line).await?;
+    }
     Ok(())
 }
 
@@ -6551,49 +7347,11 @@ async fn join_existing_session(
     let mut agent_rx = session_entry.agent_broadcast.subscribe();
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = target_session_id.to_string();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent = forward_client_messages(
+        client_reader,
+        session_entry.clone(),
+        target_session_id.to_string(),
+    );
 
     // Bridge agent messages to client (will terminate when session ends)
     let agent_to_client = async {
@@ -6642,7 +7400,9 @@ async fn join_existing_session(
 /// This task runs in the background and removes sessions from the registry
 /// when they have exceeded the idle timeout with no client activity.
 async fn cleanup_stale_sessions(registry: SessionRegistry) {
-    let check_interval = Duration::from_secs(60); // Check every minute
+    // Every minute, or as often as the idle timeout when that is shorter.
+    let check_interval =
+        registry.idle_timeout.clamp(Duration::from_secs(1), Duration::from_secs(60));
     loop {
         tokio::time::sleep(check_interval).await;
 
@@ -6784,6 +7544,26 @@ async fn send_parse_error(
     Ok(())
 }
 
+/// Answer a `session/new` that could not be served (its account could not be
+/// selected, or its adapter could not be started) with a JSON-RPC internal
+/// error naming why (`specs/ACP.md` § "Credentials", "Selection failure").
+async fn send_session_failure(
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
+    id: Option<Value>,
+    message: &str,
+) -> Result<()> {
+    let err = json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(json!(null)),
+        "error": {
+            "code": -32603,
+            "message": message,
+        }
+    });
+    client_writer.send(err.to_string()).await?;
+    Ok(())
+}
+
 async fn send_invalid_request(
     client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     id: Option<Value>,
@@ -6852,6 +7632,7 @@ impl HeartbeatRejections {
 mod tests {
     use super::*;
     use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
+    use ah_process_output::ReliableOutput;
     use clap::Parser;
     use std::io::Write;
     use std::path::Path;
@@ -7049,7 +7830,19 @@ mod tests {
             agent_name: Some("M19 test agent".to_string()),
             models: Vec::new(),
         };
-        let process = Arc::new(AgentProcess::new(agent.clone(), shared));
+        // No pool: the test drives the session registry alone.
+        let process = Arc::new(AgentProcess::new(
+            agent.clone(),
+            shared,
+            (
+                agent.prefix.clone(),
+                crate::agent::launch_credentials::AccountKey {
+                    mode: crate::agent::launch_credentials::CredentialMode::AgentLogin,
+                    account: None,
+                },
+            ),
+            std::sync::Weak::new(),
+        ));
         let session_id = uuid::Uuid::new_v4().to_string();
         process.add_session(session_id.clone()).await;
         let registry = SessionRegistry::new(idle_timeout);
@@ -7068,6 +7861,163 @@ mod tests {
             .await;
         let entry = registry.get(&session_id).await.expect("test session registered");
         (registry, entry)
+    }
+
+    /// An adapter in `pool` whose process is `cat` (it reads its input until
+    /// it closes), with no process group of its own: its retirement only
+    /// closes its input. The caller stops the `cat`.
+    async fn pooled_test_adapter(pool: &AgentProcessPool) -> Arc<AgentProcess> {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn test agent process");
+        let stdin = child.stdin.take().expect("test agent stdin");
+        let shared = Arc::new(SharedAgentProcess::new(
+            child,
+            FramedWrite::new(stdin, LinesCodec::new()),
+            "idle-test-agent".to_string(),
+        ));
+        let agent = AgentDescriptor {
+            cmd: AcpLaunchCommand {
+                binary: PathBuf::from("cat"),
+                args: Vec::new(),
+            },
+            prefix: "idle-test-agent".to_string(),
+            agent_name: None,
+            models: Vec::new(),
+        };
+        let key: AdapterPoolKey = (
+            agent.prefix.clone(),
+            crate::agent::launch_credentials::AccountKey {
+                mode: crate::agent::launch_credentials::CredentialMode::AgentLogin,
+                account: None,
+            },
+        );
+        let adapter = Arc::new(AgentProcess::new(
+            agent,
+            shared,
+            key.clone(),
+            Arc::downgrade(&pool.shared),
+        ));
+        pool.shared.processes.write().await.insert(key, adapter.clone());
+        adapter
+    }
+
+    /// A session joins as `AgentProcessPool::get_or_spawn` joins it: under
+    /// the pool's spawn lock.
+    async fn join_test_adapter(pool: &AgentProcessPool, adapter: &AgentProcess, session: &str) {
+        let _spawning = pool.shared.spawn_lock.lock().await;
+        adapter.add_session(session.to_string()).await;
+    }
+
+    async fn is_pooled(pool: &AgentProcessPool, adapter: &Arc<AgentProcess>) -> bool {
+        pool.shared
+            .processes
+            .read()
+            .await
+            .get(&adapter.key)
+            .is_some_and(|pooled| Arc::ptr_eq(pooled, adapter))
+    }
+
+    /// The idle window starts in full when the *last* session leaves
+    /// (`specs/ACP.md` § "Adapter Process Lifetime"): a session that joined
+    /// and left within an earlier window makes that window's timer stale, so
+    /// it must not retire the adapter even though the adapter has no session
+    /// when it fires. Only the join/leave generation can tell the two timers
+    /// apart; the session count cannot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_idle_timer_does_not_retire_the_adapter() {
+        const IDLE: Duration = Duration::from_secs(2);
+        let pool = AgentProcessPool::new(IDLE, None);
+        let adapter = pooled_test_adapter(&pool).await;
+
+        join_test_adapter(&pool, &adapter, "first").await;
+        adapter.remove_session("first").await;
+        let first_left = std::time::Instant::now();
+
+        // A second session joins and leaves half-way through the window.
+        tokio::time::sleep(IDLE / 2).await;
+        join_test_adapter(&pool, &adapter, "second").await;
+        adapter.remove_session("second").await;
+        let second_left = std::time::Instant::now();
+
+        // Past the first window, inside the second: the stale timer has fired
+        // and must have kept the adapter.
+        tokio::time::sleep(
+            (first_left + IDLE + IDLE / 4).saturating_duration_since(std::time::Instant::now()),
+        )
+        .await;
+        assert!(
+            second_left.elapsed() < IDLE,
+            "the host was too slow to test inside the second window"
+        );
+        assert!(
+            is_pooled(&pool, &adapter).await,
+            "the timer of the first idle window retired the adapter after a later session left"
+        );
+        assert!(
+            adapter.shared_process.send_message("{}").await.is_ok(),
+            "the kept adapter's input is open"
+        );
+
+        // The second window's own timer retires it.
+        let deadline = second_left + IDLE + Duration::from_secs(5);
+        while is_pooled(&pool, &adapter).await && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !is_pooled(&pool, &adapter).await,
+            "the idle adapter was retired"
+        );
+        assert!(
+            second_left.elapsed() >= IDLE,
+            "the adapter was retired before its idle window ended"
+        );
+        // Its retirement closes the input (after it leaves the pool).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while adapter.shared_process.send_message("{}").await.is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            adapter.shared_process.send_message("{}").await.is_err(),
+            "the retired adapter's input was closed"
+        );
+    }
+
+    /// A stop waits for a retirement that began outside it: one whose
+    /// adapter had already left the pool when the stop drained it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_waits_for_retirements_in_flight() {
+        let pool = AgentProcessPool::new(Duration::from_secs(600), None);
+        let adapter = pooled_test_adapter(&pool).await;
+        // An idle timer's retirement, held in flight after it took the
+        // adapter out of the pool.
+        let in_flight = pool.shared.retirements.read().await;
+        assert!(pool.shared.remove_if_pooled(&adapter).await);
+
+        let stopping = pool.clone();
+        let stop = tokio::spawn(async move { stopping.retire_all().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stop.is_finished(),
+            "the stop did not wait for the retirement in flight"
+        );
+        adapter.retire_counted().await;
+        drop(in_flight);
+        let retired = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("the stop finished once the retirement did")
+            .expect("join the stop");
+        assert_eq!(retired, 0, "the adapter was no longer the stop's to retire");
+        assert!(
+            pool.shared.stopping.load(std::sync::atomic::Ordering::Acquire),
+            "no adapter starts after the stop"
+        );
     }
 
     async fn stop_test_agent(entry: &SessionEntry) {
@@ -7097,7 +8047,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",
@@ -7120,7 +8070,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",
@@ -7151,8 +8101,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_states_discharge_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-terminal-cleanup");
         for terminal_state in [SessionState::Completed, SessionState::Failed] {
             let (_repo, workspace, workspace_path) =
@@ -7188,8 +8141,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_stale_removal_detaches_then_discharges_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-stale-cleanup");
         let (_repo, workspace, workspace_path) = test_git_cleanup_obligation(&log, "stale-session");
         let cleanup = access_point_workspace_cleanup(&workspace)
@@ -7230,8 +8186,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_and_stale_cleanup_share_one_lifecycle_fence() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-lifecycle-fence");
         let (_repo, workspace, workspace_path) =
             test_git_cleanup_obligation(&log, "terminal-stale-race");
@@ -7304,8 +8263,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_cleanup_failure_remains_retryable_across_terminal_and_stale_paths() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-failure-retryable");
         let branch_id = format!("m19-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");
@@ -7374,8 +8336,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_launch_rollback_restores_ownership_when_cleanup_fails() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-launch-rollback-ownership");
         let branch_id = format!("m19-rollback-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");

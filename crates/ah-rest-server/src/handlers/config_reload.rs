@@ -241,6 +241,9 @@ pub async fn config_reload(
         }
     }
 
+    // A configuration reload: the practice-owned resources of the
+    // organization follow it (Enabled-Practices EP5).
+    state.practice_resources.request(tenant_ctx.org_id().as_str());
     Ok(Json(ConfigReloadResponse { subsystems }))
 }
 

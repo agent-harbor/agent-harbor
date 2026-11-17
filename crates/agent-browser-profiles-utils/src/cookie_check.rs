@@ -137,16 +137,48 @@ fn cookie_spec_for_service(service: &str) -> Option<ServiceCookieSpec> {
     }
 }
 
+/// Microseconds between the Windows epoch (1601-01-01), which Chromium's
+/// cookie times count from, and the Unix epoch.
+const CHROMIUM_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
+
+/// The current time as Chromium stores it in `expires_utc`.
+fn chromium_now() -> i64 {
+    let since_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    since_unix.saturating_add(CHROMIUM_EPOCH_OFFSET_MICROS)
+}
+
+fn cookies_table_has_column(conn: &Connection, column: &str) -> bool {
+    conn.prepare("SELECT name FROM pragma_table_info('cookies')")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map(|columns| columns.iter().any(|name| name == column))
+        .unwrap_or(false)
+}
+
 /// Check cookies for a single service in the given Cookies database.
 fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieVerification {
     // Build a query with placeholders for all host_keys and cookie names
     let host_placeholders: Vec<&str> = spec.host_keys.iter().map(|_| "?").collect();
     let name_placeholders: Vec<&str> = spec.session_cookie_names.iter().map(|_| "?").collect();
 
+    // An expired session cookie is not a session: Chromium drops it on load.
+    // `expires_utc` is 0 for a cookie that lasts as long as the browser
+    // session. A store without the column (older or minimal) is not filtered.
+    let unexpired = if cookies_table_has_column(conn, "expires_utc") {
+        format!(" AND (expires_utc = 0 OR expires_utc > {})", chromium_now())
+    } else {
+        String::new()
+    };
     let sql = format!(
-        "SELECT COUNT(DISTINCT name) FROM cookies WHERE host_key IN ({}) AND name IN ({})",
+        "SELECT COUNT(DISTINCT name) FROM cookies WHERE host_key IN ({}) AND name IN ({}){}",
         host_placeholders.join(", "),
-        name_placeholders.join(", ")
+        name_placeholders.join(", "),
+        unexpired
     );
 
     let mut stmt = match conn.prepare(&sql) {
@@ -208,7 +240,14 @@ pub fn verify_profile_cookies(
     // The store is written by Chromium, not by Agent Harbor, so it is opened
     // with the untrusted-database hardening (read-only, so a running browser is
     // not disturbed, plus quick_check and the rest; see `ah-foreign-sqlite`).
-    let conn = match open_foreign_sqlite(&cookie_db_path, ForeignOpenOptions::new()) {
+    // The check creates and writes no file in the profile: a plain read-only
+    // open of a WAL-mode store would create its missing `-wal`/`-shm` files
+    // and write the WAL index into an existing `-shm`
+    // (<https://www.sqlite.org/wal.html#readonly>).
+    let conn = match open_foreign_sqlite(
+        &cookie_db_path,
+        ForeignOpenOptions::new().without_side_files(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             let err = CookieVerification::CookieDbError(e.to_string());
@@ -325,6 +364,34 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_session_cookie_is_not_a_session() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        let hour = 3_600_000_000_i64;
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, expires_utc) VALUES \
+             ('.chatgpt.com', '__Secure-next-auth.session-token', ?1)",
+            [chromium_now() - hour],
+        )
+        .unwrap();
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results[0].1, CookieVerification::NoSessionCookies);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE cookies SET expires_utc = ?1",
+            [chromium_now() + hour],
+        )
+        .unwrap();
+        drop(conn);
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
     fn test_gemini_needs_two_google_cookies() {
         let dir = TempDir::new().unwrap();
         let db_path = create_test_cookie_db(dir.path());
@@ -404,5 +471,37 @@ mod tests {
         assert_eq!(results[0].1, CookieVerification::Verified);
         assert_eq!(results[1].1, CookieVerification::Verified);
         assert_eq!(results[2].1, CookieVerification::Verified);
+    }
+
+    /// The check creates and writes no file in the profile: it is driven over
+    /// a WAL-mode `Cookies` store with no side files, with stray empty ones,
+    /// and with a crashed writer's `-wal` and `-shm`, and the profile tree
+    /// must be byte for byte, size and mtime what it was. A plain read-only
+    /// open creates the missing `-wal`/`-shm` and writes the WAL index into
+    /// an existing `-shm` (<https://www.sqlite.org/wal.html#readonly>).
+    #[test]
+    fn test_verification_leaves_wal_cookie_store_untouched() {
+        use ah_foreign_sqlite::test_support::{TestLog, assert_reads_leave_store_untouched};
+
+        let mut log = TestLog::new("cookie_check_leaves_wal_store_untouched");
+        let root = TempDir::new().unwrap();
+        assert_reads_leave_store_untouched(
+            root.path(),
+            Path::new("browsers/chromium/Default/Cookies"),
+            "CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO cookies (host_key, name)
+            VALUES ('.chatgpt.com', '__Secure-next-auth.session-token');",
+            &mut log,
+            |profile| {
+                // `Verified` proves the store was opened and queried, so the
+                // check cannot pass by failing before the open.
+                let results = verify_profile_cookies(profile, &["ChatGPT"]);
+                assert_eq!(results[0].1, CookieVerification::Verified, "{profile:?}");
+            },
+        );
     }
 }

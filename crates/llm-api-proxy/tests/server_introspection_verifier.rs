@@ -31,6 +31,8 @@
 //!
 //! Each test logs to its own file and prints the path only on failure.
 
+#[cfg(unix)]
+use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -437,7 +439,7 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
             ])
             .arg(work.path().join("refused-state"))
             .args(setup.token_verifier_args.as_ref().expect("args"))
-            .output()
+            .reliable_output()
             .expect("run serve-remote");
         let stderr = String::from_utf8_lossy(&refused.stderr);
         log.line(format!("0640 service token: {} {stderr}", refused.status));

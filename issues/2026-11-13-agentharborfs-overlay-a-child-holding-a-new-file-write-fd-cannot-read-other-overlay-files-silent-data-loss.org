@@ -1,0 +1,90 @@
+#+TITLE: AgentHarborFS overlay: a child process holding a write-fd to a newly-created overlay file cannot read any other overlay file (ENOENT) — silent data loss in the `cmd > out.tmp` atomic-save pattern
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor =agents= tip =0acb6da1bd7= (release host/daemon built from it), AgentHarborFS FUSE (Linux), gpu-server-002, isolated dogfood pool. Dogfood session @polite-sparrow-29 (nim-pty) hit it and lost file content; reproduced directly afterwards.
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=open= / =create= / =read= / =getattr=) and the core handle table / per-process branch resolution in =crates/agentharborfs-core/src/vfs.rs=. The failing op is the *read side* on a file the same child just opened successfully.
+  :END:
+
+* Observed (minimal reproduction)
+
+  In an overlay branch directory, a child process that inherits an open
+  *write* file descriptor to a *newly created* overlay file, and then opens
+  another overlay file for reading, gets ENOENT on the read side:
+
+  #+begin_example
+  $ cd <mount>/branches/<id>/
+  $ sh -c 'cat README.md > newfile.tmp'
+  cat: README.md: No such file or directory          # rc=1, newfile.tmp is 0 bytes
+  #+end_example
+
+  strace of the child shows the read-side open *succeeds* and the failure is on
+  a following op:
+
+  #+begin_example
+  openat(AT_FDCWD, "newfile.tmp", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3   # shell: the redirect target
+  openat(AT_FDCWD, "README.md",   O_RDONLY)                     = 3     # cat: reopens, same fd number
+  cat: README.md: No such file or directory                            # fstat/read on fd 3 fails
+  #+end_example
+
+  Narrowed with a fork+exec harness (python, script outside the overlay):
+  - *Single process* that opens the new write file, then opens+fstat+reads
+    README.md — even with =dup2(fw,1); close(fw)= so README reuses the freed fd
+    number — *succeeds*. No bug.
+  - *fork + execv* of a reader whose stdout is the new overlay file (the shell's
+    exact pattern) — *fails* ENOENT on the read. So the trigger needs the
+    exec boundary (a *new pid*) **and** an inherited write-fd to a *new overlay
+    file*.
+  - Controls that *work* (match the dogfood report): =cat README > /dev/null=,
+    =cat README >> existing= (O_APPEND, no O_TRUNC / not held across a read the
+    same way), and =cat README | tee newfile= (no single process both holds the
+    overlay write-fd and reads another overlay file).
+
+* Impact — silent data loss
+
+  The dogfood agent's atomic save =(cat a.txt; echo LINE) > .a.txt.tmp && mv
+  .a.txt.tmp a.txt= hit this: the =cat a.txt= failed (ENOENT) but the compound
+  command still exited 0, so the =mv= renamed the *truncated* temp over
+  =a.txt= and its original four lines were lost with no error surfaced.
+  =cmd > out.tmp && mv out.tmp in= (and =sort f > f.tmp=, =grep … > out=, a
+  compiler reading a source while its output fd is a new overlay file, …) is a
+  pervasive pattern, so this can corrupt files in any managed cow-overlay
+  session.
+
+* Hypothesised root cause (to confirm in code)
+
+  The read-side =open= returns a valid fd, so the failure is at =read=/=getattr=
+  on that handle. The bug correlates with (new pid) + (inherited overlay write
+  handle), which points at per-process / per-handle state: the child pid's
+  operations may resolve against the wrong branch or a handle whose fh aliases
+  the inherited write handle, so a =read=/=getattr= that re-resolves the path or
+  the fh under the child pid answers NotFound. The =open= path and the
+  =read=/=getattr= path disagree, exactly the shape of the earlier
+  readdir-vs-unlink and getattr-vs-readlink mismatches.
+
+* Expected
+
+  A child process must read overlay files normally regardless of what fds it
+  inherited. Opening a new overlay file for write must not make any other
+  overlay file unreadable to that process or its children. A failed read must
+  never be silently swallowed into a successful-looking atomic save (that part
+  is the caller's shell semantics, but the filesystem must not manufacture the
+  spurious ENOENT in the first place).
+
+* Suggested direction
+
+  Trace an =open= that succeeds followed by a =read=/=getattr= that returns
+  NotFound for the same child pid holding an inherited write handle; check (a)
+  whether =read=/=fgetattr= re-resolve by path under =branch_for_process(pid)=
+  for a child pid that was never registered (so it falls to a default/empty
+  branch), and (b) whether the core handle table keys handles by pid or reuses
+  fh slots such that the child's new read handle collides with the inherited
+  write handle. Add a test that forks a child with stdout set to a new
+  branch file and has it read a lower-layer file.
+
+* Cross-references
+  - =bbc5d280c4a= (sibling: after =sed -i= a rename left a dirent readdir listed and unlink refused; the permission check looked the directory up in the wrong branch).
+  - =44a620a8b29= / =423343ca26d= (readlink / listxattr lower-layer fixes), same "two paths disagree about a lower-only object" family.
+  - Surfaced by the heavy git/file-lifecycle dogfood workload.

@@ -30,18 +30,34 @@
 //! its own tests); the **agent** is a shell script that draws Claude Code's
 //! idle composer, logs its arguments and the lines it is sent, and exits on
 //! `/exit` (no provider is reachable: the world has no credentials and no
-//! network use); the **native session ledger** line that Claude Code's
-//! session watcher would write is written by the test, because the script
-//! writes no transcript for a watcher to pin. The turn end that Claude's `Stop`
+//! network use); the agent's **transcript** is written by the test, as Claude
+//! Code writes it when a turn starts (its prompt, in a new `<native id>.jsonl`
+//! where the launcher's config directory puts it), because the script writes
+//! none: the recorder's session watcher follows it and lists the native session
+//! in the recording's ledger, and the task ledger's classes are known only
+//! while the watcher follows the agent's main transcript
+//! (`specs/Session-Activity-States.md` T0), so without it no runner reaches a
+//! checkpoint. The turn end that Claude's `Stop`
 //! hook reports is sent to the recorder's hook socket by the test. Everything
 //! under test (both runners, the session socket and control link, the input
 //! gate, the files, the process start) is real.
+//!
+//! LU-M6 slice 3b adds the rollback (`§ Failure and rollback`): a new agent
+//! executable that cannot resume the conversation (here, one that exits at
+//! once, after migrating the native session file) leaves the session on the
+//! executable it had, running, with the session file restored, under a runner
+//! of generation +2 that reports `session.upgrade.rolled_back`; and a rollback
+//! that cannot run the previous executable ends the session `interrupted` with
+//! the native resume command. The new agent's two executables are files of the
+//! scratch world reached through a link, as an installed agent is: the link is
+//! the "install" that moves to the new file. The same stand-ins as above apply.
 //!
 //! @tag live-upgrades
 //! @tag integration
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -52,6 +68,8 @@ use tokio::sync::mpsc;
 
 #[path = "common/attached_viewer.rs"]
 mod attached_viewer;
+#[path = "common/claude_transcript.rs"]
+mod claude_transcript;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -60,6 +78,7 @@ mod private_daemon;
 mod scratch_home;
 
 use attached_viewer::Viewer;
+use claude_transcript::TranscriptWriter;
 use failure_log::FailureLog;
 use scratch_home::ScratchWorld;
 
@@ -103,11 +122,18 @@ fn agent_script(dir: &Path, agent: Agent) -> String {
 D='{dir}'
 echo "$$" >> "$D/agent.pids"
 {{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
+echo "exe:$0" >> "$D/agent.log"
+printf '%s\n%s' "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}" "$PWD" > "$D/claude-dirs.txt"
+echo "pwd:$PWD" >> "$D/agent.log"
+echo "config:${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}" >> "$D/agent.log"
 printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
 resumed=0; prev=""; id=""
 for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
 # Claude Code names its native session itself unless it resumes one.
-[ -z "$id" ] && id=$(cat /proc/sys/kernel/random/uuid)
+# `read` is a builtin: a native recorder that injects its command tracing into
+# the agent's shell intercepts an external `cat` (and answers with terminal
+# sequences), which made the name garbage on a host where the injection works.
+[ -z "$id" ] && read -r id < /proc/sys/kernel/random/uuid
 echo "native:$id" >> "$D/agent.log"
 # The resumed conversation is named on the composer's own footer, so a screen
 # drawn later still shows it (a clear would erase a line printed before it).
@@ -235,8 +261,16 @@ impl Daemon {
                         tokio::spawn(async move {
                             let mut frame = Some(other);
                             loop {
-                                if let Some(TaskManagerMessage::SessionEvent(event)) = frame.take()
-                                {
+                                // Events arrive bare (a runner that delivers directly) or
+                                // numbered (the daemon client the native recorder keeps).
+                                let event = match frame.take() {
+                                    Some(TaskManagerMessage::SessionEvent(event)) => Some(event),
+                                    Some(TaskManagerMessage::SessionEventSeq(numbered)) => {
+                                        numbered.decode_event().ok()
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(event) = event {
                                     if let ah_rest_api_contract::SessionEvent::SessionActivityObservation(
                                         observed,
                                     ) = &event
@@ -300,6 +334,8 @@ impl Daemon {
 }
 
 struct Fixture {
+    /// The session's id: [`SESSION`], unless a test needs one of its own.
+    session: String,
     world: ScratchWorld,
     log: FailureLog,
     daemon: Daemon,
@@ -335,7 +371,7 @@ impl Drop for Fixture {
             );
             let listing = std::process::Command::new("find")
                 .arg(self.world.ah_home().join("s"))
-                .output()
+                .reliable_output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             let _ = std::fs::write(
@@ -402,6 +438,7 @@ impl Fixture {
         std::fs::create_dir_all(&runners).unwrap();
         let daemon = Daemon::start(&root.join("tm.sock"));
         Self {
+            session: SESSION.to_string(),
             session_socket: root.join("ses.sock"),
             runners,
             world,
@@ -419,8 +456,8 @@ impl Fixture {
 
     fn manifest(&self, generation: Option<u64>) -> PathBuf {
         match generation {
-            None => self.runners.join(format!("{SESSION}.json")),
-            Some(generation) => self.runners.join(format!("{SESSION}.{generation}.json")),
+            None => self.runners.join(format!("{}.json", self.session)),
+            Some(generation) => self.runners.join(format!("{}.{generation}.json", self.session)),
         }
     }
 
@@ -440,7 +477,7 @@ impl Fixture {
             command.arg("--passthrough");
         }
         command
-            .args(["--session-id", SESSION, "--agent-software", "claude"])
+            .args(["--session-id", &self.session, "--agent-software", "claude"])
             .args(["--agent-version", "2.1.312"])
             .arg("--session-socket")
             .arg(&self.session_socket)
@@ -631,12 +668,23 @@ fn process_ended(pid: u32) -> bool {
 /// names.
 struct Running {
     tree: ah_test_process_tree::ProcessTree,
-    successor_manifest: PathBuf,
+    /// The manifests of the runners the old one starts: the new runner's, and a
+    /// rollback runner's.
+    successor_manifests: Vec<PathBuf>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(pid) = manifest_json(&self.successor_manifest)
+        for manifest in &self.successor_manifests {
+            Self::stop_runner_of(manifest);
+        }
+        self.tree.teardown();
+    }
+}
+
+impl Running {
+    fn stop_runner_of(manifest: &Path) {
+        if let Some(pid) = manifest_json(manifest)
             .and_then(|manifest| manifest["pid"].as_u64())
             .and_then(|pid| i32::try_from(pid).ok())
         {
@@ -649,7 +697,6 @@ impl Drop for Running {
             // SAFETY: as above.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        self.tree.teardown();
     }
 }
 
@@ -663,12 +710,15 @@ struct Started {
     fixture: Fixture,
     _running: Running,
     native: String,
+    /// The agent's transcript of its native session.
+    transcript: PathBuf,
     old_pid: u32,
 }
 
-/// Start the runner of a session, wait for its agent, list the agent's native
-/// session in the recording's ledger (what the session watcher writes) and
-/// wait for the runner's manifest.
+/// Start the runner of a session, wait for its agent, have the agent write its
+/// prompt into its native session's transcript, wait for the recorder's
+/// watcher to follow it (it lists the native session in the recording's
+/// ledger) and wait for the runner's manifest.
 async fn start_session(passthrough: bool, name: &str) -> Started {
     start_session_with(passthrough, name, |_| {}).await
 }
@@ -692,11 +742,15 @@ async fn start_session_with(
     tree.spawn(&mut command).expect("start the recorder");
     let running = Running {
         tree,
-        successor_manifest: fixture.manifest(Some(2)),
+        successor_manifests: vec![fixture.manifest(Some(2)), fixture.manifest(Some(3))],
     };
+    session_started(fixture, running)
+}
 
-    // The agent starts under the real launch; the native session it created is
-    // the one the recording's ledger lists (what the session watcher writes).
+/// Wait for the runner the test started to have a running agent whose native
+/// session the recorder follows, and for its manifest (see [`start_session`]).
+fn session_started(fixture: Fixture, running: Running) -> Started {
+    // The agent starts under the real launch and names its native session.
     wait_for("the agent to start", PATIENCE, || {
         fixture.agent_log().contains("native:")
     });
@@ -706,22 +760,11 @@ async fn start_session_with(
         first_log.contains(&format!("arg:{PROMPT}")),
         "the launch submits its prompt once"
     );
-    let transcript = fixture
-        .world
-        .path()
-        .join("claude/projects/-work")
-        .join(format!("{native}.jsonl"));
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
-    ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(
-        fixture
-            .world
-            .ah_home()
-            .join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME),
-        SESSION,
-    )
-    .record(&ah_core::AgentType::ClaudeCode, &native, &transcript)
-    .unwrap();
+    // Claude Code writes the prompt of the turn the launch starts into the
+    // native session's transcript, which the recorder's watcher follows.
+    let mut writer = TranscriptWriter::for_session(&fixture.agent_dir, native.clone());
+    writer.agent_writes_its_prompt(fixture.world.ah_home(), PATIENCE);
+    let transcript = writer.path.clone();
 
     wait_for("the old runner's manifest", PATIENCE, || {
         manifest_json(&fixture.manifest(None)).is_some()
@@ -735,6 +778,7 @@ async fn start_session_with(
         fixture,
         _running: running,
         native,
+        transcript,
         old_pid,
     }
 }
@@ -842,6 +886,7 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         _running,
         native,
         old_pid,
+        ..
     } = start_session(passthrough, name).await;
     let hooks = Hooks::of(&fixture);
     let follower = Follower::attach(&fixture.session_socket).await;
@@ -1039,6 +1084,260 @@ async fn the_headless_runner_stops_its_agent_and_a_new_runner_resumes_the_conver
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_native_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation() {
     stops_and_resumes(false, "resume-native").await;
+}
+
+/// Whether a systemd user manager answers on this host, so a runner can be
+/// hosted as a transient user service, as `ah <agent>` hosts a viewed run's
+/// runner (`specs/Live-Upgrades.md` § Who starts the runner).
+fn user_manager_available() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The transient user services a test started, stopped when it ends.
+struct Units(Vec<String>);
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        for unit in &self.0 {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "--quiet"])
+                .arg(format!("{unit}.service"))
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// The service unit whose cgroup holds `pid`, read from `/proc/<pid>/cgroup`.
+fn service_of(pid: u32) -> Option<String> {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    cgroup.lines().find_map(|line| {
+        line.rsplit('/')
+            .next()
+            .filter(|leaf| leaf.ends_with(".service"))
+            .map(str::to_string)
+    })
+}
+
+/// Whether the user manager reports `unit` active.
+fn unit_active(unit: &str) -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Start `command` as the transient user service `unit`, the way `ah <agent>`
+/// starts a viewed run's runner (`launch_detached_run_in_user_unit` in
+/// `crates/ah-cli/src/detach.rs`): the user manager is its parent, its
+/// environment (this process's, with the command's changes) goes through an
+/// environment file, and its output is appended to `log`.
+fn start_in_unit(command: &std::process::Command, unit: &str, dir: &Path, log: &Path) {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => env.insert(name.to_os_string(), value.to_os_string()),
+            None => env.remove(name),
+        };
+    }
+    let mut body = String::new();
+    for (name, value) in &env {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        let assignable = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !assignable || value.contains(['\n', '\r']) {
+            continue;
+        }
+        let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{name}=\"{value}\"\n"));
+    }
+    // The values are the test's environment: the file is this user's alone,
+    // created exclusively, and deleted once the unit has read it (`Type=exec`
+    // makes `systemd-run` return only after the program is executed).
+    let env_file = log.with_extension("env");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&env_file)
+            .expect("the unit's environment file");
+        file.write_all(body.as_bytes()).expect("write the environment file");
+    }
+    let status = std::process::Command::new("systemd-run")
+        .args(["--user", "--quiet", "--collect", "--property=Type=exec"])
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--working-directory={}", dir.display()))
+        .arg(format!(
+            "--property=StandardOutput=append:{}",
+            log.display()
+        ))
+        .arg(format!("--property=StandardError=append:{}", log.display()))
+        .arg(format!("--property=EnvironmentFile={}", env_file.display()))
+        .arg("--")
+        .arg(command.get_program())
+        .args(command.get_args())
+        .status()
+        .expect("systemd-run");
+    let _ = std::fs::remove_file(&env_file);
+    assert!(status.success(), "systemd-run could not start {unit}");
+}
+
+/// The prefix of the session ids, and so of the unit names
+/// (`ah-runner-<session>-<generation>`), of the unit-hosted test: followed by
+/// the test process's pid, so a run never touches another's units and a later
+/// run can find the units a killed run left.
+const UNIT_TEST_SESSION_PREFIX: &str = "utest";
+
+/// A session id no other run of the unit-hosted test shares, on this host or
+/// in another checkout: `utest-<pid>-<nanoseconds>`.
+fn unit_test_session() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    format!("{UNIT_TEST_SESSION_PREFIX}-{}-{nanos}", std::process::id())
+}
+
+/// Stop the units an earlier run of the unit-hosted test left behind (it was
+/// killed before its `Units` were dropped): those whose session names a test
+/// process that is gone. A unit of a run that is still going is left alone.
+fn stop_units_left_by_dead_runs() {
+    let prefix = format!("ah-runner-{UNIT_TEST_SESSION_PREFIX}-");
+    let Ok(listed) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+        ])
+        .arg(format!("{prefix}*"))
+        .reliable_output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let Some(unit) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(pid) = unit.strip_prefix(&prefix).and_then(|rest| rest.split('-').next()) else {
+            continue;
+        };
+        if pid.parse::<u32>().is_ok() && !Path::new("/proc").join(pid).exists() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "--quiet"])
+                .arg(unit)
+                .status();
+        }
+    }
+}
+
+/// A runner hosted as its own transient user service, as `ah <agent>` hosts a
+/// viewed run's runner on Linux, hands the session to a new runner in a unit of
+/// its own, named for its generation (`ah-runner-<id>-2`): the old unit ends
+/// with the old runner and everything left in its cgroup, and the new runner
+/// outlives it (`specs/Live-Upgrades.md` § Who starts the runner, rule 1; §
+/// Stop and resume, step 4). A successor that was the old runner's child would
+/// be in the old unit and be stopped with it.
+///
+/// Skipped, with a line saying so, where no systemd user manager answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runner_hosted_as_its_own_unit_hands_over_to_a_unit_of_its_own() {
+    if !user_manager_available() {
+        // `eprintln!` is disallowed (specs/Logging-Guidelines.md); the
+        // fixture's own notes go to stderr this way too.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr().lock(),
+            format_args!("skipped: no systemd user manager answers on this host\n"),
+        );
+        return;
+    }
+    stop_units_left_by_dead_runs();
+    let mut fixture = Fixture::new("unit-hosted");
+    fixture.session = unit_test_session();
+    let session = fixture.session.clone();
+    let old_unit = format!("ah-runner-{session}-1");
+    let new_unit = format!("ah-runner-{session}-2");
+    // Every unit of this run, the rollback's included, is stopped by name when
+    // the test ends; none is signalled by pid.
+    let _units = Units(vec![
+        old_unit.clone(),
+        new_unit.clone(),
+        format!("ah-runner-{session}-3"),
+    ]);
+    let log = fixture.world.path().join("recorder.log");
+    start_in_unit(&fixture.recorder(true), &old_unit, &fixture.repo, &log);
+    let running = Running {
+        tree: ah_test_process_tree::ProcessTree::new("unit-hosted"),
+        successor_manifests: Vec::new(),
+    };
+    let Started {
+        fixture,
+        _running,
+        native,
+        old_pid,
+        ..
+    } = session_started(fixture, running);
+    assert_eq!(
+        service_of(old_pid).as_deref(),
+        Some(format!("{old_unit}.service").as_str()),
+        "the old runner is hosted as its own unit"
+    );
+
+    let hooks = Hooks::of(&fixture);
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the runner to answer", PATIENCE, || {
+        !fixture.daemon.prepared().is_empty()
+    });
+    assert_eq!(
+        fixture.daemon.prepared(),
+        vec![UPGRADE_PREPARED_FENCED],
+        "a unit-hosted runner is replaced, not refused: {}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    let new_pid =
+        manifest_json(&fixture.manifest(Some(2))).unwrap()["pid"].as_u64().unwrap() as u32;
+    assert_eq!(
+        service_of(new_pid).as_deref(),
+        Some(format!("{new_unit}.service").as_str()),
+        "the new runner is a unit of its own, named for its generation"
+    );
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    wait_for("the old unit to end", PATIENCE, || !unit_active(&old_unit));
+    // The old unit's end stops what was left in its cgroup; the new runner was
+    // not there.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !process_ended(new_pid),
+        "the new runner outlives the old runner's unit"
+    );
+    assert!(unit_active(&new_unit), "and its own unit is active");
+    let launches = agent_launches(&fixture.agent_log());
+    assert_eq!(launches.len(), 2, "the agent started twice: {launches:?}");
+    let resume = launches[1].iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(
+        launches[1][resume + 1],
+        native,
+        "it resumes the conversation"
+    );
 }
 
 /// What the daemon used to send (the build's runtime root, a directory) is
@@ -1601,4 +1900,615 @@ async fn a_new_runner_that_ends_leaves_no_agent_behind_the_headless_runner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_runner_that_ends_leaves_no_agent_behind_the_native_runner() {
     a_new_runner_that_ends_leaves_no_agent_behind(false, "orphan-native").await;
+}
+
+// ---- The rollback (LU-M6 slice 3b) -------------------------------------------
+
+/// The "new" agent executable: it logs its launch, migrates the native session
+/// file (what a newer Claude Code may do to a transcript it opens) and exits at
+/// once, so the new runner's resume is not confirmed.
+fn failing_agent_script(dir: &Path, transcript: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.2.0 (Claude Code)"; exit 0; fi
+D='{dir}'
+echo "$$" >> "$D/agent.pids"
+{{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
+echo "exe:v2" >> "$D/agent.log"
+echo MIGRATED-BY-THE-NEW-EXECUTABLE >> '{transcript}'
+exit 3
+"#,
+        dir = dir.display(),
+        transcript = transcript.display()
+    )
+}
+
+/// A session whose agent is reached through a link (`AH_CLAUDE_BINARY` names
+/// the link, as an installed agent's path does) and whose link then moves to a
+/// new executable that cannot resume the conversation. Returns the started
+/// session, the native session file, and the file the link pointed to.
+async fn start_session_behind_a_link(passthrough: bool, name: &str) -> (Started, PathBuf, PathBuf) {
+    let started = start_session_with(passthrough, name, |fixture| {
+        let first = fixture.world.path().join("claude-v1");
+        std::fs::rename(&fixture.mock, &first).unwrap();
+        std::os::unix::fs::symlink(&first, &fixture.mock).unwrap();
+    })
+    .await;
+    let transcript = started.transcript.clone();
+    let first = started.fixture.world.path().join("claude-v1");
+    // The install: the link moves to the new executable.
+    let second = started.fixture.world.path().join("claude-v2");
+    std::fs::write(
+        &second,
+        failing_agent_script(&started.fixture.agent_dir, &transcript),
+    )
+    .unwrap();
+    std::fs::set_permissions(&second, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(&started.fixture.mock).unwrap();
+    std::os::unix::fs::symlink(&second, &started.fixture.mock).unwrap();
+    (started, transcript, first)
+}
+
+/// The executables the agent was launched as, in order, as its log says.
+fn launched_as(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("exe:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A new executable that cannot resume the conversation leaves the session on
+/// the one it had (`upgrade_rollback_to_previous_executable`, OD-11): the new
+/// runner stands down without telling anyone the session ended, the old runner
+/// restores the native session file the new executable migrated, and a runner
+/// of generation +2 resumes the conversation with the **previous** executable
+/// (pinned by its canonical path: the link now points to the new one), the
+/// same resume argv and no prompt, and reports `session.upgrade.rolled_back`.
+async fn upgrade_rollback_to_previous_executable(passthrough: bool, name: &str) {
+    let (
+        Started {
+            mut fixture,
+            _running,
+            native,
+            old_pid,
+            ..
+        },
+        transcript,
+        _first,
+    ) = start_session_behind_a_link(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    let before = std::fs::read_to_string(&transcript).unwrap();
+
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for(
+        "the rollback runner to confirm the resume",
+        PATIENCE,
+        || manifest_json(&fixture.manifest(Some(3))).is_some_and(|m| m["state"] == "resumed"),
+    );
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    let log = fixture.agent_log();
+    fixture.log.note(&format!("agent log:\n{log}"));
+
+    // The conversation came back on the previous executable, from the native
+    // session, with no prompt.
+    let launches = agent_launches(&log);
+    assert_eq!(
+        launches.len(),
+        3,
+        "first run, the new executable, the rollback: {launches:?}"
+    );
+    let exes = launched_as(&log);
+    assert_eq!(exes[1], "v2", "the new executable ran second: {exes:?}");
+    assert!(
+        exes[2].ends_with("/claude-v1"),
+        "the rollback runs the previous executable by its own path, not the link: {exes:?}"
+    );
+    for (index, launch) in launches.iter().enumerate().skip(1) {
+        let resume = launch.iter().position(|a| a == "--resume").expect("--resume");
+        assert_eq!(
+            launch[resume + 1],
+            native,
+            "launch {index} resumes the pinned native session"
+        );
+        assert!(
+            !launch.iter().any(|a| a == PROMPT || a == "--session-id"),
+            "{launch:?}"
+        );
+    }
+
+    // The files the new executable migrated are what they were at the
+    // checkpoint.
+    assert_eq!(
+        std::fs::read_to_string(&transcript).unwrap(),
+        before,
+        "the native session file is restored"
+    );
+
+    // The rollback runner is generation +2 and the session did not end.
+    let third = manifest_json(&fixture.manifest(Some(3))).unwrap();
+    assert_eq!(third["runner_generation"], 3);
+    assert_eq!(third["session_id"], SESSION);
+    assert!(
+        !follower.saw_exit(),
+        "followers are not told the session ended"
+    );
+    assert!(
+        !fixture.daemon.saw_exit_status(),
+        "the daemon is told no exit"
+    );
+    let others = fixture.daemon.other_events.lock().unwrap().clone();
+    assert!(
+        !others.iter().any(|e| e.contains("Completed")
+            || e.contains("Failed")
+            || e.contains("Stopped")
+            || e.contains("Interrupted")),
+        "no terminal status was sent: {others:?}"
+    );
+    let viewer = Follower::attach(&fixture.session_socket).await;
+    wait_for("the rollback runner's screen", PATIENCE, || {
+        viewer.output().contains("RESUMED-CONVERSATION")
+    });
+
+    // What the transition left is gone: the hand-off, the saved files, the
+    // failed runner's manifest. The agent file says what runs (the previous
+    // executable) and what a new launch resolves from (the link), so the
+    // upgrade stays pending for the session.
+    wait_for("the transition's files to be deleted", PATIENCE, || {
+        transition_files(&fixture).is_empty() && !fixture.manifest(Some(2)).exists()
+    });
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.runners.join(format!("{SESSION}.agent.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        record["executable"].as_str().unwrap().ends_with("/claude-v1"),
+        "the agent file records what runs: {record}"
+    );
+    assert_eq!(
+        record["resolution"]["override_value"].as_str().map(PathBuf::from),
+        Some(fixture.mock.clone()),
+        "and resolves a new launch from the link, not from the pin: {record}"
+    );
+
+    // Stop the rollback runner; the recording then holds the failure's end and
+    // the rollback, in order, after the fence.
+    signal(third["pid"].as_u64().unwrap() as u32, libc::SIGTERM);
+    wait_for("the rollback runner to end", PATIENCE, || {
+        process_ended(third["pid"].as_u64().unwrap() as u32)
+    });
+    let events = recording(&fixture.ahr());
+    fixture.log.note(&format!("recording: {events:?}"));
+    let started = events.iter().position(|e| e == "event:session.upgrade.started").unwrap();
+    let rolled_back = events
+        .iter()
+        .position(|e| e == "event:session.upgrade.rolled_back")
+        .expect("the rollback runner records session.upgrade.rolled_back");
+    assert!(started < rolled_back, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e == "event:session.upgrade.completed"),
+        "a rollback is no adoption: {events:?}"
+    );
+    // The headless runner delivers its events on the task manager's socket,
+    // which the stand-in daemon reads. The native runner's go through the
+    // daemon client, which this world has no daemon for: the same events and
+    // the failure of a rollback reach a real aggregator in
+    // `a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client`,
+    // and the rollback runner's own record is the recording asserted above.
+    if passthrough {
+        wait_for("the daemon to be told", PATIENCE, || {
+            fixture.daemon.observed("session.upgrade.failed", "successor-exited")
+                && fixture.daemon.observed("session.upgrade.rolled_back", "successor-exited")
+        });
+    }
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_rollback_to_previous_executable_of_the_headless_runner() {
+    upgrade_rollback_to_previous_executable(true, "rollback-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_rollback_to_previous_executable_of_the_native_runner() {
+    upgrade_rollback_to_previous_executable(false, "rollback-native").await;
+}
+
+/// A rollback that cannot run the previous executable (it was removed) ends the
+/// session `interrupted`, with the native resume command in the runner's report;
+/// the native session file is restored all the same, so a person resuming by
+/// hand finds it as it was at the checkpoint, and no third agent is started.
+async fn a_rollback_that_fails_ends_the_session_interrupted(passthrough: bool, name: &str) {
+    let (
+        Started {
+            mut fixture,
+            _running,
+            native,
+            old_pid,
+            ..
+        },
+        transcript,
+        first,
+    ) = start_session_behind_a_link(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let before = std::fs::read_to_string(&transcript).unwrap();
+    // The running agent has its script open; the file is gone for a new launch.
+    std::fs::remove_file(&first).unwrap();
+
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    let log_file = fixture.world.path().join("ah.log");
+    let text = std::fs::read_to_string(&log_file).unwrap_or_default();
+    fixture.log.note(&format!("ah.log:\n{text}"));
+    assert!(text.contains("previous-executable-unusable"), "{text}");
+    assert!(
+        text.contains(&format!("claude --resume {native}")),
+        "the report carries the native resume command: {text}"
+    );
+    // The native runner's events go through a daemon client this world has no
+    // daemon for; `a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client`
+    // asserts them (the failure, the resume command, `interrupted`) against a real
+    // aggregator, and the log above carries the same words.
+    if passthrough {
+        wait_for("the failure to be recorded", PATIENCE, || {
+            fixture.daemon.observed(
+                "session.upgrade.rollback_failed",
+                "previous-executable-unusable",
+            )
+        });
+        assert!(
+            fixture.daemon.observed(
+                "session.upgrade.rollback_failed",
+                &format!("claude --resume {native}")
+            ),
+            "the event carries the resume command"
+        );
+        wait_for("the interrupted status", PATIENCE, || {
+            fixture
+                .daemon
+                .other_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains("Interrupted"))
+        });
+    }
+    assert_eq!(
+        std::fs::read_to_string(&transcript).unwrap(),
+        before,
+        "the session file is restored before the previous executable is looked for"
+    );
+    assert_eq!(
+        agent_launches(&fixture.agent_log()).len(),
+        2,
+        "no third agent was started: {}",
+        fixture.agent_log()
+    );
+    assert!(
+        !fixture.manifest(Some(3)).exists(),
+        "no rollback runner was started"
+    );
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_that_fails_ends_the_headless_session_interrupted() {
+    a_rollback_that_fails_ends_the_session_interrupted(true, "rollback-fails-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_that_fails_ends_the_native_session_interrupted() {
+    a_rollback_that_fails_ends_the_session_interrupted(false, "rollback-fails-native").await;
+}
+
+/// The activity observations the recording holds, as `(name, payload)`:
+/// what the runners wrote to the `.ahr`, including what they send nowhere
+/// else (the ledger's projections and its rebuild report).
+fn recorded_observations(fixture: &Fixture) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    let Ok(mut reader) = ah_recorder::AhrReader::new(fixture.ahr()) else {
+        return out;
+    };
+    // The runners are still writing: a block not yet written whole ends the
+    // read, and what came before it stands.
+    let mut events = Vec::new();
+    while let Ok(Some(block)) = reader.read_next_block() {
+        events.extend(block);
+    }
+    for event in events {
+        let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event else {
+            continue;
+        };
+        let Ok(ah_rest_api_contract::SessionEvent::SessionActivityObservation(observed)) =
+            serde_json::from_slice(&payload)
+        else {
+            continue;
+        };
+        out.push((
+            String::from_utf8_lossy(&observed.name).into_owned(),
+            serde_json::from_slice(&observed.payload).unwrap_or(serde_json::Value::Null),
+        ));
+    }
+    out
+}
+
+/// The `session.activity.state` payloads the runners published, in order,
+/// as their recording holds them. Both recorders record every state they
+/// publish, and the stand-in daemon is not sent the native recorder's.
+fn published_states(fixture: &Fixture) -> Vec<serde_json::Value> {
+    recorded_observations(fixture)
+        .into_iter()
+        .filter(|(name, _)| name == ah_agent_activity::STATE_EVENT)
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+/// Whether a published state reads the ledger's classes as known
+/// (`specs/Session-Activity-States.md` T0): `sub_agents` is not among the
+/// classes it names unobservable.
+fn ledger_classes_known(state: &serde_json::Value) -> bool {
+    state["unobservable"]
+        .as_array()
+        .is_some_and(|classes| !classes.iter().any(|class| class == "sub_agents"))
+}
+
+/// Claude Code's side of a session the stand-in agent runs, written as Claude
+/// Code writes it: the live-session registry entry of the agent's process
+/// (`<config dir>/sessions/<pid>.json`, rewritten by a resumed process) and
+/// the session's transcript in the project directory of the agent's working
+/// directory (the repository: the launch works in place), with the lines
+/// `ClaudeTranscript` renders, each carrying the session id, the working
+/// directory, a `uuid` chain and its own time. The recorder's session
+/// watcher attributes the transcript to the agent through the registry and
+/// feeds the lines to the runner's task ledger.
+struct ClaudeSide {
+    config: PathBuf,
+    transcript: PathBuf,
+    session_id: String,
+    cwd: String,
+    parent: Option<String>,
+}
+
+impl ClaudeSide {
+    /// The session `session_id` of the agent, in the config directory and
+    /// working directory the agent itself reported (`config:` and `pwd:` in
+    /// its log), as Claude Code would use them.
+    fn new(fixture: &Fixture, session_id: &str) -> Self {
+        let log = fixture.agent_log();
+        let reported = |key: &str| {
+            log.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("the agent reports its {key} in its log"))
+        };
+        let config = reported("config:");
+        let cwd = reported("pwd:");
+        let project = config
+            .join("projects")
+            .join(ah_agents::claude_code::session_store::claude_project_dir_for_cwd(&cwd));
+        std::fs::create_dir_all(&project).unwrap();
+        Self {
+            config,
+            transcript: project.join(format!("{session_id}.jsonl")),
+            session_id: session_id.to_string(),
+            cwd: cwd.display().to_string(),
+            parent: None,
+        }
+    }
+
+    /// Registers the stand-in agent's latest process as running the session.
+    fn register_latest_agent(&self, fixture: &Fixture) {
+        let pids = std::fs::read_to_string(fixture.agent_dir.join("agent.pids")).unwrap();
+        let pid = pids.lines().last().expect("the agent wrote its pid").trim();
+        let sessions = self.config.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{}"}}"#, self.session_id),
+        )
+        .unwrap();
+    }
+
+    fn append(&mut self, entry: ah_scenario_format::session_state::TranscriptEntry) {
+        use std::io::Write as _;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.transcript)
+            .unwrap();
+        for mut line in ah_scenario_format::session_state::ClaudeTranscript::default()
+            .lines(&entry, None, now_ms)
+        {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            line["sessionId"] = self.session_id.clone().into();
+            line["cwd"] = self.cwd.clone().into();
+            line["uuid"] = uuid.clone().into();
+            line["parentUuid"] = self.parent.replace(uuid).into();
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+}
+
+/// Decision 2 (operator, 2026-11-13): after a live-upgrade runner
+/// replacement, the new runner's task ledger knows its classes, as the old
+/// runner's did, instead of reading them unobservable until it follows the
+/// transcript again (`specs/Session-Activity-States.md` T0). The old runner
+/// follows the agent's transcript (it appeared after the launch), so its
+/// published state reads the classes as known; the resumed agent continues
+/// that same transcript, which predates the new runner's launch.
+async fn a_resumed_runner_knows_its_ledgers_classes(passthrough: bool, name: &str) {
+    // The session's start has the agent write its prompt into its
+    // transcript and waits until the old runner's watcher follows it.
+    let Started {
+        mut fixture,
+        _running,
+        native,
+        transcript: _,
+        old_pid,
+    } = start_session(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    use ah_scenario_format::session_state::TranscriptEntry;
+
+    // The agent registers its session and writes its first prompt, after the
+    // launch: the old runner's watcher takes the transcript as its agent's
+    // and follows it, so its state reads the classes as known once a turn
+    // has ended.
+    let mut claude = ClaudeSide::new(&fixture, &native);
+    claude.register_latest_agent(&fixture);
+    claude.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    hooks.turn_ended().await;
+    let deadline = Instant::now() + PATIENCE;
+    while !published_states(&fixture).iter().any(ledger_classes_known) {
+        if Instant::now() >= deadline {
+            let log =
+                std::fs::read_to_string(fixture.world.path().join("ah.log")).unwrap_or_default();
+            let watcher: Vec<&str> = log
+                .lines()
+                .filter(|line| {
+                    [
+                        "native",
+                        "watcher",
+                        "transcript",
+                        "lease",
+                        "attribut",
+                        "ledger",
+                    ]
+                    .iter()
+                    .any(|needle| line.contains(needle))
+                })
+                .collect();
+            panic!(
+                "the old runner's ledger never knew its classes; states: {:?}; transcript {}; \
+                 registry {:?}; agent log:\n{}\nwatcher log:\n{}",
+                published_states(&fixture),
+                claude.transcript.display(),
+                std::fs::read_dir(claude.config.join("sessions"))
+                    .map(|dir| dir.flatten().map(|e| e.path()).collect::<Vec<_>>()),
+                fixture.agent_log(),
+                watcher.join("\n")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                &launcher_of_a_build(fixture.world.path()),
+            ),
+        ))
+        .unwrap();
+    // The checkpoint is taken at a turn's end after the request, as in
+    // `stops_and_resumes`.
+    hooks.turn_ended().await;
+    wait_for("the runner to fence", PATIENCE, || {
+        fixture.daemon.prepared().contains(&UPGRADE_PREPARED_FENCED)
+    });
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    let before = published_states(&fixture).len();
+
+    // The resumed agent registers the session it continues and writes its
+    // transcript again, as Claude Code does on its next record, and its turn
+    // ends.
+    claude.register_latest_agent(&fixture);
+    claude.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    let path = std::fs::read_to_string(fixture.agent_dir.join("ipc.txt")).unwrap();
+    ah_recorder::ipc::IpcClient::new(PathBuf::from(path))
+        .notify_activity(true)
+        .await
+        .expect("report the turn end to the new runner");
+
+    // The new runner publishes a state, and within the time the old runner
+    // took to know its classes, one that knows them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if published_states(&fixture)[before..].iter().any(ledger_classes_known) {
+            // The new runner rebuilt its ledger from what the old one
+            // recorded (Session-Activity-States.md T10): the recording holds
+            // the old runner's projection of the prompt line, and the new
+            // runner's report of the rebuild counts it.
+            // The new runner's projection of its agent's prompt may be written
+            // just after the state that knows its classes.
+            let new_runners_projection = |recorded: &[(String, serde_json::Value)]| {
+                recorded
+                    .iter()
+                    .skip_while(|(name, _)| name != ah_agent_activity::LEDGER_REBUILT_EVENT)
+                    .any(|(name, _)| name == ah_agent_activity::LEDGER_LINE_EVENT)
+            };
+            let wait_until = Instant::now() + Duration::from_secs(30);
+            while !new_runners_projection(&recorded_observations(&fixture))
+                && Instant::now() < wait_until
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let recorded = recorded_observations(&fixture);
+            let rebuilt: Vec<_> = recorded
+                .iter()
+                .filter(|(name, _)| name == ah_agent_activity::LEDGER_REBUILT_EVENT)
+                .collect();
+            assert!(
+                matches!(rebuilt.as_slice(), [(_, report)] if report["projections"].as_u64() >= Some(1)),
+                "the new runner rebuilt its ledger once, from the old runner's projections: \
+                 {rebuilt:?}"
+            );
+            // Both runners record projections: the old one's before the
+            // rebuild report, the new one's (its resumed agent's prompt) after.
+            let report_at = recorded
+                .iter()
+                .position(|(name, _)| name == ah_agent_activity::LEDGER_REBUILT_EVENT)
+                .expect("the report");
+            let projections = |part: &[(String, serde_json::Value)]| {
+                part.iter()
+                    .filter(|(name, _)| name == ah_agent_activity::LEDGER_LINE_EVENT)
+                    .count()
+            };
+            assert!(
+                projections(&recorded[..report_at]) >= 1,
+                "the old runner's: {recorded:?}"
+            );
+            assert!(
+                projections(&recorded[report_at..]) >= 1,
+                "the new runner's: {recorded:?}"
+            );
+            // They are the recording's only: the daemon is sent neither.
+            for name in [
+                ah_agent_activity::LEDGER_LINE_EVENT,
+                ah_agent_activity::LEDGER_REBUILT_EVENT,
+            ] {
+                assert!(
+                    !fixture.daemon.observed(name, ""),
+                    "the daemon was sent {name}"
+                );
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let after = published_states(&fixture)[before..].to_vec();
+    fixture.log.note(&format!("the new runner's states: {after:?}"));
+    let _ = &mut fixture;
+    panic!("the new runner's ledger never knew its classes: {after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resumed_headless_runner_knows_its_ledgers_classes() {
+    a_resumed_runner_knows_its_ledgers_classes(true, "ledger-after-resume-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resumed_native_runner_knows_its_ledgers_classes() {
+    a_resumed_runner_knows_its_ledgers_classes(false, "ledger-after-resume-native").await;
 }

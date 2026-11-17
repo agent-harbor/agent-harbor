@@ -19,6 +19,8 @@
 // are only exercised by the unix `main`; on other platforms the fn just
 // logs an `info!` skip line.
 #[cfg(unix)]
+use ah_process_output::ReliableOutput;
+#[cfg(unix)]
 use std::env;
 #[cfg(unix)]
 use std::path::Path;
@@ -89,7 +91,7 @@ fn test_socket_hidden_in_sandbox(sbx_helper: &Path, socket_path: &str) -> bool {
             // No --allow-containers: Docker sockets should be hidden
             "sh", "-c", &test_cmd,
         ])
-        .output();
+        .reliable_output();
 
     match result {
         Ok(output) => {

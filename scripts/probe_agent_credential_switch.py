@@ -2533,7 +2533,11 @@ register(
             (r"Choose the text style|Dark mode", ("Enter",)),
             (r"Press Enter to continue|Security notes", ("Enter",)),
             (r"Use Claude Code's terminal setup", ("Enter",)),
-            (r"❯ No, exit", ("Down", "Enter")),
+            # Move off "No, exit" and let the next rule confirm "Yes" once the
+            # cursor is really on it. 2.1.322 draws this menu before it takes
+            # keys: a Down sent then is dropped, and an Enter after it chose
+            # "No, exit" and ended the session (2026-11-16).
+            (r"❯ No, exit", ("Down",)),
             (r"❯ (1\. )?Yes, (I trust this folder|proceed)", ("Enter",)),
         ),
         ready_pattern=r"^\s*[❯>]\s*$|\? for shortcuts",

@@ -70,12 +70,15 @@ impl InstallChannelLookup for ChatOrgInstallChannelLookup {
         &self,
         install_id: i64,
     ) -> Result<Option<String>, InstallPlacementError> {
-        match self.store.get_by_id(install_id).await {
+        // In the caller's own signed transaction on the hosted plane, where
+        // `chat_org_installs` is under the forced tenant floor: another
+        // organization's install is `None`, exactly like a missing one.
+        match self.store.get_in_org(&self.org_id, install_id).await {
             Ok(Some(install)) if install.org_id == self.org_id => Ok(Some(install.channel_type)),
             Ok(Some(_)) => Ok(None),
             Ok(None) => Ok(None),
             Err(e) => Err(InstallPlacementError::ManifestLoad(format!(
-                "chat_org_installs.get_by_id({}): {}",
+                "chat_org_installs.get_in_org({}): {}",
                 install_id, e
             ))),
         }
@@ -84,8 +87,8 @@ impl InstallChannelLookup for ChatOrgInstallChannelLookup {
 
 /// `GET /api/v1/chat-installs/{install_id}/placement-info`
 ///
-/// The install is resolved first (through its own store, and only for the
-/// caller's org); the executor inventory is then matched in the caller's
+/// The install is resolved first (through its own store, in the caller's
+/// org's signed transaction); the executor inventory is then matched in the caller's
 /// signed org transaction ([`ah_local_db::Database::begin_tenant_tx`]). On
 /// hosted PostgreSQL the inventory is forced row-level security keyed on the
 /// org of each executor's SVID, so the candidates and the unmet report cover

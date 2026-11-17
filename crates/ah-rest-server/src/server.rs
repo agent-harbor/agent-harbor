@@ -100,12 +100,14 @@ mod task_names {
     pub(super) const INBOUND_EMAIL_DISPATCHER: &str = "inbound email dispatcher";
     pub(super) const IMAP_INBOUND_SOURCE: &str = "IMAP inbound source";
     pub(super) const SCHEDULED_TASKS_RUNNER: &str = "scheduled tasks runner";
+    pub(super) const PRACTICE_RESOURCES_RECONCILER: &str = "practice-owned resource reconciler";
     pub(super) const RATE_LIMIT_WAKE_WORKER: &str = "rate-limit wake worker";
     pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
@@ -218,6 +220,75 @@ pub struct BoundServer {
 pub type ServerFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
 
+/// Build the Scheduled Tasks Runner on `state` and spawn it; its abort handle
+/// and its wakeup and shutdown channels. Its first poll waits for
+/// `startup_swept` (the practice-owned resource reconciler's startup sweep),
+/// or for that sender to be dropped.
+///
+/// A plain function, not inlined into the server's boot future: none of the
+/// values built here lives across an await, but inlined, the Runner, its
+/// dispatcher (which holds an [`AppState`]) and the spawned future would
+/// each take a slot of that future's poll frame, which runs on the caller's
+/// stack with little to spare (see [`ServerFuture`]).
+#[inline(never)]
+fn spawn_scheduled_tasks_runner(
+    state: &AppState,
+    startup_swept: tokio::sync::oneshot::Receiver<()>,
+) -> (
+    tokio::task::AbortHandle,
+    tokio::sync::mpsc::UnboundedSender<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let pool = state.background_db.pool().clone();
+    // Phase F.13: attach the system-task handler so the
+    // dispatcher routes audit-log-reap sentinel payloads to the
+    // in-process reaper.
+    let system_task_handler: std::sync::Arc<
+        dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+    > = std::sync::Arc::new(
+        crate::scheduled_task_system_handlers::ChainedSystemTaskHandler::new(vec![
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            ),
+            // A tracked email thread's follow-up prepares its reminder
+            // in process (EML-AREQ3).
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::EmailFollowUpHandler::new(state.clone()),
+            ),
+        ]),
+    );
+    // WA5: every target is dispatched in process — a `Task` target
+    // through admission (the occurrence as its caller and
+    // idempotency key, `timeout_secs` as its `max-runtime`), a
+    // delegated-agent inbound through the inbound route's body, a
+    // cancel through the task-cancel route's body. The runner is
+    // spawned before the server binds, so it has no port to call.
+    let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
+        .with_system_task_handler(system_task_handler);
+    // The handlers' clock: `next_fire_at` they write and the
+    // Runner's due query read one "now".
+    let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
+    let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
+        poll_interval: std::time::Duration::from_secs(5),
+        log_tag: Some("scheduled-tasks-runner".to_string()),
+        misfire_lateness_threshold_secs: Some(300),
+        ..ah_scheduled_tasks_runtime::RunnerConfig::default()
+    };
+    let (runner, handle) = ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
+    let runner_task = tokio::spawn(async move {
+        // Released by the sweep, or by its worker stopping first.
+        let _ = startup_swept.await;
+        if let Err(e) = runner.run().await {
+            tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
+        }
+    });
+    (
+        runner_task.abort_handle(),
+        handle.wakeup_tx,
+        handle.shutdown_tx,
+    )
+}
+
 impl Server {
     /// Create a new server instance
     pub fn new(config: ServerConfig) -> ServerFuture<Self> {
@@ -254,6 +325,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before this server serves its first
+        // request (idempotent; the dependency builder and the daemon do it too).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
         // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
@@ -330,6 +405,18 @@ impl Server {
         // keeps this unported global supervisor disabled until its complete
         // catalog, worker policy, and PostgreSQL store contract lands.
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
+
+        // Email Channel (AQ1, EML-AREQ1): a server that wires no email
+        // dispatcher of its own gets the production one, whose inner
+        // dispatcher sends messages through the conversation dispatch path
+        // chat uses, and which routes replies to threads an agent started to
+        // their owner. The mailbox-agent tables are single-user for now, so
+        // a real-hosted server keeps none.
+        if start_unported_global_supervisors && state.email_dispatcher.is_none() {
+            state.email_dispatcher =
+                Some(crate::email_inbound::production_email_dispatcher(&state));
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
             dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
@@ -371,9 +458,23 @@ impl Server {
             );
         }
 
+        // Spend Circuit-Breakers M5: a session whose recorder reports a
+        // tripped budget is moved to `paused_by_budget` and its approver is
+        // paged (`crate::budget_pause`).
+        let coordinator = crate::budget_pause::start_budget_pause_coordinator(&state);
+        dependency_tasks.push(
+            task_names::BUDGET_PAUSE_COORDINATOR,
+            coordinator.abort_handle(),
+        );
+
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
         // when the server was given a Manager LLM.
+        // Its Manager makes a fresh session per evaluation when the server is
+        // told where they are made from (`crate::manager_fresh_spawn`).
+        if let Err(error) = crate::manager_fresh_spawn::install(&state).await {
+            state.config.manager_evaluation.refuse(format!("{error:#}"));
+        }
         if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
             dependency_tasks.push(
                 task_names::MANAGER_EVALUATION_SCHEDULER,
@@ -622,46 +723,19 @@ impl Server {
             tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
         }
 
-        let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
-            let pool = state.background_db.pool().clone();
-            // Phase F.13: attach the system-task handler so the
-            // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper.
-            let system_task_handler: std::sync::Arc<
-                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
-            > = std::sync::Arc::new(
-                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
-            );
-            // WA5: every target is dispatched in process — a `Task` target
-            // through admission (the occurrence as its caller and
-            // idempotency key, `timeout_secs` as its `max-runtime`), a
-            // delegated-agent inbound through the inbound route's body, a
-            // cancel through the task-cancel route's body. The runner is
-            // spawned before the server binds, so it has no port to call.
-            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
-                .with_system_task_handler(system_task_handler);
-            // The handlers' clock: `next_fire_at` they write and the
-            // Runner's due query read one "now".
-            let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
-            let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
-                poll_interval: std::time::Duration::from_secs(5),
-                log_tag: Some("scheduled-tasks-runner".to_string()),
-                misfire_lateness_threshold_secs: Some(300),
-                ..ah_scheduled_tasks_runtime::RunnerConfig::default()
-            };
-            let (runner, handle) =
-                ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
-            let runner_task = tokio::spawn(async move {
-                if let Err(e) = runner.run().await {
-                    tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
-                }
-            });
-            dependency_tasks.push(
-                task_names::SCHEDULED_TASKS_RUNNER,
-                runner_task.abort_handle(),
-            );
-            (handle.wakeup_tx, handle.shutdown_tx)
-        };
+        // Enabled-Practices EP5: the Runner's first poll waits for the
+        // reconciler worker's startup sweep of practice-owned resources
+        // (started below), so a schedule whose practice was disabled while
+        // the server was down is retired before it can fire (the Runner's
+        // fire-time check backs this up for anything changed later). The
+        // sweep runs on the worker, not awaited here: this boot future runs
+        // on the caller's stack (see [`ServerFuture`]).
+        let (practice_startup_swept_tx, practice_startup_swept_rx) =
+            tokio::sync::oneshot::channel::<()>();
+
+        let (runner_task, scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) =
+            spawn_scheduled_tasks_runner(&state, practice_startup_swept_rx);
+        dependency_tasks.push(task_names::SCHEDULED_TASKS_RUNNER, runner_task);
         // RAR5: sessions the LLM API proxy parked `Dormant` until their
         // account's rate/usage limit resets are resumed on the same account
         // when the reset arrives.
@@ -705,6 +779,15 @@ impl Server {
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
+        // Enabled-Practices EP5: the practice-owned resource reconciler's
+        // worker: the startup sweep (which releases the Runner above), then
+        // requests, workspace deletions and the periodic sweep. Started on the
+        // state that carries the Runner's wakeup channel, so a schedule it
+        // writes is picked up at once.
+        dependency_tasks.push(
+            task_names::PRACTICE_RESOURCES_RECONCILER,
+            crate::practice_resources::spawn_worker(&state, practice_startup_swept_tx),
+        );
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
             dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
@@ -1384,6 +1467,153 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            .route(
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
+            )
+            .route(
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
+            )
+            .route(
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
+            )
+            // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
+            // step an agent prepared waits on a person holding the grant.
+            .route(
+                "/approval-requests",
+                post(handlers::approvals::create_approval_request)
+                    .get(handlers::approvals::list_approval_requests),
+            )
+            .route(
+                "/approval-requests/:id",
+                get(handlers::approvals::get_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/decision",
+                post(handlers::approvals::decide_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/withdraw",
+                post(handlers::approvals::withdraw_approval_request),
+            )
+            // A prepared compute order (FBAL-AREQ9): an acquisition review's
+            // recommendation as an approval request needing spend.approve.
+            .route(
+                "/compute-orders",
+                post(handlers::compute_orders::create_compute_order),
+            )
+            .route(
+                "/compute-orders/:id",
+                get(handlers::compute_orders::get_compute_order),
+            )
+            // The first message an agent sends from an agent mailbox to a new
+            // address (EML-AREQ2): waits on an approval request, sent once it
+            // is approved; and the addresses a bounce or complaint suppressed.
+            .route(
+                "/email/outbound",
+                post(handlers::email_outbound::send_first_email),
+            )
+            .route(
+                "/email/outbound/:id",
+                get(handlers::email_outbound::get_first_email),
+            )
+            .route(
+                "/email/outbound/:id/deliver",
+                post(handlers::email_outbound::deliver_first_email),
+            )
+            // The record of each thread an agent conducts: whose turn, the
+            // replies (new until recorded) and the follow-up (EML-AREQ3).
+            .route(
+                "/email/threads",
+                get(handlers::email_threads::list_email_threads),
+            )
+            .route(
+                "/email/threads/:id",
+                get(handlers::email_threads::get_email_thread)
+                    .patch(handlers::email_threads::update_email_thread),
+            )
+            .route(
+                "/email/threads/:id/follow-up",
+                put(handlers::email_threads::put_email_thread_follow_up)
+                    .delete(handlers::email_threads::delete_email_thread_follow_up),
+            )
+            .route(
+                "/email/threads/:id/replies/:message_id/record",
+                post(handlers::email_threads::record_email_thread_reply),
+            )
+            .route(
+                "/email/threads/:id/close",
+                post(handlers::email_threads::close_email_thread),
+            )
+            .route(
+                "/email/suppressions",
+                get(handlers::email_outbound::list_email_suppressions),
+            )
+            .route(
+                "/email/suppressions/:address",
+                delete(handlers::email_outbound::lift_email_suppression),
+            )
+            // The prepared surface of an approval request (APR-AREQ3,
+            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+            // actions, and verified completion.
+            .route(
+                "/approval-requests/:id/surface",
+                get(handlers::approval_surfaces::get_approval_surface),
+            )
+            .route(
+                "/approval-requests/:id/surface/heartbeat",
+                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+            )
+            .route(
+                "/approval-requests/:id/surface/actions",
+                post(handlers::approval_surfaces::post_surface_action),
+            )
+            .route(
+                "/approval-requests/:id/surface/verify",
+                post(handlers::approval_surfaces::verify_surface_completion),
+            )
+            // Session capabilities (APR-AREQ4): policy, grants, revocation.
+            .route(
+                "/capability-policy",
+                get(handlers::session_capabilities::get_capability_policy),
+            )
+            .route(
+                "/capability-policy/:scope",
+                put(handlers::session_capabilities::put_capability_policy),
+            )
+            .route(
+                "/capability-grants",
+                post(handlers::session_capabilities::create_capability_grants)
+                    .get(handlers::session_capabilities::list_capability_grants),
+            )
+            .route(
+                "/capability-grants/:id/revoke",
+                post(handlers::session_capabilities::revoke_capability_grant),
+            )
             // POST /tasks/{id}/login-requests - create a task-linked login request
             .route(
                 "/tasks/:id/login-requests",
@@ -1557,6 +1787,22 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
             .route(
@@ -1712,6 +1958,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),
@@ -1770,9 +2021,18 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
+            )
+            // LRC-AREQ4: the context breakdown of the session's last main
+            // request, computed on demand where its plaintext is.
+            .route(
+                "/sessions/:id/context-breakdown",
+                get(handlers::context_breakdown::get_context_breakdown),
             )
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
@@ -2129,6 +2389,10 @@ impl Server {
             .route(
                 "/workspaces/:id/org-chart",
                 get(handlers::workspaces::get_workspace_org_chart),
+            )
+            .route(
+                "/workspaces/:id/template",
+                post(handlers::workspaces::apply_workspace_template),
             )
             .route(
                 "/workspaces/:id/enrollment",
@@ -2508,7 +2772,14 @@ impl Server {
                     // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
                     // and expects the bare challenge string in the
                     // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification),
+                    .get(handlers::chat_webhook::handle_webhook_verification)
+                    // The body cap every network's delivery is read under
+                    // (axum's default, stated so it is reviewed here): the
+                    // forge merge confirmation of the telemetry badges reads
+                    // GitHub and GitLab deliveries through this route.
+                    .layer(DefaultBodyLimit::max(
+                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                    )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -2795,6 +3066,9 @@ impl Server {
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
             .route("/user/preferences", put(handlers::user::update_preferences))
+            // Public Telemetry Badges M4: the JSON badge (public) and the
+            // settings endpoints (`telemetry_badge_routes`).
+            .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
@@ -2863,6 +3137,14 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // One-Click-Cloud-Launchers.md: the first-boot owner claim. It
+                // authenticates by the single-use bootstrap token in its body
+                // (tenant-exempt) and answers 404 when the hub has no
+                // bootstrap state configured.
+                .route(
+                    "/auth/bootstrap-token/redeem",
+                    post(handlers::bootstrap_token::redeem),
+                )
                 // SDS5: the WebUI's one-time login exchange. Only redeems a
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
@@ -3035,19 +3317,25 @@ impl Server {
 
         // Combine all routes
         let mut router = Router::new()
+            // Public Telemetry Badges M4: the SVG badge sits outside `/api`
+            // (`handlers::badges`; tenant-exempt, it needs no credential).
+            .route(
+                "/badges/users/:handle/telemetry.svg",
+                get(handlers::badges::get_badge_svg),
+            )
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
             .merge(permalink_routes)
             .nest("/", openapi_routes);
 
-        // Notification-Routing A.1: prepare the sub-router; it will be
-        // merged into the main router AFTER `with_state(state)` below,
-        // because the sub-router is fully-stated (`Router<()>`) and
-        // axum's `nest` requires identical state types.  See
-        // `crate::notification_routes` for the wiring rationale.
-        let nr_router_opt =
-            crate::notification_routes::build_nested_router(&state, config, hosted_request_pool);
+        // Notification-Routing A.1: prepare the sub-router; it is merged
+        // into the main router after `with_state(state)` below (it is
+        // fully-stated, `Router<()>`, and axum's `nest` requires identical
+        // state types) and before the middleware stack is applied, so its
+        // routes take the same data-auth, tenant, rate-limit and SDK layers
+        // as every other route. See `crate::notification_routes`.
+        let nr_router_opt = crate::notification_routes::build_nested_router(&state);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
@@ -3236,16 +3524,17 @@ impl Server {
         }
 
         let webui_state = state.clone();
-        let mut app = router.with_state(state).layer(middleware_stack);
+        let mut app = router.with_state(state);
 
-        // Notification-Routing A.1: merge the fully-stated sub-router
-        // (with tenant middleware already applied) onto the collapsed
-        // app.  We do this AFTER `with_state(state)` because the
-        // sub-router is `Router<()>` and `nest` requires identical
-        // state types.
+        // Notification-Routing A.1: merge the fully-stated sub-router onto
+        // the collapsed app, BEFORE the middleware stack: merged after it,
+        // its routes took none of the outer layers (no data-auth refusal of
+        // a session token, no SDK route allowlist on the session listener,
+        // no rate limit), only a tenant layer of their own.
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
+        let mut app = app.layer(middleware_stack);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
@@ -3610,6 +3899,33 @@ impl Server {
     /// [`crate::side_effects`].
     pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
         self.pending_state.side_effects.clone()
+    }
+
+    /// The pool the instance's badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): on the real-hosted
+    /// plane, the badge service's own pool.
+    pub fn badge_store_pool(&self) -> sqlx::AnyPool {
+        self.pending_state.badge_store_pool().clone()
+    }
+
+    /// Write the badge ledger for `session_id`'s attribution `events`
+    /// received in `org_id`'s tenant context, as the recording routes do at
+    /// ingest ([`crate::telemetry_badges::record_session_attribution`]): the
+    /// owner is read through the instance's request database and the ledger
+    /// written on [`Self::badge_store_pool`].
+    pub async fn record_session_badge_attribution(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> anyhow::Result<crate::telemetry_badges::BadgeIngestOutcome> {
+        crate::telemetry_badges::record_session_attribution(
+            crate::telemetry_badges::BadgeIngest::of(&self.pending_state),
+            org_id,
+            session_id,
+            events,
+        )
+        .await
     }
 }
 
@@ -4277,6 +4593,26 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4322,6 +4658,45 @@ fn llm_proxy_routes() -> Router<AppState> {
         // LRC-AREQ1: the remote proxy's usage records, forwarded on the
         // sessions' event streams.
         .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
+        // LRC-AREQ4: how the hub reaches the proxy that holds a session's
+        // request bodies. The proxy polls for asks and answers them.
+        .route(
+            "/llm-proxy/context-requests",
+            get(handlers::context_breakdown::get_context_requests),
+        )
+        .route(
+            "/llm-proxy/context-requests/:id",
+            post(handlers::context_breakdown::post_context_answer)
+                // An answer is at most 256 KiB (plus its envelope).
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
+                )),
+        )
+}
+
+/// The telemetry badge routes, relative to `/api/v1`
+/// (`specs/Public-Telemetry-Badges.md` § "HTTP Endpoints & Caching
+/// Contract", badge milestone M4): the public JSON badge, the signed-in
+/// user's settings and the organization opt-out (`handlers::badges`). Served
+/// on every plane; on the real-hosted one the badge stores run on the badge
+/// service pool. Built in a function of its own, like [`llm_proxy_routes`],
+/// to keep its router temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn telemetry_badge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/users/:handle/telemetry-badge.json",
+            get(handlers::badges::get_badge_json),
+        )
+        .route(
+            "/user/telemetry-badge-config",
+            get(handlers::badges::get_badge_config).put(handlers::badges::put_badge_config),
+        )
+        .route(
+            "/org/telemetry-badge-settings",
+            get(handlers::badges::get_org_badge_settings)
+                .put(handlers::badges::put_org_badge_settings),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -4349,6 +4724,14 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/sync/windows",
             get(handlers::account_limits::sync_account_limit_windows),
         )
+        // The exchange of account standing records (Account-Onboarding.md
+        // § Synchronised, milestone ASC2). `standings` names no account (an
+        // account id always holds `:`), so the static route and the
+        // `{account_id}` pattern never overlap.
+        .route(
+            "/account-limits/standings",
+            post(handlers::account_standings::exchange_account_standings),
+        )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
@@ -4372,6 +4755,13 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
+        )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
         )
 }
 
@@ -5145,6 +5535,8 @@ mod tests {
                 task_names::SCHEDULED_TASKS_RUNNER,
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5303,7 +5695,9 @@ mod tests {
                 task_names::SCHEDULED_TASKS_RUNNER,
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "injected local state must own exactly these dependency tasks"
         );

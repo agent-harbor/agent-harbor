@@ -285,6 +285,12 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+                              SIGHUP stops it as SIGTERM does. On any
+                              stop it retires the process groups of
+                              the ACP adapters its access point
+                              started, and they end within 4 s if the
+                              server is killed (ACP.md § Adapter
+                              Process Lifetime).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -393,11 +399,48 @@ ENVIRONMENT (REST authentication)
   AH_JWT_SECRET               HS256 session secret (see
                               `--server-token-key` for the default).
 
+ENVIRONMENT (hub database)
+  AH_HUB_POSTGRES_URL         Selects the single-owner PostgreSQL
+                              deployment mode: the hub's own database
+                              (what `daemon.sqlite` holds on the SQLite
+                              hub) is this PostgreSQL database, served
+                              as one owner with API-key authentication,
+                              no JWT tenancy and no row-level security
+                              (One-Click-Cloud-Launchers.md § Database
+                              Profile Selection). The value is a
+                              `postgres://` or `postgresql://` URL, for
+                              example the local socket with peer
+                              authentication,
+                              `postgresql:///ah?host=/run/postgresql&user=ah`.
+                              This variable is the only selector: a
+                              PostgreSQL URL in `--db-url` (the shared
+                              fleet-gateway database) or anywhere else
+                              never selects it, and `--db-path` /
+                              `AH_DAEMON_DB_PATH` always name a file.
+                              Unset keeps the SQLite hub. The server
+                              refuses to start, with the cause named and
+                              any password masked, when the variable is
+                              empty or not a PostgreSQL URL, the database
+                              cannot be reached, it carries the hosted
+                              multi-tenant security layer, or its
+                              migration fails; it never falls back to
+                              SQLite. Every start migrates the database
+                              to the current schema.
+                              With it set, the fleet QUIC service
+                              keeps its durable state in the same
+                              database, `--db-path` stops naming a
+                              database, and `--db-url` is refused.
+
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).
   --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
-                              process (repeatable, shell-split).
+                              process (repeatable, shell-split). Its
+                              processes are pooled per account and
+                              retired after 600 s with no session
+                              (AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS)
+                              and on every stop of the server (ACP.md
+                              § Adapter Process Lifetime).
   --acp-standard-agents <BOOL>
                               Auto-discover well-known ACP agents
                               (`opencode-local`, `goose`) on PATH and
@@ -670,6 +713,68 @@ session of method `login-link` (WebUI-PRD WSIGN-AREQ3): persisted, and
 browser-length (WSIGN-AREQ4). Check:
 `login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
 
+### ah server bootstrap-token
+
+```text
+ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX>]]
+                          [--state-dir <PATH>] [--runtime-dir <PATH>]
+```
+
+DESCRIPTION
+
+The one-time token with which a freshly booted self-hosted hub is claimed by
+its owner ([One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md)
+§ "Initial Admin Bootstrap Token"). It runs on the hub, as the account that owns
+the hub's state directory.
+
+Without `--init` it prints the pending token, and only the token, to standard
+output: `ssh <host> sudo ah server bootstrap-token`. It reads the plaintext
+from `<runtime-dir>/initial-token` (tmpfs, `0600`), so it needs that file's
+owner or root. It exits non-zero, with a message naming the remedy, when no
+token is pending (the hub was never initialised, or was already claimed).
+
+With `--init` it is the first-boot step (`ah-hub-first-boot.service`):
+
+1. It creates the hub's durable identity under `<state-dir>/identity/` when
+   absent: the executor SVID CA (`ca.crt`, `ca.key`) and the token-signing key
+   (`token.key`), all `0600` in a `0700` directory. Existing material is loaded
+   to prove it is valid and is never replaced, because replacing the CA would
+   invalidate every enrolled executor.
+2. It generates a 256-bit single-use secret, formatted
+   `bootstrap_v1_<43 base62 characters>`, with `_fp_<sha256>` appended when
+   `--tls-ca-fingerprint` is given.
+3. It writes the SHA-256 of the secret (the fingerprint suffix is not part of
+   the secret) to `<state-dir>/bootstrap/bootstrap-token.hash` (`0600`) and the
+   plaintext token to `<runtime-dir>/initial-token`. The plaintext is never
+   written to the data volume.
+
+`--init` prints no secret: a first-boot unit's output reaches the journal and
+the cloud provider's console log. It is idempotent: while a token is pending
+and its plaintext exists, a re-run changes nothing and says so. When the
+plaintext is gone (tmpfs is empty after a reboot) a new token replaces the old
+verifier, since nothing else ever held the plaintext. On a hub that has been
+claimed it fails and changes nothing; the recourse is deliberate: remove
+`bootstrap/redeemed.marker` and `api-keys/owner.hash`.
+
+The hub serves the redemption (`POST /api/v1/auth/bootstrap-token/redeem`) when
+it is started with `AH_HUB_STATE_DIR` naming the same state directory. A hub
+with that variable requires API-key authentication from its first start, before
+any key exists, and accepts the owner key the redemption mints from the moment
+it is minted, without a restart. The client side is
+[`ah login --bootstrap-token`](login.md#claiming-a-new-hub).
+
+OPTIONS
+
+- `--init`: Generate the identity (when absent) and a new token, instead of
+  printing the pending one.
+- `--state-dir <PATH>`: The hub state directory, the persistent data volume.
+  Default `$AH_HUB_STATE_DIR`, else `/var/lib/ah`.
+- `--runtime-dir <PATH>`: The tmpfs directory holding the plaintext token.
+  Default `$AH_BOOTSTRAP_RUNTIME_DIR`, else `/run/ah-bootstrap`.
+- `--tls-ca-fingerprint <HEX>`: With `--init`, the SHA-256 (64 hex characters)
+  of the hub's internal TLS root, appended to the token so the client can pin
+  it (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md M2).
+
 ### ah server autostart / ah server remote-tasks
 
 ```text
@@ -937,10 +1042,7 @@ OPTIONS
 ```
 
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
-See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed. A host
-that should mint its own token with an API key, with no catalog entry, uses
-the unattended `ah login --server <URL> --api-key-file <PATH>` instead
-([login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management)).
+See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
 
 ### ah servers proxy
 
@@ -2472,8 +2574,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   instead, and keeps what a caller observes under `exec`:
   - **Stop signals are handled from before the row is written.** A stop
     signal that arrives before the agent is spawned (while the agent's
-    `--version` is probed, say) settles the row `stopped` and ends the launch
-    by that signal. There is no agent to forward it to. If the registration
+    `--version` is probed, say) settles the row as that signal reads (below:
+    `stopped` for a `SIGINT`, `interrupted` for a `SIGTERM` or `SIGHUP`) and
+    ends the launch by that signal. There is no agent to forward it to. If the registration
     fails, the handling still ends the launch by such a signal, as the
     default action would have. A launch that re-runs itself (the `--sandbox`
     relaunch, a branch-view re-run, below) takes the handling over first,
@@ -2501,21 +2604,41 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
     agent receives it twice. On macOS, where the origin of a terminal's signal
     is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded.
+    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
+    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
+    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
+    `^C` or closed the terminal; so the sender is read whatever `si_code`
+    says, and only the supervisor's pid tells anything.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
     to handle it. Darwin sends no such `SIGCONT`.
   - **The launch does not die by these signals while the agent runs.** After
-    `SIGTERM` or `SIGHUP` it settles the row `stopped` when the agent exits or
-    1 s after the signal, whichever comes first, because whoever sent it may
-    follow up with `SIGKILL` (the recorder's supervisor gives its tree 2 s).
-    It kills an agent that is still running 10 s after the signal. After
-    `SIGINT` the run is `stopped` only if the agent then exits
+    `SIGTERM` or `SIGHUP` it settles the row `interrupted` when the agent
+    exits or 1 s after the signal, whichever comes first, because whoever
+    sent it may follow up with `SIGKILL` (the recorder's supervisor gives its
+    tree 2 s). A `SIGTERM` is a reboot's or a logout's as far as the launch
+    can tell, and a `SIGHUP` a lost terminal: nobody decided the session
+    stops, and it can be resumed
+    ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+    decision 1). It kills an agent that is still running 10 s after the
+    signal. After `SIGINT` the run is `stopped` only if the agent then exits
     unsuccessfully. An agent that treats Ctrl-C as "cancel the turn" and
-    later succeeds ends `completed`. An operator's `stopped`, `stopping` or
-    `cancelled`, written while the launch runs (`ah session stop`), is kept
-    with its end time.
+    later succeeds ends `completed`. An operator's `stopped` or `cancelled`,
+    written while the launch runs (`ah session stop`), is kept with its end
+    time. A row that reads `stopping` holds an operator's stop in progress
+    (the daemon writes it before it signals a launch it stops), so the
+    launch writes it `stopped`, whatever signal it received.
+  - **An agent nobody stopped settles the row by how it ended.** Exit 0 is
+    `completed`. Any other end is `interrupted`, a lost execution that can
+    be resumed: a death by a signal the launch did not send (the OOM
+    killer's `SIGKILL`, a `SIGSEGV`), and a non-zero exit code, which is a
+    crash as far as the launch can tell, because the code alone does not
+    tell a crash from a deliberate error exit
+    ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+    decision 2). The recorder reads the same ends the same way. A failure
+    the launch observes itself, such as a run that returns an error before
+    its agent starts (an unknown `--branch`), settles the row `failed`.
   - **The launch ends as its agent did.** It exits with the agent's exit
     code, or dies by the signal that killed the agent (reset to its default
     action, unblocked and raised), whichever signal the launch received, so a
@@ -2538,14 +2661,32 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     a launch killed outright, until the recorder's supervisor retires the
     tree.
   - `SIGKILL` of the launch cannot be handled. The row then stays `running`
-    until the next daemon's startup sweep reads it as `stopped`.
+    until the next daemon's startup sweep reads it as `interrupted`.
   - **A launch that re-runs itself** finds, in the re-run, the row already
     written, so the re-run does not adopt it. The launch that registered the
     row settles it from how the re-run ended and then ends as the re-run did
-    (by the rule above). The run is `stopped` when a stop signal reached the
-    launch before the re-run ended, unless it was a `SIGINT` and the re-run
-    then succeeded. Otherwise it is `completed` for exit 0 and `failed` for
-    any other end, including a re-run that died by a signal of its own.
+    (by the rule above). The run is `stopped` when a `SIGINT` or the
+    sandbox's `SIGQUIT` reached the launch before the re-run ended, unless it
+    was a `SIGINT` and the re-run then succeeded, and `interrupted` when a
+    `SIGTERM` or `SIGHUP` did. Otherwise it reads as an agent nobody stopped
+    (above): `completed` for exit 0 and `interrupted` for any other end,
+    a non-zero exit and a re-run that died by a signal of its own alike.
+    Not yet distinguished: a re-run that fails on its own before its agent
+    starts (a sandbox that cannot be set up, an agent command that cannot
+    be spawned, a configuration it refuses) exits 1 like a crashing agent,
+    and the launch reads only that exit, so the row reads `interrupted`
+    where decision 2 makes an observed failure `failed`. The re-run does not
+    own the row and has no stored report to annotate (the launch, run under
+    a recorder it did not start, started none), so no existing record tells
+    the waiting launch which it was; telling them apart needs the re-run to
+    hand its observed failure back, which is a change to how the two
+    processes talk, recorded as a residual of NI-M7 (2) in
+    `milestones/2026-11-05-Needs-Input-Classifier.milestones.org`. A re-run
+    under a launch that records itself is less affected: that launch's
+    settlement reads the stored report's `agent-not-started` annotation,
+    where the re-run's launch preparation or sandbox observer leaves one
+    ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+    decision 2).
     There are two such launches:
     - **A `--sandbox` launch on Linux** relaunches itself into a user-owned
       systemd scope and waits for the relaunch. On a stop signal it stops
@@ -2556,8 +2697,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     - **A launch in a path-preserving branch view** (a `cow-overlay` ZFS or
       Btrfs clone: the launch's own isolated working copy, `--branch`, or a
       branch it inherited) re-runs itself inside the view. A stop signal it
-      receives while the re-run runs is forwarded to the re-run and counts
-      as a stop although the agent then exits with a code of its own (an
+      receives while the re-run runs is forwarded to the re-run and ends the
+      run as that signal reads although the agent then exits with a code of
+      its own (an
       agent that traps `SIGTERM`). One received before the re-run started
       means the re-run is not started at all.
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its

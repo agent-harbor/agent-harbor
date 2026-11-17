@@ -1,0 +1,62 @@
+#+TITLE: With AGENTHARBORFS_FUSE_MOUNT_POINT set, a second AgentHarborFS workspace on Linux fails with "already mounted elsewhere" and is told to give up AgentHarborFS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= built at =agents= tip =e9cece4e058=; the remainder after =6c1eb77a1c5=, read from the code at =agents= =526df9aa670=
+  :area: =crates/ah-fs-snapshots/src/agentharborfs.rs= (=on_demand_mount_point=), =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (=FuseError::AlreadyMounted=), =crates/ah-cli/src/agent/workspace.rs= (the "Try --fs-snapshots=git or --fs-snapshots=auto" advice)
+  :END:
+
+  This issue was filed for a wider defect: in non-dev mode every workspace
+  resolved one global on-demand mount point, so two concurrent AgentHarborFS
+  sessions on different workspaces collided. =6c1eb77a1c5= fixed that (a
+  per-workspace on-demand mount point and a daemon that holds several mounts).
+  What follows is the part it left open.
+
+* Observed
+
+  =on_demand_mount_point= honours a non-empty =AGENTHARBORFS_FUSE_MOUNT_POINT=
+  verbatim, for the deliberate single-workspace case. With that variable
+  exported, every workspace again resolves the same mount point, and a second
+  session on a different workspace fails exactly as before the fix:
+
+  #+begin_example
+  Provider 'agentharborfs' failed to prepare cow-overlay working-copy mode:
+    ... launch the AgentHarborFS FUSE host on demand: Daemon error:
+    AgentHarborFS FUSE host already mounted elsewhere (/run/user/1003/agentharborfs).
+    Try --fs-snapshots=git or --fs-snapshots=auto
+  #+end_example
+
+  The message names neither the override nor the cause (one mount point can
+  serve one workspace's overlay at a time). Its advice, =--fs-snapshots=git= or
+  =auto=, silently abandons AgentHarborFS.
+
+  This output is the one recorded on =gpu-server-002= before =6c1eb77a1c5=; the
+  override case after it is inferred from the code (=on_demand_mount_point= and
+  the unchanged =FuseError::AlreadyMounted= path), not measured.
+
+* Expected
+
+  Not specified. Proposed: when the requested mount point already serves
+  another workspace, the error says so, names the workspace it serves and
+  =AGENTHARBORFS_FUSE_MOUNT_POINT= when that variable chose the point, and
+  suggests unsetting it (or choosing a distinct one per workspace) before it
+  suggests another snapshot provider.
+
+* Evidence
+
+  - =crates/ah-fs-snapshots/src/agentharborfs.rs=, =on_demand_mount_point=:
+    the override is returned before the per-workspace suffix is applied.
+  - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=, the mount-conflict
+    branch that returns =FuseError::AlreadyMounted(existing_mp)=.
+  - =crates/ah-cli/src/agent/workspace.rs=: the provider-preparation errors
+    append "Try --fs-snapshots=git or --fs-snapshots=auto".
+
+* Related
+  - =6c1eb77a1c5= (the per-workspace mount point; its live test is
+    =agentharborfs_fuse_on_demand_distinct_workspaces_do_not_collide= in
+    =crates/ah-fs-snapshots/tests/agentharborfs_fuse_on_demand.rs=).
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= and =specs/Test-Filesystem.md=
+    (=AGENTHARBORFS_FUSE_MOUNT_POINT=).
+  - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel).

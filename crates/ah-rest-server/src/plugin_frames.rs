@@ -26,9 +26,12 @@ use std::time::Duration;
 use ah_local_db::TenantContext;
 use ah_plugin_protocol::activity::ActivityFeed;
 use ah_plugin_protocol::inbox::InboxModel;
-use ah_plugin_protocol::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
+use ah_plugin_protocol::messages::{
+    PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
+};
 use ah_plugin_protocol::relay::{
-    SseEvent, activity_state_to_sse, inbox_state_to_sse, slot_frame_to_sse, tui_frame_to_sse,
+    HostPlugin, HostStatePayload, SLOT_UPSERT_EVENT, SseEvent, activity_state_to_sse,
+    host_state_to_sse, inbox_state_to_sse, slot_frame_to_sse, slot_upsert_to_sse, tui_frame_to_sse,
 };
 use axum::{
     Extension, Json, Router,
@@ -229,6 +232,9 @@ struct TenantChannels {
     /// dashboard's SSE subscription. Retaining the current state lets a late
     /// dashboard render immediately instead of waiting forever for a change.
     latest_tui: BTreeMap<(String, String), SseEvent>,
+    /// The plugins of the host's latest `hello` for this tenant, kept while
+    /// the host is down so its state still names them.
+    host_plugins: Option<Vec<HostPlugin>>,
     inbox: broadcast::Sender<SseEvent>,
     activity: broadcast::Sender<SseEvent>,
 }
@@ -243,6 +249,7 @@ impl TenantChannels {
             web,
             tui,
             latest_tui: BTreeMap::new(),
+            host_plugins: None,
             inbox,
             activity,
         }
@@ -388,6 +395,55 @@ impl PluginFrameHub {
             params.contribution_id.as_str(),
             slot_frame_to_sse(params),
         )
+    }
+
+    /// Relay a `slot/upsert` (protocol 1.1), a status row widget's typed
+    /// content, to the `targets` tenants' TUI channels, keyed by
+    /// `contributionId` so a late viewer receives each widget's latest
+    /// content. The session viewer sanitizes and rate-caps it.
+    pub fn push_slot_upsert(&self, targets: &[String], params: &SlotUpsertParams) -> bool {
+        self.fan_tui(
+            targets,
+            params.contribution_id.as_str(),
+            slot_upsert_to_sse(params),
+        )
+    }
+
+    /// The host said `hello` to the `targets` tenants with `plugins`: it is up,
+    /// and these are the status row widgets each plugin declares. Retained
+    /// for late subscribers like every TUI state frame.
+    pub fn push_host_up(&self, targets: &[String], plugins: Vec<HostPlugin>) -> bool {
+        let event = host_state_to_sse(&HostStatePayload {
+            up: true,
+            plugins: plugins.clone(),
+        });
+        {
+            let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+            for tenant in targets {
+                map.entry(tenant.clone()).or_insert_with(TenantChannels::new).host_plugins =
+                    Some(plugins.clone());
+            }
+        }
+        self.fan_tui(targets, "", event)
+    }
+
+    /// The host process is down (it crashed, or is being replaced): every
+    /// tenant that heard its `hello` hears that it is down, with the same
+    /// plugins, so their widgets take no space until the host is back
+    /// (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets). The
+    /// widgets' retained content is dropped: a late viewer never draws a
+    /// widget from a host generation that is gone.
+    pub fn push_host_down(&self) {
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        for channels in map.values_mut() {
+            let Some(plugins) = channels.host_plugins.clone() else {
+                continue;
+            };
+            channels.latest_tui.retain(|(event, _), _| event != SLOT_UPSERT_EVENT);
+            let event = host_state_to_sse(&HostStatePayload { up: false, plugins });
+            channels.latest_tui.insert((event.event.clone(), String::new()), event.clone());
+            let _ = channels.tui.send(event);
+        }
     }
 
     /// Store and fan out one TUI state frame. State is retained even when there

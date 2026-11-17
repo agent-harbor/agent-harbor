@@ -83,6 +83,9 @@ harness = true
 
 [dependencies]
 ah-test-paths = { workspace = true }
+# Re-exported as `private_daemon`: each launch's own local daemon, stopped by
+# the pid it published.
+ah-test-private-daemon = { workspace = true }
 anyhow = { workspace = true }
 # `signal-counting-agent` installs its own `sigaction(2)` handlers.
 libc = { workspace = true }
@@ -104,6 +107,10 @@ ah-fs-snapshots-traits = { workspace = true }
 # `launcher_session_priority.rs` reads a launch's session row straight from the
 # daemon database, where a row nobody settled still reads `running`.
 ah-local-db = { workspace = true }
+# `launcher_acp_recorded_route.rs` resolves the caller's real log directory the
+# way `ah` does.
+ah-logging = { workspace = true }
+ah-process-output = { workspace = true }
 # `launcher_recording.rs` reads the AHR recording `ah muse` writes.
 ah-recorder = { workspace = true }
 # `launcher_task_priority.rs` runs the real REST server in the test process so

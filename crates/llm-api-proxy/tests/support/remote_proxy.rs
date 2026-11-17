@@ -10,6 +10,7 @@
 // Each test binary uses a different subset of the fixtures.
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 pub use std::net::SocketAddr;
 pub use std::path::{Path, PathBuf};
 pub use std::process::{Child, Command, Stdio};
@@ -43,6 +44,26 @@ pub const HOST_CODEX_KEY: &str = "sk-fake-proxy-host-codex-key";
 /// Names of those default accounts.
 pub const HOST_CLAUDE_ACCOUNT: &str = "host-claude";
 pub const HOST_CODEX_ACCOUNT: &str = "host-codex";
+
+/// Proxy variables a spawned `serve-remote` must not inherit. Its outbound
+/// client honours them, so an ambient proxy in the developer's or CI's shell
+/// would carry the simulated provider traffic out of the test's own routing.
+const AMBIENT_PROXY_ENV: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Remove every [`AMBIENT_PROXY_ENV`] variable from a child's environment, so
+/// the child's routing depends only on what the test configures.
+fn drop_ambient_proxy_env(command: &mut Command) {
+    for name in AMBIENT_PROXY_ENV {
+        command.env_remove(name);
+    }
+}
 
 /// The `llm-api-proxy` binary: Cargo names it to this crate's own tests;
 /// another crate's tests that include these fixtures (`ah-cli`'s custody
@@ -688,6 +709,7 @@ impl ProxySetup {
             .arg("--state-dir")
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME]);
+        drop_ambient_proxy_env(&mut command);
         match &self.token_verifier_args {
             Some(args) => {
                 command.args(args);
@@ -737,7 +759,9 @@ impl ProxySetup {
 
     /// `serve-remote rotate-ca` on this state directory.
     pub fn rotate_ca(&self, log: &mut TestLog) {
-        let output = Command::new(proxy_binary())
+        let mut command = Command::new(proxy_binary());
+        drop_ambient_proxy_env(&mut command);
+        let output = command
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             // Nothing the proxy calls itself may reach a real provider: a host
             // not routed to a simulator is refused (ah_credentials::outbound_guard).
@@ -745,7 +769,7 @@ impl ProxySetup {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
-            .output()
+            .reliable_output()
             .expect("run rotate-ca");
         log.line(format!(
             "rotate-ca: {} stdout={} stderr={}",

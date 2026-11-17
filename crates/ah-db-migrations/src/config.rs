@@ -99,6 +99,15 @@ pub struct MigrationConfig<'a> {
     /// Raw-byte checksum transition data; [`TransitionPolicy::NONE`] by
     /// default.
     pub transition: TransitionPolicy<'a>,
+    /// Versions a consumer may apply out of order: a pending migration whose
+    /// version is listed here is applied even when a higher version is already
+    /// recorded, instead of being refused as back-dated. Empty by default, so
+    /// every pending migration below an applied one is refused. A consumer
+    /// sets this only for a migration that already reached a released
+    /// database in that order and can no longer be renumbered; each entry is
+    /// an explicit, operator-approved exception (`docs/Database-Migrations.md`
+    /// rule 2).
+    pub back_dated_allowance: &'a [i64],
 }
 
 impl<'a> MigrationConfig<'a> {
@@ -110,6 +119,7 @@ impl<'a> MigrationConfig<'a> {
             product_marker_tables,
             legacy_tracking_tables: DEFAULT_LEGACY_TRACKING_TABLES,
             transition: TransitionPolicy::NONE,
+            back_dated_allowance: &[],
         }
     }
 
@@ -125,6 +135,11 @@ impl<'a> MigrationConfig<'a> {
 
     pub const fn with_transition(mut self, transition: TransitionPolicy<'a>) -> Self {
         self.transition = transition;
+        self
+    }
+
+    pub const fn with_back_dated_allowance(mut self, versions: &'a [i64]) -> Self {
+        self.back_dated_allowance = versions;
         self
     }
 

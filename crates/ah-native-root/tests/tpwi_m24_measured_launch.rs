@@ -50,6 +50,7 @@
 //! `store_unlocked` applied M9's deliverable-5 gate. `LAUNCHER_BELIEVES` is
 //! asserted to **agree**, which is a cross-check rather than the claim.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -107,7 +108,7 @@ fn add_to_store(nix: &Path, source: &Path, name: &str) -> Option<PathBuf> {
     let output = Command::new(nix)
         .args(["store", "add-path", "--name", name])
         .arg(source)
-        .output()
+        .reliable_output()
         .expect("nix runs");
     if !output.status.success() {
         eprintln!(
@@ -197,7 +198,7 @@ fn run_probe(binary: &Path, policy: &Path) -> ProbeRun {
         .arg(credentials_dir.path())
         .arg("a-passphrase-long-enough-for-the-vault")
         .env(ah_native_root::launch::POLICY_PATH_ENV, policy.as_os_str())
-        .output()
+        .reliable_output()
         .expect("the probe runs");
     ProbeRun {
         code: output.status.code(),
@@ -260,7 +261,7 @@ fn t_native_measured_launch_declares_the_root_end_to_end() {
             "--features",
             "launch-probe",
         ])
-        .output()
+        .reliable_output()
         .expect("cargo runs");
     assert!(
         build.status.success(),
@@ -494,7 +495,7 @@ fn t_native_measured_launch_declares_the_root_end_to_end() {
         .arg(credentials_dir.path())
         .arg("a-passphrase-long-enough-for-the-vault")
         .env_remove(ah_native_root::launch::POLICY_PATH_ENV)
-        .output()
+        .reliable_output()
         .expect("the probe runs");
     assert_eq!(
         unconfigured.status.code(),

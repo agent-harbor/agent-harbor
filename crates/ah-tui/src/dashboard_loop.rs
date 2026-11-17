@@ -7,6 +7,7 @@
 //! It handles user input, updates the view model, and renders the UI.
 //! Dependencies are injected, making this module independent of specific service implementations.
 
+use ah_process_output::ReliableOutput;
 use crossbeam_channel as chan;
 use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -81,6 +82,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     }
     if let Some(source) = deps.inbox.clone() {
         view_model.set_inbox_source(source);
+    }
+    if let Some(source) = deps.account_picker.clone() {
+        view_model.set_account_picker_source(source);
     }
 
     // Start background loading of workspace data
@@ -661,7 +665,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         // Uses tmux_command() to target the correct server (isolated dev or default).
         if let Ok(output) = ViewModel::tmux_command()
             .args(["display-message", "-p", "#{session_name}"])
-            .output()
+            .reliable_output()
         {
             if output.status.success() {
                 let session_name = String::from_utf8_lossy(&output.stdout).trim().to_string();

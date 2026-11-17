@@ -73,6 +73,9 @@ ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
+# Where the drop-in replacements for the protected system binaries are
+# (`sandbox_tools_dir`), found as every other launcher finds them.
+exec-image-compat = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
@@ -386,6 +389,7 @@ vault-tpm = ["ah-vault/tpm"]
 test-mock = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
@@ -404,6 +408,13 @@ ah-account-limits = { workspace = true }
 ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+# Department SaaS Connectors M7f: the launch resolves the union of its
+# connectors' `shield_patterns` in the department registry
+# (`ah_active_proxy::shield::resolve_patterns`), so an unknown name refuses the
+# launch, and the Connector Tool Gateway recognises an `[AH_TKN_…]` token in a
+# tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
+# features only; `llm-api-proxy`, which ah-cli already links, links it too.
+ah-active-proxy = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
@@ -445,6 +456,7 @@ ah-devcontainer = { workspace = true }
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 ah-org-context = { workspace = true }
+ah-recovery-capability = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
@@ -582,6 +594,7 @@ ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
+ah-workspace-template = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
@@ -629,6 +642,10 @@ glob = { workspace = true }
 ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
+# `ah spec bootstrap-index` honours each repository's Git ignore rules
+# (`.gitignore`, `$GIT_DIR/info/exclude`, `core.excludesFile`) with ripgrep's
+# gitignore matcher; every crate it depends on is already in Cargo.lock.
+ignore = "0.4.25"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
@@ -643,6 +660,9 @@ keyring-core = "1.0"
 llm-api-proxy = { workspace = true }
 nucleo-matcher = "0.3"
 once_cell = "1.19"
+# `ah lint` evaluates the declarative milestone-file and Manager Journal
+# schemas (ah-lib/specs/*.schema.toml) with the oq engine.
+oq-core = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`
@@ -683,7 +703,9 @@ sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value` lets the connector gateway relay each tool object of a filtered
+# `tools/list` answer exactly as the connector wrote it (extras/gateway.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 # `security delete-certificate -Z` names a certificate by its SHA-1
 # (`health::proxy_trust::system_trust`).
@@ -693,6 +715,7 @@ shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
+  "postgres",
   "any",
 ] }
 syn = { workspace = true }
@@ -765,6 +788,13 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 # SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
 # password-requiring PostgreSQL cluster for the endpoint broker.
 ah-endpoint-broker = { workspace = true, features = ["test-support"] }
+# Department SaaS Connectors M3: the gateway and proposal tests drive a local
+# stub MCP server and the connector manifests (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
+# `validate_sqlite_cookie_store`'s test drives the importer's source-store check
+# over a WAL-mode store in every side-file state and asserts the profile
+# directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
@@ -794,6 +824,9 @@ ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
 # test-support null task manager, for the thin client to talk to.
 ah-server = { workspace = true, features = ["test-support"] }
+# `session_supervision_registry_single_source` checks the capability report
+# against the recovery capability registry.
+ah-session-supervision = { path = "../ah-session-supervision" }
 # Build-cache sharing, like `ah-core` above: `ah-rest-server` enables it too.
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by

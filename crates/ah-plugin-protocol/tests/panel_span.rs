@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The panel placement hint `span` on the wire (protocol 1.1, PF-AREQ1 in
+//! The panel placement hint `span` on the wire (protocol 1.2, PF-AREQ1 in
 //! `specs/Plugin-Framework.md`): `panel/web/frame` round-trips with and without
 //! it, an unknown value never fails the frame, and a panel declaration keeps it
 //! as a preserved manifest field.
@@ -13,7 +13,7 @@ use serde_json::json;
 
 #[test]
 fn web_frame_round_trips_with_and_without_span() {
-    // With span: the golden 1.1 frame parses into the typed field and serializes
+    // With span: the golden 1.2 frame parses into the typed field and serializes
     // back to the same packet.
     let golden = common::load_golden("panel_web_frame_span");
     let msg: Message = serde_json::from_value(golden.clone()).unwrap();

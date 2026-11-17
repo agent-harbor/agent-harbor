@@ -63,6 +63,7 @@
 //!     response_schema: None,
 //!     expires_in_secs: Some(300),
 //!     visual_handoff_url: Some("https://host.example/screencast/abc".into()),
+//!     answer_by_person: false,
 //! };
 //! let recipient = NotificationRecipient::User("user-1".into());
 //! let resp = request_human_attention(router, recipient, "tenant-A".into(), opts, None).await;
@@ -135,6 +136,13 @@ pub struct RequestHumanAttentionOpts {
     /// embeds) render it as a clickable link.  Sinks that don't render
     /// it (SMS, basic webhook) ignore it.
     pub visual_handoff_url: Option<String>,
+    /// Only the person may answer: marks the notification person-answered
+    /// (`payload.extras.answer_by = "person"`, [`crate::person_answer`]) in
+    /// the insert that creates it, so an ordinary answer (an agent's
+    /// `/respond`, a store write through this crate) is refused. Set for a
+    /// browser handoff, whose `visual_handoff_url` is then the secret the
+    /// person's answer is bound to.
+    pub answer_by_person: bool,
 }
 
 /// Discriminator for the kind of attention being requested.
@@ -332,6 +340,95 @@ pub async fn request_human_attention(
     }
 }
 
+/// [`request_human_attention`] for a host that is **not** the process serving
+/// the response API but shares its notification store — `ah browser
+/// run-script`, publishing into the local daemon's database while the person
+/// answers through the daemon (`specs/Browser-Automation/README.md` §
+/// "`requestHumanAttention` (host bridge)").
+///
+/// The notification is always published with `expect_response = true`: a
+/// handoff waits for the person to say they are done even when the script
+/// wants no payload back ([`RequestHumanAttentionOpts::expect_response`] then
+/// only decides what the script receives, which is the host's business).
+/// `on_published` runs once the notification is persisted and routed, before
+/// the wait, so the host can link the live view and its measurements to the
+/// notification id. The wait reads the store
+/// ([`crate::router::await_response_in_store`]), bounded by
+/// `expires_in_secs` (or [`crate::router::DEFAULT_AWAIT_TIMEOUT`]); the
+/// session's idle TTL is paused for the whole round trip, exactly as in
+/// [`request_human_attention`].
+///
+/// Dropping the returned future (the requester was cancelled) leaves the
+/// notification open; the caller retracts it
+/// ([`crate::router::retract_open_notification`]).
+pub async fn request_human_attention_via_store<F>(
+    router: &crate::router::BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    opts: RequestHumanAttentionOpts,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+    poll_interval: std::time::Duration,
+    on_published: F,
+) -> Result<crate::router::ResolvedNotification, RouterError>
+where
+    F: FnOnce(&crate::model::Notification) + Send,
+{
+    request_human_attention_via_store_with_extras(
+        router,
+        recipient,
+        opts,
+        serde_json::Map::new(),
+        session_ttl_guard,
+        poll_interval,
+        on_published,
+    )
+    .await
+}
+
+/// [`request_human_attention_via_store`] with `extras` added to the
+/// notification's `payload.extras` in the insert that creates it (a key the
+/// bridge writes itself, such as `visual_handoff_url` or `answer_by`, is
+/// never replaced). A browser host the daemon runs for an agent session names
+/// that session here (`crate::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY`),
+/// so the record is attributed from its first moment.
+pub async fn request_human_attention_via_store_with_extras<F>(
+    router: &crate::router::BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    opts: RequestHumanAttentionOpts,
+    extras: serde_json::Map<String, serde_json::Value>,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+    poll_interval: std::time::Duration,
+    on_published: F,
+) -> Result<crate::router::ResolvedNotification, RouterError>
+where
+    F: FnOnce(&crate::model::Notification) + Send,
+{
+    let mut body = build_new_notification(&recipient, &opts);
+    if let Some(own) = body.payload.extras.as_object_mut() {
+        for (key, value) in extras {
+            own.entry(key).or_insert(value);
+        }
+    }
+    body.expect_response = true;
+    if body.expires_at.is_none() {
+        body.expires_at = Utc::now().checked_add_signed(
+            chrono::Duration::from_std(crate::router::DEFAULT_AWAIT_TIMEOUT)
+                .unwrap_or_else(|_| chrono::Duration::seconds(300)),
+        );
+    }
+    let deadline = body.expires_at;
+    let _ttl_guard = TtlPauseGuard::new(session_ttl_guard);
+    let notification = router.publish(body).await?;
+    on_published(&notification);
+    crate::router::await_response_in_store(
+        router.store(),
+        router.org_id(),
+        notification.id,
+        deadline,
+        poll_interval,
+    )
+    .await
+}
+
 /// Build the [`NewNotification`] body the router consumes from a
 /// [`RequestHumanAttentionOpts`].  Pulled out so tests can assert the
 /// exact shape without round-tripping through a router.
@@ -350,6 +447,12 @@ pub fn build_new_notification(
         extras.insert(
             "visual_handoff_url".to_string(),
             serde_json::Value::String(url.clone()),
+        );
+    }
+    if opts.answer_by_person {
+        extras.insert(
+            crate::person_answer::ANSWER_BY_EXTRAS_KEY.to_string(),
+            serde_json::Value::String(crate::person_answer::ANSWER_BY_PERSON.to_string()),
         );
     }
     let extras = serde_json::Value::Object(extras);
@@ -502,6 +605,7 @@ pub async fn desktop_request_human_attention(
         response_schema: opts.response_schema,
         expires_in_secs: opts.expires_in_secs,
         visual_handoff_url,
+        answer_by_person: false,
     };
 
     request_human_attention(router, recipient, org_id, inner, session_ttl_guard).await
@@ -963,6 +1067,7 @@ mod tests {
             response_schema: None,
             expires_in_secs: None,
             visual_handoff_url: Some("https://host.example/screencast/abc".to_string()),
+            answer_by_person: false,
         }
     }
 

@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA13 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -95,6 +95,58 @@ Rules for every milestone:
   For any of these, print =FSA<ID> NEEDS-OPERATOR: <what>= and wait.
 - *Progress markers:* print =FSA<ID> DONE=, =FSA<ID> BLOCKED: <reason>=, and
   =<host> QUEUE DONE= when the host's queue is finished.
+
+* Decisions on the fsa-corpus driver's open questions (2026-11-16)
+
+The nixos-ci-bare-002 driver (workspace =~/ah/fsa-corpus=, queue FSA1 FSA2
+FSA7 FSA7b, its window closed about 2026-11-06) left three questions for the
+operator. The operator asked the gpu-server-002 driver to decide them by the
+specs:
+
+- *Install the repro-managed git hooks in that checkout: yes, done.* The
+  root AGENTS.md says Git hooks are owned by =repro hooks ensure --vcs=, and
+  the shared agent instructions make the pre-push hook the reproducibility
+  gate. The checkout had only the dev shell's prek hooks, so its pushes
+  published no lock records. The driver held back because the change affects
+  the whole workspace, but no other session used that workspace.
+  =direnv exec . repro hooks ensure --vcs= ran on 2026-11-16, with the
+  workspace's pinned =repro=. The root, =agent-harbor= and =infra= now have
+  the managed pre-commit, pre-push, post-commit, post-merge and post-checkout
+  hooks. In =agent-harbor= the dev shell's prek hooks remain, chained as
+  =.repro-local=. The record store =.repro/records= was already checked out
+  (2026-10-26).
+- *Publish a lock from that checkout with =repro ws lock=: no.* A lock
+  records the sibling revisions for the commit that publishes it, under
+  =locks/<project>/<repo>/=, and CI resolves siblings from the newest lock
+  (root AGENTS.md, "Locking and pinning"). That checkout's =infra= and
+  =nixpkgs= are older than the published lock. Publishing from it would make
+  the newest agent-harbor lock pin stale siblings for every workspace. The
+  driver's commits have long been superseded on =agents= by commits whose
+  pushes published current locks, so no record is missing. Future pushes from
+  that checkout pass the gate, which publishes their locks.
+- *May a repository's config set the =[credentials]= registry keys? No, for
+  the security-relevant ones.* These are =storage-path=,
+  =[credentials.crypto]= (the Argon2id cost) and =[credentials.minting]=,
+  from
+  =issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org=.
+  Configuration.md § "Security-critical keys and the monotonic policy floor"
+  lets an untrusted scope (a repository's =.agents/config.toml=) only narrow
+  security-critical keys, and its list says "at least". A key that redirects
+  where credentials are written, or lowers their encryption cost, is
+  security-critical by that rule's purpose.
+  Vault-Account-Credentials-Operations.md mints only for accounts listed in
+  "this device's user configuration". Decided:
+  - the three keys are honoured only from trusted scopes;
+  - a value from an untrusted scope is ignored and reported by
+    =ah config --explain-security=, as untrusted routing tables are;
+  - the Argon2id parameters may only be raised by a lower-trust scope;
+  - =default-accounts=, =selection-strategy=, =proxy-auto-switch= and
+    =[credentials.auto-verify]= stay ordinary preferences.
+
+  Implementing it amends Configuration.md's security-critical list and
+  changes =CredentialsConfig::from_resolved_config= to read the keys from the
+  trusted layers. That is credentials work outside the FSA milestones, so it
+  is recorded on the issue for the operator to assign.
 
 * Milestones
 
@@ -5642,7 +5694,7 @@ the archived resume).
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
 :status: in_progress
-:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13
+:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13 SDS3
 :complexity: medium
 :END:
 
@@ -5797,6 +5849,19 @@ decisions:
 The backfill continues meanwhile; the hub is upgraded once more after
 FSA10–FSA12, before FSA9.
 
+
+*Operator decisions (2026-11-12, Zahary Karadjov): FSA8 waits for SDS3.*
+FSA13 measured the blind index at 339 bytes a row, about 340-360 GB for the
+fleet's history, more than the hub holds
+(=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=).
+The blind index is being replaced: SDS3's page-encrypted =history.sqlite=
+with FTS5 (=2026-10-16-Sensitive-Data-Sources= SDS3, in progress;
+Encrypted-Chat-History-Database.md "Planned Changes"). So the compact
+blind-index layout first chosen that day is dropped as wasted work. The rest
+of the fleet backfill, and FSA9, which needs the search, wait until SDS3's
+FTS5 store runs on the hub, with the capacity re-estimated under FTS5 then.
+gpu-server-002's sessions already on the hub (about 1,900) stay. Until then
+this host does the index-independent work: FSA10b, then FSA12.
 
 ** FSA10: Session properties instead of the imported marker
 :PROPERTIES:
@@ -6291,7 +6356,7 @@ its own owners; a shared ledger for replicas (stated limits).
 
 ** FSA13: Hub: import writes never block request handling
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA5 FSA6
 :complexity: medium
 :END:
@@ -6321,28 +6386,304 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   throttling bytes on the client does not help.
 
 *** Deliverables
-- [ ] Find the contended resource with evidence: the SQLite writer lock,
+- [X] Find the contended resource with evidence: the SQLite writer lock,
   pool wait or a transaction that spans an append and its indexing, and
   whether introspection itself writes (a last-used update, for example).
-- [ ] The hub serves authentication and token introspection independently of
+- [X] The hub serves authentication and token introspection independently of
   import writes. Import transactions are bounded: indexing runs in bounded
   batches or off the request path. Auth reads never wait behind them. If a
   server-side admission limit on imports is needed, Fleet-Session-Archive.md
   §3 "Bulk import" states it. Spec amended first.
 - [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
-  stated, or the growth is explained.
-- [ ] Blind-index growth: rows and bytes per indexed session are measured
+  stated, or the growth is explained. (Partly: one rebuild in memory at a
+  time; the hub's 1.1 GiB growth is not reproduced locally, see below.)
+- [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)
   is recorded here before FSA8 enables more hosts.
-- [ ] Test: a load test against a real server runs an import at the
+- [X] Test: a load test against a real server runs an import at the
   importer's default limits while it probes token introspection. Every
   probe answers within a stated bound (p99 under 100 ms, for example); it
   fails before the fix.
 
 *** Verification
-- test_name: an import under load leaves token introspection responsive (ah-rest-server)
-  description: Import at default limits with concurrent introspection probes; p99 within the stated bound
+- test_name: an_import_under_load_leaves_token_introspection_responsive (ah-cli, =tests/session_import_load.rs=)
+  description: The real =ah session import --upload --all= at the default =[import]= limits into a real single-user SQLite server with upload-time indexing, twelve concurrent REST writers, introspection probed every 20 ms; every probe active, p99 ≤ 250 ms, worst ≤ 2 s. In ah-cli rather than ah-rest-server because it runs the real importer binary.
+  status: passing (fails before the fix: p99 714 ms, worst 7.2 s)
+
+*** Implementation Details
+
+Done on gpu-server-002's checkout (this host, Linux, 24 cores), 2026-11-07,
+on servers the test starts in temporary directories; the hub, the fleet's
+import state and the native stores were not touched.
+
+*Diagnosis.* The load test (=crates/ah-cli/tests/session_import_load.rs=)
+runs the real importer at its defaults (2 sessions at once, 4 MiB/s, low
+priority) over a deterministic synthetic Claude Code store into a real
+single-user server on a SQLite file, with =index_recordings_on_upload= on
+as =ah server start= runs the hub and the server on a runtime of its own
+with two workers. It probes introspection, =/healthz= (no database), a read
+through the server's shared pool and a read on a SQLite connection of its
+own, each every 20 ms. A temporary timing patch (removed) timed each phase
+of a finalize's rebuild.
+- Introspection does not write: two token lookups (the service token, then
+  the device token), each through =portable()=, which acquires a pooled
+  connection to probe the backend before the query. Four acquisitions of the
+  shared pool per request.
+- An imported session's appends do not index; its finalize rebuilt the
+  whole entry (=index_session_full=) in one tenant transaction: write the
+  entry row, delete the session's rows, insert every token (24,000-69,000
+  rows a session here). Per rebuild in the debug build: read 0.1-1.3 s
+  (blocking pool), then on an async worker the seal 0.06-0.8 s and the
+  tokenizing 0.4-2.8 s, then 0.35-4.2 s of inserts and a 0.1-3.8 s commit:
+  SQLite's writer held 2-14 s per session.
+- Import alone (12 sessions, 56 MB): introspection p99 97 ms, worst 367 ms;
+  =/healthz= worst 345 ms (the CPU on the async workers); reads through the
+  shared pool worst 80 ms. A fast host with an idle hub does not stall.
+- With twelve REST writers (device-token issues every 200 ms each, as the
+  fleet's devices and executors write to the hub): introspection p99 4.0 s,
+  worst 8.8 s; shared-pool read worst 8.65 s; read on an own connection
+  worst 150 ms; =/healthz= worst 250 ms; writers worst 10.5 s. So the wait
+  is the shared pool (ten connections): while the rebuild holds the writer,
+  every other writer waits (=busy_timeout= 60 s) holding its connection,
+  the pool runs dry, and reads queue for it, introspection among them. Not
+  the WAL itself (an own connection reads at once), not CPU (=/healthz=
+  stays under 0.4 s). The hub's 30 s stalls of 2026-11-06 are the pool's
+  30 s acquire timeout; its daemon has many writers of its own.
+
+*Fix.* Spec first (amendments below), then:
+- =Database::read_pool= (=crates/ah-local-db/src/connection.rs=): on a
+  SQLite file, a lazily connected pool of four connections under the
+  runtime pragmas and =PRAGMA query_only=, which no writer holds; on
+  PostgreSQL and in-memory SQLite, the shared pool. Introspection and the
+  service-token check (=authenticate_service=, also used by the
+  registration and account-limits observation routes) read through it
+  (=handlers/llm_proxy.rs= =read_store=). Strong reads: a WAL read
+  transaction sees every commit before it.
+- Rebuilds (=crates/ah-rest-server/src/session_index.rs=,
+  =chat_history/session_index.rs=): =prepare_session_index= (render, seal,
+  tokenize) on the blocking pool; =replace_session_index_in_batches= writes
+  the entry row first, marked =PENDING_SOURCE_SEQ= (-1), then the tokens the
+  index lacks and the removal of those the entry lost, in transactions of at
+  most 1,000 rows (=SESSION_INDEX_WRITE_BATCH_ROWS=), 100 ms apart on SQLite
+  (its busy handler polls instead of queueing, so back-to-back batches
+  starved waiting writers: worst 14.9 s in a run without the pause), and
+  last sets the recording sequence (guarded by the entry's content hash);
+  one rebuild at a time per server (=SessionIndexService::rebuild_turn=,
+  taken after the events lock). The entry row goes first because the blind
+  index has a foreign key to it on PostgreSQL: a first version wrote it last,
+  and =hosted_session_index_is_tenant_scoped_under_the_request_role= caught
+  the violation. A rebuild that stops part-way leaves the entry marked, and
+  catch-up rebuilds it. "Never twice" holds: a rebuild still replaces the
+  entry, and rows are keyed per session. Live appends'
+  =append_session_index= is bounded by the append's 256 frames; an append to
+  a pending entry keeps it pending (added in review, below).
+  PostgreSQL takes the same path without the pause; its tenant transaction
+  per batch is the same signed transaction as before.
+- After (8 sessions, 28 MB, 12 writers, the final code): introspection p99
+  21 ms, worst 275 ms; =/healthz= worst 104 ms; shared-pool read worst
+  439 ms; writers p99 1.4 s, worst 3.7 s (before: p99 6.8 s, worst 7.8 s);
+  the import took 114 s instead of 84 s (the finalize waits for the index,
+  which is the admission limit). An earlier revision (entry row last, no
+  pause before the first batch) measured p99 72 ms, worst 673 ms. Before
+  (the same test with =handlers/llm_proxy.rs= and =session_index.rs= of
+  HEAD, restored after, sha256 verified): p99 714 ms, worst 7.2 s, FAIL.
+
+*Memory.* This test's process (server, probes and test) went from 182 MB
+to a peak of 331 MB before the fix and from 180 MB to 369 MB after, over
+28 MB of uploads; it does not grow with the session count the way the hub's
+400 MiB to 1.5 GiB did. Bounded after the fix: one rendered entry at a time
+(at most 16 MiB of turn text, its sealed payload, and up to 327,680 tokens
+with their word and 3-gram sets, of the order of 100 MB for the largest
+entry), against two at once before (the importer's concurrency) and more
+with several hosts. Not explained: whether the hub's growth is the
+allocator keeping freed rendering buffers (macOS), SQLite page caches of
+the daemon's many pools, or something the daemon holds per session; that
+needs a heap profile on the hub during a throttled run.
+
+*Blind-index growth and capacity.* Measured with =dbstat= after the load
+test: 394,598 rows for 8 sessions (49,000 a session; 25,000-69,000), 133.7
+MB, 339 bytes a row over four B-trees (rowid table 100 B, primary-key
+index 71 B, =idx_chat_blind_index_session= 52 B,
+=idx_chat_blind_index_org_token= 115 B), 30 times the 4.4 MB of sealed
+entries. The hub's 56.5 million rows after 1,900 sessions are 29,700 a
+session, within the design (distinct words, at most 65,536, and distinct
+3-grams, at most 262,144, per session; no duplication, no n-gram
+explosion), and at 339 B a row 19.2 GB, 97% of its 19.7 GB database. The
+rows are as specified; the bytes are not: the spec's table is =WITHOUT
+ROWID= with one secondary index, the migration's is a rowid table with
+=org_id= and two full secondary indexes, each repeating the 36-character
+session id. Fleet estimate: about 34,000 importable sessions outside
+home-pc (FSA1/FSA2 final audits: about 26,500 on the eight Linux hosts,
+2,300 on eli-pc, 3,600 on m4, an estimated 2,000 on m1 and m3), about 85 GB
+of native stores: about 1.0 billion rows, about 340 GB of blind index
+(scaling the hub's 19.7 GB per 4.7 GB of native transcripts by bytes: about
+360 GB). The hub cannot hold it; recorded as
+=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=
+with the options (compact layout, lower caps, SDS3's FTS5), which need a
+human decision before FSA8 enables more hosts.
+
+*Spec amendments.*
+- Fleet-Session-Archive.md §4, new item "How a rebuild writes (FSA13)":
+  prepared on the blocking pool; tokens in transactions of at most 1,000
+  rows with a 100 ms pause between them on SQLite; the entry row first,
+  marked as covering no recording sequence, and the sequence last; one
+  rebuild at a time per server; a finalize answers once its rebuild is
+  written. Why: one transaction per entry held SQLite's only writer for
+  seconds and starved the pool (above).
+- Fleet-Session-Archive.md §3 "Bulk import", new item "Limits on the server
+  (FSA13)": the server does not rely on the hosts' =[import]= limits; the
+  rebuild turn is its admission limit; appends are not limited;
+  authentication and introspection read through the read pool. Why: a host
+  at the defaults, or several at once, could starve introspection.
+- REST-Service/API.md § "Remote LLM Proxy", the introspection route:
+  introspection and the service-token check only read, through
+  =Database::read_pool=. Why: the proxy fails closed on a stall.
+- None to Encrypted-Chat-History-Database.md: the layout difference is
+  recorded as the issue above, not decided.
+
+*Tests.* All through the =just= recipes, on gpu-server-002:
+- =just test-rust-package ah-local-db=: 773 of 773 (with the two new tests,
+  =the_read_pool_answers_while_writers_hold_the_shared_pool= and
+  =a_replacement_in_batches_equals_one_in_a_single_transaction=; the second
+  re-run alone after the entry-first change: 1 of 1).
+- =just test-rust-package ah-rest-server -E 'binary(=llm_proxy_tokens) |
+  binary(=session_import_api) | binary(=draft_store_request_role_pg) |
+  test(session_index) | test(llm_proxy) | test(recording)'=: 146 of 146,
+  the PostgreSQL =hosted_session_index_is_tenant_scoped_under_the_request_role=
+  included (it failed on the entry-last revision: the foreign key).
+- =just test-rust-package ah-cli -E 'binary(=session_search_server) |
+  binary(=session_import_upload) | binary(=session_import_load)'=: 23 of 23
+  (=repeated_appends_and_finalizes_never_index_an_event_twice= among them).
+- The load test before the fix: FAIL (above); after: PASS.
+- clippy =-D warnings= on ah-local-db, ah-rest-server and ah-cli with
+  tests; rustfmt on the changed files; prek on the changed files.
+*Review (2026-11-11).* A reviewer verified the work on gpu-server-002 and
+changed one thing.
+- Fixed: a live append to an entry marked pending (a rebuild in batches still
+  writing it, or one that stopped part-way) set the append's recording
+  sequence on it. The entry then looked complete while its blind index
+  lacked rows, and the rebuild could still delete rows the append's text
+  also has, so catch-up would never repair it. =append_session_index= now
+  keeps a pending entry pending, and the next catch-up rebuilds it. New test
+  =an_interrupted_replacement_stays_in_the_backlog_until_one_completes=
+  (ah-local-db): a SQLite trigger stops a replacement after a few batches;
+  the entry stays pending and in the backlog, an append keeps it there, and
+  one completed replacement takes it out with exactly the rows of a
+  one-transaction replacement. It fails if the pending marker is dropped
+  (sequence 1 instead of -1) and if the append fix is reverted (2 instead
+  of -1). The load test now also asserts that all eight entries are
+  complete when the import ends.
+- Spec amendment: Fleet-Session-Archive.md §4 "How a rebuild writes" now
+  says that a live append to a marked entry keeps it marked. Why: without
+  this, an append racing a rebuild leaves an incomplete index that no
+  catch-up repairs.
+- The load test, re-run: the final code PASS (introspection p99 35 ms, worst
+  436 ms; writers worst 4.3 s). The code before the fix (=llm_proxy.rs= and
+  =session_index.rs= of HEAD, restored, sha256 verified) FAIL (p99 4.0 s,
+  worst 7.0 s). Introspection on the shared pool only FAIL (p99 573 ms,
+  worst 1.6 s). Unbounded batches (one transaction per rebuild) PASS for
+  introspection (p99 112 ms, worst 526 ms), with other writers worse (worst
+  7.3 s): the read pool carries the introspection bound. Batching protects
+  the other writers, and no test asserts that, because their latency
+  differs too little between runs to bound.
+- Checked: the read pool's =query_only= refuses writes (unit test). A token
+  is introspected right after it is issued (the load test's first probe,
+  every probe =active=). PostgreSQL and in-memory SQLite read through the
+  shared pool, unchanged. The rebuild turn is taken after the events lock,
+  and nothing holds the turn while it waits for a lock, so it cannot
+  deadlock. The importer's REST client sets no request timeout (connect
+  only), so a finalize waiting for its turn does not time out on the client.
+  The 100 ms pause applies only to SQLite.
+- Not covered: two server processes that share a PostgreSQL database and
+  rebuild the same session at once are no longer serialized, because the
+  turn is per process. Interleaved batches could delete rows that the other
+  rebuild wants. This needs two rebuilds of different recordings of one
+  session at the same moment, which a re-import prevents by deleting the
+  entry under the events lock.
+- What remains: the hub upgrade (=FSA13 NEEDS-OPERATOR: upgrade the hub on
+  macbook-2012 to this fix=), and then one throttled host backfills while
+  introspection is watched. The memory deliverable is partly met: one
+  rendered entry at a time, but the hub's growth is neither reproduced nor
+  explained, and needs a heap profile on the hub. The blind-index storage
+  layout needs an operator decision
+  (=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=)
+  before FSA8 enables more hosts. FSA13 stays =in_progress=.
+- Tests on the final code: =just test-rust-package ah-local-db=, 774 of
+  774. =just test-rust-package ah-rest-server= over the binaries
+  =llm_proxy_tokens=, =session_import_api= and
+  =draft_store_request_role_pg= and the tests named =session_index=,
+  =llm_proxy=, =recording=, =auth= and =session_search=: 288 of 288,
+  PostgreSQL included. =just test-rust-package ah-cli= over
+  =session_search_server= and every =session_import*= binary, the load test
+  among them: 44 of 44. clippy =-D warnings= with tests on ah-local-db,
+  ah-rest-server and ah-cli; =cargo fmt --check=; prek on the changed files.
+  After merging =origin/agents= (584 commits, some of them in the same
+  files): ah-local-db's =session_index=, =read_pool=, =llm_proxy= and
+  =connection= tests 56 of 56, the same ah-rest-server selection 305 of 305,
+  the same ah-cli selection 44 of 44, and clippy clean.
+*Merged with #676 (2026-11-12).* =origin/agents= rebuilt a session's blind
+index by difference in one transaction (=2e508201fbe=, #676). Both sides
+wrote only the difference; the merge keeps FSA13's protocol (entry row
+first and pending, batches of at most 1,000 rows with the SQLite yield, the
+covered sequence last, one rebuild at a time) and takes #676's statements
+for it: one helper, =token_difference=, reads the session's rows through
+=idx_chat_blind_index_session= (=session_id= alone, the tenant filtered in
+Rust) for both =replace_session_index= and
+=replace_session_index_in_batches=, and =delete_tokens= deletes a stale row
+by its full key with =delete_tokens_sql=. FSA13's own =session_tokens= query
+(=session_id = ? AND org_id = ?=, which SQLite plans on the tenant's range
+without =sqlite_stat1=) is gone, and =delete_session_index= writes =+org_id=
+on SQLite. New test =a_rebuild_in_batches_writes_only_the_tokens_that_changed=
+carries #676's write bound to the batched path; Fleet-Session-Archive.md §4
+"How a rebuild writes" now names the read by session and the delete by key.
+Tests after the merge: =just test-rust-package ah-local-db= 785 of 785;
+the ah-rest-server selection of the review, PostgreSQL included, 319 of 319;
+ah-cli =session_search_server=, =session_import_upload= and
+=session_import_load= 23 of 23 (the load test passes its bound); clippy
+=-D warnings= on the three crates with tests; =cargo fmt --check=.
+
+*Hub upgraded (2026-11-16, operator).* The hub on macbook-2012 runs dotfiles
+pin 21 (agent-harbor =0957d4d60c=), which contains FSA13's landing
+=0548aafc7ed6=. The =NEEDS-OPERATOR= hub step is done. What remains in FSA13:
+the memory deliverable (a heap profile of the hub during a throttled run).
+The throttled check of introspection under a backfill belongs to FSA8, which
+waits for SDS3 (operator decision, 2026-11-12). FSA13 stays =in_progress=
+until the memory deliverable is met.
+
+** FSA10b: FSA10's hosted backfill moves into ah-migrate
+:PROPERTIES:
+:status: planned
+:depends_on: FSA10
+:complexity: small
+:END:
+
+Operator decision (2026-11-12, Zahary Karadjov). FSA10's PostgreSQL
+migration =20261107000100_sessions_recording_generation= copies imported
+sessions' generations into =sessions.recording_generation= inside a =DO=
+block that lifts FORCE row-level security. The =dev= migration range check
+refuses that, as FSA10's review found (Fleet-Session-Archive.md §8). The
+copy moves out of the migration chain into =ah-migrate=, which runs with the
+rights to lift FORCE RLS; the schema migration only adds the column. No check
+is weakened.
+
+*** Deliverables
+- [ ] Spec first (Fleet-Session-Archive.md §3 "Session properties" and §8,
+  docs/Database-Migrations.md if it lists data steps): the hosted backfill
+  is an =ah-migrate= data step, idempotent, run once after the schema
+  migration; the §8 open question is closed.
+- [ ] The PostgreSQL migration only adds the column and its constraint, and
+  passes the =dev= range check run locally. The SQLite migration keeps its
+  backfill (covered by the approved exception); if the range check refuses
+  it, the same move applies to it.
+- [ ] The =ah-migrate= step converts every marked row exactly once, under the
+  real migration login rather than the superuser, so FORCE RLS is
+  exercised. A test proves it on PostgreSQL, together with the step's
+  idempotence and the restore of FORCE.
+
+*** Verification
+- test_name: the FSA10b ah-migrate step and the dev range check
+  description: The PostgreSQL migration passes the range check; ah-migrate converts marked rows under the migration login, idempotently
   status: pending
 
 ** FSA12: Tenant-scoped personal chat history

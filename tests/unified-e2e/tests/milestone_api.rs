@@ -12,6 +12,7 @@
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{DEFAULT_TENANT_ID, Database, PoolConfig, SessionStore, TenantContext};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     CreateTaskRequest, MilestoneProgressResponse, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType,
@@ -100,8 +101,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 /// Initialize a git repo with an initial commit.
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
-        let output =
-            std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .reliable_output()
+            .unwrap();
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -479,7 +483,7 @@ async fn test_milestone_progress_multiple_files() {
         std::process::Command::new("git")
             .args(args)
             .current_dir(&workspace_dir)
-            .output()
+            .reliable_output()
             .unwrap()
     };
     run_git(&["add", "."]);

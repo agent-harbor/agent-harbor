@@ -9,19 +9,33 @@ a loaded host. On a busy branch another session often lands a push while the
 gate runs; the remote then rejects ours, the session merges or rebases onto
 the new tip, and the retry used to lint the whole workspace again although the
 tree it had checked passed and only the incoming change was new. This script
-remembers passing runs and uses them to narrow the retry:
+remembers passing runs, uses them to skip what needs no lint, and says what a
+push reaches:
 
 1. A push of a tree that already passed with the same lint inputs (``key``)
    lints nothing.
 2. A push whose tree is exactly the clean merge of a commit that passed with
-   the remote tip being pushed to (``git merge-tree --write-tree <passed>
-   <remote>`` yields ``HEAD^{tree}``), which covers a merge and a rebase that
-   needed no hand edits, lints the packages the difference from the passed
-   tree touches, plus their reverse dependencies: the commit-scoped selection
-   of scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
-   applied to that difference, widened by the packages that compile a changed
-   non-Rust file (see ``compile_time_readers``), which that selection, made
-   for ``.rs`` and ``Cargo.toml`` paths, never sees.
+   the remote tip being pushed to, or with a parent of the pushed commit
+   (``git merge-tree --write-tree <passed> <remote>`` yields
+   ``HEAD^{tree}``), which covers a merge and a rebase that needed no hand
+   edits, also when the remote moved again after the fetch (prek then
+   reports an older base as the remote tip), lints nothing when the
+   difference from the passed tree reaches no package, and otherwise the
+   whole workspace, after naming the packages it reaches: those it touches
+   plus their reverse dependencies, the commit-scoped selection of
+   scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
+   applied to that difference, widened by the packages that compile a
+   changed non-Rust file (see ``compile_time_readers``), which that
+   selection, made for ``.rs`` and ``Cargo.toml`` paths, never sees.
+   Linting those packages alone (``-p`` each) was slower (issue #688): with
+   ``--no-deps``, cargo builds the members outside the list as plain
+   dependencies, with features unified over the list, which the whole
+   workspace runs never left in the target directory. A retry reaching 35
+   members took 1233 s and 1960 s that way on a warm target directory, where
+   ``--workspace`` re-checked the same 35 in 582 s. ``--workspace`` re-checks
+   the crates whose files changed on disk: after a merge, those the incoming
+   change reaches; after a rebase, which writes our changed files again,
+   ours and their dependents too.
 3. Anything else lints the whole workspace, unless the push changes no file
    a workspace member compiles: the difference between the remote tip prek
    reports (``PRE_COMMIT_FROM_REF``) and the pushed commit, read the same way
@@ -31,24 +45,28 @@ remembers passing runs and uses them to narrow the retry:
    push (``always_run``): the ``files`` pattern it once had saw only ``.rs``
    and Cargo paths, so a push that changed only a file a crate compiles
    (``include_str!``, a build script's input) or only deleted a source was
-   never linted. A push whose change does reach a member, and that touches
-   (adds, changes or deletes) a path the ``files`` pattern matched
-   (``RUST_PATH``), lints the whole workspace as before; one that touches
-   none, so only non-Rust files a member compiles, lints the members that
-   selection names, plus their reverse dependencies, or the whole workspace
-   when the selection falls back to it. That narrowed run checks part of
-   the tree, so it is recorded only when the remote tip's tree is itself a
-   recorded pass. A change to the hook configuration or to a script the
-   hook entry runs (``HOOK_INPUTS``) selects the whole workspace wherever a
-   change is read (here and in 2): no crate compiles those files, yet they
-   decide what clippy checks and how.
+   never linted. A push whose change does reach a member lints the whole
+   workspace, naming the members it reaches. A change to the hook
+   configuration or to a script the hook entry runs (``HOOK_INPUTS``)
+   selects the whole workspace wherever a change is read (here and in 2):
+   no crate compiles those files, yet they decide what clippy checks and
+   how.
 
 When ``cargo metadata`` fails, the plan is the whole workspace, unrecorded,
 and the gate prints one line saying what to do: the command that checks out
 the submodule cargo could not read (``git submodule update --init
 platform``), or cargo's first error line.
 
-Only a push narrows: the hook outside ``git push`` (CI runs it with
+0. A push of a branch registered with the landing queue (an active entry
+   in the record store's ``landing/agent-harbor/branches/``) lints nothing.
+   The queue lands it on ``agents`` with its own push of the merged batch,
+   and that push runs the whole-workspace lint once (scripts/land_queue.py,
+   metacraft-dev-guidelines ``policies/agents-landing-queue.md`` §1). Every
+   other push is gated as below: a direct push to ``agents``, and a push of
+   any unregistered branch. Without a readable store nothing is registered,
+   so the push is gated (fail closed).
+
+Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
 workspace, and in CI (``GITHUB_ACTIONS`` set; the dev shell exports ``CI=1``
 on every host, so ``CI`` cannot tell) nothing is read or written.
@@ -84,8 +102,8 @@ The cache lives in the repository's common git directory
 (``$(git rev-parse --git-common-dir)/ah-clippy-push-gate``), shared by every
 worktree: an entry is addressed by its full key plus tree, with the checkout
 path normalised out, so a pass recorded in one worktree is equally valid in
-another, and the reviewer's or a sibling worktree's pass narrows this one's
-retry. Entries are written whole to a temporary file and renamed into place,
+another, and the reviewer's or a sibling worktree's pass lets this one's
+retry skip. Entries are written whole to a temporary file and renamed into place,
 so concurrent writers never expose a partial entry. An entry that does not
 parse, whose digest or file name does not match its content, or whose key or
 format differs is a miss; so is an unreadable directory. Nothing but a
@@ -93,18 +111,31 @@ successful lint writes an entry. An entry older than ``MAX_AGE_SECONDS``
 (by the time it records) is a miss and is pruned, and at most
 ``MAX_ENTRIES`` are kept, the oldest dropped first.
 
-Usage, from the hook entry::
+A push the remote has moved past is refused before any of this: the
+`remote-tip-current` hook, the first pre-push hook, runs ``remote-tip``
+(see ``remote_moved``).
 
+Usage, from the hook entries::
+
+    clippy-push-gate.py remote-tip
     clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
+    clippy-push-gate.py outcome --status S --seconds T -- CARGO_PACKAGE_ARGS...
+    clippy-push-gate.py report
     clippy-push-gate.py warn-stale-submodules
 
 ``plan`` prints one line: ``skip``, or a record token (``-`` when the run must
 not be recorded) followed by the cargo package arguments. ``record`` stores a
 pass after clippy succeeded. Neither ever fails the hook by itself: a plan
 that cannot be computed lints the whole workspace, unrecorded, and a record
-that cannot be written is reported and dropped. ``warn-stale-submodules``
-prints the stale-submodule warning, or nothing, and always exits 0.
+that cannot be written is reported and dropped. ``outcome`` says how the
+clippy run ended and how long it took. Every line the gate prints during a
+push also goes to the push's report, which ``report`` (the verbose
+`clippy-push-gate-report` hook) prints and removes, since prek hides the
+output of a passing `clippy-workspace` (see ``_start_report``).
+``warn-stale-submodules`` prints the stale-submodule warning, or nothing, and
+always exits 0. ``remote-tip`` exits 1, saying why, when the push will be
+rejected because the remote branch moved, and 0 otherwise.
 """
 
 from __future__ import annotations
@@ -142,6 +173,33 @@ _FUTURE_SLACK_SECONDS = 3600
 #: How many passes with the current key are tried as the base of a merge.
 MAX_CANDIDATES = 16
 CACHE_DIR_NAME = "ah-clippy-push-gate"
+#: Always gated, registered or not: the queue's own push lands here (rule 0).
+GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
+
+
+def registered_with_the_queue(destination: str) -> bool:
+    """Whether ``destination`` (``refs/heads/<branch>``) is an active landing-queue registration.
+
+    Read from the workspace's local record-store checkout, without a fetch: a
+    session registers its branch through that checkout. Anything unreadable
+    (no store, no scripts/land_queue.py, a malformed entry) answers False, so
+    the push is gated.
+    """
+
+    if not destination.startswith("refs/heads/"):
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location("land_queue", ROOT / "scripts" / "land_queue.py")
+        land_queue = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("land_queue", land_queue)  # its dataclasses resolve their module
+        spec.loader.exec_module(land_queue)
+        store_path = land_queue.find_store(Path.cwd())
+        if store_path is None:
+            return False
+        reg = land_queue.Store(store_path, land_queue.REPO).registration(destination.removeprefix("refs/heads/"))
+        return reg is not None and reg.state == "active" and reg.target == land_queue.TARGET
+    except Exception:  # noqa: BLE001 - any failure means "not registered": gate the push
+        return False
 
 #: Tree paths the hook runs that the crate selection does not count as global.
 #: Their blobs are part of the key, so a change to one (in the pushed tree or
@@ -151,6 +209,9 @@ HOOK_SCRIPTS = (
     "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
+    # Rule 0 reads the landing-queue registry through it, so it decides
+    # which pushes are linted at all.
+    "scripts/land_queue.py",
 )
 #: Lint inputs that no crate compiles: the hook configuration (the entry, its
 #: arguments, features and excluded crates) and every script the entry runs
@@ -175,8 +236,85 @@ _KEY_ENV = re.compile(r"^(?:CARGO_|RUST)")
 _HEX = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
+#: This push's report, which every ``_log`` line is copied to (see ``_start_report``).
+_REPORT: Path | None = None
+#: A report the `clippy-push-gate-report` hook never printed (an interrupted
+#: push) is removed after this long.
+_REPORT_MAX_AGE_SECONDS = 24 * 3600
+
+
 def _log(message: str) -> None:
-    print(f"clippy-push-gate: {message}", file=sys.stderr)
+    line = f"clippy-push-gate: {message}"
+    print(line, file=sys.stderr)
+    if _REPORT is not None:
+        try:
+            with _REPORT.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+        except OSError:
+            pass
+
+
+def _report_path() -> Path | None:
+    """Where this push's report lives: in the cache directory, named by the pushed commit."""
+
+    pushed = os.environ.get("PRE_COMMIT_TO_REF")
+    commit = _commit(pushed) if pushed else None
+    return None if commit is None else cache_directory() / f"report-{commit}.log"
+
+
+def _start_report(fresh: bool) -> None:
+    """Copy what ``_log`` says from here on into this push's report.
+
+    prek shows a hook's output only when it fails or is `verbose`, and the
+    `clippy-workspace` hook is neither on a passing push (a verbose one would
+    print every crate cargo checks), so a push whose lint passed and that the
+    remote then rejected showed no decision (issue #688). The verbose
+    `clippy-push-gate-report` hook, which runs after it, prints the report
+    (``print_report``). ``plan`` starts it ``fresh``; the later actions of the
+    same push add to it. Nothing outside a push, and nothing in CI, has one.
+    """
+
+    global _REPORT
+    if os.environ.get("GITHUB_ACTIONS"):
+        return
+    try:
+        path = _report_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if fresh:
+            path.write_text("", encoding="utf-8")
+        elif not path.exists():
+            return
+    except (OSError, subprocess.CalledProcessError):
+        return
+    _REPORT = path
+
+
+def print_report() -> None:
+    """The `clippy-push-gate-report` hook: print this push's report, then remove it."""
+
+    path = _report_path()
+    if path is not None and path.exists():
+        print(path.read_text(encoding="utf-8"), end="")
+        path.unlink(missing_ok=True)
+    now = time.time()
+    for stale in cache_directory().glob("report-*.log"):
+        try:
+            if now - stale.stat().st_mtime > _REPORT_MAX_AGE_SECONDS:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def outcome(status: int, seconds: int, scope_args: list[str]) -> None:
+    """Say how the clippy run of a push ended and how long it took."""
+
+    what = "the whole workspace" if "--workspace" in scope_args else f"{scope_args.count('-p')} package(s)"
+    if status == 0:
+        _log(f"clippy passed on {what} in {seconds} s")
+    else:
+        _log(f"clippy failed (exit {status}) on {what} after {seconds} s")
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -566,9 +704,85 @@ def _blob_text(tree: str, path: str) -> str | None:
 #: compile-time read (``include_str!``, ``#[folder = ...]``, a build script)
 #: reaches a file outside its own directories by a literal path.
 _PARENT_LITERAL = re.compile(r'"([^"\\\n]*\.\.[/\\][^"\\\n]*|[^"\\\n]*[/\\]\.\.)"')
-#: A macro invocation or an attribute: where a literal is read at compile time.
-_COMPILE_TIME_USE = re.compile(r"[A-Za-z_]\s*!\s*[(\[{]|#!?\[")
 _ANY_LITERAL = re.compile(r'"([^"\\\n]+)"')
+#: Macros that never read a file. A literal that only these enclose is not a
+#: compile-time read: `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`
+#: builds a path at run time, and once made 13 members, ah-cli among them,
+#: read every file under `crates/` (issue #688). Any other macro may read one
+#: (`include_str!`, `sqlx::migrate!`, a crate's own embedding macro), so a
+#: literal inside one counts, also through these
+#: (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../x"))`).
+_NON_READING_MACROS = frozenset(
+    {
+        "env", "option_env", "concat", "stringify", "line", "column", "file", "module_path",
+        "format", "format_args", "print", "println", "eprint", "eprintln", "write", "writeln", "dbg",
+        "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+        "unreachable", "todo", "unimplemented", "matches", "vec", "cfg",
+        "trace", "debug", "info", "warn", "error", "anyhow", "bail", "ensure", "json",
+    }
+)
+#: The tokens of a Rust source that matter for finding compile-time reads:
+#: comments and literals (skipped, or the literal kept), and the brackets
+#: that open a macro call, an attribute or neither, and close one. Each match
+#: first skips, without backtracking, the words and other characters that
+#: are none of those (a word stops the skip when a `!` and a bracket, or a
+#: raw string's quote, follows it), so that only those tokens reach Python.
+_SOURCE_TOKEN = re.compile(
+    r"""
+    (?:
+        [A-Za-z0-9_]++(?!\s*!\s*[(\[{]|\#*")
+        | [^A-Za-z0-9_"'/(\[{)\]}\#]++
+        | /(?![/*])
+        | \#(?!!?\s*\[)
+        | '(?!\\|[^'\\\n]')
+    )*+
+    (?:
+        (?P<comment>//[^\n]*|/\*.*?\*/)
+        | b?r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)
+        | b?"(?P<string>(?:\\.|[^"\\])*)"
+        | '(?:\\[^']+|[^'\\\n])'
+        | (?P<macro>[A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]
+        | (?P<attribute>\#!?\s*\[)
+        | (?P<open>[(\[{])
+        | (?P<close>[)\]}])
+    )
+    """,
+    re.S | re.X,
+)
+
+
+def _compile_time_literals(source: str) -> list[str]:
+    """The contents of the string literals in the Rust ``source`` that may be read at compile time.
+
+    A literal counts when one of the brackets around it opens an attribute or
+    a call of a macro other than ``_NON_READING_MACROS``, wherever the call
+    began: rustfmt puts a long path on a line of its own, below the
+    `include_str!(` that reads it. A literal in a comment does not count.
+    """
+
+    found: list[str] = []
+    #: One entry per open bracket: whether it may read.
+    frames: list[bool] = []
+    for token in _SOURCE_TOKEN.finditer(source):
+        kind = token.lastgroup
+        if kind == "comment":
+            continue
+        if kind == "macro":
+            frames.append(token.group("macro") not in _NON_READING_MACROS)
+        elif kind == "attribute":
+            frames.append(True)
+        elif kind == "open":
+            frames.append(False)
+        elif kind == "close":
+            if frames:
+                frames.pop()
+        elif any(frames):
+            literal = token.group("raw") if token.group("raw") is not None else token.group("string")
+            if literal is not None:
+                found.append(literal)
+    return found
+
+
 #: A build script that climbs out of its package by API rather than by literal.
 _CLIMBS = re.compile(r"\.parent\(\)|\.ancestors\(\)|\.\.[/\\]|[/\\]\.\.")
 
@@ -624,6 +838,11 @@ def _symlinks(tree: str) -> list[tuple[str, str | None]]:
     return found
 
 
+#: ``compile_time_readers`` results by checkout and tree: a plan reads the
+#: same tree's readers for the pushed change and again for a retry.
+_READERS: dict[tuple[str, str], list[Reader]] = {}
+
+
 def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, tree: str) -> list[Reader]:
     """Members that may compile a non-Rust file outside their own roots.
 
@@ -635,9 +854,10 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     member. A file inside a member's roots counts for that member (see
     ``incoming_selection``); this finds the readers of everything else:
 
-    * a literal with a ``..`` step inside a macro call or an attribute, in any
-      tracked source of a member, resolved from that file's directory and from
-      its package directory;
+    * a literal with a ``..`` step inside an attribute or a call of a macro
+      that may read a file (any but ``_NON_READING_MACROS``, see
+      ``_compile_time_literals``), in any tracked source of a member, resolved
+      from that file's directory and from its package directory;
     * every literal in a build script, the same way, and, when the script
       leaves its directory (a ``..`` step, ``.parent()``, ``.ancestors()``),
       its other literals as names to match against a changed path; one that
@@ -648,6 +868,9 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     caller has checked holds the Rust sources and manifests of ``tree``.
     """
 
+    known = _READERS.get((str(root), tree))
+    if known is not None:
+        return known
     scope = _load_scope()
     homes = {p.name: p.roots[0] for p in packages}
     workspace_root = str(metadata["workspace_root"]).replace("\\", "/")
@@ -665,25 +888,29 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     names: dict[str, set[str]] = {}
     everything: set[str] = set()
 
+    # Only the files holding a `..` literal can read through one; each is
+    # scanned whole, since a call can span lines.
     output = subprocess.run(
-        ["git", "grep", "--recurse-submodules", "-I", "-z", "-n", "-E", r'"[^"]*\.\.', "--", "*.rs"],
+        ["git", "grep", "--recurse-submodules", "-I", "-z", "-l", "-E", r'"[^"]*\.\.', "--", "*.rs"],
         cwd=root, check=False, capture_output=True,
     )
     # `git grep` exits 1 when nothing matches, which is not a failure.
     if output.returncode not in (0, 1):
         raise RuntimeError(f"git grep failed: {output.stderr.decode('utf-8', 'replace').strip()}")
-    for record in output.stdout.decode("utf-8", "surrogateescape").split("\n"):
-        fields = record.split("\0")
-        if len(fields) < 3 or fields[0] in build_scripts:
-            continue
-        source, text = fields[0], "\0".join(fields[2:])
-        if text.lstrip().startswith("//") or not _COMPILE_TIME_USE.search(text):
+    for source in output.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not source or source in build_scripts:
             continue
         owner = scope.owning_package(source, packages)
         if owner is None:
             continue
-        for match in _PARENT_LITERAL.finditer(text):
-            for target in _literal_targets(source, homes[owner], match.group(1)):
+        try:
+            text = (root / source).read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise RuntimeError(f"cannot read {source}: {error}") from error
+        for literal in _compile_time_literals(text):
+            if not _PARENT_LITERAL.fullmatch(f'"{literal}"'):
+                continue
+            for target in _literal_targets(source, homes[owner], literal):
                 # A macro does not read the repository root as a file.
                 if target:
                     targets.setdefault(owner, set()).add(target)
@@ -714,10 +941,12 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
             targets.setdefault(owner, set()).add(target)
 
     readers = set(targets) | set(names) | everything
-    return [
+    found = [
         Reader(name, frozenset(targets.get(name, ())), frozenset(names.get(name, ())), name in everything)
         for name in sorted(readers)
     ]
+    _READERS[(str(root), tree)] = found
+    return found
 
 
 def _reads(reader: Reader, path: str) -> bool:
@@ -819,16 +1048,6 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
     return paths, scope.narrowed(widened, packages, excludes, (*selection.reasons, *extra_reasons))
 
 
-#: The paths the hook's ``files`` pattern used to match (the pre-commit
-#: ``clippy`` hook still has it): Rust sources, Cargo files and the inputs
-#: clippy-scope.py treats as global. A push touching none of them changes
-#: only non-Rust files, which lint narrowed (see ``plan``).
-RUST_PATH = re.compile(
-    r"(\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?"
-    r"|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$"
-)
-
-
 @dataclass(frozen=True)
 class PushedChange:
     """What the push changes: from the remote tip prek reports to the pushed commit."""
@@ -877,6 +1096,13 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
     if os.environ.get("GITHUB_ACTIONS"):
         _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
         return f"- {whole}"
+    destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    if destination and destination not in GATED_DESTINATIONS and registered_with_the_queue(destination):
+        _log(
+            f"{destination} is registered with the landing queue, which lints the merged batch "
+            "in its own push to agents -> nothing to lint, not recorded"
+        )
+        return "skip"
     change = pushed_change(excludes)
     if change is not None and change.selection.mode == "none":
         for reason in change.selection.reasons:
@@ -926,15 +1152,27 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
 
     remote = os.environ.get("PRE_COMMIT_FROM_REF")
     remote_commit = _commit(remote) if remote else None
-    if remote_commit is None:
-        _log("no known remote tip to merge with -> whole workspace")
+    # prek reports the remote's tip only when this clone has it. When the
+    # remote moved again after the fetch, it reports the base of the oldest
+    # commit no remote-tracking ref holds, which for a merge is the old base,
+    # not the tip that was merged; that tip is then a parent of the merge.
+    # The narrowing reads the difference from the passed tree, whichever
+    # commit it was merged with.
+    sides = [remote_commit] if remote_commit is not None else []
+    sides += [p for p in _git_out("rev-list", "--parents", "-n", "1", head).split()[1:] if p not in sides]
+    if not sides:
+        _log("no known remote tip or parent to merge with -> whole workspace")
         return f"{token} {whole}"
     for candidate in cache.candidates(key):
-        if _commit(candidate.commit) is None or _merged_tree(candidate.commit, remote_commit) != tree:
+        if _commit(candidate.commit) is None:
+            continue
+        side = next((s for s in sides if s != candidate.commit and _merged_tree(candidate.commit, s) == tree), None)
+        if side is None:
             continue
         _log(
-            f"tree {tree[:12]} is the clean merge of {candidate.commit[:12]}, which passed, "
-            f"with the remote tip {remote_commit[:12]}: linting what the merge changed"
+            f"tree {tree[:12]} is the clean merge of {candidate.commit[:12]}, which passed, with "
+            + (f"the remote tip {side[:12]}" if side == remote_commit else f"{side[:12]}, a parent of the pushed commit")
+            + ": linting what the merge changed"
         )
         _, selection = incoming_selection(candidate.tree, tree, excludes)
         for reason in selection.reasons:
@@ -944,40 +1182,116 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
             cache.store(key, tree, head)
             return "skip"
         if selection.mode == "packages":
-            _log(f"linting {len(selection.packages)} package(s)")
-            return f"{token} {' '.join(selection.cargo_args(excludes))}"
+            _log_reach("the merge's change", selection.packages)
         return f"{token} {whole}"
-    narrowed = _narrow_non_rust_push(change, cache, key, token, excludes)
-    if narrowed is not None:
-        return narrowed
-    _log("no passing commit merges cleanly with the remote tip into this tree -> whole workspace")
+    _log("no passing commit merges cleanly with the remote tip or a parent into this tree -> whole workspace")
+    if change is not None and change.selection.mode == "packages":
+        for reason in change.selection.reasons:
+            _log(f"clippy-scope: {reason}")
+        _log_reach("the push", change.selection.packages)
     return f"{token} {whole}"
 
 
-def _narrow_non_rust_push(change: PushedChange | None, cache: Cache, key: dict[str, Any], token: str, excludes: list[str]) -> str | None:
-    """The plan for a push that changes only non-Rust files members compile, or None.
+#: How many of the packages a change reaches ``_log_reach`` names.
+_REACH_NAMED = 12
 
-    Lints the members the push's selection names (with their reverse
-    dependencies; its whole-workspace fallbacks, a submodule bump among
-    them, give None). Such a run checks part of the tree, so it is recorded
-    only when the remote tip's tree already passed with this key: then the
-    two together cover the pushed tree, as on the merge path.
+
+def _log_reach(what: str, packages: tuple[str, ...]) -> None:
+    """Says which packages ``what`` reaches, which the whole workspace lint re-checks.
+
+    The lint is not narrowed to them (see rule 2 of the module docstring):
+    on the target directory a whole workspace run left, cargo re-checks
+    only the members whose files changed on disk.
     """
 
-    if change is None or change.selection.mode != "packages":
+    names = sorted(packages)
+    listed = ", ".join(names[:_REACH_NAMED]) + (", ..." if len(names) > _REACH_NAMED else "")
+    _log(f"{what} reaches {len(names)} package(s): {listed} -> whole workspace")
+
+
+#: How long ``remote_moved`` waits for the remote to list its branch.
+_LS_REMOTE_TIMEOUT_SECONDS = 60
+_ZERO_OID = re.compile(r"^0+$")
+
+
+def remote_moved() -> str | None:
+    """Why the remote will reject this push whatever the hooks find, or None.
+
+    git runs the pre-push hook before it sends anything, also for a branch the
+    remote moved since our last fetch: the remote's tip is then not in this
+    clone and git, unforced, rejects the push ("fetch first") only after the
+    hooks ran, the whole workspace lint among them (issue #688). prek then
+    reports the base of our oldest commit no remote-tracking branch holds as
+    ``PRE_COMMIT_FROM_REF``, never the remote's tip, which it reports only
+    when this clone has it. A branch that moves after git read it rejects the
+    push as well (the remote's "cannot lock ref").
+
+    So the push will be rejected when the remote's tip, listed now, is not
+    ``PRE_COMMIT_FROM_REF``. Nor when it is, but only because prek's own
+    check for the tip (``git cat-file -e``) fetched it: in a partial clone
+    whose promisor remote (the workspace's `repro-pool`) has the commit,
+    that check fetches it, and git, which looked before, still rejects the
+    push. So the tip must also be in the pushed commit's history, or be our
+    remote-tracking branch for it, which only a fetch or a push moves. A
+    forced push over a tip we fetched or pushed therefore goes through; one
+    over a tip this clone never fetched does not, and skips the hook by
+    name (``SKIP``). A new branch, or a remote that cannot be read, is let
+    through: the push itself then says what is wrong. prek runs the hooks
+    for the first ref of a push only, so another ref of the same push is
+    not checked.
+    """
+
+    pushed = os.environ.get("PRE_COMMIT_TO_REF")
+    branch = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    # The URL is the one the push uses (a remote's `pushurl`, if it has one).
+    remote = os.environ.get("PRE_COMMIT_REMOTE_URL") or os.environ.get("PRE_COMMIT_REMOTE_NAME")
+    if not pushed or _ZERO_OID.match(pushed) or not branch or not remote:
         return None
-    touched = [path for path in change.paths if RUST_PATH.search(path)]
-    if touched:
-        _log(f"the push touches Rust or Cargo paths ({', '.join(touched[:3])}{', ...' if len(touched) > 3 else ''}) -> not narrowed")
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", remote, branch],
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"cannot read {branch} on {remote} within {_LS_REMOTE_TIMEOUT_SECONDS} s -> not checked")
         return None
-    for reason in change.selection.reasons:
-        _log(f"clippy-scope: {reason}")
-    base_passed = cache.lookup(key, change.remote_tree) is not None
-    _log(
-        f"the push changes only non-Rust files members compile: linting {len(change.selection.packages)} package(s), "
-        + ("recorded (the remote tip's tree passed)" if base_passed else "not recorded (the remote tip's tree is not a recorded pass)")
+    if listed.returncode != 0:
+        error = listed.stderr.decode("utf-8", "replace").strip().splitlines()
+        _log(f"cannot read {branch} on {remote} ({error[-1] if error else f'exit {listed.returncode}'}) -> not checked")
+        return None
+    # A pattern matches a ref whose name ends with it; only the branch itself counts.
+    tips = [
+        sha
+        for sha, _, name in (line.partition("\t") for line in listed.stdout.decode("utf-8", "replace").splitlines())
+        if name == branch
+    ]
+    if not tips:
+        return None
+    tip = tips[0]
+    remote_name = os.environ.get("PRE_COMMIT_REMOTE_NAME") or remote
+    short = branch.removeprefix("refs/heads/")
+    tracking = _commit(f"refs/remotes/{remote_name}/{short}") if branch.startswith("refs/heads/") else None
+    if tip == os.environ.get("PRE_COMMIT_FROM_REF"):
+        if tip == tracking or _git("merge-base", "--is-ancestor", tip, pushed, check=False).returncode == 0:
+            return None
+        moved = "a commit this clone had not fetched (it moved since your last fetch)"
+    elif _commit(tip) is None:
+        moved = "a commit this clone has not fetched (it moved since your last fetch)"
+    else:
+        moved = "not the commit git read when this push started (it moved since git read it)"
+    advice = (
+        f"    git fetch {remote_name} && git rebase {remote_name}/{short}"
+        if tracking is not None
+        else f"    git fetch {remote_name} {branch} && git rebase FETCH_HEAD"
     )
-    return f"{token if base_passed else '-'} {' '.join(change.selection.cargo_args(excludes))}"
+    return (
+        f"{remote_name} {branch} is at {tip[:12]}, {moved}, so the remote will reject this push.\n"
+        "Nothing was linted. Fetch, then rebase or merge, and push again:\n"
+        f"{advice}\n"
+        "To force-push over that commit on purpose: SKIP=remote-tip-current git push --force ..."
+    )
 
 
 def record(token: str, mode_args: list[str], features: str, excludes: list[str]) -> None:
@@ -998,17 +1312,44 @@ def record(token: str, mode_args: list[str], features: str, excludes: list[str])
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("plan", "record", "warn-stale-submodules"))
+    parser.add_argument(
+        "action", choices=("remote-tip", "plan", "record", "outcome", "report", "warn-stale-submodules")
+    )
     parser.add_argument("--token", help="record: the token `plan` printed")
+    parser.add_argument("--status", type=int, default=0, help="outcome: clippy's exit status")
+    parser.add_argument("--seconds", type=int, default=0, help="outcome: how long clippy ran")
     parser.add_argument("--features", default="")
     parser.add_argument("--exclude", action="append", default=[], metavar="PACKAGE")
-    parser.add_argument("mode_args", nargs="*", help="the hook's own arguments, after --")
+    parser.add_argument(
+        "mode_args", nargs="*", help="the hook's own arguments, after -- (outcome: the cargo package arguments)"
+    )
     args = parser.parse_args(argv)
     if args.action == "warn-stale-submodules":
         try:
             warn_stale_submodules()
         except Exception as error:  # noqa: BLE001 - a warning must never stop a push
             _log(f"cannot compare the submodule checkouts with HEAD ({type(error).__name__}: {error})")
+        return 0
+    if args.action == "remote-tip":
+        try:
+            reason = remote_moved()
+        except Exception as error:  # noqa: BLE001 - only a push known to be lost is stopped
+            _log(f"cannot compare the remote's tip with the pushed range ({type(error).__name__}: {error})")
+            return 0
+        if reason is None:
+            return 0
+        for line in reason.splitlines():
+            _log(line)
+        return 1
+    if args.action == "report":
+        try:
+            print_report()
+        except Exception as error:  # noqa: BLE001 - a report must never stop a push
+            _log(f"cannot show the gate's report ({type(error).__name__}: {error})")
+        return 0
+    _start_report(fresh=args.action == "plan")
+    if args.action == "outcome":
+        outcome(args.status, args.seconds, args.mode_args)
         return 0
     if args.action == "plan":
         try:

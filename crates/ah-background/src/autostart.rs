@@ -12,15 +12,21 @@
 //!
 //! See `specs/Public/Auto-Daemonization.md` §_Resident modes_.
 
-use std::path::PathBuf;
+use std::{
+    fs, io,
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 use ah_core::resident::autostart::{AutostartEngine, AutostartPlatform, AutostartSpec};
+use md5::{Digest as _, Md5};
 
 pub use ah_core::resident::autostart::{
     AutostartAction, AutostartApp, AutostartError, AutostartOutcome, AutostartPaths,
     AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    LEGACY_TIER1_APP, LingerState, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
-    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
+    LEGACY_TIER1_APP, LingerState, LinuxStartTarget, StartScope, SystemCommandRunner,
+    WINDOWS_RUN_KEY_PATH, render_linux_systemd_unit, render_macos_launchd_plist,
+    render_windows_run_value,
 };
 
 /// The Tier-1 launcher's launchd label and plist stem.
@@ -34,8 +40,13 @@ pub const SYSTEMD_UNIT_NAME: &str = BACKGROUND_APP.systemd_unit_name;
 pub const WINDOWS_RUN_VALUE_NAME: &str = BACKGROUND_APP.display_name;
 
 /// The Tier-1 launcher's registration, pointing at `binary_path`.
+///
+/// Bound to the graphical session on Linux: Tier 1 needs the session's display
+/// and must stop at logout while that display still exists
+/// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+/// AppImage", rule 4).
 pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
-    AutostartSpec::new(BACKGROUND_APP, binary_path)
+    AutostartSpec::new(BACKGROUND_APP, binary_path).with_graphical_session()
 }
 
 /// The argument that makes a packaged AppImage start the Background Process
@@ -44,25 +55,201 @@ pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
 pub const APPIMAGE_BACKGROUND_PROCESS_ARG: &str = "--background-process";
 
 /// The registration of a packaged AppImage: the image itself, with
-/// [`APPIMAGE_BACKGROUND_PROCESS_ARG`], skipped at login while the image does
-/// not exist (specs/Agent-Harbor-GUI.md § "Background Process Login Start
-/// From an AppImage", rules 1 and 4).
+/// [`APPIMAGE_BACKGROUND_PROCESS_ARG`], skipped at login while the image is
+/// not an executable file (specs/Agent-Harbor-GUI.md § "Background Process
+/// Login Start From an AppImage", rules 1, 4 and 6).
 ///
 /// `APPIMAGELAUNCHER_DISABLE=1` keeps AppImageLauncher from asking whether to
-/// integrate the image at every login (fact A13); the dispatcher removes it
-/// again for the app the Background Process opens. `extract_and_run` is for a
-/// GUI that was itself started with `APPIMAGE_EXTRACT_AND_RUN` (a host without
-/// FUSE): the login start then extracts the image the same way.
-pub fn appimage_background_spec(image: impl Into<PathBuf>, extract_and_run: bool) -> AutostartSpec {
+/// integrate the image at every login (fact A13), and
+/// `APPIMAGE_SILENT_INSTALL=1` skips `AppRun`'s licence dialog, which at
+/// login could only fail and be retried (fact A15); the dispatcher removes
+/// both again for the app the Background Process opens.
+///
+/// `extract_base` is for a GUI the runtime extracted (a host without FUSE):
+/// the login start extracts too (`APPIMAGE_EXTRACT_AND_RUN=1`), into this
+/// private directory (`TMPDIR`), without removing the extraction when Tier 1
+/// exits (`NO_CLEANUP=1`, fact A16); `AH_BACKGROUND_OUTER_TMPDIR` is empty so
+/// the dispatcher unsets `TMPDIR` for Tier 1 and what it starts (rule 6).
+pub fn appimage_background_spec(
+    image: impl Into<PathBuf>,
+    extract_base: Option<&Path>,
+) -> AutostartSpec {
     let image = image.into();
-    let mut environment = vec![("APPIMAGELAUNCHER_DISABLE", "1")];
-    if extract_and_run {
-        environment.push(("APPIMAGE_EXTRACT_AND_RUN", "1"));
+    let mut environment: Vec<(String, String)> = vec![
+        ("APPIMAGELAUNCHER_DISABLE".to_owned(), "1".to_owned()),
+        ("APPIMAGE_SILENT_INSTALL".to_owned(), "1".to_owned()),
+    ];
+    if let Some(base) = extract_base {
+        environment.extend([
+            ("APPIMAGE_EXTRACT_AND_RUN".to_owned(), "1".to_owned()),
+            ("NO_CLEANUP".to_owned(), "1".to_owned()),
+            ("TMPDIR".to_owned(), base.to_string_lossy().into_owned()),
+            ("AH_BACKGROUND_OUTER_TMPDIR".to_owned(), String::new()),
+        ]);
     }
     AutostartSpec::new(BACKGROUND_APP, image.clone())
         .with_args([APPIMAGE_BACKGROUND_PROCESS_ARG])
         .with_environment(environment)
-        .with_condition_path_exists(image)
+        .with_condition_file_is_executable(image)
+        .with_graphical_session()
+}
+
+/// The directory the AppImage runtime extracts `image` into under `base`:
+/// `appimage_extracted_` and the lowercase hex MD5 of the image file, as
+/// AppImageKit's and type2-runtime's `runtime.c` name it (fact A16).
+pub fn appimage_extraction_dir(base: &Path, image: &Path) -> io::Result<PathBuf> {
+    let mut file = fs::File::open(image)?;
+    let mut hasher = Md5::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(base.join(format!("{APPIMAGE_EXTRACTION_PREFIX}{hex}")))
+}
+
+/// The name prefix of an AppImage runtime's extraction directory.
+const APPIMAGE_EXTRACTION_PREFIX: &str = "appimage_extracted_";
+
+/// Whether `name` is exactly an extraction directory's name: the prefix and
+/// 32 lowercase hexadecimal digits.
+fn is_extraction_name(name: &str) -> bool {
+    name.strip_prefix(APPIMAGE_EXTRACTION_PREFIX).is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// What [`prune_appimage_extractions`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Extractions removed.
+    pub removed: Vec<PathBuf>,
+    /// Extractions kept because a process of this user uses them.
+    pub in_use: Vec<PathBuf>,
+    /// Extractions, or the base itself, that could not be read or removed,
+    /// with the reason.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Remove the stale extractions under rule 6's private base `base`: every
+/// directory directly in it named like the runtime's extraction directory,
+/// except `keep` (the registered image's) and any a process of this user
+/// still uses (see [`paths_in_use`]). Nothing else is touched, and symbolic
+/// links are neither followed nor removed. Never fails: what could not be
+/// done is in [`PruneReport::failed`].
+pub fn prune_appimage_extractions(base: &Path, keep: &Path) -> PruneReport {
+    let mut report = PruneReport::default();
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return report,
+        Err(error) => {
+            report.failed.push((base.to_path_buf(), error.to_string()));
+            return report;
+        }
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let named = entry.file_name().to_str().is_some_and(is_extraction_name);
+        if is_directory && named && path != keep {
+            candidates.push(path);
+        }
+    }
+    if candidates.is_empty() {
+        return report;
+    }
+    let used = paths_in_use();
+    for path in candidates {
+        // /proc names resolved paths; compare against the resolved directory.
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if used.iter().any(|used| used.starts_with(&resolved)) {
+            report.in_use.push(path);
+            continue;
+        }
+        // `remove_dir_all` does not follow symbolic links inside the tree.
+        match fs::remove_dir_all(&path) {
+            Ok(()) => report.removed.push(path),
+            Err(error) => report.failed.push((path, error.to_string())),
+        }
+    }
+    report
+}
+
+/// Every path a process this user can inspect has as its executable, its
+/// working directory, an open file or a mapped file (proc(5): `exe`, `cwd`,
+/// `fd/*`, `maps`). Other users' entries are unreadable and skipped; they
+/// cannot use a directory in a 0700 base anyway.
+fn paths_in_use() -> Vec<PathBuf> {
+    let mut used = Vec::new();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return used;
+    };
+    for process in processes.flatten() {
+        if !process
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let dir = process.path();
+        for link in ["exe", "cwd"] {
+            if let Ok(target) = fs::read_link(dir.join(link)) {
+                used.push(target);
+            }
+        }
+        if let Ok(descriptors) = fs::read_dir(dir.join("fd")) {
+            for descriptor in descriptors.flatten() {
+                if let Ok(target) = fs::read_link(descriptor.path()) {
+                    used.push(target);
+                }
+            }
+        }
+        if let Ok(maps) = fs::read_to_string(dir.join("maps")) {
+            // `address perms offset dev inode pathname`; only the pathname
+            // contains `/`, and it may contain spaces.
+            for line in maps.lines() {
+                if let Some(at) = line.find('/') {
+                    used.push(PathBuf::from(&line[at..]));
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Make rule 6's private base: created if missing, mode 0700.
+pub fn prepare_appimage_extract_base(base: &Path) -> io::Result<()> {
+    fs::create_dir_all(base)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The line `install` prints on stdout (rule 3): `running: yes` when the
+/// login supervisor reports the registration running after `install`
+/// (systemd `ActiveState=active`, launchd `state = running`), else
+/// `running: no`. The GUI starts Tier 1 itself only on `running: no`.
+pub fn install_report_line(status: &AutostartStatus) -> &'static str {
+    let running = status
+        .last_run
+        .as_ref()
+        .and_then(|run| run.state.as_deref())
+        .is_some_and(|state| state == "active" || state == "running");
+    if running {
+        "running: yes"
+    } else {
+        "running: no"
+    }
 }
 
 /// The Tier-1 launcher's registration, pointing at the running executable.

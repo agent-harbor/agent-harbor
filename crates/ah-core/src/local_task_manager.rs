@@ -27,6 +27,7 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
+use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 
@@ -1525,7 +1527,7 @@ impl GenericLocalTaskManager {
         let git_check = Command::new("git")
             .args(["rev-parse", "--git-dir"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git repository: {}", e))?;
 
         if !git_check.status.success() {
@@ -1539,7 +1541,7 @@ impl GenericLocalTaskManager {
         let status_check = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git status: {}", e))?;
 
         let status_output = String::from_utf8_lossy(&status_check.stdout);
@@ -1562,7 +1564,7 @@ impl GenericLocalTaskManager {
                 &format!("refs/heads/{}", branch_name),
             ])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check if branch exists: {}", e))?;
 
         if branch_exists.status.success() {
@@ -1570,7 +1572,7 @@ impl GenericLocalTaskManager {
             let checkout = Command::new("git")
                 .args(["checkout", branch_name])
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to checkout existing branch: {}", e))?;
 
             if !checkout.status.success() {
@@ -1593,7 +1595,7 @@ impl GenericLocalTaskManager {
             let create = Command::new("git")
                 .args(&create_args)
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to create new branch: {}", e))?;
 
             if !create.status.success() {
@@ -1867,7 +1869,7 @@ impl GenericLocalTaskManager {
             // eventual agent. Registration starts an exact PID-bound worker.
             .env("AH_BRANCH_DISABLE_AUTO_HEARTBEAT", "1")
             .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
-            .output()
+            .reliable_output()
             .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
         if !output.status.success() {
@@ -1927,7 +1929,7 @@ impl GenericLocalTaskManager {
             std::env::var_os("TMUX")?;
             let output = std::process::Command::new("tmux")
                 .args(["display-message", "-p", "#{client_termname}"])
-                .output()
+                .reliable_output()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -2626,6 +2628,15 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbed(_) => {
                             "ProxyRateLimitAbsorbed".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SpendWarning(_) => {
+                            "SpendWarning".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::BudgetCircuitBreakerTripped(
+                            _,
+                        ) => "BudgetCircuitBreakerTripped".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::BudgetOverrideApproved(_) => {
+                            "BudgetOverrideApproved".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -2646,6 +2657,9 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::LoginRequired(_) => {
                             "LoginRequired".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::ApprovalRequired(_) => {
+                            "ApprovalRequired".to_string()
                         }
                         ah_rest_api_contract::types::SessionEvent::LinkSpans(_) => {
                             "LinkSpans".to_string()
@@ -2695,6 +2709,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitPatchId(_) => {
                             "SessionGitCommitPatchId".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitMessageDigest(
+                            _,
+                        ) => "SessionGitCommitMessageDigest".to_string(),
                         ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
                             "AgentCacheReport".to_string()
                         }
@@ -2875,31 +2892,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -2956,31 +2949,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -3071,6 +3040,14 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring an upgrade frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::PtyExitSignal(_)) => {
+                    // Only the remote-session daemon's command-exec channel
+                    // carries it, to the recorder that reads that channel.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring a PtyExitSignal frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
@@ -3932,6 +3909,82 @@ impl TaskManager for GenericLocalTaskManager {
     }
 }
 
+/// The task state, log level and log line for an agent's exit its recorder
+/// reported (`TaskManagerMessage::ExitStatus` or `PtyExit`), before or
+/// without the recorder's own terminal status.
+///
+/// A stop the task manager requested is `Cancelled`, and exit `0` is
+/// `Completed`. Any other code is a crash (`specs/Session-Activity-States.md`
+/// § How an execution ends, decision 2): the session's execution was lost,
+/// `interrupted`, which a task reads as `Stopped`, exactly as it reads the
+/// recorder's own `interrupted` (`From<SessionStatus> for TaskState`), so the
+/// card does not show a failure the recorder's status then contradicts. An
+/// exit whose status the recorder never saw (`u32::MAX`) has no code to read
+/// and stays `Failed`. The log line keeps the code either way.
+fn agent_exit_task_state(code: u32, stop_requested: bool) -> (TaskState, LogLevel, String) {
+    if stop_requested {
+        (
+            TaskState::Cancelled,
+            LogLevel::Info,
+            "Task cancelled".to_string(),
+        )
+    } else if code == 0 {
+        (
+            TaskState::Completed,
+            LogLevel::Info,
+            "Process completed successfully".to_string(),
+        )
+    } else if code == u32::MAX {
+        (
+            TaskState::Failed,
+            LogLevel::Error,
+            "Process exited with unknown status".to_string(),
+        )
+    } else {
+        (
+            TaskState::Stopped,
+            LogLevel::Error,
+            format!("Process exited with status {code}"),
+        )
+    }
+}
+
+/// The log line of a [`BudgetCircuitBreakerTripped`] event, shared by the local
+/// and REST task managers (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause").
+///
+/// [`BudgetCircuitBreakerTripped`]: ah_rest_api_contract::SessionEvent::BudgetCircuitBreakerTripped
+pub(crate) fn budget_tripped_message(
+    event: &ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent,
+) -> String {
+    format!(
+        "paused by budget: {} {} {} limit {} reached (spent {}); suggested top-up {}",
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+        event.limit,
+        event.spent,
+        event.suggested_top_up
+    )
+}
+
+/// The log line of a [`BudgetOverrideApproved`] event, shared by the local and
+/// REST task managers.
+///
+/// [`BudgetOverrideApproved`]: ah_rest_api_contract::SessionEvent::BudgetOverrideApproved
+pub(crate) fn budget_approved_message(
+    event: &ah_rest_api_contract::SessionBudgetOverrideApprovedEvent,
+) -> String {
+    format!(
+        "budget approved by {}: {} {} {} +{} (new limit {})",
+        String::from_utf8_lossy(&event.approved_by),
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+        event.delta,
+        event.new_limit
+    )
+}
+
 /// Convert a SessionEvent from the REST API contract to a core SessionEvent
 fn convert_api_session_event(
     api_event: ah_rest_api_contract::types::SessionEvent,
@@ -3962,6 +4015,32 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        ApiSessionEvent::SpendWarning(event) => Some(SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetCircuitBreakerTripped(event) => Some(SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: budget_tripped_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetOverrideApproved(event) => Some(SessionEvent::Log {
+            level: LogLevel::Info,
+            message: budget_approved_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
         ApiSessionEvent::Log(event) => {
             let level = match event.level {
                 ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,
@@ -4245,6 +4324,7 @@ fn convert_api_session_event(
         | ApiSessionEvent::Participant(_)
         | ApiSessionEvent::ContextInjection(_)
         | ApiSessionEvent::LoginRequired(_)
+        | ApiSessionEvent::ApprovalRequired(_)
         | ApiSessionEvent::LinkSpans(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
@@ -4264,6 +4344,7 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionPullRequestAttributed(_)
         | ApiSessionEvent::SessionRepoInventorySample(_)
         | ApiSessionEvent::SessionGitCommitPatchId(_)
+        | ApiSessionEvent::SessionGitCommitMessageDigest(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
         // A usage record (LRC-AREQ1) is bridged 1:1, as
@@ -4338,8 +4419,12 @@ mod tests {
     use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
 
@@ -4844,7 +4929,7 @@ esac
             let output = std::process::Command::new("git")
                 .args(["worktree", "list", "--porcelain"])
                 .current_dir(&self.repo)
-                .output()
+                .reliable_output()
                 .expect("run git worktree list");
             assert!(output.status.success(), "git worktree list failed");
             String::from_utf8_lossy(&output.stdout)
@@ -4913,6 +4998,7 @@ esac
     }
 
     /// The first terminal state `watcher` reports, within a bounded wait.
+    #[cfg(unix)]
     async fn wait_for_terminal_state(
         watcher: &mut tokio::sync::watch::Receiver<TaskState>,
     ) -> TaskState {
@@ -6292,14 +6378,23 @@ esac
         assert!(!still_tracked, "stop_requested_sessions should be cleared");
     }
 
-    /// Regression test: when a recorder sends ExitStatus with a non-zero code,
-    /// the task manager must emit TaskState::Failed AND log via tracing so the
-    /// death event appears in the structured log file (not just the TUI channel).
-    /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
+    /// NI-M7 (2): when a recorder sends `ExitStatus` with a non-zero code and
+    /// no stop was requested, the agent crashed: the session's execution is
+    /// lost (`interrupted`), which a task card reads as `Stopped`, as it reads
+    /// the recorder's own `interrupted` — not `Failed`. The task manager still
+    /// logs the exit with its code, at error level and via tracing, so the
+    /// death appears in the structured log file (the 2026-02-10 regression:
+    /// 3 agents died silently with zero tracing evidence). An exit `0` stays
+    /// `Completed`, and an exit whose status the recorder never saw
+    /// (`u32::MAX`) stays `Failed`.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn nonzero_exit_status_marks_session_failed() {
-        let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
+    async fn test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution() {
+        let mut log = TestLog::new("test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution");
 
         let (server, mut client) = tokio::io::duplex(4096);
 
@@ -6361,8 +6456,8 @@ esac
 
         assert_eq!(
             final_state,
-            Some(ah_domain_types::TaskState::Failed),
-            "non-zero exit must produce Failed state"
+            Some(ah_domain_types::TaskState::Stopped),
+            "a non-zero exit no stop explains is a lost execution, not a failure"
         );
         assert!(
             log_message.as_deref().unwrap_or("").contains("101"),
@@ -6371,6 +6466,20 @@ esac
         );
 
         handler.await.expect("handler join");
+
+        // The same rule for `PtyExit`, which shares it.
+        assert_eq!(
+            super::agent_exit_task_state(0, false).0,
+            TaskState::Completed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(u32::MAX, false).0,
+            TaskState::Failed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(1, true).0,
+            TaskState::Cancelled
+        );
     }
 
     /// Regression test: when a recorder disconnects WITHOUT sending ExitStatus

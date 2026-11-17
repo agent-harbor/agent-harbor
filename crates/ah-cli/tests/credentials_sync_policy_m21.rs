@@ -45,6 +45,7 @@
 //! No secret is printed: the per-test log records command lines and exit
 //! statuses, and output only for commands whose output cannot carry a value.
 
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -202,7 +203,7 @@ impl Host {
             let mut pipe = child.stdin.take().expect("child stdin");
             pipe.write_all(text.as_bytes()).expect("write child stdin");
         }
-        let output = child.wait_with_output().expect("wait for ah");
+        let output = child.reliable_wait_with_output().expect("wait for ah");
         log.record(format!("== [{}] {what}: {}", self.name, output.status));
         if log_output {
             log.record(format!(

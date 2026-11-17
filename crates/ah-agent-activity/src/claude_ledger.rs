@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::tracker::{Observability, ParkKind, Signal};
 
@@ -69,7 +69,11 @@ pub struct ClaudeTaskLedger {
 impl ClaudeTaskLedger {
     /// The classes the ledger observes. A runner that feeds the ledger every
     /// transcript line can read them as known; one that does not must keep
-    /// them unobservable (OD-19 (c)).
+    /// them unobservable (OD-19 (c)). The recorder starts its record with
+    /// them unobservable and makes them known
+    /// ([`Signal::ClassesObserved`](crate::Signal::ClassesObserved)) once its
+    /// session watcher follows the agent's current main transcript and has
+    /// read it to its end (`specs/Session-Activity-States.md` T0).
     ///
     /// It observes every class. The main agent's tool calls are among them:
     /// each `tool_use` is a started execution until its `tool_result` (LU-M5),
@@ -88,6 +92,27 @@ impl ClaudeTaskLedger {
         };
         let sidechain = line.get("isSidechain").and_then(Value::as_bool).unwrap_or(false);
         self.signals(&line, sidechain, now_ms)
+    }
+
+    /// Takes one recorded ledger projection into the ledger's memory, as a
+    /// runner that continues a recording does before it reads a line of its
+    /// own (`specs/Session-Activity-States.md` T10). `recorded_at_ms` is the
+    /// time the recorder applied the line, which stands for a line without a
+    /// `timestamp`. The signals are not returned: the tasks they describe
+    /// are those of the agent that wrote the lines, which has exited (T6).
+    pub fn replay_projection(&mut self, projection: &Value, recorded_at_ms: u64) {
+        let sidechain = projection.get("isSidechain").and_then(Value::as_bool).unwrap_or(false);
+        let _ = self.signals(projection, sidechain, recorded_at_ms);
+    }
+
+    /// The agent process whose lines the ledger read has exited (T6): the
+    /// calls it was waiting on will get no result, and the wakeups it
+    /// scheduled will not fire. The ledger forgets both, so a wakeup the next
+    /// process schedules is the oldest one pending when it fires. The tool
+    /// calls it remembers by id stay, as names for results read later.
+    pub fn process_ended(&mut self) {
+        self.pending.clear();
+        self.wakeups.clear();
     }
 
     /// The signals one transcript line gives. `sidechain` is true for a line
@@ -432,6 +457,212 @@ fn task_ends(text: &str, out: &mut Vec<Signal>) {
             out.push(Signal::TaskEnded { id: id.to_owned() });
         }
     }
+}
+
+/// The name under which the recorder records a transcript line's ledger
+/// projection in the session's AHR (`specs/Session-Activity-States.md` T10,
+/// § The ledger projection), as a `SessionActivityObservation` whose payload
+/// is [`ledger_projection`]'s result. It is written to the AHR only.
+pub const LEDGER_LINE_EVENT: &str = "session.activity.ledger-line";
+
+/// The name under which a runner that continues a recording records that it
+/// has rebuilt the ledger from the recorded projections (T10). Its payload is
+/// `{"projections": <how many were replayed>}`.
+pub const LEDGER_REBUILT_EVENT: &str = "session.activity.ledger-rebuilt";
+
+/// The fields of a `toolUseResult` the ledger reads ([`ClaudeTaskLedger::result`]).
+const PROJECTED_RESULT_FIELDS: &[&str] = &[
+    "status",
+    "agentId",
+    "backgroundTaskId",
+    "resumedAgentId",
+    "revivedAgentId",
+    "taskId",
+    "timeoutMs",
+    "persistent",
+    "scheduledFor",
+    "stopped",
+];
+
+/// The fields of a `tool_use` block's `input` the projection keeps: the task
+/// a `TaskStop` / `KillShell` names. The ledger also reads a background
+/// command's or a Monitor's `command`, only to describe the task; it is left
+/// out because it can hold file content or secrets (a heredoc), and a task
+/// read back from the projection is described by its tool's name.
+const PROJECTED_INPUT_FIELDS: &[&str] = &["task_id", "shell_id"];
+
+/// The flags of a user line the ledger reads ([`prompt`]).
+const PROJECTED_PROMPT_FLAGS: &[&str] =
+    &["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"];
+
+/// The ledger projection of a transcript line (`specs/Session-Activity-States.md`
+/// § The ledger projection): what [`ClaudeTaskLedger::signals`] reads from
+/// it, and nothing else, or `None` for a line that can give the ledger
+/// nothing. The ledger gives the projection the signals it gives the line,
+/// in any state, except that a queued item's text is [`reduce_queued_text`]'s
+/// reduction of it, the same for the `enqueue` and the `remove` that names
+/// it, and a background command or a Monitor is described by its tool's name
+/// instead of its command. Neither changes a count. It keeps no prompt text,
+/// tool output, command or file content.
+pub fn ledger_projection(line: &Value) -> Option<Value> {
+    let kind = line.get("type").and_then(Value::as_str)?;
+    let mut out = Map::new();
+    out.insert("type".into(), kind.into());
+    copy_fields(line, &mut out, &["timestamp", "isSidechain"]);
+    match kind {
+        "assistant" => {
+            copy_fields(line, &mut out, &["isApiErrorMessage"]);
+            let mut message = Map::new();
+            if line.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
+                message.insert("model".into(), "<synthetic>".into());
+            }
+            let calls: Vec<Value> = content_blocks(line)
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .map(|block| {
+                    let mut call = Map::new();
+                    call.insert("type".into(), "tool_use".into());
+                    copy_fields(block, &mut call, &["id", "name"]);
+                    if let Some(input) = block.get("input") {
+                        let mut kept = Map::new();
+                        copy_fields(input, &mut kept, PROJECTED_INPUT_FIELDS);
+                        call.insert("input".into(), kept.into());
+                    }
+                    call.into()
+                })
+                .collect();
+            message.insert("content".into(), calls.into());
+            out.insert("message".into(), message.into());
+        }
+        "user" => {
+            let results: Vec<Value> = content_blocks(line)
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .map(|block| {
+                    let mut result = Map::new();
+                    result.insert("type".into(), "tool_result".into());
+                    copy_fields(block, &mut result, &["tool_use_id"]);
+                    if tool_results_interrupted(&json!({"message": {"content": [block]}})) {
+                        result.insert("content".into(), INTERRUPT_PREFIX.into());
+                    }
+                    result.into()
+                })
+                .collect();
+            // As the ledger counts results: by a `tool_use_id` that is a string.
+            let answered = results
+                .iter()
+                .any(|block| block.get("tool_use_id").and_then(Value::as_str).is_some());
+            if answered {
+                // A tool-result line: the ledger reads its results, whether
+                // one records an interrupt, and the launch fields of its
+                // `toolUseResult`; not its prompt text.
+                out.insert("message".into(), json!({ "content": results }));
+                if let Some(result) = line.get("toolUseResult") {
+                    let mut kept = Map::new();
+                    copy_fields(result, &mut kept, PROJECTED_RESULT_FIELDS);
+                    out.insert("toolUseResult".into(), kept.into());
+                }
+            } else {
+                // A prompt: who sent it, its flags, and which of the
+                // prefixes the ledger tells prompts by its text starts with.
+                if let Some(origin) = line.get("origin").and_then(Value::as_object) {
+                    let mut kept = Map::new();
+                    copy_fields(&Value::Object(origin.clone()), &mut kept, &["kind"]);
+                    out.insert("origin".into(), kept.into());
+                }
+                copy_fields(line, &mut out, PROJECTED_PROMPT_FLAGS);
+                out.insert(
+                    "message".into(),
+                    json!({ "content": prompt_prefix(&prompt_text(line)) }),
+                );
+            }
+        }
+        "queue-operation" => {
+            copy_fields(line, &mut out, &["operation"]);
+            if let Some(content) = line.get("content").and_then(Value::as_str) {
+                out.insert("content".into(), reduce_queued_text(content).into());
+            }
+        }
+        "system" => {
+            if line.get("subtype").and_then(Value::as_str) != Some("scheduled_task_fire") {
+                return None;
+            }
+            copy_fields(line, &mut out, &["subtype"]);
+        }
+        "attachment" => {
+            let attachment = line
+                .get("attachment")
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("queued_command"))?;
+            let prompt = attachment.get("prompt").and_then(Value::as_str)?;
+            out.insert(
+                "attachment".into(),
+                json!({ "type": "queued_command", "prompt": reduce_queued_text(prompt) }),
+            );
+        }
+        _ => return None,
+    }
+    Some(out.into())
+}
+
+/// The reduction of a queued item's text (a queue `content`, a queued
+/// command's `prompt`) in a ledger projection: one `<task-notification>`
+/// block per block of `text` that names a task, with only its `<task-id>` and
+/// its `<status>` where it has one, and nothing of the rest (a prompt typed
+/// while the agent works reduces to nothing). Two items with the same
+/// reduction are one to a `remove` that names either: it takes the first,
+/// which leaves the same count (T9).
+pub fn reduce_queued_text(text: &str) -> String {
+    let mut reduced = String::new();
+    for block in text.split("<task-notification>").skip(1) {
+        let Some(id) = tag(block, "task-id") else {
+            continue;
+        };
+        reduced.push_str("<task-notification><task-id>");
+        reduced.push_str(id);
+        reduced.push_str("</task-id>");
+        if let Some(status) = tag(block, "status") {
+            reduced.push_str("<status>");
+            reduced.push_str(status);
+            reduced.push_str("</status>");
+        }
+        reduced.push_str("</task-notification>");
+    }
+    reduced
+}
+
+/// The prefix of a prompt's text that [`prompt`] tells it by, or an empty
+/// text: a local command's record, an interrupt, a `Stop` hook's feedback.
+/// Checked in [`prompt`]'s order.
+fn prompt_prefix(text: &str) -> &'static str {
+    let text = text.trim_start();
+    LOCAL_COMMAND_PREFIXES
+        .iter()
+        .chain([&INTERRUPT_PREFIX, &STOP_HOOK_FEEDBACK_PREFIX])
+        .find(|prefix| text.starts_with(**prefix))
+        .copied()
+        .unwrap_or("")
+}
+
+/// Copies each of `fields` that `from` has into `to`.
+fn copy_fields(from: &Value, to: &mut Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        if let Some(value) = from.get(*field) {
+            to.insert((*field).to_owned(), value.clone());
+        }
+    }
+}
+
+/// The ids of the tasks `text` ends (T4): each `<task-notification>` block
+/// with a `<task-id>` and an ending `<status>`, read as the ledger reads them.
+/// A block without a status (a Monitor event) ends nothing.
+pub(crate) fn ended_task_ids(text: &str) -> Vec<String> {
+    let mut signals = Vec::new();
+    task_ends(text, &mut signals);
+    signals
+        .into_iter()
+        .filter_map(|signal| match signal {
+            Signal::TaskEnded { id } => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The trimmed text of the first `<name>…</name>` in `text`.

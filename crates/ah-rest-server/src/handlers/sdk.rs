@@ -709,20 +709,31 @@ pub(crate) async fn session_spends(
     sessions: &[Session],
     unit: crate::budget::BudgetUnit,
 ) -> Vec<(crate::budget::SessionSpend, SessionStatus)> {
-    let ceiling = crate::budget::BudgetCeiling { unit, total: None };
     let session_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    let batched = read_session_events(state, &session_ids).await;
+    spends_from_events(sessions, &batched, unit)
+}
+
+/// Read the events of `session_ids` in one batched call.
+///
+/// The fallback for a failed batch is per session, so one unreadable session
+/// costs its own spend and not the task's (see [`session_spends`]).
+pub(crate) async fn read_session_events(
+    state: &AppState,
+    session_ids: &[String],
+) -> HashMap<String, Vec<ah_rest_api_contract::SessionEvent>> {
     // A failed BATCH is not an empty task. The default `get_session_events_batch`
     // fails the whole call on the first session that errors, so treating the
     // error as "no events anywhere" would report zero spend for a task whose
     // logs merely could not be read — which uncaps it in effect. On failure it
     // degrades to exactly the per-session `unwrap_or_default` M17 used, so one
     // unreadable session costs its own spend and not the task's.
-    let mut batched = match state.session_store.get_session_events_batch(&session_ids).await {
+    match state.session_store.get_session_events_batch(session_ids).await {
         Ok(batched) => batched,
         Err(error) => {
             tracing::warn!(%error, "batched budget event read failed; falling back per session");
             let mut per_session = HashMap::with_capacity(session_ids.len());
-            for session_id in &session_ids {
+            for session_id in session_ids {
                 per_session.insert(
                     session_id.clone(),
                     state.session_store.get_session_events(session_id).await.unwrap_or_default(),
@@ -730,11 +741,24 @@ pub(crate) async fn session_spends(
             }
             per_session
         }
-    };
+    }
+}
+
+/// Each session's spend in `unit`, computed from events already read.
+///
+/// Pure: the one batched read is [`read_session_events`], so a caller that
+/// needs both the snapshot and the enrichment reads the events once.
+pub(crate) fn spends_from_events(
+    sessions: &[Session],
+    batched: &HashMap<String, Vec<ah_rest_api_contract::SessionEvent>>,
+    unit: crate::budget::BudgetUnit,
+) -> Vec<(crate::budget::SessionSpend, SessionStatus)> {
+    let ceiling = crate::budget::BudgetCeiling { unit, total: None };
     let mut spends = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let events = batched.remove(&session.id).unwrap_or_default();
-        let status = crate::handlers::tasks::latest_session_status(&events)
+        let events: &[ah_rest_api_contract::SessionEvent] =
+            batched.get(&session.id).map_or(&[], Vec::as_slice);
+        let status = crate::handlers::tasks::latest_session_status(events)
             .unwrap_or_else(|| session.status.clone());
         let role = session
             .task
@@ -764,7 +788,7 @@ pub(crate) async fn session_spends(
                 .and_then(|raw| raw.parse::<f64>().ok())
                 .filter(|charge| charge.is_finite())
                 .map(|charge| charge.max(0.0))
-                .unwrap_or_else(|| crate::budget::session_tokens(&events) as f64);
+                .unwrap_or_else(|| crate::budget::session_tokens(events) as f64);
             crate::budget::SessionSpendReading {
                 actual: if ceiling.unit == crate::budget::BudgetUnit::Tokens {
                     charge
@@ -774,7 +798,7 @@ pub(crate) async fn session_spends(
                 unpriced: ceiling.unit != crate::budget::BudgetUnit::Tokens,
             }
         } else {
-            crate::budget::session_spend(ceiling.unit, &events, &session.agent.model)
+            crate::budget::session_spend(ceiling.unit, events, &session.agent.model)
         };
         // The reservation, in the ceiling's unit. A model the table does not
         // price reserves nothing and marks the spend unpriced, which admits
@@ -813,15 +837,36 @@ pub(crate) async fn session_spends(
 /// **Not role-gated.** A reviewer that can see the ceiling coming can write a
 /// shorter review; one that cannot takes a `429` mid-round. Reading is the whole
 /// point of the endpoint.
-pub async fn read_budget(
+pub(crate) async fn read_budget(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(sdk): Extension<SdkAuthContext>,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
-) -> ServerResult<Json<crate::budget::BudgetSnapshot>> {
+) -> ServerResult<Json<crate::spend_dispatch::TaskBudgetReport>> {
     ensure_sdk_task(&sdk, &task_id)?;
+    let sessions = task_sessions(&state, &tenant_ctx, &task_id).await?;
+    let target = crate::spend_dispatch::task_target(&state, &tenant_ctx, &task_id).await?;
+    // ONE batched event-log read serves the snapshot and the enrichment
+    // (scope status, warning, cache stats, and the reservations the
+    // organization's other in-flight work holds): all are derived from it.
+    let read = crate::spend_dispatch::read_scope(&state, &tenant_ctx, &target, &sessions).await?;
+    let ceiling = task_budget_ceiling(&sessions)?;
+    let spends: Vec<crate::budget::SessionSpend> =
+        spends_from_events(&sessions, &read.events, ceiling.unit)
+            .into_iter()
+            .map(|(spend, _)| spend)
+            .collect();
+    let snapshot = crate::budget::snapshot(&ceiling, &spends);
+    let facts = crate::spend_dispatch::facts_from_events(&sessions, &read.events);
     Ok(Json(
-        task_budget_snapshot(&state, &tenant_ctx, &task_id).await?,
+        crate::spend_dispatch::task_budget_report(
+            &state,
+            &target,
+            facts,
+            &read.in_flight,
+            snapshot,
+        )
+        .await?,
     ))
 }
 
@@ -1082,6 +1127,9 @@ async fn admit_sub_session(
                 .map(|session| session.agent.clone())
                 .unwrap_or_else(|| configured_default_agent(&state.config.execution));
             agent.display_name = Some(format!("{role} execution (runs no agent)"));
+            agent
+                .settings
+                .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
             AgentResolution { agent, tier: None }
         }
         None => resolve_envelope_agent(
@@ -1099,11 +1147,12 @@ async fn admit_sub_session(
         // model: its role reserves nothing in either unit, so the placeholder
         // agent's model is never priced (see `crate::budget::role_estimate`).
         Some(role) => {
-            admit_with_estimate(
+            admit_sub_session_in_task(
                 &state,
                 &tenant_ctx,
                 &task_id,
-                |unit| crate::budget::role_estimate(unit, role, &agent.model),
+                role,
+                &agent.model,
                 &format!("a '{role}' execution"),
             )
             .await?
@@ -2460,6 +2509,10 @@ async fn advance_graph(
     // Loop: starting a node can complete nothing, but a node whose funding is
     // refused becomes `deferred` immediately, and its dependents have to see
     // that in the same pass rather than a wake-up later.
+    // Set when a hierarchical cap (role, department, campaign or org) refuses
+    // a node: the campaign is paused and no further node is admitted
+    // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 3).
+    let mut budget_paused: Option<ah_rest_api_contract::workflow::ContractError> = None;
     for _ in 0..crate::task_graph::MAX_GRAPH_DEPTH {
         let admissions = crate::task_graph::reconcile(document, &observed);
         if admissions.is_empty() {
@@ -2470,7 +2523,7 @@ async fn advance_graph(
             // of it. "Running nodes finish, nothing new is admitted" has to mean
             // the whole batch, or whether a sibling started would depend on
             // which order `admit_ready_nodes` happened to return them in.
-            if document.halted.is_some() {
+            if document.halted.is_some() || budget_paused.is_some() {
                 break;
             }
             if let Err(reason) = state.graph_admission.may_admit(task_id, &admission.node_id).await
@@ -2522,9 +2575,22 @@ async fn advance_graph(
                         node = %admission.node_id,
                         required = refusal.required,
                         available = refusal.available,
-                        "task-graph node deferred: the task's spend ceiling would not cover it"
+                        scope = ?refusal.scope,
+                        "task-graph node deferred: a spend cap would not cover it"
                     );
-                    crate::task_graph::mark_deferred(document, &admission.node_id, &refusal.detail);
+                    let error = refusal.contract_error();
+                    crate::task_graph::mark_budget_deferred(document, &admission.node_id, &error);
+                    // A tripped campaign, role, department or org cap is
+                    // shared by every node still to start, so the campaign
+                    // pauses (`specs/Spend-Circuit-Breakers.md` §"Boundary 2",
+                    // item 3). A task-ceiling refusal, a new branch's
+                    // `per_branch` cap and an unpriced model defer only the
+                    // node they refused: another node may still fit.
+                    let shared_cap = refusal.scope.is_some()
+                        && refusal.window.as_deref().is_some_and(|window| window != "per_branch");
+                    if shared_cap {
+                        budget_paused = Some(error);
+                    }
                 }
                 // A node the FLEET cannot satisfy fails naming the feature that
                 // is missing, and the Manager reads it out of `unmet` rather
@@ -2565,6 +2631,19 @@ async fn advance_graph(
                 }
             }
         }
+    }
+    if let Some(error) = budget_paused {
+        // The campaign waits for a top-up: everything not yet started is
+        // deferred with the budget refusal, and nothing running is stopped.
+        let paused = ah_rest_api_contract::workflow::ContractError::new(
+            error.error,
+            format!("the campaign is paused for budget: {}", error.detail),
+        );
+        let paused = match error.context.budget.clone() {
+            Some(budget) => paused.with_budget(budget),
+            None => paused,
+        };
+        crate::task_graph::defer_unstarted(document, &paused);
     }
 
     Ok(before != serde_json::to_value(&*document).ok())
@@ -3195,9 +3274,33 @@ pub async fn ask(
         ));
     }
     if !budget.admits(required) {
-        return Err(ServerError::BudgetExhausted(
+        return Err(ServerError::BudgetExhausted(Box::new(
             budget.refuse(required, "an ask"),
-        ));
+        )));
+    }
+    // The hierarchical caps of the organization, team, role and campaign
+    // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2"). An ask has no model
+    // the table can price, so a usd cap anywhere in the hierarchy refuses it.
+    // The organization's in-flight reservations count, this campaign's and
+    // every other's.
+    let existing = task_sessions(&state, &tenant_ctx, &sdk.task_id).await?;
+    let target = crate::spend_dispatch::task_target(&state, &tenant_ctx, &sdk.task_id).await?;
+    {
+        let _spend_lock = crate::spend_dispatch::spend_lock(&target.org_id).await?;
+        let read =
+            crate::spend_dispatch::read_scope(&state, &tenant_ctx, &target, &existing).await?;
+        crate::spend_dispatch::admit_dispatch(
+            &state,
+            &target,
+            &read.in_flight,
+            &crate::spend_dispatch::DispatchRequest {
+                role: crate::budget::ASK_ROLE,
+                usd_microdollars: None,
+                model: "",
+                tokens: required.ceil() as u64,
+            },
+        )
+        .await?;
     }
 
     let spent = state.ask_accounting.charge(&sdk.task_id).map_err(|limit| {
@@ -4345,6 +4448,10 @@ fn admission_lock(task_id: &str) -> ServerResult<Arc<AsyncMutex<()>>> {
 pub(crate) struct TaskAdmission {
     /// Dropped when the caller drops the admission. Never read.
     _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// The organization's spend-admission lock, held with the task's when the
+    /// hierarchical caps admitted the work
+    /// ([`crate::spend_dispatch::spend_lock`]). Never read.
+    _spend_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// The task's sessions as admission read them, under the lock.
     ///
     /// Handed back rather than re-fetched because the caller needs the same
@@ -4382,18 +4489,64 @@ pub(crate) async fn admit_into_task_envelope(
     what: &str,
 ) -> ServerResult<TaskAdmission> {
     validate_sub_session_role(role)?;
+    admit_sub_session_in_task(
+        state,
+        tenant_ctx,
+        task_id,
+        role,
+        model,
+        &format!("a '{role}' {what}"),
+    )
+    .await
+}
+
+/// Admit a sub-session of `role` on `model` into `task_id`: first against the
+/// task's own ceiling ([`admit_with_estimate`]), then against every
+/// hierarchical cap of its organization, team, role and campaign, counting the
+/// reservations of the task's in-flight sub-sessions
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 2").
+///
+/// The admission lock is held across both checks, so two racing spawns see one
+/// another's reservation. A refusal from either check drops the lock and admits
+/// nothing: no session is created and none is stopped to make room.
+pub(crate) async fn admit_sub_session_in_task(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    role: &str,
+    model: &str,
+    what: &str,
+) -> ServerResult<TaskAdmission> {
     // The reservation in the ceiling's unit. Under a usd ceiling it is priced
     // at the session's model, and a model the price table does not price is
     // REFUSED (EP14): its spend could not be bounded, and a blended rate
     // invented to admit it would report a figure nobody could reconcile.
-    admit_with_estimate(
+    let admission = admit_with_estimate(
         state,
         tenant_ctx,
         task_id,
         |unit| crate::budget::role_estimate(unit, role, model),
-        &format!("a '{role}' {what}"),
+        what,
     )
-    .await
+    .await?;
+    // The organization's lock, taken under the task's and held with it until
+    // the admitted session exists: a role's or the organization's caps are
+    // shared with every other campaign, whose in-flight work is counted.
+    let target = crate::spend_dispatch::task_target(state, tenant_ctx, task_id).await?;
+    let spend_guard = crate::spend_dispatch::spend_lock(&target.org_id).await?;
+    let read =
+        crate::spend_dispatch::read_scope(state, tenant_ctx, &target, &admission.existing).await?;
+    crate::spend_dispatch::admit_dispatch(
+        state,
+        &target,
+        &read.in_flight,
+        &crate::spend_dispatch::DispatchRequest::session(role, model),
+    )
+    .await?;
+    Ok(TaskAdmission {
+        _spend_guard: Some(spend_guard),
+        ..admission
+    })
 }
 
 /// [`admit_into_task_envelope`] for work whose reservation the caller decides —
@@ -4430,11 +4583,14 @@ pub(crate) async fn admit_with_estimate(
     // `estimate`).
     let required = estimate(budget.unit).map_err(ServerError::BadRequest)?;
     if !budget.admits(required) {
-        return Err(ServerError::BudgetExhausted(budget.refuse(required, what)));
+        return Err(ServerError::BudgetExhausted(Box::new(
+            budget.refuse(required, what),
+        )));
     }
 
     Ok(TaskAdmission {
         _guard: guard,
+        _spend_guard: None,
         existing,
         budget,
     })
@@ -4558,6 +4714,15 @@ pub(crate) fn resolve_envelope_agent(
             },
         },
     };
+    // An agent taken from the task's own (inherited or a tier's entry) never
+    // carries the Manager's baseline conversation: a sub-session is not a
+    // process of it (`specs/Manager-Agent.md` § "the proxy-fed baseline
+    // host"), and the launch would refuse it anyway
+    // (`executor::manager_feed_cli_args`).
+    let mut agent = agent;
+    agent
+        .settings
+        .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
     Ok(AgentResolution { agent, tier })
 }
 
@@ -4962,6 +5127,7 @@ mod tests {
     use super::*;
     use crate::models::DatabaseSessionStore;
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
+    use ah_process_output::ReliableOutput;
 
     /// A sub-session may name its agent with the ONE WORD a loop has.
     ///
@@ -5581,7 +5747,7 @@ mod tests {
                 .arg("-C")
                 .arg(dir)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(output.status.success(), "git {args:?}: {output:?}");
         };
@@ -5753,7 +5919,7 @@ mod tests {
             .arg(&repo)
             .args(["worktree", "add", "-q", "-b", "ah-review/run1"])
             .arg(&worktree)
-            .output()
+            .reliable_output()
             .expect("add a worktree");
         assert!(output.status.success(), "{output:?}");
 

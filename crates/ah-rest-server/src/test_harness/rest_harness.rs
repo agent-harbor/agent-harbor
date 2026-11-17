@@ -253,6 +253,7 @@ impl RestHarness {
             credentials,
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
+            badge_service_pool: None,
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -281,6 +282,9 @@ impl RestHarness {
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Default::default(),
+            handoff_hosts: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
@@ -289,6 +293,7 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
             upgrade_marks: Default::default(),
@@ -411,6 +416,7 @@ impl RestHarness {
             delegated_agent_outbound_audit_writer: None,
             cost_budget_notifier: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),
@@ -438,6 +444,7 @@ impl RestHarness {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
         };
+        crate::recording_summaries::start(&app_state);
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");

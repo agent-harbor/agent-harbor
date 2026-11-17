@@ -17,6 +17,7 @@
 //! Nothing of ah-logging's may precede the marker. No mock: the child uses
 //! the real file logging and the real panic hook.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -150,7 +151,7 @@ fn run_child(test_name: &str, scenario: &str, log: &Path) -> Output {
         .env(CHILD_SCENARIO, scenario)
         .env(CHILD_LOG, log)
         .env_remove("RUST_LOG")
-        .output()
+        .reliable_output()
         .expect("the child runs")
 }
 

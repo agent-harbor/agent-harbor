@@ -310,14 +310,17 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
     let state_in = |mode: crate::config::DeploymentMode| {
         let recordings_dir = recordings_dir.clone();
         async move {
-            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
-                recordings_dir: Some(recordings_dir),
-                deployment_mode: mode,
-                ..Default::default()
-            })
-            .await
-            .expect("mock dependencies")
-            .into_state()
+            let state =
+                crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+                    recordings_dir: Some(recordings_dir),
+                    deployment_mode: mode,
+                    ..Default::default()
+                })
+                .await
+                .expect("mock dependencies")
+                .into_state();
+            crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+            state
         }
     };
     let org = ah_local_db::DEFAULT_TENANT_ID;
@@ -376,8 +379,8 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
 /// window over recordings (the newest few hundred by modification time). A
 /// parked session stops writing to its recording, so once enough newer
 /// recordings exist the window would drop it although nothing answered it.
-/// The inbox scans every recording; a recording that changes is read again
-/// (here: its session completes and leaves the inbox).
+/// The inbox reads every recording's summary; a recording that changes is
+/// folded again (here: its session completes and leaves the inbox).
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -419,6 +422,7 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
     .await
     .expect("mock dependencies")
     .into_state();
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let ids = |inbox: InboxResponse| {
         inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
@@ -434,23 +438,24 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
         .expect("inbox");
     assert_eq!(ids(inbox), vec![parked_id]);
 
-    // The session completes: its recording changes and is read again.
+    // The session completes: its recording changes and is folded again.
     writer
         .write_event(parked_id, &status(30, SessionStatus::Completed), 0)
         .expect("write recording event");
     writer.flush_session(parked_id);
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
         .await
         .expect("inbox");
     assert!(ids(inbox).is_empty(), "a completed session is no item");
 }
 
-/// The inbox reads only the recordings of sessions the store does not hold.
-/// The daemon writes a recording for every recorded session, so most
-/// recordings belong to store-backed sessions, and those are the ones that
-/// keep growing: reading them would re-parse every active recording on each
-/// park and release (the cache-expiry notifier reads the inbox on each). A
-/// store-backed session's recording is never parsed, so it is never cached.
+/// The inbox reads no recording: the sessions the store does not hold come
+/// from their recording summaries (`crate::recording_summaries`). The daemon
+/// writes a recording for every recorded session, and those of the active
+/// sessions keep growing; reading them would decode every active recording
+/// on each park and release (the cache-expiry notifier reads the inbox on
+/// each). A store-backed session is not repeated from its recording.
 ///
 /// The store is the mock dependencies' in-memory one, as in
 /// `test_ni_m3_the_inbox_lists_a_recording_only_session`.
@@ -502,8 +507,17 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
         }
         writer.flush_session(id);
     }
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+    let paths = [store_backed.as_str(), recording_only]
+        .map(|id| crate::ahr_events::events_ahr_path(&recordings_dir, id));
+    let decodes = || {
+        paths
+            .each_ref()
+            .map(|path| crate::ahr_events::session_info_decodes::count(path))
+    };
+    let folded = decodes();
 
-    inbox_for(
+    let inbox = inbox_for(
         &state,
         &FilterQuery::default(),
         ah_local_db::DEFAULT_TENANT_ID,
@@ -512,12 +526,9 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     )
     .await
     .expect("inbox");
-    let read = state.inbox.recording_summaries().cached_session_ids();
-    assert!(read.contains(recording_only), "{read:?}");
-    assert!(
-        !read.contains(&store_backed),
-        "the store-backed session's recording was read: {read:?}"
-    );
+    assert_eq!(decodes(), folded, "the inbox decodes no recording");
+    let recorded = inbox.items.iter().filter(|item| item.session.id == recording_only).count();
+    assert_eq!(recorded, 1, "the recording-only session, from its summary");
 }
 
 /// An open question outlives its agent (operator decision, 2026-11-10): a
@@ -543,7 +554,13 @@ fn test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not() {
         AwaitingInputKind::QuestionPending,
         at(10),
     );
-    let questions = [question(10, "?"), login, pending];
+    let approval = SessionEvent::approval_required(
+        "approval-1",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    );
+    let questions = [question(10, "?"), login, approval, pending];
     let exits = [
         SessionStatus::Stopped,
         SessionStatus::Interrupted,
@@ -853,6 +870,31 @@ fn test_wait_fold_parks_and_releases() {
         Some(Kind::LoginRequest)
     );
 
+    // An approval request (APR-AREQ1): its own kind, the step's summary as
+    // the item's text, and released like any park, by the decision's delivery.
+    let approval = SessionEvent::approval_required(
+        "a-1",
+        "publication.approve",
+        "Send an introduction to a new counterparty",
+        at(45),
+    );
+    assert!(WaitFold::is_relevant(&approval));
+    assert!(WaitFold::parks(&approval));
+    let waiting = WaitFold::of(&[parked(45), approval.clone()]);
+    assert_eq!(
+        waiting.waiting().map(|w| w.kind),
+        Some(Kind::ApprovalRequest)
+    );
+    assert_eq!(
+        waiting.waiting().and_then(|w| w.question.clone()).as_deref(),
+        Some("Send an introduction to a new counterparty")
+    );
+    let decided = SessionEvent::session_resumed(SessionDeliverer::System, at(46));
+    assert_eq!(
+        WaitFold::of(&[parked(45), approval, decided]).waiting(),
+        None
+    );
+
     // Released by a resume, user input, a tool call or a terminal status;
     // a non-terminal status changes nothing.
     let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(51));
@@ -1128,6 +1170,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         entered_at: time(entered),
         question: None,
         cache_warmth: None,
+        budget: None,
         server: None,
     }
 }
@@ -1246,5 +1289,100 @@ fn test_fleet_inbox_merge_order() {
             server: "hub".to_string(),
             reason: "not reachable now: connecting".to_string()
         }]
+    );
+}
+
+/// A budget trip at `at(offset)` plus `extra_ms`.
+fn budget_trip(offset: u64, extra_ms: u64) -> SessionEvent {
+    SessionEvent::BudgetCircuitBreakerTripped(
+        ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+            "campaign",
+            "per_campaign",
+            "usd",
+            10_000_000,
+            10_040_000,
+            100,
+            at(offset) + extra_ms,
+        ),
+    )
+}
+
+/// A budget pause (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause") is
+/// what the session waits on from its trip, with the trip's metadata and
+/// millisecond start. The in-flight turn's tool calls, the recorder's
+/// published `working` state and a stop do not release it; a budget approval
+/// does, and so does a resume. A second trip keeps the first's start.
+#[test]
+fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
+    let tool = SessionEvent::tool_use(
+        "Bash".to_string(),
+        "ls".to_string(),
+        "toolu_1".to_string(),
+        ah_rest_api_contract::SessionToolStatus::Started,
+        at(11),
+    );
+    let working = SessionEvent::SessionActivityObservation(
+        ah_rest_api_contract::SessionActivityObservationEvent {
+            name: ah_agent_activity::STATE_EVENT.as_bytes().to_vec(),
+            payload: br#"{"state":"working"}"#.to_vec(),
+            timestamp: at(12),
+        },
+    );
+    let stopped = SessionEvent::status(ah_rest_api_contract::SessionStatus::Stopped, at(13));
+    let events = vec![
+        budget_trip(10, 250),
+        tool,
+        working,
+        stopped,
+        budget_trip(14, 0),
+    ];
+    let fold = WaitFold::of(&events);
+    let waiting = fold.waiting().expect("the pause holds");
+    assert_eq!(waiting.kind, Kind::BudgetApprovalRequired);
+    assert_eq!(
+        waiting.since,
+        DateTime::from_timestamp_millis(i64::try_from(at(10) + 250).expect("time")).expect("time")
+    );
+    let pause = waiting.budget.as_ref().expect("the pause metadata");
+    assert_eq!(
+        (pause.limit_value, pause.spent_value),
+        (10_000_000, 10_040_000)
+    );
+    assert_eq!(pause.tripped_at_ms, at(10) + 250);
+
+    let approved = SessionEvent::BudgetOverrideApproved(
+        ah_rest_api_contract::SessionBudgetOverrideApprovedEvent {
+            override_id: b"ovr-1".to_vec(),
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            delta: 2_540_000,
+            new_limit: 12_540_000,
+            approved_by: b"zahary".to_vec(),
+            reason: Vec::new(),
+            timestamp: at(20) / 1000,
+        },
+    );
+    let mut released = events.clone();
+    released.push(approved);
+    assert!(
+        WaitFold::of(&released).waiting().is_none(),
+        "an approval releases it"
+    );
+    let mut resumed = events;
+    resumed.push(SessionEvent::session_resumed(
+        SessionDeliverer::Human,
+        at(20),
+    ));
+    assert!(
+        WaitFold::of(&resumed).waiting().is_none(),
+        "a resume releases it"
+    );
+    // A cancellation dismisses it, as it dismisses every wait.
+    let cancelled = WaitFold::of(&[budget_trip(10, 0)]);
+    assert!(
+        cancelled
+            .waiting_in(Some(&ah_rest_api_contract::SessionStatus::Cancelled))
+            .is_none()
     );
 }

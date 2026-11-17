@@ -71,6 +71,7 @@
 //! from `ah`'s own owner-only token cache only to prove it is absent
 //! elsewhere.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_names.rs"]
 mod host_names;
 
@@ -316,6 +317,9 @@ struct Server {
     harness: RestHarness,
     http: reqwest::Client,
     owner_key: String,
+    /// Another member's API key (attributed to the user `bob`): the context
+    /// breakdown's negative control (LRC-AREQ4), whose records are the owner's.
+    bob_key: String,
     service_token: String,
 }
 
@@ -327,10 +331,11 @@ impl Server {
     /// [`Server::start`], with the proxy's service token minted with `scopes`.
     async fn start_with_scopes(scopes: &[&str]) -> Self {
         let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
+        let bob_key = format!("bob-key-{}", uuid::Uuid::new_v4().simple());
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
             api_key: Some(owner_key.clone()),
-            api_keys: Some(HashMap::new()),
+            api_keys: Some(HashMap::from([(bob_key.clone(), "bob".to_string())])),
             jwt_secret: Some(format!("session-secret-{}", uuid::Uuid::new_v4().simple())),
             deployment_mode: DeploymentMode::SingleUser,
             enable_cors: true,
@@ -347,6 +352,7 @@ impl Server {
             harness,
             http: reqwest::Client::builder().no_proxy().build().expect("http"),
             owner_key,
+            bob_key,
             service_token: String::new(),
         };
         let (status, body) = server
@@ -436,6 +442,8 @@ struct Proxy {
     state_dir: PathBuf,
     runs: usize,
     output_paths: Vec<PathBuf>,
+    /// Further `serve-remote` arguments (`Proxy::start_with_args`).
+    extra_args: Vec<String>,
 }
 
 impl Drop for Proxy {
@@ -447,6 +455,27 @@ impl Drop for Proxy {
 impl Proxy {
     async fn start(server: &Server, provider: &Provider, work: &Path, log: &mut TestLog) -> Self {
         Self::start_named(server, provider, work, PUBLIC_NAME, log).await
+    }
+
+    /// [`Proxy::start`] with further `serve-remote` arguments.
+    async fn start_with_args(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        extra_args: &[&str],
+        log: &mut TestLog,
+    ) -> Self {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        Self::start_at_with(
+            server,
+            provider,
+            work,
+            PUBLIC_NAME,
+            loopback,
+            extra_args.iter().map(|arg| arg.to_string()).collect(),
+            log,
+        )
+        .await
     }
 
     /// [`Proxy::start`] with the proxy known to the device as `public_name`.
@@ -468,6 +497,28 @@ impl Proxy {
         work: &Path,
         public_name: &'static str,
         listen_ip: std::net::IpAddr,
+        log: &mut TestLog,
+    ) -> Self {
+        Self::start_at_with(
+            server,
+            provider,
+            work,
+            public_name,
+            listen_ip,
+            Vec::new(),
+            log,
+        )
+        .await
+    }
+
+    /// [`Proxy::start_at`] with further `serve-remote` arguments.
+    async fn start_at_with(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        public_name: &'static str,
+        listen_ip: std::net::IpAddr,
+        extra_args: Vec<String>,
         log: &mut TestLog,
     ) -> Self {
         let credentials_dir = work.join("proxy-host-credentials");
@@ -518,6 +569,7 @@ impl Proxy {
             state_dir: work.join("proxy-state"),
             runs: 0,
             output_paths: Vec::new(),
+            extra_args,
         };
         proxy.spawn(server, provider, log).await;
         proxy
@@ -547,6 +599,7 @@ impl Proxy {
             .arg("--server-service-token-file")
             .arg(self.work.join("service-token"))
             .args(["--token-cache-ttl", "0", "--ca-watch-interval", "1"])
+            .args(&self.extra_args)
             .arg("--credentials-config")
             .arg(self.work.join("proxy-host-config.toml"))
             .arg("--credentials-dir")
@@ -623,7 +676,7 @@ impl Proxy {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", self.public_name])
-            .output()
+            .reliable_output()
             .expect("rotate-ca");
         log.line(format!("rotate-ca: {}", output.status));
         log.check(output.status.success(), "rotate-ca succeeds");
@@ -944,6 +997,10 @@ struct LaunchOptions<'a> {
     account: Option<&'static str>,
     /// Further `ah agent start` options (the plain launch only).
     extra_args: Vec<&'static str>,
+    /// The launcher flags a launch's `agents[]` entry carries for its account
+    /// choice (`AccountChoice::cli_args`, M13), put after `--account` (the
+    /// plain launch only).
+    launch_account_args: Vec<String>,
     /// The recorded launch keeps monitoring on (no `--no-monitoring`), so its
     /// recorder watches the agent's transcript (LRC-AREQ1's fallback).
     monitoring: bool,
@@ -959,6 +1016,9 @@ struct LaunchOptions<'a> {
     /// pseudo-terminal this test owns ([`LiveView`]), instead of
     /// `--non-interactive --no-viewer`.
     live_view: Option<LiveView>,
+    /// Arguments passed to the agent after `--` (the recorded launch only),
+    /// such as Claude Code's `--resume <id>`.
+    passthrough: Vec<String>,
 }
 
 /// A recorded launch run with its live viewer (`specs/LLM-Request-Capture.md`
@@ -1321,6 +1381,7 @@ async fn launch(
                 ])
                 .arg(&device.work)
                 .args(&account_args)
+                .args(&options.launch_account_args)
                 .args(&options.extra_args)
                 .args([
                     "--session-id",
@@ -1352,6 +1413,9 @@ async fn launch(
                 .arg("Say hello.")
                 .env("AH_RECORD_OUT_FILE", recording)
                 .env("IN_AGENT_SHELL", "review");
+            if !options.passthrough.is_empty() {
+                command.arg("--").args(&options.passthrough);
+            }
         }
     }
     command
@@ -1966,6 +2030,101 @@ async fn e2e_remote_proxy_recorded_launch_records_and_joins_capture_session() {
     );
 }
 
+/// RAR-AREQ6, decision Q119 (issue 2026-11-13 "a launch that resumes a
+/// native agent session gets a fresh account"): the default recorded launch
+/// (`ah claude ... -- --resume U`, as the Manager's fork measurement runs
+/// it) names the conversation it continues to the proxy, and the proxy binds
+/// the launch to the account that served the conversation, not to the one
+/// its selection prefers (the proxy host's configured default).
+///
+/// The proxy's conversation record is seeded on disk, in the format and at
+/// the path the proxy writes it (`llm_api_proxy::remote::capture`), because
+/// the stand-in agent does not send Claude Code's conversation header; the
+/// proxy-side test `a_continued_native_conversation_keeps_the_account_that_served_it`
+/// covers how the record is written from real requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_recorded_resume_keeps_the_conversations_account() {
+    use sha2::Digest as _;
+    const CONVERSATION: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+
+    let mut log = TestLog::new("e2e_remote_proxy_recorded_resume_keeps_the_conversations_account");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let records = proxy.state_dir.join("native-session-affinity");
+    std::fs::create_dir_all(&records).expect("record dir");
+    let record = records.join(format!(
+        "{}.json",
+        hex::encode(sha2::Sha256::digest(format!("claude:{CONVERSATION}")))
+    ));
+    std::fs::write(
+        &record,
+        serde_json::json!({
+            "native_session_id": CONVERSATION,
+            "agent": "claude",
+            "account": HOST_TEAM_ACCOUNT,
+            "updated_at": chrono::Utc::now(),
+        })
+        .to_string(),
+    )
+    .expect("seed the conversation record");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600))
+            .expect("record mode");
+    }
+
+    let recording = device.dir.path().join("session.ahr");
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            recording: Some(recording),
+            passthrough: vec!["--resume".to_string(), CONVERSATION.to_ascii_uppercase()],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.status.success() && run.report()["request"]["status"] == 200,
+        format!(
+            "the resumed launch's agent reached the provider: {}",
+            run.describe()
+        ),
+    );
+    log.check(
+        provider.seen().len() == 1
+            && provider.seen()[0].header_values("x-api-key") == vec![HOST_TEAM_KEY.to_string()],
+        "the provider saw the request with the conversation's account's key, not the default's",
+    );
+    let issued: Vec<Value> = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .collect();
+    log.check(
+        issued.len() == 1
+            && issued[0]["account"] == HOST_TEAM_ACCOUNT
+            && issued[0]["account_source"] == "native_session_affinity",
+        format!("the one capture session is bound by the conversation record: {issued:?}"),
+    );
+    let replay: Vec<Value> = files_under(&[&device.relay_out])
+        .into_iter()
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name == llm_api_proxy::remote::relay::CAPTURE_SESSION_REQUEST_FILE_NAME
+            })
+        })
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect();
+    log.line(format!("relay capture-session requests: {replay:?}"));
+    log.check(
+        !replay.is_empty()
+            && replay.iter().all(|request| request.to_string().contains(CONVERSATION)),
+        "the relay's re-registration request names the conversation too",
+    );
+}
+
 /// A configuration layer the loader drops as invalid
 /// (`FileLayerPolicy::IgnoreInvalid`) must not silently turn remote mode off
 /// when that layer is the one naming `[llm-proxy]`, and must not break an
@@ -2065,7 +2224,7 @@ fn sandbox_available() -> Result<(), String> {
         .current_dir(scratch.path())
         .env("AH_CACHE_HOME", scratch.path().join("cache"))
         .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-        .output()
+        .reliable_output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
         Ok(())
@@ -2777,6 +2936,272 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
             ),
         );
     }
+}
+
+/// The capture-session record of the launch the AH session `ah_session_id`
+/// opened, and the `account_selected` event it logged when it was issued.
+fn capture_session_of(proxy: &Proxy, ah_session_id: &str) -> (Value, Value) {
+    let record: Value = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .find(|record: &Value| record["ah_session_id"] == ah_session_id)
+        .unwrap_or_else(|| panic!("the proxy holds a capture session of {ah_session_id}"));
+    let id = record["capture_session_id"].as_str().expect("capture_session_id").to_string();
+    let selected = std::fs::read_to_string(
+        proxy.state_dir.join("capture-sessions").join(id).join("events.jsonl"),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    .find(|event| event["event"] == "account_selected")
+    .unwrap_or(Value::Null);
+    (record, selected)
+}
+
+/// The launcher flags the `agents[]` entry of a launch request carries for its
+/// account choice: the entry is deserialized as the REST server deserializes
+/// it, and the flags come from the one rule the REST executor and the local
+/// launch path share (`AgentChoice::account_choice`, `AccountChoice::cli_args`).
+fn account_flags_of_request(settings: Value) -> Vec<String> {
+    let entry: ah_domain_types::AgentChoice = serde_json::from_value(json!({
+        "type": "claude",
+        "version": "latest",
+        "count": 1,
+        "settings": settings,
+    }))
+    .expect("an agents[] entry");
+    entry.account_choice().expect("a valid account choice").cli_args()
+}
+
+/// ACCP-AREQ2 through the real remote proxy and the real server (the provider
+/// simulated, as in the rest of this file): a launch whose `agents[]` entry
+/// names an account in `settings.account` binds the capture session to that
+/// account (`selection_reason` `named`) and the provider sees that account's
+/// credential; a launch with no account choice binds the scored selection's
+/// account (and the default strategy, by either of its names, carries no flag, so
+/// it is that launch), which is not the named one here (the proxy host's configured default is
+/// [`HOST_CLAUDE_ACCOUNT`], which the scored selection prefers); and a named
+/// account the proxy host does not hold is refused, the session starting on
+/// no other account.
+///
+/// Vacuity guard: two enrolled accounts with different credentials, the scored
+/// selection preferring the one the named launch does not name; every
+/// assertion is on the credential the provider saw (counted outside the code
+/// under test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_account_choice() {
+    let mut log = TestLog::new("e2e_remote_proxy_launch_account_choice");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let last_key = |provider: &mut Provider| -> Vec<String> {
+        provider
+            .seen()
+            .last()
+            .map(|seen| seen.header_values("x-api-key"))
+            .unwrap_or_default()
+    };
+
+    // The request names an account: the flags are `--account NAME`.
+    let named_flags =
+        account_flags_of_request(json!({ "model": "sonnet", "account": HOST_TEAM_ACCOUNT }));
+    log.check(
+        named_flags == ["--account", HOST_TEAM_ACCOUNT],
+        format!("the request's account becomes --account: {named_flags:?}"),
+    );
+    let named = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: named_flags,
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        named.status.success() && named.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming an account succeeds: {}",
+            named.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider saw the named account's credential: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_TEAM_ACCOUNT
+            && selected["account"] == HOST_TEAM_ACCOUNT
+            && selected["reason"] == "named",
+        format!(
+            "the capture session is bound to the named account, reason named: {record} {selected}"
+        ),
+    );
+
+    // The default strategy, by either of its names, adds no flag: it launches
+    // as a launch with no account choice does.
+    for (label, settings) in [
+        ("no choice", json!({ "model": "sonnet" })),
+        (
+            "balanced",
+            json!({ "model": "sonnet", "accountsStrategy": "balanced" }),
+        ),
+        (
+            "auto",
+            json!({ "model": "sonnet", "accountsStrategy": "auto" }),
+        ),
+    ] {
+        let flags = account_flags_of_request(settings);
+        log.check(flags.is_empty(), format!("{label} adds no flag: {flags:?}"));
+    }
+
+    // No account choice: the scored selection's account, which is the host's
+    // default, not the named one. (One launch is enough: the proxy counts a
+    // capture session as live load on its account for half an hour, so a third
+    // launch would move to the other account for a reason that has nothing to
+    // do with the choice.)
+    let unchosen = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        unchosen.status.success() && unchosen.report()["request"]["status"] == 200,
+        format!(
+            "the launch with no account choice succeeds: {}",
+            unchosen.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_CLAUDE_KEY.to_string()],
+        format!(
+            "the launch with no account choice ran on the scored selection's account, not the \
+             named one: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_CLAUDE_ACCOUNT
+            && selected["account"] == HOST_CLAUDE_ACCOUNT
+            && selected["reason"] == "policy",
+        format!("that capture session is bound by the scored selection: {record} {selected}"),
+    );
+
+    // ---- negative control: a named account the proxy host does not hold ----
+    let before = provider.accepted();
+    let sessions_before = capture_session_count(&proxy);
+    let refused = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: account_flags_of_request(
+                json!({ "model": "sonnet", "account": "nobody-on-the-proxy" }),
+            ),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !refused.status.success(),
+        format!(
+            "a launch naming an unknown account fails: {}",
+            refused.describe()
+        ),
+    );
+    log.check(
+        refused.stderr.contains("remote_proxy_account_not_found"),
+        format!(
+            "the refusal is remote_proxy_account_not_found: {}",
+            refused.stderr
+        ),
+    );
+    log.check(
+        refused.report.is_none() && !refused.report_path.exists(),
+        "the agent never started, on that account or another",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == before && capture_session_count(&proxy) == sessions_before,
+        "the refused launch caused no provider request and opened no capture session",
+    );
+
+    // ---- the account as `ah accounts list` prints it (`<agent>:<name>`) ----
+    // Issue 2026-11-14 (a launch with the label `ah accounts list` prints
+    // fails with an opaque remote-proxy 400): the label reaches the proxy
+    // host as the bare name, and the capture session is bound to it.
+    let labelled = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("claude:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        labelled.status.success() && labelled.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming the account by its label succeeds: {}",
+            labelled.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider saw the labelled account's credential: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_TEAM_ACCOUNT
+            && selected["account"] == HOST_TEAM_ACCOUNT
+            && selected["reason"] == "named",
+        format!("the capture session is bound to the bare name: {record} {selected}"),
+    );
+
+    // A label of an account that cannot serve the launched agent is refused
+    // on the device, saying why, before any capture session is opened.
+    let before = provider.accepted();
+    let sessions_before = capture_session_count(&proxy);
+    let foreign = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("gemini:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !foreign.status.success()
+            && foreign.stderr.contains("names a gemini account")
+            && foreign.stderr.contains("needs a claude account"),
+        format!(
+            "a label of another agent's account is refused, naming both agents: {}",
+            foreign.stderr
+        ),
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        foreign.report.is_none()
+            && provider.accepted() == before
+            && capture_session_count(&proxy) == sessions_before,
+        "the refused label caused no provider request and opened no capture session",
+    );
 }
 
 /// RLP-AREQ6 (`specs/Remote-LLM-Proxy-Account-Selection.md` § The portable
@@ -3542,7 +3967,7 @@ fn run_container(
             create.args([image, GUEST_PROBE, "--report", GUEST_REPORT]);
         }
     }
-    let created = create.output().expect("create the container");
+    let created = create.reliable_output().expect("create the container");
     if !created.status.success() {
         return (
             125,
@@ -3555,16 +3980,16 @@ fn run_container(
     let started = Command::new("timeout")
         .arg(GUEST_DEADLINE_SECS.to_string())
         .args([runtime, "start", "-a", &guard.name])
-        .output()
+        .reliable_output()
         .expect("run the container");
     let config = Command::new(runtime)
         .args(["inspect", &guard.name])
-        .output()
+        .reliable_output()
         .expect("inspect the container");
     evidence.held.push(("the container's configuration".to_string(), config.stdout));
     let rootfs = Command::new(runtime)
         .args(["export", &guard.name])
-        .output()
+        .reliable_output()
         .expect("export the container");
     evidence.held.push(("the container's filesystem".to_string(), rootfs.stdout));
     evidence.report = std::fs::read_to_string(home.join("probe-report.json"))
@@ -3615,7 +4040,7 @@ fn cpio_entry(archive: &mut Vec<u8>, ino: u32, name: &str, mode: u32, data: &[u8
 /// program interpreter under the path the binary names (the left side of
 /// ldd's interpreter line).
 fn shared_objects(binary: &Path) -> Vec<PathBuf> {
-    let output = Command::new("ldd").arg(binary).output().expect("ldd");
+    let output = Command::new("ldd").arg(binary).reliable_output().expect("ldd");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .flat_map(|line| {
@@ -3759,7 +4184,7 @@ fn run_qemu(
         .arg("qemu-system-x86_64")
         .args(&args)
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .expect("run qemu");
     let _ = std::fs::remove_file(&initrd);
     let console = String::from_utf8_lossy(&output.stdout).replace('\r', "");
@@ -3892,7 +4317,7 @@ fn qemu_substrate(work: &Path) -> Result<GuestSubstrate, String> {
         let output = Command::new("xz")
             .arg("-dc")
             .arg(&compressed)
-            .output()
+            .reliable_output()
             .map_err(|error| format!("xz cannot be run: {error}"))?;
         if !output.status.success() || output.stdout.is_empty() {
             return Err(format!("no e1000 module at {}", compressed.display()));
@@ -4815,10 +5240,10 @@ fn turn_request_id(turn: &str) -> String {
     format!("req_e2e_{turn}")
 }
 
-/// Each turn's answer: the fixture stream with the turn's message id and
-/// usage, and Anthropic's `request-id` and a usage-window header.
-fn usage_replay() -> ReplayAnswers {
-    let answers = USAGE_TURNS
+/// Each turn's answer for `turns`: the fixture stream with the turn's message
+/// id and usage, and Anthropic's `request-id` and a usage-window header.
+fn replay_for(turns: &[(&str, &str, u64, u64)]) -> ReplayAnswers {
+    let answers = turns
         .iter()
         .enumerate()
         .map(|(index, (turn, _, input, output))| {
@@ -4842,14 +5267,33 @@ fn usage_replay() -> ReplayAnswers {
     Arc::new(answers)
 }
 
-/// The probe's script: each turn's request as Claude Code sends it, and the
-/// transcript entries Claude Code writes for it (none for the compaction
-/// call: the transcript omits it, which is why figures from it are partial).
-fn usage_script(path: &Path) {
+/// The Claude Code title request the side-call catalogue recognises (LRC-AREQ1,
+/// "The side-call catalogue"): the body and client headers of the capture of
+/// Claude Code 2.1.322 (`crates/ah-llm-cost/tests/fixtures/side-calls/`), sent
+/// without any request-class header.
+const CAPTURED_TITLE: &str =
+    include_str!("../../ah-llm-cost/tests/fixtures/side-calls/claude-code/2.1.322/title.json");
+
+/// The probe's script for `turns`: each turn's request as Claude Code sends it,
+/// and the transcript entries Claude Code writes for it (none for the
+/// compaction call: the transcript omits it, which is why figures from it are
+/// partial). An `auxiliary` turn sends the captured title request, and Claude
+/// Code writes no transcript entry for it.
+fn usage_script_for(turns: &[(&str, &str, u64, u64)], path: &Path) {
     let tools = json!([{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]);
-    let requests: Vec<Value> = USAGE_TURNS
+    let requests: Vec<Value> = turns
         .iter()
         .map(|(turn, role, input, output)| {
+            if *role == "auxiliary" {
+                let captured: Value = serde_json::from_str(CAPTURED_TITLE).expect("captured title");
+                let mut headers = json!({"x-e2e-turn": turn, "anthropic-version": "2023-06-01"});
+                for (name, value) in captured["headers"].as_object().expect("headers") {
+                    if name == "user-agent" || name == "x-app" {
+                        headers[name.as_str()] = value.clone();
+                    }
+                }
+                return json!({"headers": headers, "body": captured["body"], "transcript": []});
+            }
             let mut headers = json!({"x-e2e-turn": turn, "anthropic-version": "2023-06-01"});
             let last_user = match *role {
                 "compaction" => format!(
@@ -4977,20 +5421,31 @@ enum UsageRecorder {
 }
 
 /// The recorded session against a topology whose proxy service token has
-/// `scopes`: the provider replays [`usage_replay`], the probe plays
-/// [`usage_script`] with monitoring on, recorded as `recorder` says (with
+/// `scopes`: the provider replays [`replay_for`], the probe plays
+/// [`usage_script_for`] with monitoring on, recorded as `recorder` says (with
 /// the live viewer, the probe stays running until the live view counted the
 /// requests it expects).
 async fn usage_session(test: &str, scopes: &[&str], recorder: UsageRecorder) -> UsageSession {
+    usage_session_for(test, scopes, recorder, USAGE_TURNS).await
+}
+
+/// [`usage_session`] for the session `turns` (turn, role, input tokens, output
+/// tokens) describe.
+async fn usage_session_for(
+    test: &str,
+    scopes: &[&str],
+    recorder: UsageRecorder,
+    turns: &[(&str, &str, u64, u64)],
+) -> UsageSession {
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
     let server = Server::start_with_scopes(scopes).await;
-    let mut provider = Provider::start_with(work.path(), Some(usage_replay())).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(turns))).await;
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
     device.write_config(&server, Some(&proxy.url()), None);
     let script = device.dir.path().join("usage-script.json");
-    usage_script(&script);
+    usage_script_for(turns, &script);
     let recording = device.dir.path().join("session.ahr");
     let live_log = device.dir.path().join("recorder.log");
     let release = device.dir.path().join("usage-release");
@@ -5413,6 +5868,88 @@ async fn e2e_remote_proxy_usage_reaches_the_post_record_replay_and_session_views
     );
 }
 
+/// The session of [`e2e_remote_proxy_unlabelled_side_call_is_auxiliary`]: a
+/// main turn, an unlabelled title call (the captured Claude Code title, which
+/// carries no request-class header), and a main turn after it. The title's
+/// input is high on purpose: a title counted as `main` would move the figure,
+/// so the test can tell the two roles apart (the title's real usage is small).
+const SIDE_CALL_TURNS: &[(&str, &str, u64, u64)] = &[
+    ("main-1", "main", 101, 201),
+    ("title-1", "auxiliary", 150_000, 202),
+    ("main-2", "main", 60_000, 204),
+];
+
+/// LRC-AREQ1 and the side-call catalogue (`specs/LLM-Request-Capture.md`, "The
+/// side-call catalogue") through the real remote proxy and the hub: an
+/// unlabelled Claude Code title call is an `auxiliary` record, it reaches the
+/// live view and the recording, and it does not move the status row's
+/// `N% ctx`, which the last main request sets (the main turns around it do).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_unlabelled_side_call_is_auxiliary() {
+    let UsageSession {
+        mut log,
+        server,
+        recorded,
+        live,
+        served,
+        session_id,
+        ..
+    } = usage_session_for(
+        "e2e_remote_proxy_unlabelled_side_call_is_auxiliary",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: SIDE_CALL_TURNS.len(),
+        },
+        SIDE_CALL_TURNS,
+    )
+    .await;
+    log.check(
+        served == SIDE_CALL_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    let expected: Vec<String> = SIDE_CALL_TURNS
+        .iter()
+        .map(|(turn, role, _, _)| format!("{} {role} remote-proxy", turn_request_id(turn)))
+        .collect();
+    log.check(
+        describe_usage(&recorded) == expected,
+        format!(
+            "the recording's roles: the title is auxiliary, the turns around it main: {:?}",
+            describe_usage(&recorded)
+        ),
+    );
+    log.check(
+        describe_live(&live) == expected,
+        format!(
+            "the live view counted the same three records, each once, in order: {:?}",
+            describe_live(&live)
+        ),
+    );
+    // The status row's figure: the last main request's `N% ctx`. After the
+    // first main turn it is that turn's; the title does not move it; the
+    // second main turn does.
+    let after_main_1 = expected_ctx(&recorded[..1]);
+    let after_title = expected_ctx(&recorded[..2]);
+    let after_main_2 = expected_ctx(&recorded);
+    log.check(
+        after_title == after_main_1,
+        format!("the title does not move N% ctx: {after_main_1}% then {after_title}%"),
+    );
+    log.check(
+        after_main_2 != after_main_1,
+        format!("the second main turn does: {after_main_1}% then {after_main_2}%"),
+    );
+    let forwarded = hub_forwarded(&server, &session_id, &mut log).await;
+    log.check(
+        forwarded
+            == SIDE_CALL_TURNS
+                .iter()
+                .map(|(turn, ..)| turn_request_id(turn))
+                .collect::<Vec<_>>(),
+        format!("the hub forwarded the three records on the session's stream: {forwarded:?}"),
+    );
+}
+
 /// The usage records the hub's event stream of `session_id` carries for its
 /// owner, by request id (what the hub forwards, read at the hub).
 async fn hub_forwarded(server: &Server, session_id: &str, log: &mut TestLog) -> Vec<String> {
@@ -5444,4 +5981,511 @@ async fn hub_forwarded(server: &Server, session_id: &str, log: &mut TestLog) -> 
     }
     log.line(format!("hub forwarded: {forwarded:?}"));
     forwarded
+}
+
+// ---------------------------------------------------------------------------
+// The context breakdown through the hub (LRC-AREQ4, milestone M4)
+// ---------------------------------------------------------------------------
+
+/// Claude Code's own request of its fourth turn (`claude-code` 2.1.312 against
+/// a replay provider; the fixture of `ah-llm-cost`'s extractor tests), whose
+/// conversation holds the tool calls the breakdown's files come from.
+fn claude_code_request() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../ah-llm-cost/tests/fixtures/context-requests/claude-code-2.1.312-sdk-tools-turn4.json",
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).expect("the captured request"))
+        .expect("the captured request is JSON")
+}
+
+/// The two main requests of the session: the conversation after its first
+/// tool turn, and after all of them.
+const BREAKDOWN_TURNS: &[(&str, &str, u64, u64)] =
+    &[("main-1", "main", 101, 201), ("main-2", "main", 104, 204)];
+
+/// A needle only the request's text holds (a line of a file Claude Code read):
+/// the answer, the hub and the device must never carry it.
+const REQUEST_TEXT_NEEDLE: &str = "alpha_28";
+
+/// The probe's script: the two requests as Claude Code sends them (its
+/// `User-Agent`, its beta set with the 1M window), with the conversation of the
+/// captured request.
+fn breakdown_script(path: &Path) {
+    let full = claude_code_request();
+    let requests: Vec<Value> = BREAKDOWN_TURNS
+        .iter()
+        .enumerate()
+        .map(|(index, (turn, _, _, _))| {
+            let mut body = full.clone();
+            if index == 0 {
+                // After the first tool turn: the prompt, the three calls and
+                // their results.
+                let messages = body["messages"].as_array().expect("messages")[..3].to_vec();
+                body["messages"] = Value::Array(messages);
+            }
+            json!({
+                "headers": {
+                    "x-e2e-turn": turn,
+                    "anthropic-version": "2023-06-01",
+                    "user-agent": "claude-cli/2.1.312 (external, sdk-cli)",
+                    "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-1m-2025-08-07",
+                },
+                "body": body,
+                "transcript": [],
+            })
+        })
+        .collect();
+    std::fs::write(path, json!({"requests": requests}).to_string()).expect("probe script");
+}
+
+/// The Read calls of the replayed conversation, as the agent made them: the
+/// expected ranges come from these arguments, not from the extractor.
+fn replayed_reads() -> Vec<(String, Option<u64>, Option<u64>)> {
+    claude_code_request()["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_use" && block["name"] == "Read")
+        .map(|block| {
+            (
+                block["input"]["file_path"].as_str().expect("path").to_string(),
+                block["input"]["offset"].as_u64(),
+                block["input"]["limit"].as_u64(),
+            )
+        })
+        .collect()
+}
+
+/// `GET /api/v1/sessions/{session}/context-breakdown{query}` as `authorization`
+/// (`None`: no credential): the status and the body.
+async fn breakdown_get(
+    server: &Server,
+    session: &str,
+    query: &str,
+    authorization: Option<String>,
+) -> (u16, Value) {
+    let mut request = server.http.get(format!(
+        "{}/api/v1/sessions/{session}/context-breakdown{query}",
+        server.url()
+    ));
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let response = request.send().await.expect("the ask");
+    let status = response.status().as_u16();
+    let text = response.text().await.expect("body");
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// How many context-breakdown asks the proxy answered, by its own log.
+fn proxy_answered_asks(proxy: &Proxy) -> usize {
+    proxy.output().matches("answered a context breakdown ask").count()
+}
+
+/// Every file under `dirs` whose bytes contain `needle`.
+fn files_containing(dirs: &[&Path], needle: &str) -> Vec<PathBuf> {
+    files_under(dirs)
+        .into_iter()
+        .filter(|path| {
+            std::fs::read(path).is_ok_and(|bytes| {
+                bytes.windows(needle.len()).any(|window| window == needle.as_bytes())
+            })
+        })
+        .collect()
+}
+
+/// LRC-AREQ4 end to end: a recorded Claude Code session through the real
+/// remote proxy, the real hub and a replay provider answers `GET
+/// /api/v1/sessions/{id}/context-breakdown` with the files of its latest
+/// request and their ranges. The hub queues the ask for the proxy's poll; the
+/// proxy computes it where the plaintext is; the device never holds the
+/// request text; nobody but the session's owner can ask; and the answer goes
+/// when the capture session does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub() {
+    let test = "e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub";
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(BREAKDOWN_TURNS))).await;
+    // A revoked device token closes its capture sessions within a second.
+    let mut proxy = Proxy::start_with_args(
+        &server,
+        &provider,
+        work.path(),
+        &["--token-revalidate-interval", "1"],
+        &mut log,
+    )
+    .await;
+    let mut device = Device::new(&server);
+    device.write_config(&server, Some(&proxy.url()), None);
+    let script = device.dir.path().join("breakdown-script.json");
+    breakdown_script(&script);
+    let recording = device.dir.path().join("session.ahr");
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            passthrough_recording: Some(recording.clone()),
+            probe_script: Some(script),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.status.success(),
+        format!(
+            "the recorded launch's agent played its session: {}",
+            run.describe()
+        ),
+    );
+    log.check(
+        provider.seen().len() == BREAKDOWN_TURNS.len(),
+        format!(
+            "the provider served the session's {} requests",
+            BREAKDOWN_TURNS.len()
+        ),
+    );
+
+    // What the device holds once the launch has finished: every breakdown
+    // request below must leave it exactly as it is (no file written, none
+    // changed), whatever text the device already had.
+    let device_before = file_contents(device.dir.path());
+
+    // The AH session the capture session was opened for, and the records the
+    // proxy emitted for it.
+    let session = std::fs::read_dir(proxy.state_dir.join("capture-sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let text = std::fs::read_to_string(entry.path().join("session.json")).ok()?;
+            serde_json::from_str::<Value>(&text).ok()?["ah_session_id"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .expect("the capture session's AH session");
+    log.line(format!("session {session}"));
+    let records = recorded_usage(&recording);
+    log.check(
+        records.len() == BREAKDOWN_TURNS.len(),
+        format!("the recording has the two usage records: {}", records.len()),
+    );
+    let latest = records.last().expect("a record");
+    let provider_prompt = ah_llm_usage::usage_record(latest).breakdown().prompt();
+    // The request asked for the 1M window by its beta header, so the record
+    // carries it (the record's window, not the price table's 200K).
+    log.check(
+        records.iter().all(|record| record.context_window_tokens == Some(1_000_000)),
+        format!(
+            "the usage records carry the 1M window the beta header asked for: {:?}",
+            records.iter().map(|r| r.context_window_tokens).collect::<Vec<_>>()
+        ),
+    );
+
+    // ---- the answer ----
+    let owner = Some(format!("ApiKey {}", server.owner_key));
+    let (status, answer) = breakdown_get(&server, &session, "", owner.clone()).await;
+    log.line(format!("answer: {status} {answer}"));
+    log.check(
+        status == 200,
+        format!("the owner's ask is answered: {answer}"),
+    );
+    log.check(
+        answer["sessionId"] == session.as_str(),
+        "the answer names the session",
+    );
+    log.check(
+        answer["requestId"] == turn_request_id("main-2").as_str(),
+        format!(
+            "the answer describes the latest main request: {}",
+            answer["requestId"]
+        ),
+    );
+    log.check(
+        answer["window"] == json!({"tokens": 1_000_000, "source": "record"}),
+        format!("the window is the record's own: {}", answer["window"]),
+    );
+    let parts: u64 = answer["parts"]
+        .as_array()
+        .expect("parts")
+        .iter()
+        .map(|part| part["tokens"].as_u64().expect("tokens"))
+        .sum();
+    log.check(
+        answer["prompt"]["tokens"] == provider_prompt && parts == provider_prompt,
+        format!("the four parts sum to the provider's {provider_prompt} prompt tokens: {parts}"),
+    );
+    log.check(
+        answer["counting"]["method"] == "claude-legacy-bpe"
+            && answer["counting"]["estimated"] == true
+            && answer["counting"]["reason"] == "proportional",
+        format!(
+            "a Claude request is counted by the legacy BPE, always an estimate: {}",
+            answer["counting"]
+        ),
+    );
+    // The files and their ranges come from the replayed conversation's own
+    // tool calls: the two reads of a.rs (offset 10, limit 20; offset 40, limit
+    // 10) are the lines 10-29 and 40-49.
+    let files = answer["files"].as_array().expect("files");
+    let reads = replayed_reads();
+    let expected_a: Vec<Value> = reads
+        .iter()
+        .filter(|(path, ..)| path.ends_with("src/a.rs"))
+        .map(|(_, offset, limit)| {
+            let start = offset.expect("an offset");
+            json!({"start": start, "end": start + limit.expect("a limit") - 1})
+        })
+        .collect();
+    let a = files.iter().find(|file| {
+        file["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("src/a.rs") && p.starts_with('/'))
+    });
+    log.check(
+        a.is_some_and(|file| file["ranges"] == Value::Array(expected_a.clone())),
+        format!("src/a.rs lists exactly the scripted reads' ranges {expected_a:?}: {a:?}"),
+    );
+    for (path, ..) in &reads {
+        log.check(
+            files.iter().any(|file| file["path"] == path.as_str()),
+            format!("{path} is listed (the answer has {} files)", files.len()),
+        );
+    }
+    log.check(
+        files.iter().any(|file| {
+            file["access"] == json!(["memory"])
+                && file["path"].as_str().is_some_and(|p| p.ends_with("CLAUDE.md"))
+        }),
+        "the CLAUDE.md instructions are a memory file",
+    );
+
+    // ---- nothing of the request text left the proxy ----
+    let answer_text = answer.to_string();
+    log.check(
+        !answer_text.contains(REQUEST_TEXT_NEEDLE),
+        "the answer carries no text of the replayed request",
+    );
+    log.check(
+        !answer_text.contains("Inspect the sources"),
+        "nor of its prompt",
+    );
+    // The device necessarily holds the prompt it sent (the scripted input, the
+    // agent's own transcript and the recording), so the device is not searched
+    // for it; what must hold no text is the answer (above), the hub's store and
+    // logs, and the proxy's state and output (below).
+    let recording_bytes = std::fs::read(&recording).unwrap_or_default();
+    log.check(
+        !recording_bytes.windows(b"/tmp/ctxcap".len()).any(|w| w == b"/tmp/ctxcap"),
+        "the recording holds no path or file name from the answer",
+    );
+    let hub_texts = {
+        let pool = server.harness.db.pool();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("tables");
+        let mut texts = Vec::new();
+        for table in tables {
+            use sqlx::Row as _;
+            for row in sqlx::query(&format!("SELECT * FROM \"{table}\""))
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+            {
+                for index in 0..row.columns().len() {
+                    if let Ok(Some(text)) = row.try_get::<Option<String>, _>(index) {
+                        texts.push(text);
+                    }
+                }
+            }
+        }
+        texts
+    };
+    log.check(
+        hub_texts.iter().all(|text| {
+            !text.contains("src/a.rs")
+                && !text.contains(REQUEST_TEXT_NEEDLE)
+                && !text.contains("/tmp/ctxcap")
+        }),
+        "the hub's database holds no path or file name from the answer",
+    );
+    // The proxy's own state and logs hold none either (the body is in memory only).
+    let proxy_leaks = files_containing(&[&proxy.state_dir], REQUEST_TEXT_NEEDLE);
+    log.check(
+        proxy_leaks.is_empty(),
+        format!("the proxy's state directory holds none of the request's text: {proxy_leaks:?}"),
+    );
+    let proxy_output = proxy.output();
+    log.check(
+        !proxy_output.contains(REQUEST_TEXT_NEEDLE) && !proxy_output.contains("/tmp/ctxcap"),
+        "the proxy's logs hold no text, path or file name of the request",
+    );
+    // Counting called no provider: the replay saw the session's two requests
+    // and nothing else (a `count_tokens` call would be a third).
+    let paths: Vec<String> = provider
+        .seen()
+        .iter()
+        .map(|seen| seen.head.lines().next().unwrap_or_default().to_string())
+        .collect();
+    log.check(
+        paths.len() == BREAKDOWN_TURNS.len()
+            && paths.iter().all(|line| !line.contains("count_tokens")),
+        format!("the replay provider saw only the session's own requests: {paths:?}"),
+    );
+    log.check(
+        proxy_answered_asks(&proxy) == 1,
+        format!(
+            "the proxy answered exactly the one ask: {}",
+            proxy_answered_asks(&proxy)
+        ),
+    );
+
+    // ---- who may ask, and the other codes ----
+    let answered_before = proxy_answered_asks(&proxy);
+    let (status, _) = breakdown_get(&server, &session, "", None).await;
+    log.check(status == 401, format!("no credential is 401, got {status}"));
+    let (status, body) = breakdown_get(
+        &server,
+        &session,
+        "",
+        Some(format!("ApiKey {}", server.bob_key)),
+    )
+    .await;
+    log.check(
+        status == 404 && body["code"] == "session_not_found",
+        format!("another member of the organization is 404 session_not_found: {status} {body}"),
+    );
+    let (status, body) = breakdown_get(&server, "ses-does-not-exist", "", owner.clone()).await;
+    log.check(
+        status == 404 && body["code"] == "session_not_found",
+        format!("a session that does not exist is the same 404: {status} {body}"),
+    );
+    sleep(Duration::from_millis(1500)).await;
+    log.check(
+        proxy_answered_asks(&proxy) == answered_before,
+        "the proxy was never asked by the callers that may not ask (its log shows no new ask)",
+    );
+    log.check(
+        provider.seen().len() == BREAKDOWN_TURNS.len(),
+        "nor did the provider see anything new",
+    );
+
+    // A request that finished since the viewer's is 409 with the latest one.
+    let (status, body) = breakdown_get(
+        &server,
+        &session,
+        &format!("?requestId={}", turn_request_id("main-1")),
+        owner.clone(),
+    )
+    .await;
+    log.check(
+        status == 409
+            && body["code"] == "request_superseded"
+            && body["latestRequestId"] == turn_request_id("main-2").as_str(),
+        format!("an earlier request is 409 request_superseded naming the latest: {status} {body}"),
+    );
+    // The latest by name answers, from the proxy's cache (counted once).
+    let (status, again) = breakdown_get(
+        &server,
+        &session,
+        &format!("?requestId={}", turn_request_id("main-2")),
+        owner.clone(),
+    )
+    .await;
+    log.check(
+        status == 200 && again["computedAtMs"] == answer["computedAtMs"],
+        "the same request answers from the proxy's cache",
+    );
+    let (status, body) = breakdown_get(&server, &session, "?requestId=", owner.clone()).await;
+    log.check(
+        status == 400 && body["code"] == "invalid_request_id",
+        format!("an empty requestId is 400: {status} {body}"),
+    );
+
+    // ---- the capture session ends: 410 `session_ended` for ever ----
+    // The proxy closes a device's least recently used capture session when the
+    // device opens one more beyond its cap (`make_room`, the per-device cap of
+    // 64): the real close path, which the proxy's observer hands to the holder.
+    // The device is given a second token for its own device id, which is what
+    // the cap counts, and 64 sessions are opened on it; the first session of
+    // the device is then the one evicted.
+    let device_id = server
+        .device_tokens()
+        .await
+        .iter()
+        .find_map(|token| token["device_id"].as_str().map(str::to_string))
+        .expect("the device's own device id");
+    let second_token = server.issue_for(&device_id).await;
+    for _ in 0..64 {
+        open_capture_session(&proxy, &second_token).await;
+    }
+    let ended = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, body) = breakdown_get(&server, &session, "", owner.clone()).await;
+            if status == 410 || tokio::time::Instant::now() > deadline {
+                break (status, body);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    log.check(
+        ended.0 == 410
+            && ended.1["code"] == "body_unavailable"
+            && ended.1["reason"] == "session_ended",
+        format!(
+            "after the device's cap evicts the session, the answer is 410 session_ended: {} {}",
+            ended.0, ended.1
+        ),
+    );
+    let (status, body) = breakdown_get(&server, &session, "?refresh=true", owner.clone()).await;
+    log.check(
+        status == 410 && body["code"] == "body_unavailable",
+        format!("and for ever after, refresh included: {status} {body}"),
+    );
+
+    // ---- no proxy polling is 503 ----
+    proxy.stop();
+    // The hub treats a proxy as polling for 45 seconds after its last poll.
+    sleep(Duration::from_secs(47)).await;
+    let (status, body) = breakdown_get(&server, &session, "", owner.clone()).await;
+    log.check(
+        status == 503 && body["code"] == "holder_unreachable",
+        format!("with no proxy polling the answer is 503 holder_unreachable: {status} {body}"),
+    );
+    // The breakdown requests left the device exactly as the launch did.
+    let device_after = file_contents(device.dir.path());
+    let changed: Vec<PathBuf> = device_after
+        .iter()
+        .filter(|(path, bytes)| device_before.get(*path) != Some(bytes))
+        .map(|(path, _)| path.clone())
+        .collect();
+    log.check(
+        changed.is_empty(),
+        format!("the breakdown requests wrote nothing on the device: {changed:?}"),
+    );
+    // The device holds the prompt it sent (its scripted input, its transcript
+    // and its recording), so the request text is searched for in the answer,
+    // the hub, and the proxy (above), not in the device.
+}
+
+/// Every file under `dir` with its contents, for the before-and-after check.
+fn file_contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    files_under(&[dir])
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            (path, bytes)
+        })
+        .collect()
 }

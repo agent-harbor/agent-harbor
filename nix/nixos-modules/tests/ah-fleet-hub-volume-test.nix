@@ -1,0 +1,451 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# NixOS VM test of the fleet hub's appliance mode (One-Click-Cloud-Launchers M1;
+# specs/One-Click-Cloud-Launchers.md § Appliance Architecture & Persistent
+# Volume Layout). The evaluation test (ah-fleet-hub-volume-eval-test.nix)
+# checks how the module renders; this one boots it on a real systemd with the
+# real `ah` binary and checks what the units do.
+#
+# Three machines:
+#
+# * `hub` has `dataVolume.enable` with `dataVolume.device = "/dev/vdb"`, a
+#   second virtual disk the NixOS test driver attaches (emptyDiskImages) and
+#   the system formats on first mount (`autoFormat`), exactly as a blank cloud
+#   volume is attached. The test asserts, on the booted system:
+#     - the mount is a mountpoint of its own, `nosuid,nodev`;
+#     - the /var/lib/ah hierarchy exists with the specified owners and modes;
+#     - the units carry RequiresMountsFor=/var/lib/ah;
+#     - `ah-hub-first-boot` generated the bootstrap token: only the SHA-256
+#       hash of its secret is on the volume, the plaintext is on tmpfs and in
+#       no file of the volume or journal;
+#     - the hub answers, a wrong token is refused (401), the right one
+#       redeems once (200 with the durable key) and a replay is 410 Gone, and
+#       redemption unlinks the plaintext and the verifier;
+#     - the SQLite snapshot service writes a zstd snapshot that decompresses
+#       to a database passing `PRAGMA integrity_check`.
+# * `pghub` is the `postgresql` database profile on its own blank volume
+#   (`database.backend = "postgresql"`): PostgreSQL 16 stores its cluster under
+#   /var/lib/ah/postgresql/16, the hub runs in the explicitly selected
+#   single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`, the local socket with
+#   peer authentication as the hub's own `ah` role), and the test checks that
+#   the hub's state is in that PostgreSQL: the migrated schema is there as
+#   seen over the same peer connection, a REST write lands in it, the bootstrap
+#   token redeems once (200, then 410, wrong 401) and the owner key
+#   authenticates, and all of it survives a hub restart.
+# * `rootvol` has `dataVolume.enable` but no volume: /var/lib/ah is a plain
+#   directory of the root file system. The hub must refuse to start and must
+#   leave no state there.
+#
+# No mocks: the real `ah` binary, systemd, ext4, SQLite and zstd. The only
+# test-only values are the machine layout and the committed fake device name.
+#
+# Run it against a locally built `ah` with `just test-nixos-fleet-hub-volume`,
+# or against the packaged one with
+# `nix build .#checks.x86_64-linux.ah-fleet-hub-volume-test`.
+
+{
+  repo ? ../../..,
+  system ? builtins.currentSystem,
+  pkgs ? (builtins.getFlake "git+file://${toString repo}").inputs.nixpkgs.legacyPackages.${system},
+  # A locally built `ah` executable (tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh)…
+  ahBinary ? null,
+  # … or a package providing bin/ah (the flake check).
+  ahPackage ? null,
+  # Store paths of the shared libraries `ahBinary` links against.
+  runtimeLibraryPath ? [ ],
+}:
+
+let
+  restPort = 3001;
+  volume = "/var/lib/ah";
+
+  ahPkg = import ./ah-vm-test-package.nix {
+    inherit
+      pkgs
+      ahPackage
+      ahBinary
+      runtimeLibraryPath
+      ;
+    testName = "fleet-hub-volume-test";
+  };
+
+  # (directory, mode) of the hierarchy, as specs/One-Click-Cloud-Launchers.md
+  # § Directory Hierarchy lists it.
+  hierarchy = [
+    [
+      ""
+      "700"
+    ]
+    [
+      "config"
+      "700"
+    ]
+    [
+      "identity"
+      "700"
+    ]
+    [
+      "identity/tls-internal"
+      "700"
+    ]
+    [
+      "bootstrap"
+      "700"
+    ]
+    [
+      "api-keys"
+      "700"
+    ]
+    [
+      "db"
+      "700"
+    ]
+    [
+      "db/backups"
+      "700"
+    ]
+    [
+      "recordings"
+      "750"
+    ]
+    [
+      "vault"
+      "700"
+    ]
+    [
+      "vault/blobs"
+      "700"
+    ]
+    [
+      "acme"
+      "700"
+    ]
+  ];
+
+  hubModule = {
+    imports = [ ../ah-fleet-hub.nix ];
+    virtualisation.memorySize = 2048;
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.sqlite
+      pkgs.zstd
+    ];
+    services.agent-harbor.fleet-hub = {
+      enable = true;
+      package = ahPkg;
+      rest.port = restPort;
+      # Executors dial this; nothing connects in this test.
+      gatewayUrl = "https://hub.example.test:4433";
+    };
+  };
+in
+pkgs.testers.runNixOSTest {
+  name = "ah-fleet-hub-volume-test";
+
+  nodes = {
+    hub =
+      { ... }:
+      {
+        imports = [ hubModule ];
+        # A blank second disk: /dev/vdb, formatted on first mount.
+        virtualisation.emptyDiskImages = [ 512 ];
+        services.agent-harbor.fleet-hub.dataVolume = {
+          enable = true;
+          device = "/dev/vdb";
+        };
+        # The test VM framework replaces `fileSystems` wholesale
+        # (qemu-vm.nix: mkVMOverride of `virtualisation.fileSystems`), so the
+        # mount the module declares from `dataVolume.device` never reaches the
+        # booted VM. It is declared again here, identically (the module's own
+        # rendering is asserted by ah-fleet-hub-volume-eval-test.nix), plus
+        # `autoFormat` to format the blank disk on first mount.
+        virtualisation.fileSystems.${volume} = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          options = [
+            "nosuid"
+            "nodev"
+          ];
+          autoFormat = true;
+        };
+      };
+
+    pghub =
+      { config, lib, ... }:
+      {
+        imports = [ hubModule ];
+        virtualisation.memorySize = lib.mkForce 3072;
+        virtualisation.emptyDiskImages = [ 1024 ];
+        environment.systemPackages = [ config.services.postgresql.package ];
+        # The profile's defaults are sized for the specified >= 8 GiB hosts
+        # (4 GB shared_buffers); this VM has 3 GiB, so only the memory sizing is
+        # lowered. Everything else is the shipped configuration.
+        services.agent-harbor.postgresql.database = {
+          sharedBuffers = "128MB";
+          effectiveCacheSize = "512MB";
+          maxConnections = 100;
+        };
+        services.agent-harbor.fleet-hub = {
+          dataVolume = {
+            enable = true;
+            device = "/dev/vdb";
+          };
+          database.backend = "postgresql";
+        };
+        virtualisation.fileSystems.${volume} = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          options = [
+            "nosuid"
+            "nodev"
+          ];
+          autoFormat = true;
+        };
+      };
+
+    rootvol =
+      { ... }:
+      {
+        imports = [ hubModule ];
+        # No device and no mount: the volume "failed to attach".
+        services.agent-harbor.fleet-hub.dataVolume.enable = true;
+      };
+  };
+
+  testScript = ''
+    import json
+
+    REST = "http://127.0.0.1:${toString restPort}"
+    VOL = "${volume}"
+    HIERARCHY = ${builtins.toJSON hierarchy}
+    TOKEN_FILE = "/run/ah-bootstrap/initial-token"
+    HASH_FILE = VOL + "/bootstrap/bootstrap-token.hash"
+
+    def redeem(machine, token):
+        """HTTP status and body of the redemption endpoint."""
+        body = json.dumps({"bootstrap_token": token, "device_name": "vm-test"})
+        out = machine.succeed(
+            "curl -sS -o /tmp/redeem.json -w '%{http_code}' -X POST "
+            "-H 'Content-Type: application/json' "
+            f"-d '{body}' {REST}/api/v1/auth/bootstrap-token/redeem"
+        )
+        return int(out), machine.succeed("cat /tmp/redeem.json")
+
+    start_all()
+
+    with subtest("the data volume is a mount of its own, nosuid,nodev"):
+        hub.wait_for_unit("multi-user.target")
+        hub.succeed(f"mountpoint -q {VOL}")
+        hub.succeed(f"findmnt -no SOURCE {VOL} | grep -qx /dev/vdb")
+        opts = hub.succeed(f"findmnt -no OPTIONS {VOL}").strip().split(",")
+        assert "nosuid" in opts and "nodev" in opts, opts
+        assert hub.succeed(f"findmnt -no FSTYPE {VOL}").strip() == "ext4"
+
+    with subtest("the units are ordered after the mount"):
+        for unit in ["ah-fleet-hub", "ah-hub-first-boot", "ah-hub-sqlite-backup"]:
+            required = hub.succeed(
+                f"systemctl show -p RequiresMountsFor --value {unit}.service"
+            ).split()
+            assert VOL in required, (unit, required)
+        # Systemd turned it into a dependency on the mount unit.
+        hub.succeed("systemctl show -p Requires --value ah-fleet-hub.service | grep -q var-lib-ah.mount")
+
+    with subtest("the first boot generated the bootstrap token"):
+        hub.wait_for_unit("ah-hub-first-boot.service")
+        hub.wait_for_unit("ah-fleet-hub.service")
+        hub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        # The unit stays active after its one run, and ran before the hub.
+        assert hub.succeed("systemctl show -p ActiveState --value ah-hub-first-boot.service").strip() == "active"
+        assert hub.succeed("systemctl show -p SubState --value ah-hub-first-boot.service").strip() == "exited"
+
+    with subtest("the volume's hierarchy has the specified owners and modes"):
+        for sub, mode in HIERARCHY:
+            path = VOL + ("/" + sub if sub else "")
+            got = hub.succeed(f"stat -c '%a %U:%G' {path}").strip()
+            assert got == f"{mode} ah:ah", (path, got)
+
+    with subtest("only the SHA-256 verifier of the token is on the volume"):
+        token = hub.succeed(f"cat {TOKEN_FILE}").strip()
+        assert token.startswith("bootstrap_v1_"), "unexpected token shape"
+        secret = token[len("bootstrap_v1_"):]
+        assert hub.succeed(f"stat -c '%a %U' {TOKEN_FILE}").strip() == "600 ah"
+        assert hub.succeed("findmnt -no FSTYPE -T " + TOKEN_FILE).strip() == "tmpfs"
+        assert hub.succeed(f"stat -c %a {HASH_FILE}").strip() == "600"
+        digest = hub.succeed(f"printf %s '{secret}' | sha256sum | cut -d' ' -f1").strip()
+        assert hub.succeed(f"cat {HASH_FILE}").strip() == digest, "verifier is not SHA-256 of the secret"
+        # Neither the token nor its secret is in any file of the volume or in the journal.
+        hub.fail(f"grep -rFl '{secret}' {VOL}")
+        hub.fail(f"journalctl --no-pager | grep -F '{secret}'")
+
+    with subtest("redemption works once, a replay is 410, a wrong token 401"):
+        status, _ = redeem(hub, "bootstrap_v1_" + "x" * len(secret))
+        assert status == 401, status
+        status, body = redeem(hub, token)
+        assert status == 200, (status, body)
+        reply = json.loads(body)
+        assert reply["api_key"].startswith("ahk_"), "no durable owner key in the reply"
+        key = reply["api_key"]
+        status, body = redeem(hub, token)
+        assert status == 410, (status, body)
+        # Redemption shredded the plaintext and the verifier, and kept only
+        # the hash of the owner's key.
+        hub.fail(f"test -e {TOKEN_FILE}")
+        hub.fail(f"test -e {HASH_FILE}")
+        hub.succeed(f"test -s {VOL}/api-keys/owner.hash")
+        hub.fail(f"grep -rFl '{key}' {VOL}")
+
+    with subtest("the SQLite snapshot service writes a valid zstd snapshot"):
+        hub.succeed(f"test -f {VOL}/db/daemon.sqlite")
+        hub.succeed("systemctl start ah-hub-sqlite-backup.service")
+        snapshots = hub.succeed(f"ls {VOL}/db/backups").split()
+        assert len(snapshots) == 1 and snapshots[0].endswith(".sqlite.zst"), snapshots
+        snap = f"{VOL}/db/backups/{snapshots[0]}"
+        assert hub.succeed(f"stat -c '%a %U' {snap}").strip() == "600 ah"
+        hub.succeed(f"zstd -t {snap}")
+        hub.succeed(f"zstd -dc {snap} > /tmp/restored.sqlite")
+        assert hub.succeed("sqlite3 /tmp/restored.sqlite 'PRAGMA integrity_check'").strip() == "ok"
+        tables = int(hub.succeed("sqlite3 /tmp/restored.sqlite 'SELECT COUNT(*) FROM sqlite_master'").strip())
+        assert tables > 0, "the snapshot holds no schema"
+        # The live database was not disturbed and the hub still serves.
+        hub.succeed(f"curl -fsS {REST}/api/v1/healthz")
+
+    with subtest("state survives a hub restart and the token is not minted again"):
+        hub.succeed("systemctl restart ah-fleet-hub.service")
+        hub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        hub.fail(f"test -e {TOKEN_FILE}")
+        hub.fail(f"test -e {HASH_FILE}")
+        # The state written before the restart is still on the volume, and a
+        # replay of the already redeemed token is still refused.
+        hub.succeed(f"test -s {VOL}/api-keys/owner.hash")
+        hub.succeed(f"test -f {VOL}/db/daemon.sqlite")
+        status, body = redeem(hub, token)
+        assert status == 410, (status, body)
+
+    # ---- the postgresql profile: the hub's state in PostgreSQL --------------
+    PGVOL = VOL + "/postgresql"
+
+    def psql(sql):
+        """Run `sql` as the hub's own account over the local socket (peer auth)."""
+        return pghub.succeed(
+            f"sudo -u ah psql -h /run/postgresql -d ah -tA -c \"{sql}\""
+        ).strip()
+
+    with subtest("postgresql profile: PostgreSQL's cluster is on the volume, the hub is up"):
+        pghub.wait_for_unit("multi-user.target")
+        pghub.wait_for_unit("postgresql.service")
+        pghub.wait_for_unit("ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        pghub.succeed(f"findmnt -no SOURCE {VOL} | grep -qx /dev/vdb")
+        pghub.succeed(f"test -f {PGVOL}/16/PG_VERSION")
+        # The volume's root keeps its 0700 ah:ah mode; PostgreSQL reaches its
+        # directory through the bind mount in its unit's namespace.
+        assert pghub.succeed(f"stat -c '%a %U:%G' {VOL}").strip() == "700 ah:ah"
+        assert pghub.succeed(f"stat -c '%a %U' {PGVOL}/16").strip() == "700 postgres"
+        required = pghub.succeed(
+            "systemctl show -p RequiresMountsFor --value postgresql.service"
+        ).split()
+        assert VOL in required, required
+
+    with subtest("postgresql profile: the mode is selected through the unit's environment only"):
+        env = pghub.succeed("systemctl show -p Environment --value ah-fleet-hub.service")
+        assert "AH_HUB_POSTGRES_URL=postgresql:///ah?host=/run/postgresql" in env, env
+        assert "user=ah" in env, env
+        # The URL carries no password: peer authentication needs none.
+        # `systemctl show` quotes a value that holds shell-special characters
+        # (the URL's `&`), so match the assignment wherever its quote starts.
+        import re
+        match = re.search(r"AH_HUB_POSTGRES_URL=([^\"\s]+)", env)
+        assert match, env
+        assert "@" not in match.group(1), match.group(1)
+        # Only the unit's own environment selects the mode: the daemon's
+        # database path is still the SQLite file.
+        assert "AH_DAEMON_DB_PATH=/var/lib/ah/db/daemon.sqlite" in env, env
+
+    with subtest("postgresql profile: the hub's own role owns a database holding the hub schema"):
+        assert psql("SELECT current_user") == "ah"
+        assert psql("SELECT datname FROM pg_database WHERE datname = 'ah'") == "ah"
+        assert psql("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'ah'") == "ah"
+        assert psql("SELECT rolsuper FROM pg_roles WHERE rolname = 'ah'") == "f"
+        tables = psql(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename IN ('sessions', 'executor_gateways', 'issued_svids', 'drafts')"
+        )
+        assert tables == "4", tables
+        assert psql("SELECT count(*) FROM pg_policies") == "0"
+        # Another local role is not let in without a password.
+        # `-w` never prompts: without it psql waits for a password on the
+        # terminal, which is what refusing scram-sha-256 looks like here.
+        pghub.fail("sudo -u nobody psql -w -h /run/postgresql -d ah -tA -c 'SELECT 1' < /dev/null")
+
+    with subtest("postgresql profile: the token redeems once and the owner key works"):
+        token = pghub.succeed(f"cat {TOKEN_FILE}").strip()
+        secret = token[len("bootstrap_v1_"):]
+        status, _ = redeem(pghub, "bootstrap_v1_" + "x" * len(secret))
+        assert status == 401, status
+        status, body = redeem(pghub, token)
+        assert status == 200, (status, body)
+        pg_key = json.loads(body)["api_key"]
+        assert pg_key.startswith("ahk_")
+        status, body = redeem(pghub, token)
+        assert status == 410, (status, body)
+        pghub.fail(f"test -e {HASH_FILE}")
+        code = pghub.succeed(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {pg_key}' {REST}/api/v1/executors"
+        )
+        assert code == "200", code
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' {REST}/api/v1/executors")
+        assert code == "401", code
+
+    with subtest("postgresql profile: a REST write lands in PostgreSQL and survives a restart"):
+        draft = json.dumps({
+            "prompt": "state in postgres",
+            "repo": {"mode": "none"},
+            "agents": [],
+            "runtime": {"type": "local"},
+            "delivery": {"mode": "patch"},
+        })
+        reply = pghub.succeed(
+            "curl -sS -X POST -H 'Content-Type: application/json' "
+            f"-H 'Authorization: ApiKey {pg_key}' -d '{draft}' {REST}/api/v1/drafts"
+        )
+        draft_id = json.loads(reply)["id"]
+        assert psql(f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") == "1"
+        pghub.succeed("systemctl restart ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        assert psql(f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") == "1"
+        code = pghub.succeed(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {pg_key}' {REST}/api/v1/drafts/{draft_id}"
+        )
+        assert code == "200", code
+        status, body = redeem(pghub, token)
+        assert status == 410, (status, body)
+
+    with subtest("the hub refuses to start when /var/lib/ah is not a mountpoint"):
+        rootvol.wait_for_unit("multi-user.target")
+        rootvol.fail(f"mountpoint -q {VOL}")
+        rootvol.wait_until_succeeds("systemctl is-failed ah-hub-first-boot.service", timeout=120)
+        rootvol.succeed(
+            "journalctl -u ah-hub-first-boot.service --no-pager | grep -q 'is not a separate mountpoint'"
+        )
+        # The hub did not start (it requires the first boot) and nothing of
+        # its state landed on the root volume.
+        rootvol.fail("systemctl is-active ah-fleet-hub.service")
+        # Never started: the failed Requires= cancelled its start job.
+        state = rootvol.succeed("systemctl show -p ActiveState --value ah-fleet-hub.service").strip()
+        assert state == "inactive", state
+        rootvol.fail(f"test -e {VOL}/db/daemon.sqlite")
+        rootvol.fail(f"test -e {VOL}/identity/ca.crt")
+        rootvol.fail(f"test -e {VOL}/bootstrap/bootstrap-token.hash")
+        rootvol.fail("test -e /run/ah-bootstrap/initial-token")
+        # Run by hand (the unit's own pre-start script), the check names the
+        # cause and refuses too.
+        script = rootvol.succeed(
+            "systemctl show -p ExecStartPre --value ah-fleet-hub.service"
+        )
+        path = [w for w in script.replace(";", " ").split() if w.startswith("path=")][0][len("path="):]
+        path = path.lstrip("+")
+        rootvol.fail(path)
+  '';
+}

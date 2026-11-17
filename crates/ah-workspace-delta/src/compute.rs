@@ -559,6 +559,8 @@ fn is_file_executable(_path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
+    use ah_process_output::ReliableWaitWithOutput;
 
     use std::path::Path;
     use std::process::Stdio;
@@ -581,7 +583,7 @@ mod tests {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to execute git command");
 
         assert!(
@@ -680,7 +682,7 @@ index 1111111..2222222 100644\n\
             stdin.write_all(patch.as_bytes()).expect("failed to write patch");
         }
 
-        let output = child.wait_with_output().expect("failed to wait on git apply");
+        let output = child.reliable_wait_with_output().expect("failed to wait on git apply");
         output.status.success()
     }
 

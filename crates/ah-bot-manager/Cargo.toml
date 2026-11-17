@@ -152,6 +152,7 @@ mailparse = "0.14"
 slog = "2.7"
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 # EP8 forge write client tests: bare-remote Git fixtures the fake forge serves.
 ah-repo = { workspace = true }
 # Email-Channel M1: RSA key parsing for the DKIM signed-fixture

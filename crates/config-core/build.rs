@@ -24,11 +24,22 @@ mod schema_gate;
 #[path = "../ah-config-types/src/plugin_host.rs"]
 mod plugin_host;
 
+// `tui.status-bar.gutter` is included from its one declaration too, so its
+// bounds cannot drift from the runtime type's (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/status_bar_gutter.rs"]
+mod status_bar_gutter;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
 #[path = "../ah-config-types/src/manager.rs"]
 mod manager;
+
+// The milestone policy is self-contained and shared with runtime validation.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/milestones.rs"]
+mod milestones;
 
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
@@ -404,6 +415,26 @@ mod schema {
         /// The spending rate's trailing window, 1 to 5 minutes (default `5m`;
         /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
         pub cost_rate_window: Option<CostRateWindow>,
+        /// The blank columns at the two ends of the native views' status row:
+        /// `"auto"` (the default) measures them from the third-party agent's own
+        /// screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each,
+        /// 0 to 4.
+        pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
+        /// The widgets the status row shows, in order, in every view: widget
+        /// names in braces separated by spaces, `{spacer}` where the
+        /// right-aligned group starts (SVSB-AREQ8). Unset: each view's default
+        /// template.
+        pub template: Option<String>,
+        /// The native live recorder's template; wins over `template`.
+        pub template_native_live: Option<String>,
+        /// The native post-record viewer's template; wins over `template`.
+        pub template_post_record: Option<String>,
+        /// The Agent Activity view's template; wins over `template`.
+        pub template_activity: Option<String>,
+        /// The order in which widgets give up their space on a narrow row,
+        /// replacing steps 6 to 12 of "When the row is too narrow"; a widget it
+        /// does not list drops before every listed one.
+        pub drop_order: Option<Vec<String>>,
     }
 
     /// `tui.status-bar.cost`.
@@ -880,6 +911,8 @@ mod schema {
         #[serde(flatten)]
         pub ui: UiRoot,
         pub repo: Option<RepoSection>,
+        #[serde(default)]
+        pub milestones: Option<super::milestones::MilestonesConfig>,
         #[serde(default, rename = "manager_agent")]
         #[schemars(schema_with = "super::manager::optional_manager_agent_schema")]
         pub manager_agent: Option<super::manager::ManagerAgentConfig>,
@@ -979,6 +1012,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

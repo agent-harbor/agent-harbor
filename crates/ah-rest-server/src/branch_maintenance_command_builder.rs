@@ -6,6 +6,7 @@
 use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind,
 };
+use ah_process_output::ReliableOutput;
 use ah_starting_point::branch_maintenance::{
     BranchMaintenanceError, Layer4ArtifactBuilder, Layer4ArtifactSummary, Layer4BuildRequest,
 };
@@ -437,6 +438,19 @@ pub(crate) trait Layer4StartingPointCommandRunner: Send + Sync {
     -> Result<Layer4CommandOutput, String>;
 }
 
+/// `ah vm starting-point`, which runs a repository's provisioning: it inherits
+/// none of the server's secrets ([`ah_core::server_secrets`]), and is given
+/// explicitly what it needs ([`Layer4CommandInvocation::env`]).
+fn layer4_command(invocation: &Layer4CommandInvocation) -> std::process::Command {
+    let mut command = std::process::Command::new(&invocation.program);
+    ah_core::server_secrets::scrub_std(&mut command);
+    command
+        .args(&invocation.args)
+        .envs(invocation.env.iter().map(|(key, value)| (key, value)))
+        .current_dir(&invocation.cwd);
+    command
+}
+
 #[derive(Debug, Default)]
 struct StdLayer4StartingPointCommandRunner;
 
@@ -447,11 +461,8 @@ impl Layer4StartingPointCommandRunner for StdLayer4StartingPointCommandRunner {
         invocation: Layer4CommandInvocation,
     ) -> Result<Layer4CommandOutput, String> {
         tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&invocation.program)
-                .args(&invocation.args)
-                .envs(invocation.env.iter().map(|(key, value)| (key, value)))
-                .current_dir(&invocation.cwd)
-                .output()
+            layer4_command(&invocation)
+                .reliable_output()
                 .map(|output| Layer4CommandOutput {
                     success: output.status.success(),
                     status: output.status.to_string(),
@@ -522,6 +533,36 @@ mod tests {
     use anyhow::{Result, ensure};
     use std::path::Path;
     use std::sync::Mutex;
+
+    /// `ah vm starting-point` inherits no server secret, and is given what its
+    /// invocation names. Read from a real process.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_starting_point_build_inherits_no_server_secret() {
+        std::env::set_var("AH_JWT_SECRET", "SERVER-SECRET");
+        std::env::set_var("AH_PLAIN_MARKER", "kept");
+        let output = ah_process_output::ReliableOutput::reliable_output(&mut layer4_command(
+            &Layer4CommandInvocation {
+                program: "env".into(),
+                args: Vec::new(),
+                env: vec![("AH_DATABASE_URL".into(), "named-by-the-invocation".into())],
+                cwd: std::env::temp_dir(),
+            },
+        ));
+        std::env::remove_var("AH_JWT_SECRET");
+        std::env::remove_var("AH_PLAIN_MARKER");
+        let seen = String::from_utf8(output.unwrap().stdout).unwrap();
+        assert!(
+            seen.contains("AH_PLAIN_MARKER=kept"),
+            "vacuity guard: {seen}"
+        );
+        assert!(
+            seen.contains("AH_DATABASE_URL=named-by-the-invocation"),
+            "{seen}"
+        );
+        assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    }
 
     #[derive(Debug)]
     struct RecordingRunner {

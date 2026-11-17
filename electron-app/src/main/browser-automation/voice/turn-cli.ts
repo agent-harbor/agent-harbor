@@ -26,8 +26,14 @@
  *   --out-dir DIR        the fed WAV and the captured reply WAV go here
  *   --lead-silence S     silence before the speech (default 1.5)
  *   --reply-timeout-ms N give up waiting for the reply (default 60000)
- *   --headed             a visible browser (provider pages may need one)
+ *   --headed             a visible browser window (default: a provider run's
+ *                        window is offscreen, the local page's browser headless)
+ *   --chrome             the installed Google Chrome (voice-browser.ts
+ *                        installedChromeExecutable); exclusive with --executable
  *   --executable PATH    the Chromium binary (default: resolveChromiumExecutable)
+ *   A provider run's browser is an ordinary end-user browser (voice-browser.ts,
+ *   the `end-user` posture: headed, offscreen unless --headed, no automation
+ *   tells); the local test page's keeps Playwright's defaults.
  *   --url URL            open this page instead of the service's start page
  *   local-test only:
  *   --reply-wav PATH     the reply the test page plays
@@ -68,13 +74,15 @@ import { createIsolatedProfileCopy } from '../profile-copy.js';
 import {
   ManagedProfileNotAuthenticated,
   copyManagedSessionStore,
+  refuseRestrictedProfileForRealChromium,
   resolveManagedProfile,
 } from './managed-profile.js';
+import { profileRootOfManagedChromiumDir } from '../site-modes.js';
 import { voiceLoginCheckFor } from './provider-login.js';
 import { probeProviderPage } from './provider-probe.js';
 import { type TestPagePlayMode, startVoiceTestPage } from './local-test-page/server.js';
 import { VOICE_SERVICES, voiceModeControlsFor } from './providers.js';
-import { runVoiceTurn } from './voice-browser.js';
+import { type VoiceBrowserOptions, runVoiceTurn } from './voice-browser.js';
 
 /** Parsed command line. */
 interface Args {
@@ -85,6 +93,7 @@ interface Args {
   leadSilence?: number;
   replyTimeoutMs?: number;
   headed: boolean;
+  chrome: boolean;
   executable?: string;
   url?: string;
   replyWav?: string;
@@ -101,7 +110,7 @@ interface Args {
   sideChannelText?: string;
 }
 
-const FLAGS = new Set(['--headed', '--copy-profile', '--probe', '--probe-click']);
+const FLAGS = new Set(['--headed', '--chrome', '--copy-profile', '--probe', '--probe-click']);
 
 /** Parse `argv` (without node and the script). Throws on a usage error. */
 export function parseArgs(argv: string[]): Args {
@@ -146,6 +155,7 @@ export function parseArgs(argv: string[]): Args {
     leadSilence: num('--lead-silence'),
     replyTimeoutMs: num('--reply-timeout-ms'),
     headed: raw.has('--headed'),
+    chrome: raw.has('--chrome'),
     executable: raw.get('--executable'),
     url: raw.get('--url'),
     replyWav: raw.get('--reply-wav') ? resolve(raw.get('--reply-wav')!) : undefined,
@@ -162,6 +172,9 @@ export function parseArgs(argv: string[]): Args {
     probeClick: raw.has('--probe-click'),
     sideChannelText: raw.get('--side-channel-text'),
   };
+  if (args.chrome && args.executable) {
+    throw new Error('--chrome and --executable are exclusive');
+  }
   if (args.profileDir && args.browserProfile) {
     throw new Error('--profile-dir and --browser-profile are exclusive');
   }
@@ -191,6 +204,21 @@ export type ProfileSource =
   | { kind: 'managed'; store: 'root' | 'default' }
   | { kind: 'profile-dir' };
 
+/**
+ * The voice browser's posture and window for a parsed command line: a
+ * provider run is always `end-user` (offscreen, or visible with `--headed`);
+ * the local test page keeps `playwright-defaults` (headless, or visible with
+ * `--headed`), since nothing there judges the browser.
+ */
+export function voiceBrowserPostureFor(
+  args: Pick<Args, 'service' | 'headed'>,
+): Pick<VoiceBrowserOptions, 'posture' | 'window'> {
+  if (args.service === 'local-test') {
+    return { posture: 'playwright-defaults', window: args.headed ? 'visible' : 'headless' };
+  }
+  return { posture: 'end-user', window: args.headed ? 'visible' : 'offscreen' };
+}
+
 /** Run one turn as the command line says; returns the exit status. */
 export async function main(argv: string[]): Promise<number> {
   let args: Args;
@@ -219,7 +247,20 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write(`browser-voice-turn: ${(err as Error).message}\n`);
       return err instanceof ManagedProfileNotAuthenticated ? 3 : 2;
     }
-  } else if (profileDir && args.copyProfile) {
+  } else if (profileDir) {
+    // A `--profile-dir` inside an Agent Browser Profile is bound by its
+    // site modes like a `--browser-profile` (managed-profile.ts).
+    const profileRoot = profileRootOfManagedChromiumDir(profileDir);
+    if (profileRoot !== null) {
+      try {
+        refuseRestrictedProfileForRealChromium(profileRoot);
+      } catch (err) {
+        process.stderr.write(`browser-voice-turn: ${(err as Error).message}\n`);
+        return 2;
+      }
+    }
+  }
+  if (!args.browserProfile && profileDir && args.copyProfile) {
     profileCopy = createIsolatedProfileCopy(profileDir, 'ah-voice-profile-');
   }
   const loginCheck = args.service === 'local-test' ? undefined : voiceLoginCheckFor(args.service);
@@ -231,7 +272,8 @@ export async function main(argv: string[]): Promise<number> {
         url: args.url,
         loginCheck,
         click: args.probeClick,
-        headless: !args.headed,
+        window: args.headed ? 'visible' : 'offscreen',
+        channel: args.chrome ? 'chrome' : undefined,
         executablePath: args.executable,
         userDataDir: profileCopy ?? profileDir,
       });
@@ -264,7 +306,8 @@ export async function main(argv: string[]): Promise<number> {
       loginCheck,
       sideChannelText: args.sideChannelText,
       browser: {
-        headless: !args.headed,
+        ...voiceBrowserPostureFor(args),
+        channel: args.chrome ? 'chrome' : undefined,
         executablePath: args.executable,
         userDataDir: profileCopy ?? profileDir,
       },

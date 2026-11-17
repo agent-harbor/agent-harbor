@@ -388,6 +388,12 @@ pub struct TerminalState {
     /// read, held back until the next read completes it or shows it is
     /// something else ([`Self::process_data`]).
     alternate_screen_pending: Vec<u8>,
+    /// The gutter the program keeps at the edges of its screen, measured on
+    /// each full redraw (each frame boundary, the screen then holding the
+    /// finished previous frame) and on each resize
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5; see
+    /// [`crate::screen_gutter`]).
+    gutter: crate::screen_gutter::GutterTracker,
 }
 
 /// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
@@ -579,10 +585,34 @@ impl MouseEncodingModes {
     }
 }
 
+/// How many lines the live recorder holds above the screen: the cap of
+/// `specs/ah-agent-record.md` section 7.7, which replays of a recording that
+/// must number lines as the live recorder did use too.
+///
+/// It bounds the recorder's memory. A held line costs a few kilobytes at a
+/// wide terminal (the parser keeps every cell with its attributes), so a
+/// session that prints for hours holds tens of megabytes here rather than
+/// growing toward the gigabytes a cap of a million lines allowed. Older output
+/// stays in the recording, where replay reads all of it.
+pub const LIVE_SCROLLBACK_LINES: usize = 10_000;
+
+/// How many lines a replay of a finished recording holds above the screen when
+/// it shows or prints the recording's output: the replay viewer,
+/// `ah agent replay --fast`, branch points and terminal logs.
+///
+/// The live recorder holds only the last [`LIVE_SCROLLBACK_LINES`] lines, and
+/// the recording keeps all of them; these replays are where the older output is
+/// read. They run on demand and end when their output is produced, so they can
+/// afford the larger cap. Absolute line numbers do not depend on the cap
+/// (`specs/ah-agent-record.md` section 7.7), so a moment has the same line here
+/// as in the live recorder.
+pub const REPLAY_SCROLLBACK_LINES: usize = 1_000_000;
+
 impl TerminalState {
-    /// Create a new TerminalState with the given dimensions
+    /// Create a new TerminalState with the given dimensions, holding
+    /// [`LIVE_SCROLLBACK_LINES`] lines above the screen.
     pub fn new(rows: u16, cols: u16) -> Self {
-        TerminalState::new_with_scrollback(rows, cols, 1_000_000)
+        TerminalState::new_with_scrollback(rows, cols, LIVE_SCROLLBACK_LINES)
     }
 
     /// Create a new TerminalState with the given dimensions and scrollback
@@ -609,7 +639,22 @@ impl TerminalState {
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
             alternate_screen_pending: Vec::new(),
+            gutter: crate::screen_gutter::GutterTracker::default(),
         }
+    }
+
+    /// The gutter the program keeps at the edges of its screen, once the same
+    /// value has been measured on two consecutive full redraws or resizes;
+    /// `None` before (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5).
+    pub fn measured_gutter(&self) -> Option<crate::screen_gutter::Gutter> {
+        self.gutter.applied()
+    }
+
+    /// Measure the gutter of the screen as it stands
+    /// ([`Self::measured_gutter`]).
+    fn measure_gutter(&mut self) {
+        let measured = crate::screen_gutter::measure_screen_gutter(self.parser.screen());
+        self.gutter.observe(measured);
     }
 
     /// Process PTY data through the vt100 parser.
@@ -835,6 +880,7 @@ impl TerminalState {
                     {
                         self.capture_frame_to_scrollback();
                     }
+                    self.measure_gutter();
 
                     let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
                     self.parser.process(&filtered[pos..segment_end]);
@@ -846,9 +892,26 @@ impl TerminalState {
             if !positions.is_empty() && !self.is_screen_blank() {
                 self.capture_frame_to_scrollback();
             }
+            self.process_measuring_gutter(filtered, &positions);
+            return;
         }
 
-        self.parser.process(filtered);
+        let positions = find_frame_boundary_positions(filtered);
+        self.process_measuring_gutter(filtered, &positions);
+    }
+
+    /// Feed `data` to the parser, measuring the gutter at each of its frame
+    /// boundaries `positions` (at most one when frames are captured, any
+    /// number for a program whose output scrolls), where the screen holds the
+    /// finished previous frame.
+    fn process_measuring_gutter(&mut self, data: &[u8], positions: &[usize]) {
+        let mut start = 0;
+        for &position in positions {
+            self.parser.process(&data[start..position]);
+            self.measure_gutter();
+            start = position;
+        }
+        self.parser.process(&data[start..]);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -1209,6 +1272,9 @@ impl TerminalState {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.parser.screen_mut().set_size(rows, cols);
         self.enforce_scrollback_cap();
+        // A resize re-measures the gutter (SVSB-AREQ5): the right gutter of a
+        // row that reached the old right edge changes with the width.
+        self.measure_gutter();
     }
 
     /// Get the current number of lines in the terminal (screen height)
@@ -2842,6 +2908,14 @@ impl TerminalState {
     /// (Live-Upgrades.md § Generic signals).
     pub fn visible_text(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    /// [`Self::visible_text`] together with the same text with every dim cell
+    /// blank, read at one look ([`crate::screen_snapshot::ScreenText`]): what
+    /// the draft reader needs to tell typed text from a dim suggestion
+    /// (Live-Upgrades.md § Safe checkpoint, "Capture").
+    pub fn visible_texts(&self) -> crate::screen_snapshot::ScreenText {
+        crate::screen_snapshot::ScreenText::of(self.parser.screen())
     }
 
     /// Get the underlying vt100 parser (for advanced operations)

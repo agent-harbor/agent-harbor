@@ -42,6 +42,7 @@
 //! ```
 
 use crate::{ContainerState, Runtime, RuntimeKind, binary_for};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -153,7 +154,7 @@ fn list_containers_incus(
     include_stopped: bool,
 ) -> Result<Vec<ContainerListEntry>> {
     // incus list --format json returns detailed container information
-    let output = Command::new(bin).args(["list", "--format", "json"]).output()?;
+    let output = runtime_command(bin).args(["list", "--format", "json"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -226,7 +227,7 @@ fn list_containers_docker(
 ) -> Result<Vec<ContainerListEntry>> {
     // docker ps with custom format for easy parsing
     // Format: NAME|STATUS|CREATED|NETWORK|IMAGE
-    let mut cmd = Command::new(bin);
+    let mut cmd = runtime_command(bin);
     cmd.args([
         "ps",
         "--format",
@@ -240,7 +241,7 @@ fn list_containers_docker(
     // Filter by name prefix using Docker's filtering
     cmd.args(["--filter", &format!("name={}", prefix)]);
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -457,16 +458,16 @@ fn remove_container(runtime: &Runtime, name: &str, force: bool) -> Result<()> {
     let status = match kind {
         RuntimeKind::Incus => {
             if force {
-                Command::new(bin).args(["delete", "-f", name]).status()?
+                runtime_command(bin).args(["delete", "-f", name]).status()?
             } else {
-                Command::new(bin).args(["delete", name]).status()?
+                runtime_command(bin).args(["delete", name]).status()?
             }
         }
         RuntimeKind::Docker | RuntimeKind::Podman => {
             if force {
-                Command::new(bin).args(["rm", "-f", name]).status()?
+                runtime_command(bin).args(["rm", "-f", name]).status()?
             } else {
-                Command::new(bin).args(["rm", name]).status()?
+                runtime_command(bin).args(["rm", name]).status()?
             }
         }
     };
@@ -513,9 +514,9 @@ pub fn cleanup_network(runtime: &Runtime, name: &str, force: bool) -> Result<()>
 
     // Now remove the network
     let status = match kind {
-        RuntimeKind::Incus => Command::new(bin).args(["network", "delete", name]).status()?,
+        RuntimeKind::Incus => runtime_command(bin).args(["network", "delete", name]).status()?,
         RuntimeKind::Docker | RuntimeKind::Podman => {
-            Command::new(bin).args(["network", "rm", name]).status()?
+            runtime_command(bin).args(["network", "rm", name]).status()?
         }
     };
 
@@ -554,7 +555,7 @@ pub fn list_network_containers(runtime: &Runtime, network_name: &str) -> Result<
 /// List containers attached to an Incus network.
 fn list_network_containers_incus(bin: &str, network_name: &str) -> Result<Vec<String>> {
     // Query all containers and filter by network
-    let output = Command::new(bin).args(["list", "--format", "json"]).output()?;
+    let output = runtime_command(bin).args(["list", "--format", "json"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -591,7 +592,7 @@ fn list_network_containers_incus(bin: &str, network_name: &str) -> Result<Vec<St
 /// List containers attached to a Docker/Podman network.
 fn list_network_containers_docker(bin: &str, network_name: &str) -> Result<Vec<String>> {
     // docker network inspect returns containers in the Containers field
-    let output = Command::new(bin)
+    let output = runtime_command(bin)
         .args([
             "network",
             "inspect",
@@ -599,7 +600,7 @@ fn list_network_containers_docker(bin: &str, network_name: &str) -> Result<Vec<S
             "--format",
             "{{json .Containers}}",
         ])
-        .output()?;
+        .reliable_output()?;
 
     if !output.status.success() {
         // Network might not exist
@@ -635,8 +636,9 @@ fn disconnect_container_from_network(
         RuntimeKind::Incus => {
             // For Incus, we need to remove the network device from the container
             // Find the device name first
-            let output =
-                Command::new(bin).args(["config", "device", "list", container_name]).output()?;
+            let output = runtime_command(bin)
+                .args(["config", "device", "list", container_name])
+                .reliable_output()?;
 
             if !output.status.success() {
                 bail!("failed to list devices for container {}", container_name);
@@ -644,9 +646,9 @@ fn disconnect_container_from_network(
 
             // For now, just stop the container to disconnect it
             // A more refined approach would remove only the specific network device
-            Command::new(bin).args(["stop", container_name]).status()?
+            runtime_command(bin).args(["stop", container_name]).status()?
         }
-        RuntimeKind::Docker | RuntimeKind::Podman => Command::new(bin)
+        RuntimeKind::Docker | RuntimeKind::Podman => runtime_command(bin)
             .args(["network", "disconnect", "-f", network_name, container_name])
             .status()?,
     };
@@ -690,7 +692,7 @@ pub fn prune_networks(runtime: &Runtime) -> Result<NetworkCleanupResult> {
 /// Prune unused Docker/Podman networks.
 fn prune_networks_docker(bin: &str) -> Result<NetworkCleanupResult> {
     // docker network prune -f removes all unused networks
-    let output = Command::new(bin).args(["network", "prune", "-f"]).output()?;
+    let output = runtime_command(bin).args(["network", "prune", "-f"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -724,7 +726,9 @@ fn prune_networks_incus(bin: &str) -> Result<NetworkCleanupResult> {
     // Incus doesn't have a built-in prune command, so we query networks
     // and remove those with no attached containers (excluding managed networks)
 
-    let output = Command::new(bin).args(["network", "list", "--format", "json"]).output()?;
+    let output = runtime_command(bin)
+        .args(["network", "list", "--format", "json"])
+        .reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -753,7 +757,7 @@ fn prune_networks_incus(bin: &str) -> Result<NetworkCleanupResult> {
 
         if used == 0 {
             info!("Pruning unused network: {}", name);
-            match Command::new(bin).args(["network", "delete", name]).status() {
+            match runtime_command(bin).args(["network", "delete", name]).status() {
                 Ok(status) if status.success() => {
                     result.removed.push(name.to_string());
                 }
@@ -787,12 +791,12 @@ pub fn list_networks(runtime: &Runtime, prefix: Option<&str>) -> Result<Vec<Stri
     ensure_available(kind)?;
 
     let output = match kind {
-        RuntimeKind::Incus => {
-            Command::new(bin).args(["network", "list", "--format", "csv"]).output()?
-        }
-        RuntimeKind::Docker | RuntimeKind::Podman => {
-            Command::new(bin).args(["network", "ls", "--format", "{{.Name}}"]).output()?
-        }
+        RuntimeKind::Incus => runtime_command(bin)
+            .args(["network", "list", "--format", "csv"])
+            .reliable_output()?,
+        RuntimeKind::Docker | RuntimeKind::Podman => runtime_command(bin)
+            .args(["network", "ls", "--format", "{{.Name}}"])
+            .reliable_output()?,
     };
 
     if !output.status.success() {
@@ -1045,9 +1049,29 @@ fn parse_docker_timestamp(s: &str) -> Option<SystemTime> {
 // Unit Tests
 // ============================================================================
 
+/// A container runtime's CLI runs whatever plugins the host installed: it inherits
+/// none of the server's secrets.
+fn runtime_command(bin: &str) -> Command {
+    let mut command = Command::new(bin);
+    ah_proc_contain::server_secrets::scrub_std(&mut command);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cleanup_cli_inherits_no_server_secret() {
+        let command = runtime_command("docker");
+        for name in ah_proc_contain::server_secrets::SERVER_SECRET_ENV_VARS {
+            let key = std::ffi::OsStr::new(name);
+            assert!(
+                command.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "cleanup inherits {name}"
+            );
+        }
+    }
 
     #[test]
     fn test_cleanup_result_is_success() {

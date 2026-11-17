@@ -113,10 +113,21 @@ pub async fn project_account(
     let registry = ah_credentials::storage::load_registry(config)
         .await
         .context("load the credential registry")?;
-    let account = registry
-        .find_account(account_ident)
-        .cloned()
-        .ok_or_else(|| anyhow!("account '{account_ident}' not found"))?;
+    // An `<agent>:<name>` label (what `ah accounts list` prints) names only
+    // that agent's account; a bare name or alias is the first account
+    // carrying it.
+    let label = crate::agent::account_resolution::LaunchAccount::parse(account_ident)
+        .ok()
+        .and_then(|label| label.agent.map(|agent| (agent, label.name)));
+    let account = match &label {
+        Some((agent, name)) => registry
+            .accounts_for_agent(agent)
+            .into_iter()
+            .find(|account| account.name == *name || account.has_alias(name)),
+        None => registry.find_account(account_ident),
+    }
+    .cloned()
+    .ok_or_else(|| anyhow!("account '{account_ident}' not found"))?;
     let credential = vault_bridge::read_account_credentials_for_launch(config, &account)
         .await
         .with_context(|| format!("read the credential of account '{}'", account.name))?;

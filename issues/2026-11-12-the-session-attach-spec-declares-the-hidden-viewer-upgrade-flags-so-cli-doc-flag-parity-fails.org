@@ -1,0 +1,73 @@
+#+TITLE: =specs/CLI/session.md= declares the hidden =--check-viewer= / =--resume-viewer= flags of =ah session attach= as OPTIONS entries, so the =cli_doc_flag_parity= flag test fails on =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 6e7549636
+  :area: specs/CLI/session.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/tests/cli_doc_flag_parity.rs
+  :END:
+
+* Observed
+
+  =every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented=
+  in =crates/ah-cli/tests/cli_doc_flag_parity.rs= fails with:
+
+  #+begin_example
+  the CLI spec and the binary disagree about which flags exist:
+
+  `ah session attach`: the CLI spec documents ["--check-viewer", "--resume-viewer"] but the binary rejects them. Implement the flag, or move it under a `NOT IMPLEMENTED:` note that says so.
+  #+end_example
+
+  Both flags were added by =79b91fe4b= (=feat(live-upgrades): viewers upgrade in
+  place and respawn after a crash=, LU-M4). That commit declares them in clap
+  with =hide = true= (=crates/ah-cli/src/session_cmd.rs=, the
+  =long = "resume-viewer"= and =long = "check-viewer"= arguments of the attach
+  command) and, in the same commit, adds an OPTIONS entry for them to the
+  =ah session attach= block of =specs/CLI/session.md=:
+
+  #+begin_example
+    --check-viewer <STATE_FILE>, --resume-viewer <STATE_FILE>
+                           Internal, hidden: the two halves of an in-place viewer
+                           upgrade, ...
+  #+end_example
+
+  The test reads the accepted flags from =ah session attach --help=
+  (=accepted_flags=), where a hidden flag never appears, so rule 1
+  ("documented ⇒ accepted") reports both as rejected although the binary accepts
+  them. The test file is unchanged by =79b91fe4b=.
+
+* Expected
+
+  The flag test passes on =agents=. Its header states the convention: a flag
+  declared as an OPTIONS entry in a command's fenced block must appear in that
+  command's =--help= (rule 1), and the =ah credentials refresh-usage= row records
+  that "hidden flags are not part of the reference" (its hidden
+  =--fixture-json= is not declared). =--respawned-viewer=, hidden by the same
+  commit, follows that convention and is not declared in the block.
+
+* Evidence
+
+  - Inferred from reading the code, not reproduced on an unmodified =agents=
+    tree: =git show 79b91fe4b= adds both the =hide = true= arguments and the
+    =specs/CLI/session.md= entry; =accepted_flags= in the test runs
+    =ah <argv> --help= and parses its option lines.
+  - Measured on =saas-connectors= after merging =origin/agents= at =6e7549636=
+    (the merge does not touch =session_cmd.rs=, =session.md= or the attach
+    row of the test): =cargo nextest= on =ah-cli= with
+    =-E 'binary(cli_doc_flag_parity)'= fails with the message above; every
+    other test of the binary passes.
+
+* Suggested direction
+
+  Either describe the two internal flags in the block's prose (DESCRIPTION, or a
+  paragraph that does not begin an OPTIONS entry), as the test's convention
+  permits for a flag that is mentioned rather than declared, or unhide them. The
+  first keeps =ah session attach --help= free of internal plumbing, which is why
+  =79b91fe4b= hid them.
+
+* Related
+
+  - =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=
+    (the earlier failure of the same test, a different cause).
+  - =specs/Live-Upgrades.md= § Viewer Upgrades.

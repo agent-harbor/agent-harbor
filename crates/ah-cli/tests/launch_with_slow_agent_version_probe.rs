@@ -25,6 +25,7 @@
 //! launch gets an isolated `AH_HOME`, so the host's daemon and sessions are
 //! never touched.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -59,7 +60,11 @@ fn write_script(path: &Path, body: &str) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -68,7 +73,7 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
+    let out = tmux.command().args(args).reliable_output().expect("run tmux");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 

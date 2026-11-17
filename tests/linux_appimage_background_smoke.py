@@ -34,6 +34,24 @@ the start an AppImage registers on a host with FUSE, must start one from the
 image's own helper, through AppRun and the dispatcher, with no Electron process
 and no GUI window for 10 s. home-pc cannot run the image's own type-2 runtime,
 so the runtime's mount itself is not exercised here.
+
+A third part covers an image the runtime extracts (§ Recommendation, rules 1, 3
+and 6). The runtime cannot run here, so an emulated runtime stands in for it:
+EMULATED_RUNTIME below does what the runtime's extract-and-run branch does
+(AppImageKit and type2-runtime runtime.c: the directory
+$TMPDIR/appimage_extracted_<md5 of the image file>, the argument
+--appimage-extract-and-run removed, APPIMAGE/APPDIR/ARGV0 set, AppRun run in a
+forked child that is waited for, the directory removed unless NO_CLEANUP), and
+it runs the image's real AppRun, dispatcher, Electron and helper through
+`appimage-run -w`. It fills the directory with hard links to appimage-run's
+extraction of the real image instead of unpacking the squashfs again. Like a
+host without FUSE, it refuses to start without the argument or the variable.
+This is the one substitute in the run, and it is why the real runtime's own
+test stays NEEDS-HOST. The GUI is started with --appimage-extract-and-run, so
+it has no APPIMAGE_EXTRACT_AND_RUN; it must register the emulated image with
+rule 6's variables, start Tier 1 itself (no user manager is reachable here, so
+install reports "running: no") from the private base, and leave Tier 1's
+files in place when it quits.
 """
 
 from __future__ import annotations
@@ -71,7 +89,9 @@ def marked_processes(marker: str) -> dict[int, dict[str, str]]:
                     name = key.decode(errors="replace")
                     if separator and name in (
                         "AH_BACKGROUND_APP_BIN", "AH_BACKGROUND_AH_BIN",
-                        "AH_BACKGROUND_ALWAYS_ON_AUDIO",
+                        "AH_BACKGROUND_ALWAYS_ON_AUDIO", "TMPDIR", "NO_CLEANUP",
+                        "APPIMAGE_EXTRACT_AND_RUN", "APPIMAGE_SILENT_INSTALL",
+                        "AH_BACKGROUND_OUTER_TMPDIR", "APPIMAGELAUNCHER_DISABLE",
                     ):
                         selected[name] = value.decode(errors="replace")
                 result[int(entry.name)] = selected
@@ -119,10 +139,58 @@ def descendants(roots: set[int]) -> set[int]:
 
 
 REAL_UNIT = Path.home() / ".config/systemd/user/agent-harbor-background.service"
+
+# See the module docstring: the AppImage runtime's extract-and-run branch,
+# emulated, because home-pc cannot run the runtime itself. Formatted with the
+# Python interpreter, appimage-run and the extraction to link from.
+EMULATED_RUNTIME = """#!{python} -I
+import hashlib, os, shutil, subprocess, sys
+image = os.path.realpath(sys.argv[0])
+arguments = sys.argv[1:]
+first_option = next((argument for argument in arguments if argument.startswith("--")), None)
+if os.environ.get("APPIMAGE_EXTRACT_AND_RUN") is None and first_option != "--appimage-extract-and-run":
+    sys.exit("emulated AppImage runtime: no FUSE here; pass --appimage-extract-and-run")
+arguments = [argument for argument in arguments if argument != "--appimage-extract-and-run"]
+with open(image, "rb") as stream:
+    digest = hashlib.md5(stream.read()).hexdigest()
+prefix = os.path.join(os.environ.get("TMPDIR") or "/tmp", "appimage_extracted_" + digest)
+if not os.path.isdir(prefix):
+    os.makedirs(os.path.dirname(prefix), exist_ok=True)
+    subprocess.run(["cp", "-al", {template!r}, prefix], check=True)
+# The runtime forks AppRun and waits for it; "--" ends appimage-run's options.
+environment = dict(os.environ, APPIMAGE=image, ARGV0=sys.argv[0], APPDIR=prefix)
+status = subprocess.call([{appimage_run!r}, "-w", prefix, "--", *arguments], env=environment)
+if os.environ.get("NO_CLEANUP") is None:
+    shutil.rmtree(prefix, ignore_errors=True)
+sys.exit(status if status >= 0 else 127)
+"""
 UNIT_NAME = "agent-harbor-background.service"
 ERROR_TITLE_SUFFIX = " - Error"
 WEBUI_READY = "[main] WebUI ready at:"
 WEBUI_FAILURES = ("[main] Failed to start ah webui", "Failed to load WebUI")
+
+
+def appimage_unit_environment_lines(extract_base: Path | None) -> list[str]:
+    """The `Environment=` lines of an AppImage's login unit, in order.
+
+    specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    AppImage", Option 1 and rule 6: two variables from a mount, six with the
+    private extraction base, whose `%` systemd.unit(5) requires doubled and
+    whose `$` stays (systemd.exec(5) does not expand `Environment=`)."""
+    lines = ['Environment="APPIMAGELAUNCHER_DISABLE=1"', 'Environment="APPIMAGE_SILENT_INSTALL=1"']
+    if extract_base is not None:
+        lines += ['Environment="APPIMAGE_EXTRACT_AND_RUN=1"', 'Environment="NO_CLEANUP=1"',
+                  f'Environment="TMPDIR={str(extract_base).replace("%", "%%")}"',
+                  'Environment="AH_BACKGROUND_OUTER_TMPDIR="']
+    return lines
+
+
+def sway_windows(node: dict) -> list[dict]:
+    """Every client window in a `swaymsg -t get_tree` tree."""
+    found = [node] if node.get("pid") and node.get("type") == "con" else []
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        found.extend(sway_windows(child))
+    return found
 
 
 def unit_fingerprint(path: Path):
@@ -203,11 +271,7 @@ def run_desktop(image: Path | None, scratch: Path, logs: Path, helper_package: P
         # docstring); the compositor, bar and bus are excluded by the callers.
         return set(marked_processes(marker)) | descendants({child.pid for child in children})
 
-    def windows(node):
-        found = [node] if node.get("pid") and node.get("type") == "con" else []
-        for child in node.get("nodes", []) + node.get("floating_nodes", []):
-            found.extend(windows(child))
-        return found
+    windows = sway_windows
 
     try:
         bus_pid = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
@@ -482,6 +546,11 @@ def run_desktop(image: Path | None, scratch: Path, logs: Path, helper_package: P
             evidence["login_start_background_process_flag"] = login_start(
                 [*isolated, "appimage-run", str(image), "--background-process"],
                 "appimage-background-process", require_dispatch=True)
+            evidence["extract_and_run"] = {}
+            extract_and_run_part(
+                observed=evidence["extract_and_run"], scratch=scratch, logs=logs, environment=environment, template=app_directory,
+                isolated=isolated, start=start, sway=sway, windows=windows, tray_items=tray_items,
+                dbus=dbus, owned_processes=owned_processes, marker=marker)
         evidence["status"] = "passing"
     finally:
         if "SWAYSOCK" in environment:
@@ -532,6 +601,153 @@ def run_desktop(image: Path | None, scratch: Path, logs: Path, helper_package: P
             raise RuntimeError(f"test processes remain: {evidence['cleanup_remaining_pids']}")
         if not evidence["real_user_unit_unchanged"]:
             raise RuntimeError(f"the test changed the real user's login registration: {REAL_UNIT}")
+
+
+def extract_and_run_part(*, observed: dict, scratch: Path, logs: Path, environment: dict, template: Path, isolated: list[str],
+                         start, sway, windows, tray_items, dbus, owned_processes, marker: str) -> None:
+    """Rules 1, 3 and 6 for an image the runtime extracts (module docstring).
+
+    Fills `observed` as it goes, so a failure still leaves what was seen."""
+    runtime = scratch / "emulated" / "Agent Harbor-emulated.AppImage"
+    runtime.parent.mkdir()
+    runtime.write_text(EMULATED_RUNTIME.format(python=sys.executable, template=str(template),
+                                               appimage_run=shutil.which("appimage-run")))
+    runtime.chmod(0o755)
+    with runtime.open("rb") as stream:
+        digest = hashlib.md5(stream.read()).hexdigest()
+    gui_extraction = Path(environment["TMPDIR"]) / f"appimage_extracted_{digest}"
+    base = Path(environment["XDG_CACHE_HOME"]) / "agent-harbor" / "appimage-extract"
+    tier1_extraction = base / f"appimage_extracted_{digest}"
+    helper_elf = str(tier1_extraction / "resources/lib/ah-background/ah-background")
+    observed.update({"emulated_runtime": str(runtime), "gui_extraction": str(gui_extraction),
+                     "private_base": str(base)})
+
+    def owner_of_single_item(name: str):
+        items = tray_items()
+        if len(items) != 1:
+            raise RuntimeError(f"expected one tray item for {name}, found {items}")
+        service, slash, suffix = items[0].partition("/")
+        owner = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                     "GetNameOwner", "(s)", (service,))[0]
+        pid = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                   "GetConnectionUnixProcessID", "(s)", (owner,))[0]
+        if pid not in owned_processes():
+            raise RuntimeError(f"the tray item for {name} does not belong to this run")
+        mapped = sorted({line.split()[-1] for line in Path(f"/proc/{pid}/maps").read_text().splitlines()
+                         if line.split()[-1].endswith("/lib/ah-background/ah-background")})
+        return pid, mapped
+
+    def environment_of(pid: int) -> dict:
+        return marked_processes(marker).get(pid, {})
+
+    wait_for("the previous tray item to leave the private tray", lambda: not tray_items(), timeout=15)
+    gui = start([*isolated, str(runtime), "--appimage-extract-and-run", "--ozone-platform=wayland",
+                 "--disable-gpu"], "extracted-gui")
+    gui_log = logs / "extracted-gui.log"
+
+    def gui_ready():
+        if gui.poll() is not None:
+            raise RuntimeError(f"the extracted GUI exited with {gui.returncode}; see {gui_log}")
+        text = gui_log.read_text(errors="replace")
+        return WEBUI_READY in text and "[background] " in text and tray_items()
+
+    wait_for("the extracted GUI, its install answer and a tray item", gui_ready, timeout=120)
+    # Rule 1 and 6: the registration of the emulated image.
+    unit = Path(environment["XDG_CONFIG_HOME"]) / "systemd/user" / UNIT_NAME
+    registration = unit.read_text()
+    observed["unit"] = registration
+    lines = registration.splitlines()
+    exec_start = next(line.removeprefix("ExecStart=") for line in lines if line.startswith("ExecStart="))
+    if shlex.split(exec_start) != [str(runtime), "--background-process"]:
+        raise RuntimeError(f"the unit does not start the image: {exec_start!r}")
+    if f"ConditionFileIsExecutable={runtime}" not in lines:
+        raise RuntimeError(f"the unit has no ConditionFileIsExecutable= for the image: {registration}")
+    environment_lines = [line for line in lines if line.startswith("Environment=")]
+    wanted_lines = appimage_unit_environment_lines(base)
+    if environment_lines != wanted_lines:
+        raise RuntimeError(f"the unit's environment is {environment_lines}, not {wanted_lines}")
+
+    gui_text = gui_log.read_text(errors="replace")
+    # Rule 3: no user manager is reachable from this desktop, so install says
+    # "running: no" and the GUI starts Tier 1 itself.
+    if "running: no" not in gui_text or "running: yes" in gui_text:
+        raise RuntimeError(f"install did not report running: no; see {gui_log}")
+    pid, mapped = wait_for("Tier 1 from the private base", lambda: (lambda found: found if found[1] else None)(
+        owner_of_single_item("the extracted GUI's start")), timeout=60)
+    if mapped != [helper_elf]:
+        raise RuntimeError(f"Tier 1 maps {mapped}, not the private base's {helper_elf}")
+    tier1_environment = environment_of(pid)
+    expected = {"NO_CLEANUP": "1", "APPIMAGE_EXTRACT_AND_RUN": "1", "TMPDIR": environment["TMPDIR"],
+                "AH_BACKGROUND_APP_BIN": str(runtime)}
+    for name, value in expected.items():
+        if tier1_environment.get(name) != value:
+            raise RuntimeError(f"Tier 1's {name} is {tier1_environment.get(name)!r}, not {value!r}")
+    for name in ("APPIMAGE_SILENT_INSTALL", "AH_BACKGROUND_OUTER_TMPDIR", "APPIMAGELAUNCHER_DISABLE"):
+        if name in tier1_environment:
+            raise RuntimeError(f"the dispatcher left {name} in Tier 1's environment: {tier1_environment}")
+    if (base.stat().st_mode & 0o777) != 0o700:
+        raise RuntimeError(f"the private base {base} is not mode 0700")
+    observed["fallback_start"] = {"tray_owner_pid": pid, "mapped_elf": mapped[0], "environment": tier1_environment}
+
+    # The GUI quits: its runtime removes its own extraction, not Tier 1's.
+    gui_windows = [node for node in windows(sway("", "get_tree"))
+                   if node.get("pid") in owned_processes() and "Agent Harbor" in (node.get("name") or "")
+                   and node.get("pid") != pid]
+    if not gui_windows:
+        raise RuntimeError("the extracted GUI shows no window")
+    for window in gui_windows:
+        sway(f'[con_id={window["id"]}] kill')
+    wait_for("the extracted GUI's runtime to exit", lambda: gui.poll() is not None, timeout=30)
+    if gui_extraction.exists():
+        raise RuntimeError(f"the GUI's runtime left its extraction {gui_extraction}")
+    if pid not in owned_processes() or not Path(helper_elf).is_file():
+        raise RuntimeError("Tier 1 or its private extraction did not survive the GUI quitting")
+    observed["after_gui_quit"] = {"gui_exit": gui.returncode, "gui_extraction_removed": True,
+                                  "tier1_alive": True, "private_extraction_present": True}
+
+    # Tier 1 stops; NO_CLEANUP keeps its extraction for the next start.
+    os.kill(pid, signal.SIGTERM)
+    wait_for("Tier 1 to exit", lambda: pid not in owned_processes() and not tray_items(), timeout=20)
+    time.sleep(1)
+    if not Path(helper_elf).is_file():
+        raise RuntimeError("Tier 1's runtime removed the private extraction although NO_CLEANUP was set")
+
+    # The registered start, with the unit's environment, as systemd would run it.
+    unit_environment = dict(environment)
+    for line in environment_lines:
+        name, _, value = line.removeprefix('Environment="').removesuffix('"').partition("=")
+        unit_environment[name] = value.replace("%%", "%")
+    def unit_start(name: str):
+        stream = (logs / f"{name}.log").open("w")
+        return subprocess.Popen([*isolated, *shlex.split(exec_start)], env=unit_environment, stdout=stream,
+                                stderr=subprocess.STDOUT, start_new_session=True), stream
+    login, login_stream = unit_start("extracted-unit-start")
+    try:
+        pid, mapped = wait_for("Tier 1 from the registered start", lambda: (lambda found: found if found[1] else None)(
+            owner_of_single_item("the registered start")) if tray_items() else None, timeout=60)
+        if mapped != [helper_elf]:
+            raise RuntimeError(f"the registered start maps {mapped}, not {helper_elf}")
+        login_environment = environment_of(pid)
+        if "TMPDIR" in login_environment or "AH_BACKGROUND_OUTER_TMPDIR" in login_environment:
+            raise RuntimeError(f"the dispatcher did not unset TMPDIR for the unit's Tier 1: {login_environment}")
+        observed["registered_start"] = {"tray_owner_pid": pid, "environment": login_environment}
+        # A second start finds Tier 1 running, exits 0 and removes nothing.
+        second, second_stream = unit_start("extracted-unit-second-start")
+        try:
+            wait_for("the second start to exit", lambda: second.poll() is not None, timeout=60)
+        finally:
+            second_stream.close()
+        if second.returncode != 0:
+            raise RuntimeError(f"the second start exited {second.returncode}; see {logs / 'extracted-unit-second-start.log'}")
+        if not Path(helper_elf).is_file() or pid not in owned_processes():
+            raise RuntimeError("the second start removed Tier 1's extraction or stopped Tier 1")
+        observed["second_start"] = {"exit": second.returncode, "private_extraction_present": True,
+                                    "tier1_alive": True}
+        os.kill(pid, signal.SIGTERM)
+        wait_for("the registered Tier 1 to exit", lambda: pid not in owned_processes(), timeout=20)
+        wait_for("the registered start's runtime to exit", lambda: login.poll() is not None, timeout=20)
+    finally:
+        login_stream.close()
 
 
 def main() -> int:

@@ -328,7 +328,14 @@ impl<'a> ScheduledTaskTools<'a> {
             notify_on_failure: false,
             created_at: now,
             updated_at: now,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
+        // A one-shot in the past, beyond the horizon or with jitter would
+        // never fire: refuse it instead of storing a task that sits idle.
+        ah_scheduled_tasks_parser::check_one_shot(&task.schedule, now)?;
         // Best-effort compute next_fire_at (through the helper the REST
         // surface and the Runner share, so it is anchored and jittered the
         // same way) so the Runner picks it up on its next poll. A schedule
@@ -369,6 +376,15 @@ impl<'a> ScheduledTaskTools<'a> {
     pub async fn update(&self, id: &str, payload: UpdateInput) -> Result<ScheduledTask, ToolError> {
         let mut current =
             self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        if current.status == ScheduledTaskStatus::Completed
+            || payload.status == Some(ScheduledTaskStatus::Completed)
+        {
+            return Err(ToolError::InvalidInput(
+                "a completed one-shot cannot be changed, and a task is only completed by its \
+                 own fire: create a new one"
+                    .into(),
+            ));
+        }
         if let Some(name) = payload.name {
             if name.trim().is_empty() {
                 return Err(ToolError::InvalidInput("name must be non-empty".into()));
@@ -408,6 +424,9 @@ impl<'a> ScheduledTaskTools<'a> {
             current.history_retention = r;
         }
         let now = Utc::now();
+        if schedule_changed {
+            ah_scheduled_tasks_parser::check_one_shot(&current.schedule, now)?;
+        }
         if schedule_changed || hold_changed {
             current.next_fire_at = scheduled_next_fire_at(&current, now).ok().flatten();
         }
@@ -422,6 +441,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// `manager.scheduled_task.pause` -- flip to `Paused`; idempotent.
     pub async fn pause(&self, id: &str) -> Result<ScheduledTask, ToolError> {
         let mut task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        refuse_completed(&task)?;
         if matches!(task.status, ScheduledTaskStatus::Paused) {
             self.wake_runner();
             return Ok(task);
@@ -438,6 +458,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// recompute `next_fire_at`.  Idempotent on an already-enabled row.
     pub async fn resume(&self, id: &str) -> Result<ScheduledTask, ToolError> {
         let mut task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        refuse_completed(&task)?;
         if matches!(task.status, ScheduledTaskStatus::Enabled) {
             self.wake_runner();
             return Ok(task);
@@ -640,11 +661,29 @@ fn describe_spec(spec: &ScheduleSpec) -> String {
         ScheduleTrigger::Cron { expression } => describe_cron(expression),
         ScheduleTrigger::Interval { every_secs, .. } => describe_interval(*every_secs),
         ScheduleTrigger::RRule { rule } => format!("RRULE: {rule}"),
+        // An instant carries its own offset: no zone suffix applies.
+        ScheduleTrigger::At { at } => {
+            return format!(
+                "Runs once at {}",
+                at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
+        }
     };
     format!("Runs {body}{tz_suffix}")
 }
 
 use ah_domain_types::scheduled_task::ScheduleTrigger;
+
+/// A one-shot task that has fired is finished: pausing or resuming it would
+/// either re-arm a fire that already happened or hide that it did.
+fn refuse_completed(task: &ScheduledTask) -> Result<(), ToolError> {
+    if task.status == ScheduledTaskStatus::Completed {
+        return Err(ToolError::InvalidInput(
+            "the task is a completed one-shot: it never fires again".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn describe_cron(expr: &str) -> String {
     // Best-effort English rendering of the cron patterns the natural-

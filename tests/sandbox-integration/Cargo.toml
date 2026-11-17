@@ -13,6 +13,7 @@ repository.workspace = true
 path = "main.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 ah-snapshot-service = { workspace = true }
 anyhow = { workspace = true }
 sandbox-core = { workspace = true }

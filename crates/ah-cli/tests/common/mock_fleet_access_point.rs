@@ -76,6 +76,15 @@ struct MockState {
     /// different paths through the supervisor, and a test that cannot
     /// interleave them cannot show that one does not corrupt the other's state.
     reject_every_other_hello: HashSet<String>,
+    /// Executor ids whose `Hello` is answered by closing the whole QUIC
+    /// connection with this application error code and reason instead of any
+    /// `HelloAck` — what a hub that refuses, is overloaded or is shutting down
+    /// looks like to the executor mid-handshake.
+    close_on_hello: HashMap<String, (u32, Vec<u8>)>,
+    /// Executor ids whose `Hello` is refused the way the real access point
+    /// refuses one (Executor-Enrollment §4.2.1): a refusing `HelloAck` with this
+    /// message, then a close with the refusal's code and fixed reason.
+    refuse_hello: HashMap<String, (ah_connectivity::control_messages::HelloRefusal, String)>,
     observations: HashMap<String, ExecutorObservations>,
 }
 
@@ -245,6 +254,34 @@ impl MockAccessPoint {
         self.state.lock().await.reject_every_other_hello.insert(executor_id.to_string());
     }
 
+    /// Answer every `Hello` from `executor_id` by closing the connection with
+    /// the application error `code` and `reason` (raw bytes, so a test can
+    /// send a reason that is not clean text) instead of a `HelloAck`.
+    pub async fn close_on_hello_for(&self, executor_id: &str, code: u32, reason: &[u8]) {
+        self.state
+            .lock()
+            .await
+            .close_on_hello
+            .insert(executor_id.to_string(), (code, reason.to_vec()));
+    }
+
+    /// Refuse every `Hello` from `executor_id` as the real access point
+    /// refuses one for `refusal`: a refusing `HelloAck` carrying `message`,
+    /// given a bounded time to be read, then a close with the refusal's
+    /// application close code and fixed reason.
+    pub async fn refuse_hello_for(
+        &self,
+        executor_id: &str,
+        refusal: ah_connectivity::control_messages::HelloRefusal,
+        message: &str,
+    ) {
+        self.state
+            .lock()
+            .await
+            .refuse_hello
+            .insert(executor_id.to_string(), (refusal, message.to_string()));
+    }
+
     /// Everything the mock has observed from one executor id.
     pub async fn observations(&self, executor_id: &str) -> ExecutorObservations {
         let state = self.state.lock().await;
@@ -334,8 +371,12 @@ async fn answer_hello(
         executor_id = hello.executor_id.clone();
     }
 
-    let (refuse, reject_attempt) = {
+    use ah_connectivity::control_messages::HelloRefusal;
+
+    let (refuse, reject_attempt, close_with, refuse_with) = {
         let mut state = state.lock().await;
+        let close_with = state.close_on_hello.get(&executor_id).cloned();
+        let refuse_with = state.refuse_hello.get(&executor_id).cloned();
         let revoked = state.revoked.contains(&executor_id);
         let alternating = state.reject_every_other_hello.contains(&executor_id);
         let obs = state.observations.entry(executor_id.clone()).or_default();
@@ -350,11 +391,28 @@ async fn answer_hello(
         if let Some(serial) = serial {
             obs.serials.push(serial);
         }
-        (refuse, reject_attempt)
+        (refuse, reject_attempt, close_with, refuse_with)
     };
     *who.lock().await = Some(executor_id);
 
-    let ack = if reject_attempt {
+    if let Some((code, reason)) = close_with {
+        conn.close(quinn::VarInt::from_u32(code), &reason);
+        return;
+    }
+
+    // The refusal the real access point would close the connection with after
+    // this `HelloAck`; `None` for an accepted `Hello`.
+    let mut refusal = None;
+    let ack = if let Some((refused_for, message)) = refuse_with {
+        refusal = Some(refused_for);
+        HelloAck {
+            org_id,
+            authorized: false,
+            message: Some(message),
+            authorized_at: chrono::Utc::now(),
+        }
+    } else if reject_attempt {
+        refusal = Some(HelloRefusal::GatewayClaimHeld);
         HelloAck {
             org_id,
             authorized: false,
@@ -365,6 +423,7 @@ async fn answer_hello(
             authorized_at: chrono::Utc::now(),
         }
     } else if refuse {
+        refusal = Some(HelloRefusal::SvidNotActive);
         HelloAck {
             org_id,
             authorized: false,
@@ -388,6 +447,14 @@ async fn answer_hello(
         // indistinguishable from a transport error, and the executor would
         // reconnect forever instead of re-minting.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
+    }
+    // …and, like the real access point, close a refused connection with the
+    // code and reason that name the refusal.
+    if let Some(refusal) = refusal {
+        conn.close(
+            quinn::VarInt::from_u32(refusal.close_code()),
+            refusal.close_reason().as_bytes(),
+        );
     }
 }
 

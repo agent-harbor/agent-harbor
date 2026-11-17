@@ -29,6 +29,7 @@
 //! copy — see the M7 milestone in
 //! `milestones/Multi-Version-Agent-Compatibility.milestones.org`.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -297,7 +298,7 @@ pub fn parse_version_token(text: &str) -> Option<String> {
 /// pin bound to the requested build) go through this one helper, so the two
 /// can never disagree about what version a given launch reports.
 pub fn probe_launch_version(launch: &ResolvedAgentLaunch) -> Option<String> {
-    let output = launch.command().arg("--version").output().ok()?;
+    let output = launch.command().arg("--version").reliable_output().ok()?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

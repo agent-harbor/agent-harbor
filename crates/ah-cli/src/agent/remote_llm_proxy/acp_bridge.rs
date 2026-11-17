@@ -190,6 +190,19 @@ pub fn resolve(acp_agent_cmd: Option<&str>) -> Result<AcpBridge, BridgeRefusal> 
     })
 }
 
+/// The agent an ACP command bridges to, whether or not remote mode serves it
+/// behind an ACP bridge: the local account selection of an ACP server's
+/// adapter chooses among that agent's accounts (`specs/ACP.md`
+/// § "Credentials"). `None` for a command that names no agent Agent Harbor
+/// knows, or one that runs `ah`.
+pub fn bridged_agent(acp_agent_cmd: &str) -> Option<AgentSoftware> {
+    match resolve(Some(acp_agent_cmd)) {
+        Ok(bridge) => Some(bridge.agent),
+        Err(BridgeRefusal::Unsupported { agent, .. }) => Some(agent),
+        Err(_) => None,
+    }
+}
+
 /// The file stem of `path` (`/nix/store/…/bin/codex-acp` and `codex-acp.exe`
 /// are `codex-acp`).
 fn file_stem(path: &Path) -> Option<String> {

@@ -65,6 +65,14 @@ export interface CollectedSlot {
   box: { w: number; h: number };
 }
 
+/** A collected `slot/upsert` (protocol 1.1) from a consumer worker. */
+export interface CollectedSlotUpsert {
+  contributionId: string;
+  visible: boolean;
+  forms: { text: string; style?: string }[];
+  action?: Record<string, unknown>;
+}
+
 /** A collected inbox upsert from a consumer worker. */
 export interface CollectedInbox {
   contributionId: string;
@@ -161,6 +169,15 @@ export interface LiveServiceHostOptions {
    */
   onConsumerSlotFrame?: (pluginId: string, slot: CollectedSlot, origin: FrameOrigin) => void;
   /**
+   * Called for every `slot/upsert` (protocol 1.1) a consumer worker sends —
+   * during activation AND after it, as the plugin updates its widget.
+   */
+  onConsumerSlotUpsert?: (
+    pluginId: string,
+    upsert: CollectedSlotUpsert,
+    origin: FrameOrigin,
+  ) => void;
+  /**
    * Called for every inbox `upsert` a consumer worker pushes — during activation
    * AND after, once the session is kept live for the X7b LiveView round-trip. The
    * live WebUI host uses this to feed each item into its host-owned inbox model
@@ -208,6 +225,9 @@ export class LiveServiceHost {
   private readonly onConsumerSlotFrame:
     | ((pluginId: string, slot: CollectedSlot, origin: FrameOrigin) => void)
     | undefined;
+  private readonly onConsumerSlotUpsert:
+    | ((pluginId: string, upsert: CollectedSlotUpsert, origin: FrameOrigin) => void)
+    | undefined;
   private readonly onConsumerInbox:
     | ((pluginId: string, item: CollectedInbox, origin: FrameOrigin) => void)
     | undefined;
@@ -242,6 +262,7 @@ export class LiveServiceHost {
     this.onConsumerFrame = opts.onConsumerFrame;
     this.onConsumerTuiFrame = opts.onConsumerTuiFrame;
     this.onConsumerSlotFrame = opts.onConsumerSlotFrame;
+    this.onConsumerSlotUpsert = opts.onConsumerSlotUpsert;
     this.onConsumerInbox = opts.onConsumerInbox;
     this.onConsumerInboxRetract = opts.onConsumerInboxRetract;
     this.onConsumerActivity = opts.onConsumerActivity;
@@ -502,6 +523,18 @@ export class LiveServiceHost {
           ...(m.tui !== undefined ? { tui: m.tui } : {}),
         };
         if (rec.role === 'consumer') this.onConsumerSlotFrame?.(rec.pluginId, slot, originOf(rec));
+        break;
+      }
+      case 'slotUpsert': {
+        const upsert: CollectedSlotUpsert = {
+          contributionId: m.contributionId,
+          visible: m.visible,
+          forms: m.forms,
+          ...(m.action !== undefined ? { action: m.action as Record<string, unknown> } : {}),
+        };
+        if (rec.role === 'consumer') {
+          this.onConsumerSlotUpsert?.(rec.pluginId, upsert, originOf(rec));
+        }
         break;
       }
       case 'inboxUpsert': {
