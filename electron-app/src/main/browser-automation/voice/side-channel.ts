@@ -13,6 +13,15 @@
  *   the message was sent), in text (the assistant transcript changes), both
  *   or neither, within the wait.
  *
+ * The two transcript observations need a transcript to look in. A page that
+ * shows no message element of either side (`userTranscript`,
+ * `assistantTranscript`) before the send or during the wait cannot show
+ * either property, so they are reported as unknown (null, with
+ * `transcript_unknown_reason`), never as false: chatgpt.com's voice mode
+ * (2026-11-17) shows no transcript at all, and a reader must be able to tell
+ * "the message did not join the conversation" from "there was no
+ * conversation on the page to look in".
+ *
  * Nothing is read from network traffic or storage, and no provider API is
  * called (the spec's non-goals).
  *
@@ -86,12 +95,25 @@ export interface SideChannelResult {
   voice_active_before: boolean;
   /** A stop control was still visible at the end of the wait. */
   voice_active_after: boolean;
-  /** Some user message of the conversation contains the typed text. */
-  in_conversation: boolean;
+  /**
+   * Some user message of the conversation contains the typed text; null when
+   * the page showed no transcript to look in (`transcript_shown`).
+   */
+  in_conversation: boolean | null;
   /** The page played audible audio after the message was sent. */
   answered_audibly: boolean;
-  /** The last assistant message changed after the message was sent. */
-  answered_in_text: boolean;
+  /**
+   * The last assistant message changed after the message was sent; null
+   * when the page showed no transcript to look in (`transcript_shown`).
+   */
+  answered_in_text: boolean | null;
+  /**
+   * Whether the page showed any transcript message (user or assistant)
+   * before the send or during the wait; null when nothing was typed.
+   */
+  transcript_shown: boolean | null;
+  /** Why `in_conversation` and `answered_in_text` are null, or null. */
+  transcript_unknown_reason: string | null;
   /** The last assistant message at the end of the wait (null: none shown). */
   assistant_after: string | null;
   /** Seconds waited after sending. */
@@ -143,6 +165,8 @@ export async function typeDuringVoice(
     in_conversation: false,
     answered_audibly: false,
     answered_in_text: false,
+    transcript_shown: null,
+    transcript_unknown_reason: null,
     assistant_after: null,
     waited_s: 0,
     text_boxes: null,
@@ -169,7 +193,11 @@ export async function typeDuringVoice(
     result.voice_active_after = await anyVisible(frame, controls.stop);
     return result;
   }
-  const assistantBefore = (await allTexts(frame, controls.assistantTranscript)).at(-1) ?? null;
+  const assistantsBefore = await allTexts(frame, controls.assistantTranscript);
+  const assistantBefore = assistantsBefore.at(-1) ?? null;
+  // Whether any transcript message was shown, before the send or since.
+  let shown =
+    assistantsBefore.length > 0 || (await allTexts(frame, controls.userTranscript)).length > 0;
   const input = visibleMatch(frame, result.composer);
   try {
     await input.click({ timeout: 5000 });
@@ -193,8 +221,10 @@ export async function typeDuringVoice(
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 500));
     const users = await allTexts(frame, controls.userTranscript);
+    const assistants = await allTexts(frame, controls.assistantTranscript);
+    shown = shown || users.length > 0 || assistants.length > 0;
     result.in_conversation = users.some(u => u.includes(text));
-    const last = (await allTexts(frame, controls.assistantTranscript)).at(-1) ?? null;
+    const last = assistants.at(-1) ?? null;
     result.assistant_after = last;
     result.answered_in_text = last !== null && last !== assistantBefore;
     try {
@@ -212,6 +242,24 @@ export async function typeDuringVoice(
   }
   result.waited_s = Math.round(Date.now() - sentAt) / 1000;
   result.voice_active_after = await anyVisible(frame, controls.stop);
-  result.assistant_after = (await allTexts(frame, controls.assistantTranscript)).at(-1) ?? null;
+  const assistantsAfter = await allTexts(frame, controls.assistantTranscript);
+  result.assistant_after = assistantsAfter.at(-1) ?? null;
+  shown =
+    shown ||
+    assistantsAfter.length > 0 ||
+    (await allTexts(frame, controls.userTranscript)).length > 0;
+  result.transcript_shown = shown;
+  if (!shown) {
+    // Not observed, so not false (module documentation).
+    result.in_conversation = null;
+    result.answered_in_text = null;
+    const selectors = [controls.userTranscript, controls.assistantTranscript].filter(Boolean);
+    result.transcript_unknown_reason = selectors.length
+      ? `the page showed no transcript message (${selectors.join(', ')}) before the send or ` +
+        'during the wait, so whether the message joined the conversation and whether it was ' +
+        'answered in text cannot be read from it'
+      : 'no transcript selectors for this provider, so whether the message joined the ' +
+        'conversation and whether it was answered in text cannot be read from the page';
+  }
   return result;
 }
