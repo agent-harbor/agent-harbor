@@ -38,8 +38,8 @@
     since the previous request exceeded the cache lifetime), =account_switch= (the
     account changed, =cross_account_cache_cold_reset= in the account cache ledger) or
     =unknown=. Under a subscription the loss is spent quota and is counted in
-    input-token equivalents; money prices are applied in the dashboard, not in the
-    proxy.
+    input-token equivalents; money is not applied in the proxy, and the dashboard shows it only
+    where the model's price is known (LD-8: tokens only until a per-model cost model exists).
 
   *What exists today.*
 
