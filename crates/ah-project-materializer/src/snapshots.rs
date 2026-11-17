@@ -132,6 +132,26 @@ impl SnapshotStore {
         self.read_index(&self.commit_index_path(materializer, commit))
     }
 
+    /// The recorded snapshot whose content address is `id`, if it is
+    /// recorded: what a server preparing an admitted contract materializes
+    /// (the contract names the snapshot it was planned from). A record whose
+    /// content does not match `id` is refused. Reads only.
+    pub fn get(&self, id: &str) -> Result<Option<ResolutionSnapshot>> {
+        let Some(hex) = hex_of(id) else {
+            return Err(Error::SnapshotAddressMismatch {
+                claimed: id.to_string(),
+                computed: "a sha256 address".to_string(),
+            });
+        };
+        let path = self.root.join(format!("{hex}.json"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io("cannot read", &path, error)),
+        }
+        self.read_snapshot(&path, id).map(Some)
+    }
+
     fn read_index(&self, index: &Path) -> Result<Option<ResolutionSnapshot>> {
         let id = match std::fs::read_to_string(index) {
             Ok(id) => id,
@@ -142,17 +162,21 @@ impl SnapshotStore {
             return Err(Error::io("does not hold a snapshot address", index, "-"));
         };
         let path = self.root.join(format!("{hex}.json"));
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| Error::io("cannot read", &path, e))?;
+        self.read_snapshot(&path, id.trim()).map(Some)
+    }
+
+    /// The snapshot at `path`, which must be the one addressed by `id`.
+    fn read_snapshot(&self, path: &Path, id: &str) -> Result<ResolutionSnapshot> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::io("cannot read", path, e))?;
         let snapshot: ResolutionSnapshot = serde_json::from_str(&text)
-            .map_err(|e| Error::io("does not hold a resolution snapshot", &path, e))?;
-        if snapshot.id != id.trim() || !snapshot_id_matches(&snapshot) {
+            .map_err(|e| Error::io("does not hold a resolution snapshot", path, e))?;
+        if snapshot.id != id || !snapshot_id_matches(&snapshot) {
             return Err(Error::SnapshotAddressMismatch {
                 claimed: snapshot.id.clone(),
                 computed: format!("the content of {}", path.display()),
             });
         }
-        Ok(Some(snapshot))
+        Ok(snapshot)
     }
 }
 
@@ -204,6 +228,18 @@ mod tests {
             Some(first.clone())
         );
         assert_eq!(store.latest_for_commit("plain-git", "3333").unwrap(), None);
+        // By content address: both recorded snapshots stay readable after a
+        // later one became the latest; an unrecorded address is `None`.
+        assert_eq!(store.get(&first.id).unwrap(), Some(first.clone()));
+        assert_eq!(store.get(&second.id).unwrap(), Some(second.clone()));
+        assert_eq!(
+            store.get(&format!("sha256:{}", "0".repeat(64))).unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.get("not-an-address"),
+            Err(Error::SnapshotAddressMismatch { .. })
+        ));
 
         // A changed file is refused rather than planned from.
         let path = dir
@@ -215,6 +251,10 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert!(matches!(
             store.latest("plain-git", "/repo", "HEAD"),
+            Err(Error::SnapshotAddressMismatch { .. })
+        ));
+        assert!(matches!(
+            store.get(&second.id),
             Err(Error::SnapshotAddressMismatch { .. })
         ));
     }

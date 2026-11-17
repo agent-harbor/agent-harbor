@@ -63,6 +63,12 @@ pub enum PreparerEffect {
     Resolve,
     /// `materialize` ran: it clones repositories into a staging directory.
     Materialize,
+    /// The credential broker of a confined `resolve` or `materialize` refused
+    /// this many credential requests: Git asked for a repository whose
+    /// reference the contract does not release (WA3's server preparation
+    /// reports it, so a refusal is observable rather than only a failed
+    /// fetch).
+    CredentialsRefused(usize),
 }
 
 /// Receives the preparer's side effects, so a server can count them
@@ -392,11 +398,12 @@ impl ProjectMaterializerPreparer {
             .as_ref()
             .map(|release| release.grants_for_scope(scope))
             .unwrap_or_default();
-        let (confinement, _broker) =
+        let (confinement, broker) =
             self.fetch_confinement(cache, local_location(&source.repository), grants)?;
         self.report(PreparerEffect::Resolve);
-        let invoked: Invoked<ResolveResult> =
-            self.client.invoke(Operation::Resolve, &params, &confinement, None).await?;
+        let outcome = self.client.invoke(Operation::Resolve, &params, &confinement, None).await;
+        self.report_refusals(broker.as_ref());
+        let invoked: Invoked<ResolveResult> = outcome?;
         let snapshot = invoked.result.snapshot;
         check_snapshot(&snapshot)?;
         // Recorded for pure previews, which plan from the latest resolved
@@ -619,12 +626,12 @@ impl ProjectMaterializerPreparer {
         } else {
             Vec::new()
         };
-        let (confinement, _broker) =
+        let (confinement, broker) =
             self.fetch_confinement(staging.to_path_buf(), readable, grants)?;
-        let invoked: Invoked<MaterializeResult> = self
-            .client
-            .invoke(Operation::Materialize, &params, &confinement, cancel)
-            .await?;
+        let outcome =
+            self.client.invoke(Operation::Materialize, &params, &confinement, cancel).await;
+        self.report_refusals(broker.as_ref());
+        let invoked: Invoked<MaterializeResult> = outcome?;
         let result = invoked.result;
         let mut mismatches = compare_result(&authorized.plan, &result);
         mismatches.extend(inspect_layout(staging, &authorized.plan, &result));
@@ -662,6 +669,20 @@ impl ProjectMaterializerPreparer {
         }
         Ok(())
     }
+}
+
+impl ProjectMaterializerPreparer {
+    /// Report the credential requests `broker` refused, if any.
+    #[cfg(unix)]
+    fn report_refusals(&self, broker: Option<&Broker>) {
+        if let Some(refused) = broker.map(|broker| broker.refused()).filter(|n| *n > 0) {
+            self.report(PreparerEffect::CredentialsRefused(refused));
+        }
+    }
+
+    /// No broker exists off Unix.
+    #[cfg(not(unix))]
+    fn report_refusals(&self, _broker: Option<&Broker>) {}
 }
 
 /// The credential broker of a confined fetch (none where there is no Unix

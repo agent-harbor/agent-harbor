@@ -1180,7 +1180,8 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
 /// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
-/// agent's.
+/// agent's. The `--resume S` is rendered from the recovery capability
+/// registry ([`manager_feed_resume_selection`]).
 ///
 /// `launched_by_manager` is whether the execution contract the session
 /// launches under was admitted for the launch caller `manager`. This is the
@@ -1195,6 +1196,22 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
 fn manager_feed_cli_args(
+    session: &Session,
+    launched_by_manager: bool,
+    resumes_branch: bool,
+) -> anyhow::Result<Vec<String>> {
+    manager_feed_cli_args_in(
+        ah_recovery_capability::registry(),
+        session,
+        launched_by_manager,
+        resumes_branch,
+    )
+}
+
+/// [`manager_feed_cli_args`] with the resume rendered from `registry`, so a
+/// test can change the registry's recipe and see the launch follow it.
+fn manager_feed_cli_args_in(
+    registry: &ah_recovery_capability::Registry,
     session: &Session,
     launched_by_manager: bool,
     resumes_branch: bool,
@@ -1218,13 +1235,39 @@ fn manager_feed_cli_args(
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
     let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
-    args.extend(launch.cli_args());
+    args.extend(
+        launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
+    );
     // Every launch of the conversation starts with its MCP servers fixed
     // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
     // for the session, never a user-level or project server, which could
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// The words that resume Claude Code conversation `conversation`, as an
+/// `ah claude` launcher hands them to the agent after `--`: the passthrough
+/// rendering of the resume recipe of Claude Code's native CLI entry in
+/// `registry` (`ResumeRecipe::passthrough_args`), the spelling every resume of
+/// Claude Code uses (`specs/Agent-Session-Supervision.md` §6, "argument
+/// construction").
+///
+/// The entry is the registry's classification of Claude Code
+/// (`Registry::native_resume`), chosen without probing the installed
+/// version: the managerFeed launch runs whatever `claude` the launcher finds,
+/// as it did before its resume came from the registry, and selecting a
+/// version-tested entry here would refuse a version no entry tests yet.
+fn manager_feed_resume_selection(
+    registry: &ah_recovery_capability::Registry,
+    conversation: &str,
+) -> anyhow::Result<Vec<String>> {
+    let resume = registry
+        .native_resume(AgentSoftware::Claude)
+        .context("settings.managerFeed: Claude Code has no native resume recipe")?;
+    resume.passthrough_args(conversation).with_context(|| {
+        format!("settings.managerFeed: Claude Code cannot resume conversation {conversation:?}")
+    })
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -2236,6 +2279,11 @@ pub struct TaskExecutor {
     /// (`specs/Hosted-Tenant-Isolation.md`): it gives the executor its request
     /// database here instead ([`Self::with_admission_database`]).
     admission_db: Option<Arc<Database>>,
+    /// Prepares the workspace of a session whose admitted contract pins a
+    /// dependency closure (WA3, [`crate::contract_preparation`]). `None`: such
+    /// a session is refused at dispatch, never launched in an unprepared
+    /// workspace ([`Self::with_contract_preparer`]).
+    contract_preparer: Option<Arc<crate::contract_preparation::ContractWorkspacePreparer>>,
     /// The instance's side-effect counters ([`crate::side_effects`]): clones
     /// (workspace provisioning), process starts and credential release are
     /// counted where they happen.
@@ -2875,6 +2923,7 @@ impl TaskExecutor {
             )),
             handoff_feedback_relay: None,
             admission_db: None,
+            contract_preparer: None,
             remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
             remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
@@ -3244,6 +3293,16 @@ impl TaskExecutor {
         self
     }
 
+    /// Prepare the workspaces of sessions whose contract pins a dependency
+    /// closure with `preparer` ([`crate::contract_preparation`]).
+    pub fn with_contract_preparer(
+        mut self,
+        preparer: crate::contract_preparation::ContractWorkspacePreparer,
+    ) -> Self {
+        self.contract_preparer = Some(Arc::new(preparer));
+        self
+    }
+
     fn admission_database(&self) -> &Database {
         self.admission_db.as_deref().unwrap_or(self.db.as_ref())
     }
@@ -3281,6 +3340,7 @@ impl TaskExecutor {
             remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
             handoff_feedback_relay: self.handoff_feedback_relay.clone(),
             admission_db: self.admission_db.clone(),
+            contract_preparer: self.contract_preparer.clone(),
             remote_rest_handoff_cleanup_sessions: Arc::clone(
                 &self.remote_rest_handoff_cleanup_sessions,
             ),
@@ -5171,6 +5231,82 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// The configuration scope a session's Extensions resolve in: its own
+    /// configuration scopes (WA1), its team's and its workspace's DB layers on
+    /// top of the organization's. An unreadable scope falls back to the
+    /// organization alone, logged.
+    async fn extras_config_scope(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> ah_local_db::SessionConfigScope {
+        let org_id = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        match crate::config::session_config_scope(&self.db, &org_id, session_id).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) => ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: None,
+                workspace_uid: None,
+                repo_key: None,
+            },
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "could not read the session's configuration scope; resolving the \
+                     organization's layer only"
+                );
+                ah_local_db::SessionConfigScope {
+                    org_id: org_id.clone(),
+                    team_id: None,
+                    workspace_uid: None,
+                    repo_key: None,
+                }
+            }
+        }
+    }
+
+    /// The installed Extensions with the built-ins of the server's ah-lib
+    /// (packaged or embedded) beneath them: built-ins are installed by default
+    /// and contribute their default enablement (Enabled-Practices EP1).
+    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extras::store::extras_store_roots(),
+        )
+    }
+
+    /// Department SaaS Connectors M7f (operator decision E): refuse a session
+    /// whose task's Extension set has a connector declaring `shield_patterns`,
+    /// before its workspace is provisioned and before its launch is routed
+    /// (local, a remote REST executor or a delegated VM). No route from this
+    /// server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
+    /// whose task named no Extensions is not consumed and so not checked.
+    async fn refuse_unshielded_connector_shield_patterns(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<()> {
+        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+            // No request, or an unreadable one (consumption refuses that).
+            return Ok(());
+        };
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+            &self.db,
+            &scope,
+            &request,
+            &Self::extras_store_with_builtins(),
+            &self.entitlement_source,
+        )
+        .await
+        .with_context(|| format!("refusing to launch session {session_id}"))
+    }
+
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
     /// ([`crate::extras_consume::consume_task_extras`]).
@@ -5196,47 +5332,10 @@ impl TaskExecutor {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
-        let org_id = internal_session
-            .session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        // The session's own configuration scopes (WA1): its team's and its
-        // workspace's DB layers apply on top of the organization's. An
-        // unreadable scope falls back to the organization alone, logged —
-        // this path is best-effort as a whole.
-        let scope = match crate::config::session_config_scope(&self.db, &org_id, session_id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) => ah_local_db::SessionConfigScope {
-                org_id: org_id.clone(),
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-            Err(error) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "could not read the session's configuration scope; resolving the \
-                     organization's layer only"
-                );
-                ah_local_db::SessionConfigScope {
-                    org_id: org_id.clone(),
-                    team_id: None,
-                    workspace_uid: None,
-                    repo_key: None,
-                }
-            }
-        };
+        let scope = self.extras_config_scope(session_id, internal_session).await;
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
-        // The installed Extensions with the built-ins of the server's ah-lib
-        // (packaged or embedded) beneath them: built-ins are installed by
-        // default and contribute their default enablement (Enabled-Practices
-        // EP1).
-        let store = ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
-        );
+        let store = Self::extras_store_with_builtins();
         // EX9: consult the INJECTED entitlement source. Production wires the real
         // platform HTTP client (`with_entitlement_source`); a paid Extra is
         // materialized only when the org positively holds the SKU and refused
@@ -5397,6 +5496,55 @@ impl TaskExecutor {
             task_workspace: task.and_then(|task| task.workspace_path),
             contract,
         })
+    }
+
+    /// Materialize the dependency closure `contract` pins as `session`'s
+    /// workspace, and point the session at it (WA3,
+    /// [`crate::contract_preparation`]). `Ok(None)`: nothing to prepare — no
+    /// contract, a contract without a closure (launched as before), or a
+    /// sub-session ([`is_sub_session_for_preparation`]), which works where
+    /// its spawner placed it (its parent's workspace, or one derived from it:
+    /// `crate::sub_session_workspace`).
+    ///
+    /// `contract` is the one the session launches under, read by
+    /// [`Self::task_launch_context`]; a lookup that failed refused the launch
+    /// there, so a session never reaches this point without knowing whether
+    /// it is a sub-session.
+    async fn prepare_contract_workspace(
+        &self,
+        session: &mut Session,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(contract) = contract.filter(|contract| contract.contract.closure.is_some()) else {
+            return Ok(None);
+        };
+        if is_sub_session_for_preparation(session, contract) {
+            return Ok(None);
+        }
+        let Some(preparer) = self.contract_preparer.as_ref() else {
+            anyhow::bail!(
+                "refusing to launch session {}: its execution contract {} pins a dependency \
+                 closure, and this executor has no project materializer to prepare it with",
+                session.id,
+                contract.id
+            );
+        };
+        let tenant = tenant_context_for_launch(session)?;
+        let org_id = tenant.org_id().as_ref().to_string();
+        let prepared =
+            preparer
+                .prepare(&org_id, &session.id, &contract.contract)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "refusing to launch session {}: its workspace could not be prepared under \
+                     execution contract {}: {error}",
+                        session.id,
+                        contract.id
+                    )
+                })?;
+        session.workspace.mount_path = prepared.destination.to_string_lossy().into_owned();
+        Ok(Some(prepared.destination))
     }
 
     /// The task a session belongs to: its durable row's binding, or — in the
@@ -5869,6 +6017,36 @@ impl TaskExecutor {
             }
         };
 
+        // Department SaaS Connectors M7f (decision E): a task whose
+        // connectors declare `shield_patterns` cannot run from this server,
+        // whichever way it would be routed below; it is refused before its
+        // workspace is provisioned, and its own record says why.
+        if let Err(error) = self
+            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
+            .await
+        {
+            error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::error(
+                        format!("{error:#}"),
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+            self.fail_task_start_after_workspace_error(
+                session_id,
+                &mut internal_session,
+                &working_copy_mode_str,
+                false,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+
         if let Some(contract) = &launch_context.contract {
             info!(
                 session_id = %session_id,
@@ -5876,6 +6054,54 @@ impl TaskExecutor {
                 digest = %contract.digest,
                 "launching under its admitted execution contract"
             );
+        }
+
+        // WA3: a session whose contract pins a dependency closure works in
+        // that closure, materialized through the confined preparer with the
+        // credentials the contract releases (`crate::contract_preparation`).
+        // It runs after the grants were re-checked above and before the
+        // working copy is provisioned, which then starts from the prepared
+        // workspace. A preparation that fails refuses the launch.
+        // Boxed: the preparation's future (a plan and a materialize through
+        // the project-materializer client) would otherwise be inlined into this
+        // launch's already large future and overflow a worker thread's stack.
+        match Box::pin(self.prepare_contract_workspace(
+            &mut internal_session.session,
+            launch_context.contract.as_ref(),
+        ))
+        .await
+        {
+            Ok(Some(prepared)) => {
+                info!(
+                    session_id = %session_id,
+                    workspace = %prepared.display(),
+                    "prepared the session's workspace under its execution contract"
+                );
+                self.session_store.update_session(session_id, &internal_session).await?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                error!("{error:#}");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
         }
 
         // Emit workspace provisioning event for async provisioning modes.
@@ -8710,7 +8936,94 @@ impl TaskExecutor {
     /// memory — recorded by the executor of a previous server process — is read
     /// off the session record, so a stop or cancel after a restart releases
     /// the workspace too; `Ok(false)` only when neither holds one.
+    ///
+    /// The directory a WA3 contract preparation materialized for the session
+    /// is released with it, after the provisioned workspace (which may have
+    /// been derived from it): [`Self::release_prepared_workspace`].
     async fn cleanup_provisioned_workspace(&self, session_id: &str) -> Result<bool> {
+        // Boxed: this runs inside every stop, cancel and failed launch, whose
+        // futures are already large; inlining both releases into them grew
+        // the futures that worker threads poll on their stacks.
+        let released = Box::pin(self.release_provisioned_handle(session_id)).await?;
+        Box::pin(self.release_prepared_workspace(session_id)).await?;
+        Ok(released)
+    }
+
+    /// Reclaim the directory a contract preparation materialized for
+    /// `session_id` (`crate::contract_preparation`;
+    /// `specs/Workspace-Repositories.md` § "Server-side preparation under the
+    /// admitted contract", "Reclaiming a prepared directory"): the session's
+    /// own, and — for a continuation that inherited one — the directory it
+    /// works in. A directory is kept while any OTHER session that has not
+    /// ended works inside it; that session's own release reclaims it later.
+    /// Only the exact `<materializer-dir>/sessions/<org>/<session>/` path is
+    /// removed, never the materializer's cache, state or credential store.
+    async fn release_prepared_workspace(&self, session_id: &str) -> Result<()> {
+        let Some(preparer) = self.contract_preparer.as_ref() else {
+            return Ok(());
+        };
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+        let org_id = tenant_context_for_launch(&session.session)?.org_id().as_ref().to_string();
+        let mut owners = vec![session_id.to_string()];
+        if let Some(owner) =
+            preparer.owner_of(&org_id, Path::new(&session.session.workspace.mount_path))
+        {
+            if owner != session_id {
+                owners.push(owner);
+            }
+        }
+        for owner in owners {
+            let dir = preparer.destination(&org_id, &owner).map_err(anyhow::Error::msg)?;
+            if std::fs::symlink_metadata(&dir).is_err() {
+                continue;
+            }
+            if let Some(user) = self.active_session_in(&org_id, &dir, session_id).await? {
+                info!(
+                    session_id = %session_id,
+                    workspace = %dir.display(),
+                    working_in_it = %user,
+                    "kept the prepared workspace: another session still works in it"
+                );
+                continue;
+            }
+            if preparer.reclaim(&org_id, &owner).map_err(anyhow::Error::msg)? {
+                info!(
+                    session_id = %session_id,
+                    workspace = %dir.display(),
+                    "reclaimed the workspace prepared under the session's execution contract"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A session of `org_id` other than `releasing` that has not ended and
+    /// works inside `dir`, if any. Read through the organization's own scope
+    /// (its persisted rows, not only this server's cache): an unscoped
+    /// listing reads the default organization's rows only, so a continuation
+    /// of another organization that this server has not cached (another
+    /// replica's, or one from before a restart) would be missed and its
+    /// workspace removed under it. Sessions without an organization are
+    /// included, which can only keep a directory longer.
+    async fn active_session_in(
+        &self,
+        org_id: &str,
+        dir: &Path,
+        releasing: &str,
+    ) -> Result<Option<String>> {
+        let filters = ah_rest_api_contract::FilterQuery::default();
+        let sessions = self.session_store.list_sessions_for_tenant(&filters, org_id, true).await?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| session.id != releasing && !session.status.is_terminal())
+            .find(|session| Path::new(&session.workspace.mount_path).starts_with(dir))
+            .map(|session| session.id))
+    }
+
+    /// The provisioned-workspace half of [`Self::cleanup_provisioned_workspace`].
+    async fn release_provisioned_handle(&self, session_id: &str) -> Result<bool> {
         let remembered = self.provisioned_workspace_cleanups.lock().await.remove(session_id);
         let cleanup = match remembered {
             Some(cleanup) => cleanup,
@@ -12010,6 +12323,25 @@ fn contract_data_source_grant(
     contract
         .and_then(|contract| contract.contract.grants.data_sources.clone())
         .unwrap_or_default()
+}
+
+/// WA3: whether `session`, launching under `contract`, is a sub-session for
+/// the server-side preparation (`specs/Workspace-Repositories.md` §
+/// "Server-side preparation under the admitted contract"), so it works where
+/// its spawner placed it and is never prepared into a closure directory of its
+/// own.
+///
+/// It is one when its contract was narrowed from a parent contract
+/// ([`crate::admission::AdmittedContract::is_narrowed_from_parent`]: an SDK or
+/// task-graph sub-session, a GW1 operation's session — whether or not the
+/// spawn named parent sessions), or when it names parent sessions. A session
+/// launching under its task's own contract with no parent is the task's
+/// top-level session and is prepared.
+fn is_sub_session_for_preparation(
+    session: &Session,
+    contract: &crate::admission::AdmittedContract,
+) -> bool {
+    contract.is_narrowed_from_parent() || !session.parent_session_ids.is_empty()
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {

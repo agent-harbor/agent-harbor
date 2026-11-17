@@ -1,0 +1,1014 @@
+{
+ "schema": "voice-poc.latency.browser.v1",
+ "kind": "measurement",
+ "service": "chatgpt",
+ "stamp": "20261117-m1-browser-chatgpt",
+ "repeat": 3,
+ "created": "2026-11-17T04:10:39+0200",
+ "host": "m1-mini",
+ "host_mode": "m1-mini",
+ "max_load": 16.0,
+ "criterion": {
+  "audible_rms_int16": 300,
+  "audible_window_s": 0.02,
+  "microphone_label_prefix": "Fake ",
+  "silent_output_args": [
+   "--mute-audio",
+   "--disable-audio-output"
+  ],
+  "local_reply_min_correlation": 0.8,
+  "stage_tolerance_s": 0.0015
+ },
+ "threshold": {
+  "load_fraction": null,
+  "memory_pressure": null,
+  "feed_lag_max": null,
+  "server_load_fraction": null,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1,
+  "mode": "m1-mini-everyday",
+  "host": "m1-mini",
+  "stop_memory_pressure": "critical"
+ },
+ "utterances": {
+  "smalltalk": "How are you doing today?",
+  "question": "Which branch is the platform repo on?",
+  "long": "I would like you to look at the conductor in the voice mode prototype, find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user."
+ },
+ "local_page": null,
+ "note": "measurement, m1-mini everyday load: runs within guard.EverydayThreshold on the conductor host (m1-mini's load and memory pressure recorded before and after every run, no limit)",
+ "runs": [
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-smalltalk-r1",
+   "service": "chatgpt",
+   "utt": "smalltalk",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 23.53,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881213.091,
+    "loadavg": [
+     4.08,
+     6.16,
+     6.91
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 46,
+    "swap_used_mb": 9483.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881236.617,
+    "loadavg": [
+     7.49,
+     6.72,
+     7.08
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 9467.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794881227.234,
+    "input_onset": 1794881228.742,
+    "true_speech_end": 1794881229.982,
+    "input_last_audible": 1794881229.962,
+    "reply_first_audible": 1794881231.701,
+    "reply_last_audible": 1794881233.801
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 1.72,
+    "reply_last_audible": 3.82
+   },
+   "reply_audible_s": 2.1,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 95,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-smalltalk-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-smalltalk-r2",
+   "service": "chatgpt",
+   "utt": "smalltalk",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 17.73,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881236.772,
+    "loadavg": [
+     7.49,
+     6.72,
+     7.08
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 9467.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881254.493,
+    "loadavg": [
+     7.99,
+     6.87,
+     7.13
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794881244.667,
+    "input_onset": 1794881246.177,
+    "true_speech_end": 1794881247.417,
+    "input_last_audible": 1794881247.397,
+    "reply_first_audible": 1794881248.997,
+    "reply_last_audible": 1794881251.677
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 1.58,
+    "reply_last_audible": 4.26
+   },
+   "reply_audible_s": 2.68,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 71,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-smalltalk-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-smalltalk-r3",
+   "service": "chatgpt",
+   "utt": "smalltalk",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 18.4,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881254.656,
+    "loadavg": [
+     7.99,
+     6.87,
+     7.13
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881273.054,
+    "loadavg": [
+     8.42,
+     7.04,
+     7.18
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794881263.231,
+    "input_onset": 1794881264.737,
+    "true_speech_end": 1794881265.977,
+    "input_last_audible": 1794881265.977,
+    "reply_first_audible": 1794881267.297,
+    "reply_last_audible": 1794881270.417
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.32,
+    "reply_last_audible": 4.44
+   },
+   "reply_audible_s": 3.12,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 73,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-smalltalk-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-question-r1",
+   "service": "chatgpt",
+   "utt": "question",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 18.39,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881273.208,
+    "loadavg": [
+     8.42,
+     7.04,
+     7.18
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881291.597,
+    "loadavg": [
+     7.58,
+     6.94,
+     7.14
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794881280.806,
+    "input_onset": 1794881282.3,
+    "true_speech_end": 1794881284.52,
+    "input_last_audible": 1794881284.54,
+    "reply_first_audible": 1794881287.7,
+    "reply_last_audible": 1794881289
+   },
+   "from_true_end": {
+    "input_last_audible": 0.02,
+    "reply_first_audible": 3.18,
+    "reply_last_audible": 4.48
+   },
+   "reply_audible_s": 1.3,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 74,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-question-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-question-r2",
+   "service": "chatgpt",
+   "utt": "question",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 28.08,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881291.749,
+    "loadavg": [
+     7.58,
+     6.94,
+     7.14
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9467.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881319.83,
+    "loadavg": [
+     6.44,
+     6.73,
+     7.06
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 44,
+    "swap_used_mb": 9467.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794881299.381,
+    "input_onset": 1794881300.869,
+    "true_speech_end": 1794881303.089,
+    "input_last_audible": 1794881303.089,
+    "reply_first_audible": 1794881305.089,
+    "reply_last_audible": 1794881317.169
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 2,
+    "reply_last_audible": 14.08
+   },
+   "reply_audible_s": 12.08,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 119,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-question-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-question-r3",
+   "service": "chatgpt",
+   "utt": "question",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 30.48,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881319.987,
+    "loadavg": [
+     6.44,
+     6.73,
+     7.06
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 44,
+    "swap_used_mb": 9467.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881350.464,
+    "loadavg": [
+     7.37,
+     6.89,
+     7.1
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9443.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794881327.681,
+    "input_onset": 1794881329.182,
+    "true_speech_end": 1794881331.402,
+    "input_last_audible": 1794881331.402,
+    "reply_first_audible": 1794881334.362,
+    "reply_last_audible": 1794881347.742
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 2.96,
+    "reply_last_audible": 16.34
+   },
+   "reply_audible_s": 13.38,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 129,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-question-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-long-r1",
+   "service": "chatgpt",
+   "utt": "long",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 27.6,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881350.619,
+    "loadavg": [
+     7.37,
+     6.89,
+     7.1
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9443.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881378.217,
+    "loadavg": [
+     5.63,
+     6.53,
+     6.97
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 43,
+    "swap_used_mb": 9395.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794881358.272,
+    "input_onset": 1794881359.773,
+    "true_speech_end": 1794881371.253,
+    "input_last_audible": 1794881371.173,
+    "reply_first_audible": 1794881374.253,
+    "reply_last_audible": 1794881375.313
+   },
+   "from_true_end": {
+    "input_last_audible": -0.08,
+    "reply_first_audible": 3,
+    "reply_last_audible": 4.06
+   },
+   "reply_audible_s": 1.06,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 116,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-long-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-long-r2",
+   "service": "chatgpt",
+   "utt": "long",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 32.44,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881378.382,
+    "loadavg": [
+     5.63,
+     6.53,
+     6.97
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 43,
+    "swap_used_mb": 9395.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881410.825,
+    "loadavg": [
+     5.22,
+     6.33,
+     6.87
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9315.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794881386.266,
+    "input_onset": 1794881387.755,
+    "true_speech_end": 1794881399.235,
+    "input_last_audible": 1794881399.175,
+    "reply_first_audible": 1794881401.455,
+    "reply_last_audible": 1794881407.835
+   },
+   "from_true_end": {
+    "input_last_audible": -0.06,
+    "reply_first_audible": 2.22,
+    "reply_last_audible": 8.6
+   },
+   "reply_audible_s": 6.38,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 138,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-long-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-chatgpt-chatgpt-long-r3",
+   "service": "chatgpt",
+   "utt": "long",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 28.36,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794881410.98,
+    "loadavg": [
+     5.22,
+     6.33,
+     6.87
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9315.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794881439.337,
+    "loadavg": [
+     5.16,
+     6.19,
+     6.8
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 45,
+    "swap_used_mb": 9283.6
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794881418.522,
+    "input_onset": 1794881420.014,
+    "true_speech_end": 1794881431.494,
+    "input_last_audible": 1794881431.434,
+    "reply_first_audible": 1794881434.074,
+    "reply_last_audible": 1794881436.574
+   },
+   "from_true_end": {
+    "input_last_audible": -0.06,
+    "reply_first_audible": 2.58,
+    "reply_last_audible": 5.08
+   },
+   "reply_audible_s": 2.5,
+   "reply_match": null,
+   "reply_sources": [
+    "media-element-stream",
+    "webaudio",
+    "webaudio",
+    "media-element"
+   ],
+   "transcript": {
+    "user": null,
+    "assistant": null
+   },
+   "controls_verification": {
+    "status": "unverified",
+    "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge)"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 120,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-chatgpt-chatgpt-long-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "script-processor",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  }
+ ],
+ "rejected": [],
+ "summary": {
+  "utterances": {
+   "smalltalk": {
+    "runs": 3,
+    "first_audible_median": 1.58,
+    "first_audible_min": 1.32,
+    "first_audible_max": 1.72
+   },
+   "question": {
+    "runs": 3,
+    "first_audible_median": 2.96,
+    "first_audible_min": 2,
+    "first_audible_max": 3.18
+   },
+   "long": {
+    "runs": 3,
+    "first_audible_median": 2.58,
+    "first_audible_min": 2.22,
+    "first_audible_max": 3
+   }
+  },
+  "load_1min": [
+   4.08,
+   8.42
+  ]
+ }
+}

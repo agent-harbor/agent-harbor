@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
-:last_updated: 2026-11-16
+:last_updated: 2026-11-17
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
@@ -555,14 +555,14 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: passing 2026-11-17 (AQ6 part 4 review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites::/))': 38 run, 38 passed (browser_site_modes 9, browser_handoff 15, browser_real_sites 5, the browser_real_sites unit tests 9; real Electron host, loopback fixtures)
+  status: passing 2026-11-17 (AQ6 part 4c review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/))': 59 run, 59 passed (browser_site_modes 9, browser_handoff 18, browser_real_sites 9, the browser_real_sites and browser_real_sites_schedule unit tests 23; real Electron host, loopback fixtures). Before the review: 56 of 56 (part 4b, rerun after part 4c)
 - test_name: just browser-real-sites
   description: The live suite runs on the operator's Mac and writes a per-site report; a blocked site is reported without retries beyond the configured one.
-  status: passing 2026-11-16; =just browser-real-sites= on the operator's Mac with the operator's user-level suite file: exit 0, report written to the user-level report directory; dealer shop A: pass; dealer shop B: challenge (interstitial on a result page, not retried); server auction: pass; classifieds: pass. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config
+  status: passing 2026-11-17 (AQ6 part 4c review, server auction only): =env CARGO_INCREMENTAL=0 just browser-real-sites --site server-auction --json=, once, read-only: exit 0; server auction: pass, 1 attempt, 1 listing (the results page, by the configured selector), price readable: yes (selector), availability readable: yes (selector; token unknown), 1 captured. The full run before it (part 4c, after the listing hints): =env CARGO_INCREMENTAL=0 just browser-real-sites= on the operator's Mac with the operator's user-level suite file (listing hints added for dealer shop A and the server auction): exit 3 (a site's outcome is error), report and private captures written to the user-level data directory; dealer shop A: pass, 2 listings (schema.org microdata price, selector availability), price readable: yes, availability readable: yes, 2 captured; dealer shop B: challenge (interstitial on a result page, not retried), price/availability not reached: no/no; server auction: error price_or_availability_unreadable, 1 listing (the results page) captured, price readable: no, availability readable: yes (fixed after the run, see the Part 4c note; re-measured by the auction-only run above: pass); classifieds: pass, 2 listings (schema.org), yes/yes, 2 captured. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config. Earlier runs: 2026-11-17 part 4b (no hints): A error no_listing_found, B challenge, auction error no_listing_found, classifieds pass yes/yes; 2026-11-16 (before listings were judged): A pass, B challenge, auction pass, classifieds pass
 - test_name: real_site_suite_classifies_pass_challenge_block
   description: Hermetic, loopback fixture sites through the real Electron host. A shop fixture passes (start, GET-form search, two result pages, all 200, no sign-in or cart link opened), a bot-check fixture is a challenge (captcha), a 403 fixture and a closed port are blocks; each site's profile is read-only around it; every fixture saw only GETs.
   file: crates/ah-cli/tests/browser_real_sites.rs
-  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16
+  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16; passing again after parts 4b and 4c in the operator_only_site_refused run above (56 of 56), as are the four tests below that cite "same runs"
 - test_name: real_site_suite_blocked_site_not_retried_past_config
   description: A blocked fixture is tried 1 + retries times (default one retry; two when set), counted at the fixture; a challenged fixture is tried once whatever retries allows.
   file: crates/ah-cli/tests/browser_real_sites.rs
@@ -579,6 +579,38 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   description: No CI workflow and no justfile recipe other than browser-real-sites names the suite.
   file: crates/ah-cli/tests/browser_real_sites.rs
   status: passing 2026-11-17; same runs
+- test_name: real_site_suite_captures_listing_and_reads_price_and_availability
+  description: Hermetic, real Electron host. A shop fixture whose listing pages carry schema.org Product/Offer JSON-LD (price, availability) and a fixture whose listings have no markup but are read through the site's configured listing, price and availability selectors both pass; each opened listing is reported with price_readable and availability_readable true, the availability token in_stock and captured true; a PNG screenshot and a snapshot holding the title, URL, price text and availability text are in the private capture directory; the summary counts the listings.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17 (AQ6 part 4b); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/))': 56 run, 56 passed (browser_site_modes 9, browser_handoff 16, browser_real_sites 9, the browser_real_sites and browser_real_sites_schedule unit tests 22; real Electron host, loopback fixtures; rerun after part 4c)
+- test_name: real_site_suite_listing_without_price_is_not_a_pass
+  description: A fixture whose listings (schema.org Product) have an availability but no price is error price_or_availability_unreadable; one whose result pages are category pages without markup is error no_listing_found; neither is retried (retries = 2), and the run exits 3 with the report written.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same run
+- test_name: real_site_suite_capture_stays_private
+  description: A capture directory inside a git work tree or inside the report directory is refused before any site is contacted; after a run every capture directory is 0700 and every capture file 0600; the report directory holds only text, counts the two captures and holds no sentinel, price, listing URL, capture name or capture path.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same run
+- test_name: real_site_suite_console_class_after_person_login
+  description: Hermetic, real Electron host, fixture inbox. A fixture hosting console behind a fixture login: signed out, the suite reports error sign_in_required once (retries = 2) and sends no POST; ah browser real-sites sign-in hands the sign-in page to a scripted person (a login_expired inbox request); once the page waits on the person the profile on disk is already read-only again with no pending record, and the person still signs in through the remote view (one POST); after the run the profile's site entry is read-only with no pending record; the suite then passes on the persisted profile with GETs only (no sign-out, no sign-in page), two server pages read by the configured selectors with price and availability readable and captured, the price only in the private capture.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17; the operator_only_site_refused run above (59 of 59)
+- test_name: real_site_sign_in_killed_mid_window_leaves_the_site_read_only
+  description: Hermetic, real Electron host. ah browser real-sites sign-in is killed (SIGKILL) right after it widened the console's site entry to agent (the profile then carries the realSitesSignInPending record), before any write-back; an agent run-script on the profile then tries to POST the console's sign-in form with the fixture credentials. Its ah browser restores the recorded configured mode first (the record's process is gone), the POST is refused (site_mode_refused) and never reaches the console, and the profile is read-only with no record left.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+- test_name: real_site_sign_in_that_never_hands_off_restores_the_mode
+  description: A sign-in whose automation host cannot start (so the page never waits on a person and the early write-back never runs) fails, and the profile ends read-only with no pending record and no POST to the console.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+- test_name: browser_real_sites::tests::an_interrupted_sign_in_is_restored_to_the_configured_mode
+  description: Unit test of the pending sign-in record: nothing pending is left alone; a record of a running process keeps the widened mode; a record of an exited process is restored to the recorded mode and dropped; an unreadable record falls back to all read-only; the suite's profile preparation clears a record.
+  file: crates/ah-cli/src/browser_real_sites.rs
+  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+- test_name: real_site_suite_schedule_install_and_remove
+  description: Into a temporary real home (_AH_TEST_HOME) with a recording stand-in for launchctl/systemctl, so nothing reaches the real supervisor: nothing is installed before install; install is refused under CI, below 1h and without --every; install --every 6h writes the unit (plutil -lint accepts the plist on macOS) running this ah binary's browser real-sites every 21600 s with AH_HOME carried over, and loads it; status reports it installed and loaded; remove unloads and deletes it; with the test home and no stand-in no tool runs; the suite file is byte-identical throughout.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same run
 
 *** Notes
 - The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
@@ -887,18 +919,149 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   and =spec::bootstrap_index= =test_bootstrap_index_fails_on_malformed_or_unreadable_input=
   and =test_bootstrap_index_links_but_does_not_read_other_readmes=
   (issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org).
-- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION): BRW-AREQ1 names the
-  flows "search, open a listing, capture it, read its price and
-  availability" and "a hosting provider's console and auction pages". The
-  suite searches and opens same-site result links (a listing only where the
-  operator sets =result_link_pattern=, one of the four live sites), but it
-  captures nothing and reads no price or availability, and it covers no
-  console (a console needs a sign-in, which the campaign rules forbid on a
-  real site). The Deliverables line is narrower (pass, challenge or block
-  per site on a public server auction). Whether the suite must also capture
-  each opened listing and show that its price and availability are readable
-  (reported as booleans, never values), and whether the console is out of
-  scope for an unauthenticated read-only suite, is for the operator to
+- Part 4b (2026-11-17): the suite now opens a listing, captures it and
+  reads its price and availability (BRW-AREQ1), and can run on a schedule.
+  A result page is a listing when the site's =listing_selector= matches,
+  when it carries schema.org =Product=/=Offer=/=AggregateOffer= markup
+  (JSON-LD or microdata), or when it was reached through a link matching
+  =result_link_pattern=; its price and availability are read through the
+  site's =price_selector= / =availability_selector=, falling back to
+  schema.org (and microdata, Open Graph price). Per listing the report holds
+  =price_readable= and =availability_readable= (booleans), where each was
+  read (=selector=, =schema_org=), a normalized availability token and
+  =captured=, and per attempt =captures= (a count); never a price,
+  availability text, title or URL. =pass= now needs one listing with both
+  readable; otherwise =error= =no_listing_found= or
+  =price_or_availability_unreadable= (=invalid_selector= for a selector the
+  page rejects), which are not retried (another attempt would load the same
+  pages to the same end). Each listing is captured (a viewport PNG and a
+  JSON snapshot: title, URL, price text, availability text) into a private
+  capture directory, by default =browser-real-sites/captures/<time>/= beside
+  the reports, refused inside a git work tree and inside the report
+  directory, =0700= directories and =0600= files. Schedule: Agent Harbor's
+  scheduled tasks fire agent tasks or delegated-agent messages, not a local
+  command (=ScheduledTaskSpec= has =Task= and =DelegatedAgentInbound= only),
+  and the suite refuses to run in an agent session, so
+  =ah browser real-sites schedule install --every <DUR>= (1h-30d) installs a
+  per-user launchd LaunchAgent (macOS, =StartInterval=) or systemd user
+  timer (Linux); =remove= and =status= complete it. Opt-in, refused under CI
+  and in an agent session, never touching the suite file. Spec:
+  Browser-Command.md § The real-site suite (Listings, Captures, On a
+  schedule); CLI: specs/CLI/browser.md. Fixtures: the pass shop's listings
+  carry schema.org Offer JSON-LD; new fixtures with configured selectors,
+  with listings lacking a price, and with result pages that are no listing.
+  Mutations shown, each failing a test and restored: the readable-listing
+  requirement for a pass dropped
+  (=real_site_suite_listing_without_price_is_not_a_pass=); the owner-only
+  narrowing of the capture tree dropped
+  (=real_site_suite_capture_stays_private=: a snapshot file was 0644).
+  Live run 2026-11-17, =just browser-real-sites= (one run): dealer shop A
+  error =no_listing_found=; dealer shop B challenge; server auction error
+  =no_listing_found=; classifieds pass with price and availability readable
+  on both listings opened. The two =no_listing_found= sites have no
+  =result_link_pattern= or =listing_selector= in the operator's suite file,
+  so the suite opened their first same-site links, which were no listings
+  (the 2026-11-16 =pass= of those two did not judge listings); giving them a
+  listing-link pattern or selector is the operator's step in the user file.
+- Part 4c (2026-11-17): listing hints and the console class.
+  - Listing hints: the dealer-shop and server-auction sites that ended
+    =no_listing_found= were looked at read-only (=ah browser run-script= on
+    their suite profiles, GETs only, a few paced page loads each, no
+    sign-in, click or submit). The dealer shop's listings are on result
+    links of one path shape and carry schema.org microdata with a price;
+    the server auction shows its lots on the results page itself, with no
+    page per lot. The operator's user-level suite file now gives the shop a
+    =result_link_pattern= and an =availability_selector=, and the auction
+    =listings_on_results= with listing, price and availability selectors
+    (values only in the user file). New, generic: =listings_on_results= (the
+    results page is listing 0; needs =listing_selector=); a configured
+    =listing_selector= is waited for up to 10 s before a page is judged, a
+    configured =price_selector= is given the same time to hold a digit, and
+    a selected element's text falls back to its open shadow root's (a web
+    component). Covered by
+    =real_site_suite_captures_listing_and_reads_price_and_availability=
+    (a catalog fixture whose lots are drawn late by script and whose prices
+    are drawn later still into shadow roots).
+  - Live run 2026-11-17 (part 4c, =just browser-real-sites=, once, after the
+    hints): dealer shop A pass (2 listings, price readable: yes,
+    availability readable: yes); dealer shop B challenge (interstitial on
+    a result page; no/no); server auction error
+    =price_or_availability_unreadable= (1 listing captured, availability
+    readable: yes, price readable: no); classifieds pass (2 listings,
+    yes/yes). The auction's price is drawn into a web component after the
+    lots appear; its capture shows the price element still empty when it
+    was read. The bounded price wait and the shadow-root fallback above
+    were added after that run (proven on the fixture); the review's
+    auction-only live run (2026-11-17, once) then passed: 1 listing (the
+    results page), price and availability readable by the configured
+    selectors, captured.
+  - Console class (hermetic): =class = "hosting-console"=, =sign_in_url=,
+    =ah browser real-sites sign-in --site <id>= (loads the sign-in page with
+    a GET and hands it to the person through =ah.requestHumanAttention=, the
+    site's profile entry =agent= for that run only so the person's form may
+    post, the configured mode written back after), and a page redirected to
+    a sign-in page ending the flow as =error= =sign_in_required= (not
+    retried; the suite never signs in). =real_site_suite_console_class_after_person_login=
+    proves on a fixture console behind a fixture login: signed out, the
+    suite reports =sign_in_required= once and posts nothing; a scripted
+    person signs in through the remote view of the handoff (one POST, the
+    person's); the profile is read-only again; the suite then reads the
+    signed-in console on the persisted profile with GETs only, never
+    reaching sign-out or sign-in, and captures a server page with price and
+    availability readable, the price only in the private capture. No real
+    console is touched.
+  - Also fixed: =timeout_secs= is capped at 300 (was 1800): the Electron
+    host runs a script for at most five minutes and refuses a longer one.
+    Mutations shown, each failing a test and restored: the configured mode
+    not written back after a sign-in
+    (=real_site_suite_console_class_after_person_login=: the profile stayed
+    writable); the bounded price wait dropped
+    (=real_site_suite_captures_listing_and_reads_price_and_availability=: the
+    catalog's price unreadable).
+  - Review (2026-11-17): the temporary =agent= mode of =sign-in= was
+    written to the profile and put back only by the sign-in process itself,
+    so a sign-in killed, crashed or cut off by host loss left a read-only
+    site =agent= on a signed-in profile for any later =ah browser= script;
+    and for the whole handoff (up to 270 s) any other =ah browser= command
+    on the profile read =agent= (an attaching script queued behind the
+    sign-in's script would run widened right after it). Fixed fail closed:
+    the widening write also records the sign-in (=realSitesSignInPending=:
+    process id, start time, modes to restore); the configured mode goes back
+    on disk as soon as the page waits on the person (the open page keeps
+    its widened mode, so the person's form still posts, while other
+    commands read the configured mode and are refused by the instance or
+    run read-only); the end-of-run write-back stays; and every =ah browser=
+    profile load (=validate_profile=), suite run and sign-in restores a
+    record whose process is gone. What remains: the few seconds between the
+    widening and the handoff, in which another =ah browser= command on the
+    profile would read =agent=. Spec: Browser-Command.md § Consoles. Tests:
+    =real_site_sign_in_killed_mid_window_leaves_the_site_read_only=,
+    =real_site_sign_in_that_never_hands_off_restores_the_mode=, the unit
+    =an_interrupted_sign_in_is_restored_to_the_configured_mode=, and an
+    early-restore check added to
+    =real_site_suite_console_class_after_person_login=. Mutations shown,
+    each failing a test and restored: the profile-load restore dropped
+    (the killed-sign-in test: the agent's POST reached the console); the
+    early restore dropped (the console test: the profile stayed widened
+    while the person signed in); the end-of-run write-back dropped (the
+    never-hands-off test); =sign_in_required= made retryable (the console
+    test: three attempts); the price wait, the shadow-root fallback and
+    =listings_on_results= each dropped
+    (=real_site_suite_captures_listing_and_reads_price_and_availability=);
+    a listing's title and price text passed through to the report (JS and
+    Rust both changed) (=real_site_suite_report_has_no_listing_data=:
+    the sentinel found).
+- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION, narrowed by parts 4b
+  and 4c to the console): BRW-AREQ1 also names "a hosting provider's
+  console". Search, opening a listing, capturing it and reading its price
+  and availability are done for the other classes, the schedule is
+  installable, and the console path is built and proven hermetically
+  (part 4c: the operator signs the site's suite profile in once through the
+  handoff, the suite then only reads). No real console has been signed in:
+  a sign-in on a real site is the operator's act, outside the campaign
+  rules for agents. Whether the operator signs a real console in with
+  =ah browser real-sites sign-in= and adds it to the suite file, or keeps
+  the console out of scope of the live suite, is for the operator to
   decide; AQ6 stays open until then.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
