@@ -131,6 +131,47 @@ pub fn layered_manager_account(provenance: &Provenance) -> Result<Option<String>
         .map(|(_, ManagerAccount(name))| name))
 }
 
+/// The environment variable that sets `manager.acp-command`.
+pub const MANAGER_ACP_COMMAND_ENV_VAR: &str = "AH_MANAGER_ACP_COMMAND";
+
+const MANAGER_ACP_COMMAND_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_ACP_COMMAND_ENV_VAR,
+    env_key: "manager-acp-command",
+    env_label: "Manager ACP command",
+    file_key: "manager.acp-command",
+    file_label: "[manager] acp-command",
+    expected: "an ACP agent command as --acp-agent-cmd names it",
+};
+
+/// A `manager.acp-command` value: an ACP agent's command line, as
+/// `--acp-agent-cmd` takes it. A blank one is refused: it names no agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagerAcpCommand(String);
+
+impl std::str::FromStr for ManagerAcpCommand {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let command = raw.trim();
+        if command.is_empty() {
+            return Err("a Manager ACP command must name a command".to_string());
+        }
+        Ok(Self(command.to_string()))
+    }
+}
+
+/// `manager.acp-command` as the precedence chain resolved it, read as
+/// `manager.account` is ([`layered_manager_account`]): the command of the
+/// ACP agent the Manager runs when `manager.agent` is `acp`
+/// (`specs/Configuration.md` → `[manager]` Section). `None` when no layer
+/// sets it; a blank value, or one that is not a string, is an error naming
+/// its layer.
+pub fn layered_manager_acp_command(provenance: &Provenance) -> Result<Option<String>> {
+    Ok(MANAGER_ACP_COMMAND_SETTING
+        .effective::<ManagerAcpCommand>(provenance)?
+        .map(|(_, ManagerAcpCommand(command))| command))
+}
+
 /// The two keys as the precedence chain resolved them, before the defaults.
 ///
 /// `flag_agent` and `flag_model` are `--manager-agent` and `--manager-model`
@@ -461,6 +502,63 @@ mod tests {
             let error = account(dir, user, env).expect_err("refused");
             let message = format!("{error:#}");
             assert!(message.contains("account"), "{message}");
+            assert!(message.contains(layer), "{message}");
+        }
+    }
+
+    /// The ACP command's layers through the real loader: the user file's
+    /// `[manager]` body, and `AH_MANAGER_ACP_COMMAND`.
+    fn acp_command(dir: &Path, user: &str, env: Option<&str>) -> Result<Option<String>> {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", user),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        match env {
+            Some(value) => unsafe { std::env::set_var(MANAGER_ACP_COMMAND_ENV_VAR, value) },
+            None => unsafe { std::env::remove_var(MANAGER_ACP_COMMAND_ENV_VAR) },
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] acp-command: {:?}",
+            resolved.layer_errors
+        );
+        layered_manager_acp_command(&resolved.provenance)
+    }
+
+    /// `manager.acp-command` is read from the files and the environment, the
+    /// environment above the user file, trimmed; unset, it is `None`. A
+    /// blank one, or one that is not a string, is refused naming its layer.
+    ///
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_manager_acp_command_follows_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        assert_eq!(acp_command(dir, &body(None, None), None).unwrap(), None);
+        let user = "[manager]\nacp-command = \" claude-code-acp \"\n";
+        assert_eq!(
+            acp_command(dir, user, None).unwrap().as_deref(),
+            Some("claude-code-acp"),
+            "the user file, trimmed"
+        );
+        assert_eq!(
+            acp_command(dir, user, Some("agy acp")).unwrap().as_deref(),
+            Some("agy acp"),
+            "the environment beats the user file"
+        );
+        for (user, env, layer) in [
+            ("[manager]\nacp-command = 3\n", None, "user"),
+            ("[manager]\nacp-command = \"  \"\n", None, "user"),
+            ("ui = \"tui\"\n", Some(" "), "AH_MANAGER_ACP_COMMAND"),
+        ] {
+            let error = acp_command(dir, user, env).expect_err("refused");
+            let message = format!("{error:#}");
             assert!(message.contains(layer), "{message}");
         }
     }
