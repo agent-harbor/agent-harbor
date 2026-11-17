@@ -369,10 +369,13 @@ export class BrowserHandoffVM {
     }
   }
 
-  /** Re-read the set through the injected fetcher. */
-  async refresh(): Promise<void> {
+  /**
+   * Re-read the set through the injected fetcher. `now` is the clock the
+   * recent-handoffs window is measured against (the current time by default).
+   */
+  async refresh(now?: Date): Promise<void> {
     if (!this.config.fetchNotifications) return;
-    this.setNotifications(await this.config.fetchNotifications());
+    this.setNotifications(await this.config.fetchNotifications(), now);
   }
 
   getState(id: string): HandoffAnswerState {

@@ -1318,6 +1318,19 @@ pub struct AhrReadCoverage {
     /// Tool results whose call is not in the recording, kept on their own
     /// (`ObservedEventKind::tool_result_without_call`).
     pub unpaired_tool_results: usize,
+    /// Tool calls no result in the recording completes (the recording
+    /// ended, or the turn was interrupted, before it): dangling calls. Each
+    /// is kept with the reserved "no result" marker
+    /// (`ah_core::ToolResult::no_result`), never as a successful empty
+    /// result, and the target's writer handles it as the agent's declared
+    /// dangling-tool-call handling says ([`Self::dangling_tool_call_handling`]).
+    pub dangling_tool_calls: usize,
+    /// How the target's writer handles the dangling calls of this import
+    /// (`ah_agents::session_writer_registry::DanglingCallHandling`: `dropped`,
+    /// or `closed_as_interrupted`). `None` until an import records it
+    /// ([`Self::record_dangling_tool_call_handling`]) and when there are no
+    /// dangling calls.
+    pub dangling_tool_call_handling: Option<String>,
     /// Native records `ah session import` carried raw (no conversation
     /// content of their own; they are not written to the target).
     pub raw_native_records: usize,
@@ -1359,6 +1372,17 @@ impl AhrReadCoverage {
             .collect();
     }
 
+    /// Record how the target's writer handles the dangling calls of the
+    /// import (`WriterFidelity::dangling_tool_calls`). Nothing is recorded
+    /// when the recording has none.
+    pub fn record_dangling_tool_call_handling(
+        &mut self,
+        handling: ah_agents::session_writer_registry::DanglingCallHandling,
+    ) {
+        self.dangling_tool_call_handling =
+            (self.dangling_tool_calls > 0).then(|| handling.as_str().to_string());
+    }
+
     /// Record the tool names the target's writer renames
     /// (`ah_agents::session_writer_registry::WriterFidelity::renamed_tools`).
     pub fn record_tool_renames(&mut self, renamed: BTreeMap<String, String>) {
@@ -1384,7 +1408,10 @@ fn ahr_events_to_timeline(
 /// one call: the result completes the `ToolExecution` the call produced, as
 /// a native transcript's reader pairs them (`specs/Native-Session-Migration.md`
 /// R2), so a writer emits the call with its output. A result whose call is not
-/// in the recording is kept on its own, with the call's ID. A `Thought` is
+/// in the recording is kept on its own, with the call's ID. A call no result
+/// completes is dangling: it keeps the reserved "no result" marker
+/// ([`ah_core::ToolResult::no_result`]) it was read with, never an empty
+/// success (`specs/Fleet-Session-Archive.md` §5, "Read"). A `Thought` is
 /// thinking only when its `reasoning` is the recorder's thinking marker
 /// ([`crate::session_import::THINKING_REASONING`]); any other `Thought` is
 /// assistant text, which is how the live recorder and `ah session import`
@@ -1493,6 +1520,14 @@ pub(crate) fn ahr_events_to_timeline_with_coverage(
             pty_byte_offset,
         ));
     }
+    coverage.dangling_tool_calls = timeline
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, ObservedEventKind::ToolExecution { result, .. }
+                if result.is_no_result())
+        })
+        .count();
     coverage.timeline_events = timeline.len();
     Ok((timeline, identity, coverage))
 }
@@ -1630,10 +1665,13 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
             content: serde_json::to_string(&plan).unwrap_or_else(|_| "plan updated".to_string()),
             is_thinking: true,
         }),
+        // A call carries no result until the `ToolResult` naming it completes
+        // it (`ahr_events_to_timeline_with_coverage`); one that none does
+        // stays dangling, with the reserved marker.
         SessionEvent::ToolUse(tool) => Some(ObservedEventKind::ToolExecution {
             tool_name: bytes_to_string(tool.tool_name),
             args: parse_json_bytes_or_string(tool.tool_args),
-            result: ToolResult::success(""),
+            result: ToolResult::no_result(),
             duration_ms: 0,
         }),
         SessionEvent::ToolResult(tool) => Some(ObservedEventKind::tool_result_without_call(
@@ -1689,6 +1727,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::SpendWarning(_)
+        | SessionEvent::BudgetCircuitBreakerTripped(_)
+        | SessionEvent::BudgetOverrideApproved(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -6053,6 +6093,151 @@ mod tests {
         .await
         .expect_err("no recorded cwd for a cwd-keyed target");
         assert!(format!("{err:#}").contains("--cwd"), "{err:#}");
+    }
+
+    /// A tool call no result in the recording completes is dangling: the
+    /// reader keeps it with the reserved "no result" marker, never as an
+    /// empty success, and counts it; a call its result completes is not.
+    /// Each writer then handles it as its agent's registry entry declares:
+    /// Codex closes it with the `aborted` output Codex itself gives such a
+    /// call, Claude Code (which drops one itself) leaves it out.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_call_without_its_result_is_dangling_never_an_empty_success() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr = temp.path().join("recordings/session-dangling/events.ahr");
+        let mut writer = AhrWriter::create(&ahr, WriterConfig::default()).expect("create AHR");
+        let call = |command: &str, id: &str, ts| {
+            SessionEvent::tool_use(
+                "Bash".to_string(),
+                serde_json::json!({ "command": command }).to_string(),
+                id.to_string(),
+                SessionToolStatus::Started,
+                ts,
+            )
+        };
+        let events = [
+            (
+                EVENT_TAG_USER_MESSAGE,
+                SessionEvent::user_input("Run both.".to_string(), "text", None, None, 10),
+            ),
+            (
+                EVENT_TAG_TOOL_EXECUTION,
+                call("echo completed-call", "tool-1", 20),
+            ),
+            (
+                EVENT_TAG_TOOL_EXECUTION,
+                SessionEvent::tool_result(
+                    "Bash".to_string(),
+                    "completed-output".to_string(),
+                    "tool-1".to_string(),
+                    SessionToolStatus::Completed,
+                    30,
+                ),
+            ),
+            (
+                EVENT_TAG_TOOL_EXECUTION,
+                call("echo dangling-call", "tool-2", 40),
+            ),
+        ];
+        for (idx, (tag, event)) in events.into_iter().enumerate() {
+            writer
+                .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+                    1_700_000_000_000_000_000 + idx as u64,
+                    idx as u32,
+                    tag,
+                    serde_json::to_vec(&event).expect("serialize event"),
+                )))
+                .expect("append event");
+        }
+        drop(writer);
+
+        let events = read_ahr_events(&ahr).expect("read AHR");
+        let (timeline, _, coverage) =
+            ahr_events_to_timeline_with_coverage(&ahr, AgentType::Codex, &events)
+                .expect("AHR to timeline");
+        assert_eq!(coverage.paired_tool_results, 1, "{coverage:?}");
+        assert_eq!(coverage.dangling_tool_calls, 1, "{coverage:?}");
+        let results: Vec<(String, ah_core::ToolResult)> = timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution { args, result, .. } => {
+                    Some((args.to_string(), result.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].0.contains("completed-call"));
+        assert_eq!(
+            results[0].1,
+            ah_core::ToolResult::success("completed-output")
+        );
+        assert!(results[1].0.contains("dangling-call"));
+        assert!(results[1].1.is_no_result(), "{:?}", results[1].1);
+        assert!(
+            results[1].1.is_error,
+            "a dangling call never reads as a success"
+        );
+
+        // Codex: the call is written, answered by `aborted`.
+        let codex = temp.path().join("dangling.rollout.jsonl");
+        export_ahr_to_native_session_file(
+            &ahr,
+            "codex",
+            Some(&codex),
+            &IdentityOverrides::default(),
+            Some("0.128.0"),
+        )
+        .await
+        .expect("export to Codex");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&codex)
+            .expect("read the rollout")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect();
+        let payloads: Vec<&serde_json::Value> = lines.iter().map(|line| &line["payload"]).collect();
+        let call_id = payloads
+            .iter()
+            .find(|payload| {
+                payload["type"] == "function_call"
+                    && payload["arguments"].as_str().is_some_and(|a| a.contains("dangling-call"))
+            })
+            .and_then(|payload| payload["call_id"].as_str())
+            .expect("the dangling call is written for Codex");
+        let outputs: Vec<&serde_json::Value> = payloads
+            .iter()
+            .filter(|payload| {
+                payload["type"] == "function_call_output" && payload["call_id"] == call_id
+            })
+            .copied()
+            .collect();
+        assert_eq!(outputs.len(), 1, "{outputs:?}");
+        assert_eq!(
+            outputs[0]["output"],
+            ah_agents::CodexSessionWriter::ABORTED_CALL_OUTPUT
+        );
+
+        // Claude Code: the call is left out, the completed one is kept.
+        let claude_session = uuid::Uuid::new_v4().to_string();
+        let claude = temp.path().join(format!("{claude_session}.jsonl"));
+        export_ahr_to_native_session_file(
+            &ahr,
+            "claude-code",
+            Some(&claude),
+            &IdentityOverrides {
+                session_id: Some(claude_session.clone()),
+                cwd: Some(temp.path().to_path_buf()),
+                allow_missing_cwd: false,
+            },
+            Some("2.0.0"),
+        )
+        .await
+        .expect("export to Claude Code");
+        let text = std::fs::read_to_string(&claude).expect("read the transcript");
+        assert!(text.contains("completed-output"), "{text}");
+        assert!(!text.contains("dangling-call"), "{text}");
     }
 
     #[tokio::test]

@@ -383,6 +383,7 @@ fn with_deploy_widget(vm: &mut SessionViewerViewModel) {
         plugins: vec![HostPlugin {
             id: "ops".to_string(),
             status_bar_widgets: vec!["deploy".to_string()],
+            panel_titles: Default::default(),
         }],
     });
     let form = |text: &str| SlotForm {

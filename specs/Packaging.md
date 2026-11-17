@@ -2937,8 +2937,11 @@ garbage collection, and an output with no root does not survive one.
 > which holds the facts (D1 to D10) this rests on. Implemented 2026-11-16
 > (BPP-M2i deliverable 5); the macOS and Windows verification in a release
 > dry run (deliverable 6) is pending. Amended during implementation: how the
-> recipes get the toolset, the build details of the runtime, and the
-> Windows variables (BPP-M2i Spec Changes).
+> recipes get the toolset (approved 2026-11-16 by Zahary Karadjov), the build
+> details of the runtime, and the Windows variables (BPP-M2i Spec Changes). Amended 2026-11-16 by the
+> operator's decision (Zahary Karadjov): the runtime's source carries a
+> second fix, for the extract-and-run cleanup, with its own test and upstream
+> pull request.
 
 The Linux AppImage is built by electron-builder 26.18.1 with
 `toolsets.appimage: "1.0.3"`. electron-builder takes the whole toolset from
@@ -2948,8 +2951,9 @@ pinned source.
 
 **The runtime** (`nix/appimage-runtime.nix`, flake packages
 `appimage-runtime-x86_64` and `appimage-runtime-aarch64`). The source is the
-commit of our fork of AppImage/type2-runtime that carries the teardown fix,
-fetched with a fixed hash. The derivation follows upstream's
+commit of our fork of AppImage/type2-runtime that carries the two fixes of
+the GUI spec's change 3 (the teardown fix and the extract-and-run cleanup
+fix), each a commit with its regression test, fetched with a fixed hash. The derivation follows upstream's
 `scripts/common/install-dependencies.sh`, `src/runtime/Makefile` and
 `scripts/build-runtime.sh` (D7), restated in Nix; upstream's scripts are not
 run, because they download over the network. It builds:
@@ -2975,7 +2979,8 @@ URL. Each architecture is built natively on its own host, and with
 (libfuse's configure-time test program then runs under the emulator, as
 nixpkgs' fuse3 does), so either host can build both images. The same
 derivation built from the upstream commit under the fork's is
-`passthru.unpatched`, the runtime teardown test's negative control. Upstream builds with Alpine's packages of zstd, zlib and
+`passthru.unpatched`, the negative control of the runtime teardown test and
+of the extract-and-run cleanup test. Upstream builds with Alpine's packages of zstd, zlib and
 mimalloc, so our binary is not byte-identical to upstream's even without the
 patch; it is reproducible from its own inputs.
 
@@ -2994,8 +2999,9 @@ toolset other than `0.0.0` (D3):
 (`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset's store
 path. They depend on `just build-appimage-toolset`, which builds it with
 `nix build .#appimage-toolset`, keeps it as a GC root at
-`.result/appimage-toolset` and runs the toolset check on it. (The approved
-text had the Nix dev shell build and root it. That would put a cross build
+`.result/appimage-toolset` and runs the toolset check on it. (Approved
+2026-11-16 by Zahary Karadjov. The earlier approved text had the Nix dev
+shell build and root it. That would put a cross build
 and a GitHub fetch in front of every entry into the shell, by every Linux CI
 job and developer, for what only the Electron Linux recipes use.) They no
 longer set
@@ -3021,8 +3027,8 @@ architecture, and the other's binary must contain the fork's commit URL
 must reproduce each runtime bit for bit. No release signature exists for our
 binary. Its provenance is the fixed-hash fork commit and inputs, recorded in
 the manifest. electron-builder embeds no update information or signature
-into the image (D7). The behavioural tests are the runtime teardown test and
-the Incus run of
+into the image (D7). The behavioural tests are the runtime teardown test, the
+extract-and-run cleanup test and the Incus run of
 [the GUI spec's design D](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d).
 
 **Other platforms.** electron-builder 26 is one version for every target, so
@@ -3049,8 +3055,9 @@ against its built-in SHA-256; the `wix` package stays declared. The release
 dry run of BPP-M2i settles the mapping (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
 lines of `electron-builder.yml` it restates are unchanged.
 
-**Exit.** When upstream releases the fix and our runtime teardown test
-passes against the release binary, `nix/appimage-runtime.nix` is replaced by
+**Exit.** When upstream releases both fixes and our runtime teardown test and
+extract-and-run cleanup test pass against the release binary,
+`nix/appimage-runtime.nix` is replaced by
 that binary, fetched with a fixed hash and checked against upstream's GPG
 signature (`signing-pubkey.asc`). The toolset, the `beforePack.cjs` check and
 the post-build check stay, so the runtime keeps a known source.
@@ -3064,6 +3071,7 @@ the post-build check stay, so the runtime keeps a known source.
 | `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
 | `electron-app/build-resources/appimage-toolset.cjs`           | beforePack's refusal of a Linux build without our AppImage toolset           |
 | `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
+| `upstream-patches/type2-runtime-*/`                           | The runtime's two fixes, prepared as upstream pull requests (`SERIES.md`)    |
 | `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
 | `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |

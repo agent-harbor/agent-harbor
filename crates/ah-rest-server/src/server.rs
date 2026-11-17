@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
@@ -456,6 +457,15 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // Spend Circuit-Breakers M5: a session whose recorder reports a
+        // tripped budget is moved to `paused_by_budget` and its approver is
+        // paged (`crate::budget_pause`).
+        let coordinator = crate::budget_pause::start_budget_pause_coordinator(&state);
+        dependency_tasks.push(
+            task_names::BUDGET_PAUSE_COORDINATOR,
+            coordinator.abort_handle(),
+        );
 
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
@@ -3514,6 +3524,7 @@ impl Server {
         }
 
         let webui_state = state.clone();
+        let novnc_state = state.clone();
         let mut app = router.with_state(state);
 
         // Notification-Routing A.1: merge the fully-stated sub-router onto
@@ -3529,18 +3540,20 @@ impl Server {
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
         // card iframe and its VNC WebSocket are same-origin and pass the WebUI
-        // CSP. The router is stateless (`Router<()>`) and resolves the live
-        // upstream noVNC bind from the request's own surface-registry entry at
-        // request time (enforcing the request `owner`), so it is merged here —
+        // CSP. It resolves the live upstream noVNC bind from the request's own
+        // surface-registry entry at request time (enforcing the request
+        // `owner`, and for an approval request's surface the person credential
+        // of APR-AREQ6, which is why it carries the state), so it is merged here —
         // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
         // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
         // See `crate::handlers::novnc_proxy`.
-        let novnc =
-            crate::handlers::novnc_proxy::router().layer(axum::middleware::from_fn_with_state(
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
+            axum::middleware::from_fn_with_state(
                 create_tenant_layer(novnc_tenant_config),
                 tenant_middleware,
-            ));
+            ),
+        );
         app = app.merge(novnc);
 
         // When webui serving is enabled, merge the static asset router as a
@@ -5526,6 +5539,7 @@ mod tests {
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5686,6 +5700,7 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "injected local state must own exactly these dependency tasks"
         );

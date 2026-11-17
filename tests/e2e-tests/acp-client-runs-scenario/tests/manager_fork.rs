@@ -346,6 +346,107 @@ async fn e2e_manager_baseline_fork_after_proxy_feeding() -> Result<()> {
     Ok(())
 }
 
+/// The Claude Code session header ([`ah_agents::claude`] sends it as
+/// `X-Claude-Code-Session-Id`), which the proxy's feed stage reads to tell a
+/// baseline's turns from its forks' (`specs/Active-Proxy.md` § Journal-feed
+/// turns).
+const CLAUDE_SESSION_HEADER: &str = "x-claude-code-session-id";
+
+/// The long-lived ACP agent host (`specs/Manager-Agent.md` § "The long-lived
+/// ACP agent host") runs claude-code-acp's baseline and its forks in one
+/// process behind one capture wrapper, so the wrapper's feed stage can tell
+/// them apart only by what each request says about its session. This pins
+/// what claude-code-acp sends: every request of a session's turn names that
+/// ACP session in `X-Claude-Code-Session-Id`, a `session/fork` session names
+/// its **own** id (not the baseline's), and no two forks share one. A
+/// baseline's later feeds still name the baseline.
+///
+/// Needs `claude-code-acp` on `PATH` (the dev shell's).
+///
+/// ## Mocks
+///
+/// Only the LLM: the scenario mock, whose request log keeps each request's
+/// headers. claude-code-acp and the Claude Code inside it are the real ones.
+///
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_claude_code_acp_fork_sessions_name_their_own_session() -> Result<()> {
+    let run = ForkRun::start("mgr-acp-session-id", HarnessAgent::ClaudeCode).await?;
+    let result = async {
+        let config = run.claude_code_acp()?;
+        let version = agent_version(&config.program).await?;
+        let host = Arc::new(AcpForkHost::start(config).await?);
+        let baseline = host.new_session(&run.work).await?;
+        let feed = |n: usize| {
+            let host = host.clone();
+            let baseline = baseline.clone();
+            async move {
+                let answer = host.prompt(&baseline, &journal_entry(n)).await?.text;
+                ensure!(answer == FEED_ACK, "feed {n}: {answer:?}");
+                anyhow::Ok(())
+            }
+        };
+        feed(1).await?;
+        feed(2).await?;
+        let mut forks = Vec::new();
+        for tag in ["ms1", "ms2"] {
+            let fork = host.fork_session(&baseline, &run.work).await?;
+            let question = format!("FORK-QUESTION-{tag}: which session is this?");
+            let answer = host.prompt(&fork, &question).await?.text;
+            ensure!(
+                answer == format!("FORK-ANSWER-{tag}"),
+                "fork {tag}: {answer:?}"
+            );
+            forks.push((fork, question));
+            if tag == "ms1" {
+                feed(3).await?;
+            }
+        }
+        let _exit = host.shutdown(Duration::from_secs(10)).await?;
+
+        let captured = run.captured()?;
+        let session_of = |marker: &str| -> Result<String> {
+            let request = captured
+                .iter()
+                .find(|request| request.asks(marker))
+                .with_context(|| format!("no request asks {marker:?}"))?;
+            ensure!(
+                request.header("x-claude-code-agent-id").is_none(),
+                "{marker}: a top-level turn carries no sub-agent header"
+            );
+            request.header(CLAUDE_SESSION_HEADER).map(str::to_string).with_context(|| {
+                format!("claude-code-acp {version}: {marker} sends no {CLAUDE_SESSION_HEADER}")
+            })
+        };
+        for n in 1..=3 {
+            let session = session_of(&entry_marker(n))?;
+            ensure!(
+                session == baseline,
+                "claude-code-acp {version}: feed {n} names {session}, not the baseline {baseline}"
+            );
+        }
+        for (fork, question) in &forks {
+            let session = session_of(question)?;
+            ensure!(
+                session == *fork && session != baseline,
+                "claude-code-acp {version}: the fork {fork} names {session} (baseline {baseline})"
+            );
+        }
+        ensure!(forks[0].0 != forks[1].0, "two forks, two sessions");
+        info!(%version, %baseline, forks = ?forks.iter().map(|(f, _)| f).collect::<Vec<_>>(),
+              "claude-code-acp sessions name themselves");
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
+}
+
 /// The agy version the agy row below was measured on.
 const AGY_VERSION: &str = "1.5.5";
 
@@ -490,6 +591,222 @@ async fn e2e_agy_fork_conversation_prefix() -> Result<()> {
             Err(error.context(format!("run directory kept at {}", kept.display())))
         }
     }
+}
+
+/// What one agy fork through the production prefix-normalization stage
+/// sent: the parent's last request and the fork's first, as the mock saw
+/// them, and the stage's ledger records.
+struct NormalizedAgyFork {
+    version: String,
+    question: String,
+    parent_last: Captured,
+    fork_first: Captured,
+    ledger: Vec<serde_json::Value>,
+}
+
+/// Run an `agy acp` parent of two turns under the capture wrapper
+/// (`llm-api-proxy raw-tls-mitm-launch --prefix-normalization <spec>`, the
+/// launch the long-lived ACP agent host makes), routed to the scenario mock,
+/// fork it in process (`ForkConversation`), open the fork with ACP
+/// `session/load` and ask it a question.
+async fn agy_fork_through_the_wrapper(
+    run: &ForkRun,
+    rules: &[ah_domain_types::prefix_normalization::PrefixRule],
+) -> Result<NormalizedAgyFork> {
+    use acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary;
+    use ah_agents::agent_fork::agy::AgyLanguageServer;
+    use ah_domain_types::prefix_normalization::PrefixNormalizationSpec;
+    let agy = run.agy_acp()?;
+    let mitm = run.dir().join("mitm");
+    std::fs::create_dir_all(&mitm)?;
+    let spec = PrefixNormalizationSpec {
+        rules: rules.to_vec(),
+    };
+    // agy's Cloud Code endpoint is the wrapper itself, which forwards to the
+    // mock; agy trusts the wrapper's CA through SSL_CERT_FILE.
+    let child = format!(
+        "export SSL_CERT_FILE='{ca}' && exec '{agy}' {args}",
+        ca = mitm.join("ca.pem").display(),
+        agy = agy.program.display(),
+        args = [
+            "acp",
+            "--cloud_code_endpoint",
+            "\"$AH_TEST_MITM_URL\"",
+            "--disable-telemetry",
+            "--dangerously-skip-permissions",
+            "--log-file",
+            &format!("'{}'", run.agy_log().display()),
+        ]
+        .join(" "),
+    );
+    let config = AcpHostConfig {
+        program: resolve_or_build_binary("llm-api-proxy")?,
+        args: vec![
+            "raw-tls-mitm-launch".into(),
+            "--out-dir".into(),
+            mitm.display().to_string(),
+            // Nothing is intercepted by address: agy names the wrapper as its
+            // endpoint (a TEST-NET address that never answers).
+            "--origin".into(),
+            "192.0.2.1:443".into(),
+            "--inherit-child-stdio".into(),
+            "--agent".into(),
+            "agy".into(),
+            "--route".into(),
+            format!("127.0.0.1={}", run.base_url()),
+            "--child-env-template".into(),
+            "AH_TEST_MITM_URL={mitm_url}".into(),
+            "--prefix-normalization".into(),
+            serde_json::to_string(&spec)?,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            child,
+        ],
+        ..agy
+    };
+    let host = Arc::new(AcpForkHost::start(config).await?);
+    let version = host.agent_version().context("agy reports its version")?.to_string();
+    ensure!(
+        version == AGY_VERSION,
+        "agy is now {version}, but its row was measured on {AGY_VERSION}"
+    );
+    let parent = host.new_session(&run.work).await?;
+    for n in 1..=2 {
+        let answer = host.prompt(&parent, &format!("PARENT-TURN-{n}")).await?.text;
+        ensure!(
+            answer == format!("PARENT-ANSWER-{n}"),
+            "parent turn {n}: {answer:?}"
+        );
+    }
+    let server = AgyLanguageServer::from_log(&run.agy_log(), Duration::from_secs(30)).await?;
+    let fork = server.fork_conversation(&parent, &run.work).await?;
+    host.load_session(&fork, &run.work).await?;
+    let question = "FORK-QUESTION-yn: what do you hold?".to_string();
+    let answer = host.prompt(&fork, &question).await?.text;
+    ensure!(answer == "FORK-ANSWER-yn", "fork: {answer:?}");
+    let _exit = host.shutdown(Duration::from_secs(10)).await?;
+
+    let captured = run.captured()?;
+    let ledger_text = std::fs::read_to_string(
+        mitm.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .unwrap_or_default();
+    let ledger = ledger_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == llm_api_proxy::prefix_normalization::LEDGER_KIND)
+        .collect();
+    Ok(NormalizedAgyFork {
+        version,
+        parent_last: last_asking(&captured, "PARENT-TURN-2")?.clone(),
+        fork_first: first_fork_request(&captured, &question)?.clone(),
+        question,
+        ledger,
+    })
+}
+
+/// `FM-AREQ37`, agy's decided Manager mechanism, through the production
+/// prefix-normalization stage (`specs/Active-Proxy.md` § "Prefix
+/// normalization (Manager forks)"): the real agy 1.5.5 forks in process
+/// behind the capture wrapper, and the scenario mock records what reached
+/// it.
+///
+/// - **Without the fork-notice rule** (only `agy_conversation_id`): the fork
+///   reproduces the parent's prefix (its system instruction carries the
+///   parent's conversation id again) and its answer, but then sends agy's
+///   `<fork_notice>` turn before the question, which continuing forward never
+///   sends.
+/// - **With both rules** (the Manager's spec): the fork's first request is
+///   exactly the parent's last, its answer and the question; the ledger
+///   records the notice dropped and the id replaced.
+///
+/// Needs agy 1.5.5 (`AH_TEST_AGY`, or `agy` on `PATH`) and a current
+/// `llm-api-proxy` (`just test-rust-package` builds it).
+///
+/// ## Mocks
+///
+/// Only the LLM: the scenario mock stands in for Cloud Code behind the
+/// capture wrapper. agy, its language server, the wrapper and the stage are
+/// the real ones.
+///
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_agy_fork_prefix_through_the_production_stage() -> Result<()> {
+    use ah_domain_types::prefix_normalization::PrefixRule;
+    for (label, rules) in [
+        ("mgr-agy-norm-id", vec![PrefixRule::AgyConversationId]),
+        (
+            "mgr-agy-norm-both",
+            vec![PrefixRule::AgyConversationId, PrefixRule::AgyForkNotice],
+        ),
+    ] {
+        let run = ForkRun::start(label, HarnessAgent::AntiGravity).await?;
+        let result = async {
+            let fork = agy_fork_through_the_wrapper(&run, &rules).await?;
+            let version = &fork.version;
+            let format = fork.parent_last.format();
+            let report = compare_fork_prefix(
+                format,
+                &fork.parent_last.body,
+                "PARENT-ANSWER-2",
+                &fork.question,
+                &fork.fork_first.body,
+            );
+            info!(label, ?report, "agy fork through the production stage");
+            ensure!(
+                report.parent_prefix_reproduced
+                    && report.carries_parent_response
+                    && report.ends_with_question,
+                "agy {version} ({label}): the parent's conversation id is restored, so the \
+                 parent's prefix is reproduced: {report:#?}"
+            );
+            let extra = cache_prefix_parts(format, &fork.fork_first.body)
+                .len()
+                .checked_sub(cache_prefix_parts(format, &fork.parent_last.body).len())
+                .context("the fork's first request is shorter than the parent's last")?;
+            let notice_sent = fork.fork_first.text().contains("<fork_notice>");
+            let dropped: Vec<u64> = fork
+                .ledger
+                .iter()
+                .filter_map(|record| record["dropped_turns"].as_u64())
+                .collect();
+            if rules.contains(&PrefixRule::AgyForkNotice) {
+                ensure!(
+                    !notice_sent && extra == 2,
+                    "agy {version} ({label}): the fork sends the parent's prefix, its answer and \
+                     the question, nothing else ({extra} parts after the prefix, notice sent: \
+                     {notice_sent})"
+                );
+                ensure!(
+                    !dropped.is_empty(),
+                    "the ledger records the dropped notice: {:#?}",
+                    fork.ledger
+                );
+            } else {
+                ensure!(
+                    notice_sent && extra == 3 && dropped.is_empty(),
+                    "agy {version} ({label}): without the rule the fork sends its notice before \
+                     the question ({extra} parts after the prefix, notice sent: {notice_sent})"
+                );
+            }
+            ensure!(
+                fork.ledger.iter().any(|record| record["replaced_conversation_id"].is_object()),
+                "the ledger records the id replaced: {:#?}",
+                fork.ledger
+            );
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => run.finish().await?,
+            Err(error) => {
+                let kept = run.keep().await;
+                return Err(error.context(format!("run directory kept at {}", kept.display())));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Option E for Codex, on the wire the live measurement uses

@@ -58,7 +58,7 @@
 //!   ([`SessionMetadata::agent_version`]), else the version of the Codex the
 //!   fork launches, and refuses to write when neither is known.
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -547,6 +547,24 @@ impl CodexSessionWriter {
         WriterLoss::LlmRequest,
     ];
 
+    /// The output Codex itself gives a `function_call` that has none: its
+    /// history normalization, run on every request it builds, inserts a
+    /// `function_call_output` with exactly this text after such a call
+    /// (`ensure_call_outputs_present`,
+    /// `third-party/codex/codex-rs/core/src/context_manager/normalize.rs`).
+    pub const ABORTED_CALL_OUTPUT: &'static str = "aborted";
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`):
+    /// the registry declares that Codex synthesizes an aborted result for it
+    /// (`SynthesizeAbortedResult`), so the writer writes the call with that
+    /// very output, [`Self::ABORTED_CALL_OUTPUT`]. It never writes a result
+    /// the tool did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling =
+        DanglingCallHandling::ClosedAsInterrupted {
+            native_form: "a `function_call_output` of \"aborted\" (codex-rs \
+                      context_manager/normalize.rs, ensure_call_outputs_present)",
+        };
+
     /// Create a new Codex session writer.
     ///
     /// # Arguments
@@ -752,7 +770,8 @@ impl CodexSessionWriter {
     /// - `AgentMessage` (thinking) -> `agent_reasoning` event only (see the
     ///   module docs)
     /// - `ToolExecution` -> `function_call` (the tool's own name and
-    ///   arguments) + `function_call_output`
+    ///   arguments) + `function_call_output`; a dangling call's output is
+    ///   [`Self::ABORTED_CALL_OUTPUT`] ([`Self::DANGLING_TOOL_CALLS`])
     /// - `TerminalCommand` -> a `Bash` `function_call` + a
     ///   `function_call_output` stating how the command exited
     ///
@@ -832,11 +851,16 @@ impl CodexSessionWriter {
                 } => {
                     let arguments =
                         serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+                    let output = if result.is_no_result() {
+                        Self::ABORTED_CALL_OUTPUT.to_string()
+                    } else {
+                        result.content.clone()
+                    };
                     lines.extend(Self::tool_call_lines(
                         event.started_at,
                         tool_name,
                         arguments,
-                        result.content.clone(),
+                        output,
                     ));
                 }
 

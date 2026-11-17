@@ -1270,14 +1270,23 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      `ah session export` uses. A `ToolResult` completes the `ToolUse` whose
      `tool_execution_id` it carries, so the writer emits the call with its
      output; a result whose call is not in the recording is kept on its own.
+     A `ToolUse` that no result in the recording completes (the recording
+     ended, or the turn was interrupted, before it) is a dangling call. It
+     keeps a reserved "no result" marker (`ToolResult::no_result` in
+     `ah-core`), never an empty successful result, because a call that never
+     finished must not reach the target model as one that succeeded. Each
+     writer handles the marker as Agent-Session-Supervision.md §7.3,
+     "Dangling tool calls", says. The operator decided this provisionally on
+     2026-11-15, and may change it.
      A `Thought` is thinking only when its `reasoning` is the recorder's
      `session-file:thinking` marker, and otherwise assistant text. The
      import's session information gives the native session id and cwd, and
      its raw native records are not written to the target. The read reports
      its coverage: the agent events read, the covered AHR sequence (the
-     highest `event_idx`), the paired and unpaired results, the raw native
-     records, and the `SessionEvent` types that map to no timeline event. The
-     import is lossless only when nothing was left out.
+     highest `event_idx`), the paired and unpaired results, the dangling
+     calls, the raw native records, and the `SessionEvent` types that map to
+     no timeline event. The import is lossless only when nothing was left
+     out.
   3. **Write.** The session gets a fresh native id (`--session-id` in
      `resume-ahr` overrides it), so it never takes the id the original has in
      some store, and is installed without replacing anything:

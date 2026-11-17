@@ -284,9 +284,9 @@ pub async fn revoke(
     super::chat_install_access::require_install(&state, &tenant, "irc", id).await?;
     state
         .chat_org_installs
-        .revoke(id)
+        .revoke_in_org(tenant.org_id().as_str(), id)
         .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.revoke: {e}")))?;
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.revoke_in_org: {e}")))?;
     // IRC-Channel M2: signal the per-install gateway worker to stop.
     if let Some(supervisor) = state.irc_supervisor.as_ref() {
         supervisor.stop_install(id).await;

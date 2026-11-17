@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1-AQ5 and AQ8 completed. AQ9 moves to home-pc (2026-11-16): nixos-ci-bare-004 was dedicated to the landing-queue gate by the operator on 2026-11-15; AQ9's untested work is on origin/aq9-person-credential with notes/2026-11-15-aq9-handoff.md and must be compiled, tested and reviewed before it lands. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
+:next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
 :last_updated: 2026-11-16
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
@@ -200,7 +200,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 - An agent is told from a person by the credential the server validated (an
   SDK token or a JWT with the =agent= role is an agent's). A local server with
   REST authentication off sees no credential and takes the caller for the
-  developer; see issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org.
+  developer; AQ9 closed that gap with the person credential (APR-AREQ6).
 - The WebUI card for the approval item is the task-details
   =ApprovalRequestCard= (=webui/shared/.../cards/ApprovalRequestCard.tsx=,
   driven by =ApprovalRequestVM= and polled by =useApprovalRequests=). The
@@ -340,10 +340,9 @@ Also run and passing 2026-11-13 (not named above):
   drive the surface of another session's request, and an agent JWT with no
   task scope cannot tag a request with a task (=request_task=: a 403), which
   would make it appear in that task's list; the same test covers it.
-- A local server with REST authentication off cannot tell an agent from the
-  person on the decision route (see
-  =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=),
-  so there an agent could approve its own first message.
+- A local server with REST authentication off could not tell an agent from
+  the person on the decision route, so there an agent could approve its own
+  first message; AQ9's person credential closes this.
 
 ** AQ4: Prepared surfaces for steps only the person performs
 :PROPERTIES:
@@ -369,7 +368,7 @@ Serves APR-AREQ3 and APR-AREQ5.
 - test_name: approval_surface_refuses_typing_into_payment_fields
   description: A scripted attempt to fill a card-number, IBAN or address field on a fixture checkout page is refused and audited; navigation and other fields work.
   file: crates/ah-rest-server/tests/approval_surfaces.rs
-  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Recorded in issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Closed by AQ9 (person credential on the proxy; the browser driven over a pipe).
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
   file: crates/ah-screen-activity/tests/approval_surface_not_recorded.rs
@@ -464,7 +463,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 
 ** AQ6: Real-site browsing and the measured handoff
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on:
 :complexity: large
 :requires: os.macos desktop.automation
@@ -473,7 +472,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 
 *** Deliverables
-- [ ] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
+- [X] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
   public sites of each class: a dealer web shop, a classifieds site, a
   hosting provider's public server auction; per site pass, challenge or block.
   The site list and flows come from user configuration, not the repository;
@@ -505,10 +504,30 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: passing
+  status: passing 2026-11-17 (AQ6 part 4 review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites::/))': 38 run, 38 passed (browser_site_modes 9, browser_handoff 15, browser_real_sites 5, the browser_real_sites unit tests 9; real Electron host, loopback fixtures)
 - test_name: just browser-real-sites
-  description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
-  status: pending
+  description: The live suite runs on the operator's Mac and writes a per-site report; a blocked site is reported without retries beyond the configured one.
+  status: passing 2026-11-16; =just browser-real-sites= on the operator's Mac with the operator's user-level suite file: exit 0, report written to the user-level report directory; dealer shop A: pass; dealer shop B: challenge (interstitial on a result page, not retried); server auction: pass; classifieds: pass. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config
+- test_name: real_site_suite_classifies_pass_challenge_block
+  description: Hermetic, loopback fixture sites through the real Electron host. A shop fixture passes (start, GET-form search, two result pages, all 200, no sign-in or cart link opened), a bot-check fixture is a challenge (captcha), a 403 fixture and a closed port are blocks; each site's profile is read-only around it; every fixture saw only GETs.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16
+- test_name: real_site_suite_blocked_site_not_retried_past_config
+  description: A blocked fixture is tried 1 + retries times (default one retry; two when set), counted at the fixture; a challenged fixture is tried once whatever retries allows.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_report_has_no_listing_data
+  description: Listing pages full of sentinel titles, prices, sellers and URL slugs; the default report directory under the user configuration holds only statuses, timings and counts, and neither it nor stdout contains any of the sentinels.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_refuses_without_user_config_and_under_ci
+  description: No suite file in the user configuration fails and names the paths looked at; CI or GITHUB_ACTIONS set, an agent session, or a suite file inside a git work tree is refused; the fixture is never contacted and no report is written.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_is_not_run_by_ci
+  description: No CI workflow and no justfile recipe other than browser-real-sites names the suite.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
 
 *** Notes
 - The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
@@ -755,6 +774,81 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     cap bounds the spend.
   - BRW-AREQ3: a =read-only= site gets no solver, as an =operator-only= one
     (a solve is an outward step taken to act on the site).
+
+- Part 4 (2026-11-16): the live real-site suite, =ah browser real-sites=
+  (=just browser-real-sites=). The site list is a TOML file,
+  =browser-real-sites.toml=, read from the user's configuration only
+  (=$AH_HOME/=, else the user configuration file's directory, else the XDG
+  one); with none the command fails and names where it looked, and a file
+  inside a git work tree is refused. It refuses to run with =CI= or
+  =GITHUB_ACTIONS= set and inside an agent session; no CI workflow or other
+  recipe runs it (=real_site_suite_is_not_run_by_ci=). Per site: one
+  =ah browser run-script= per attempt on the site's own persistent profile
+  =real-sites-<id>=, whose =siteModes= are =read-only= by default with the
+  site's configured mode (=agent= or =read-only=); the flow only ever
+  navigates with GET (start page, a search URL from the operator's template
+  or the start page's GET form, then N same-site result links, sign-in, cart
+  and messaging links left out), paced uniformly in the configured range.
+  Classified =challenge= (visible captcha, bot-check interstitial, consent
+  wall), =block= (403/429, access-denied page, refused or failed connection;
+  retried at most =retries= times, default 1), =pass=, or =error= (not
+  judged: no search form, no results, timeout). The report (=report.json=,
+  =sites/<id>.json=, =summary.txt=, in the user's data directory) holds
+  statuses, timings, reason tokens and counts, never a result URL, title or
+  page text. Spec: Browser-Command.md § The real-site suite; CLI:
+  specs/CLI/browser.md. Live run 2026-11-16 on the operator's Mac, =just browser-real-sites=:
+  dealer shop A: pass; dealer shop B: challenge; server auction: pass;
+  classifieds: pass. Without a =result_link_pattern= the suite opens the
+  first same-site links of the results page, which for the dealer shops and
+  the auction need not be listings. The automation host's error page does
+  not name the network error, so a refused connection and an unresolvable
+  name both read =connection_failed= (block). Closes
+  issues/2026-11-12-ah-browser-has-never-run-against-a-real-commercial-site-and-its-challenge-handoff-is-unmeasured.org.
+  Review (2026-11-17): the search through a GET form now skips a form with
+  a password field, a form whose action is a denied page (sign-in,
+  newsletter, ...) and every form of a start page that is itself a denied
+  page (a redirect to a sign-in page), so no GET form signs in or
+  subscribes; the denied-page pattern is one, shared with the result links.
+  A report directory is checked against git work trees after it is made
+  absolute and its deepest existing ancestor resolved, so a relative
+  =--output-dir= from a subdirectory of a repository, or a link into one,
+  is refused. Both are covered: the pass fixture's start page now carries a
+  GET sign-in and a GET newsletter form before its search form, and
+  =real_site_suite_refuses_without_user_config_and_under_ci= runs from a
+  subdirectory of a work tree with a relative =--output-dir=; the unit test
+  =a_path_below_or_linked_into_a_work_tree_is_inside_it=. Also fixed: the
+  WebUI handoff hook passes its injected clock to the ViewModel, so the
+  recent-handoffs window of =useBrowserHandoffs.test.tsx= no longer reads
+  the real clock (closes
+  issues/2026-11-15-the-browser-handoff-finished-list-test-reads-the-real-clock-and-fails-a-day-after-its-fixture.org;
+  the test failed without the fix on 2026-11-17 and passes with it).
+  Mutations shown, each failing a test and restored: the flow submitting a
+  POST form (=real_site_suite_classifies_pass_challenge_block=: the read-only
+  profile refused it and the site was not judged); one attempt past the
+  configured retries (=real_site_suite_blocked_site_not_retried_past_config=,
+  =a_block_is_retried_only_as_configured_and_a_challenge_never=); the page
+  title carried into the report (=real_site_suite_report_has_no_listing_data=);
+  the CI refusal off (=real_site_suite_refuses_without_user_config_and_under_ci=,
+  =ci_refuses_the_suite=). Failures in code this part does not touch, which
+  fail on a clean origin/agents 36aef8ed5d too:
+  =m1_prime_is_substituted_off_linux_and_outside_the_measured_versions=
+  (issues/2026-11-17-the-m1-prime-credential-shim-test-expects-claude-2-1-317-to-be-unmeasured.org)
+  and =spec::bootstrap_index= =test_bootstrap_index_fails_on_malformed_or_unreadable_input=
+  and =test_bootstrap_index_links_but_does_not_read_other_readmes=
+  (issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org).
+- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION): BRW-AREQ1 names the
+  flows "search, open a listing, capture it, read its price and
+  availability" and "a hosting provider's console and auction pages". The
+  suite searches and opens same-site result links (a listing only where the
+  operator sets =result_link_pattern=, one of the four live sites), but it
+  captures nothing and reads no price or availability, and it covers no
+  console (a console needs a sign-in, which the campaign rules forbid on a
+  real site). The Deliverables line is narrower (pass, challenge or block
+  per site on a public server auction). Whether the suite must also capture
+  each opened listing and show that its price and availability are readable
+  (reported as booleans, never values), and whether the console is out of
+  scope for an unauthenticated read-only suite, is for the operator to
+  decide; AQ6 stays open until then.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
@@ -1034,7 +1128,7 @@ Also run and passing 2026-11-15 (not named above):
 
 ** AQ9: Only the person decides a request or drives its surface
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ2 AQ4
 :complexity: large
 :END:
@@ -1046,29 +1140,262 @@ and
 Must land before any session is granted the payment capability.
 
 *** Deliverables
-- [ ] A person credential, confirmed by the OS (Touch ID / Windows Hello /
+- [X] A person credential, confirmed by the OS (Touch ID / Windows Hello /
   the user's password through the platform's authentication API), bound to
   one request, held where an agent's sandbox cannot read it; required by the
   approval decision route, the surface handle and heartbeat routes, and the
   request-scoped noVNC proxy, also on a local server with REST authentication
   off.
-- [ ] The surface browser is a child of the server-side driver and driven over
+- [X] The surface browser is a child of the server-side driver and driven over
   =--remote-debugging-pipe=; no debugging port, no =DevToolsActivePort= file
   readable by the agent's user.
-- [ ] Granting the payment capability is refused on a deployment that does
+- [X] Granting the payment capability is refused on a deployment that does
   not meet APR-AREQ6, with a message naming it.
 
 *** Verification
 - test_name: approval_decision_refused_without_person_credential_on_local_server
   description: On a local server with REST authentication off, a decision call from a process of the same user without the person credential is refused and audited; with it, it succeeds.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_person_credential.rs
+  status: passing 2026-11-16 (home-pc, re-verified on the branch merged with origin/agents); just test-rust-package-focused ah-rest-server --test approval_person_credential --test approval_surfaces: 10 passed, 0 failed (the four named tests and the review's); in just test-rust-package ah-rest-server (2026-11-16, stopped at 2255 of 3797 tests on the manager's wrap-up order, after every approval_*, acp_* and compute_orders binary had run) passing; that run's failures are all outside AQ9 (see Notes); mutation shown 2026-11-16 (just test-rust-package-focused ah-rest-server with -E on the test): with the require_person_credential call removed from decide_approval_request it fails at approval_person_credential.rs:343 (200 instead of 403 for a call without a credential); restored, it passes
+  negative_control: With the person's UI token and a confirmed prompt the decision succeeds; a second request asks again.
+  falsifying_mutation: Removing the require_person_credential call from decide_approval_request makes this test fail.
 - test_name: novnc_proxy_refuses_agent_for_approval_surface
   description: The request-scoped noVNC proxy refuses a connection without the person credential bound to that request.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_person_credential.rs
+  status: passing 2026-11-16; same runs; mutation shown 2026-11-16: with the person-credential check in novnc_proxy::proxy_path disabled (=if false && approval=) it fails at approval_person_credential.rs:604 ("no credential": 200 instead of 403); restored, it passes; spot-checked by the AQ9 review agent 2026-11-16 (=if false && approval=): fails at approval_person_credential.rs:604, "no credential", 200 instead of 403
+  negative_control: After the handle's confirmation the same UI credential reaches the page and the heartbeat succeeds.
+  falsifying_mutation: Skipping the person-credential check in novnc_proxy::proxy_path makes this test fail.
 - test_name: approval_surface_browser_has_no_debugging_port
   description: The surface browser's command line has --remote-debugging-pipe and no --remote-debugging-port, and no DevToolsActivePort file exists in its profile.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
+  status: passing 2026-11-16; same runs (real headless Chromium 147 on a pipe); mutations shown 2026-11-16: with =--remote-debugging-address=127.0.0.1= added after the pipe flag in surface_browser_args it fails at approval_surfaces.rs:1443 ("no debugging port"); with =--remote-debugging-port=0= added there it failed earlier, at World::new attaching to the browser (approval_surfaces.rs:637, "did not answer in time"), on a host at load 50, so that run does not show which of the two caused it; re-run by the AQ9 review agent 2026-11-16 (load 45-130, with the attach fix below) with =--remote-debugging-port=0= added after the pipe flag: it fails at the port assertion, approval_surfaces.rs:1445 ("no debugging port", the command line shows the flag), after attaching; restored, it passes
+  falsifying_mutation: Adding --remote-debugging-port=0 to the surface command line in ah_approval_surface::browser::surface_browser_args makes this test fail.
 - test_name: payment_capability_refused_without_aprareq6
   description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-AREQ6.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_person_credential.rs
+  status: passing 2026-11-16; same runs; mutation shown 2026-11-16: with the APR-AREQ6 check in create_capability_grants disabled (=if false &&=) it fails at approval_person_credential.rs:917 (200 instead of 403); restored, it passes
+  negative_control: A captcha grant on the same deployment succeeds, and the payment grant succeeds where the OS confirms the person. Extended by the AQ9 review agent (2026-11-16): where APR-AREQ6 holds, a payment grant or a paying workspace default without a UI credential is refused naming APR-AREQ6 with no prompt; with the UI credential and a declined prompt it is refused; confirmed, it succeeds, and each grant prompts again. It also checks that, on any deployment, a grant of another capability or a policy change without a UI credential is refused naming APR-AREQ6. Mutations shown 2026-11-16: with the require_person_for_payment check in create_capability_grants made never to match it fails at approval_person_credential.rs:1030 (200 instead of 403 for a payment grant whose prompt was declined); with require_person_ui_credential made always to pass it fails at approval_person_credential.rs:985 (200 instead of 403 for a captcha grant without a UI credential); restored, it passes.
+  falsifying_mutation: Removing the APR-AREQ6 check from create_capability_grants makes this test fail.
 
+- test_name: a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met
+  description: A payment covered while the deployment met APR-AREQ6 is not filled from the vault once the host can no longer confirm the person; the refusal names APR-AREQ6 and is audited, and the page's payment fields stay empty.
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
+  status: passing 2026-11-16 (added by the AQ9 review: the review's fill_payment re-check had no test) in the targeted run and in the just test-rust-package ah-rest-server run; mutation shown 2026-11-16: with the APR-AREQ6 check in fill_payment made never to match it fails at approval_surfaces.rs:1592 (the fill succeeds and fills the card); restored, it passes
+  falsifying_mutation: Removing the apr_areq6_status check from fill_payment makes this test fail.
+- test_name: availability_answers_from_async_code_even_while_a_prompt_is_open
+  description: polkit's availability is asked from an async handler on a current-thread runtime while a prompt is open; it answers (no nested-runtime panic, no wait behind the prompt) and is reused rather than asked again.
+  file: crates/ah-user-presence/src/polkit.rs
+  status: passing 2026-11-16; just test-rust-package ah-user-presence: 9 passed, 0 failed; mutation shown 2026-11-16: with the check run on the caller's thread on a runtime of its own (what zbus's blocking API does) it fails with "Cannot start a runtime from within a runtime" at polkit.rs:373; restored, it passes
+  falsifying_mutation: Running the availability check on the caller's thread instead of availability_on_own_thread makes this test fail.
+- test_name: a_prompt_nobody_waits_for_any_more_is_withdrawn
+  description: A polkit prompt the daemon stops waiting for (timeout, or the asking future dropped) is withdrawn with CancelCheckAuthorization under its cancellation id, from the connection that asked.
+  file: crates/ah-user-presence/src/polkit.rs
+  status: passing 2026-11-16; same run; mutation shown 2026-11-16: with the withdrawal guard disarmed at once it fails at polkit.rs:933 ("the prompt was left on the screen", no Cancel call); restored, it passes
+  falsifying_mutation: Disarming CancelOnDrop before the answer makes this test fail.
+- test_name: the_check_names_the_action_asks_interactively_and_reads_polkits_answer
+  description: Against a stand-in polkit on a private dbus-daemon, the check carries the approval action, AllowUserInteraction only when confirming, and this process as the subject without a logind session; authorized-without-asking and refused answers make the host unavailable, a challenge makes it available.
+  file: crates/ah-user-presence/src/polkit.rs
+  status: passing 2026-11-16; same run
+- test_name: a_browser_slower_to_start_than_one_command_is_attached_within_the_wait
+  description: A surface browser that answers its first command later than one command may take is still attached within the attach's own wait (ATTACH_WAIT), and one that never answers within it is refused.
+  file: crates/ah-approval-surface/src/cdp.rs
+  status: passing 2026-11-16; just test-rust-package-focused ah-approval-surface: 32 passed, 0 failed (added by the AQ9 review, see Notes)
+
+*** Notes
+- The person credential is the person's UI credential (the desktop app's
+  =AhUiToken= or the WebUI's =ah_ui_session= cookie, minted only over the
+  control socket or by a WebUI sign-in, which an agent's sandbox never
+  reaches) holding an OS confirmation bound to one request and to that UI
+  credential, kept in daemon memory for 10 minutes or until the request ends
+  (=crates/ah-rest-server/src/person_credential.rs=; digests compared in
+  constant time, nothing logged or returned). Deciding and opening the surface
+  (=GET .../surface=) ask the OS when there is none yet; the heartbeat and
+  =/novnc/{id}/…= accept only one already given. No new route: the prompt runs
+  inside the decision and handle calls, so the WebUI works unchanged (its
+  cookie is the UI credential).
+- The OS confirmation is the =UserPresence= trait of =ah-user-presence=
+  (=person_presence()=): LocalAuthentication on macOS, Windows Hello on
+  Windows (both existing), and new on Linux, polkit =CheckAuthorization= with
+  user interaction for the action =org.agentharbor.approval.confirm-person=
+  (=auth_self=, policy file in =packaging/linux/polkit/=), subject the user's
+  logind display session. The test double lives only in
+  =crates/ah-rest-server/tests/common/person_presence.rs= and is injected into
+  the server state by the tests; no configuration selects it.
+- A refused decision or handle is audited on the request (=Refused=, naming
+  APR-AREQ6); a refused heartbeat or noVNC connection goes to the =ah_audit=
+  log only, so a retrying viewer cannot grow the record.
+- The surface browser: =ah_approval_surface::browser= builds its command line
+  (=--remote-debugging-pipe=, any debugging-port switch refused) and places
+  the pipe on fds 3/4; =CdpConnection= multiplexes CDP over the pipe and
+  =CdpPageDriver= (now cloneable) attaches to the page as a flattened session.
+  The daemon creates the pipe when it provisions a surface, passes the
+  browser's ends to =ah desktop login-session --approval-surface --cdp-pipe=
+  (which takes them off fds 3/4 before starting sway and wayvnc, and starts
+  Chromium on them) and keeps its ends in =AppState::approval_surface_hosts=.
+  The WebSocket driver, the =DevToolsActivePort= wait and the
+  =login-approval-{id}= port entry are gone. Deviation from the letter of
+  deliverable 2: in production the browser is a child of the login-session
+  process the daemon starts (which owns the nested display), not of the
+  daemon itself; the pipe it is driven over is the daemon's, and no other
+  process holds an end. In the tests the server starts the browser as its own
+  child (=SurfaceBrowser::launch=, same command line).
+  Review (2026-11-15) accepted the deviation: the daemon is the server-side
+  driver (it alone speaks on the pipe) and the browser stays in its process
+  tree (daemon, login-session it spawned, browser; the reap ends the tree).
+  Every pipe end is close-on-exec until it is placed (=std::io::pipe= uses
+  =pipe2(O_CLOEXEC)=; =ChildPipeEnds::from_inherited= moves fds 3/4 to
+  close-on-exec copies before sway, wayvnc or websockify start; =install=
+  places them with =dup2= in the one child's =pre_exec=), so no other child of
+  the daemon or of the login-session inherits one, and nothing opens a port or
+  writes a port file.
+- The remote view behind the proxy (review, 2026-11-15; it closed the issue
+  the implementation had filed,
+  =issues/2026-11-15-the-approval-surface-vnc-and-novnc-ports-are-reachable-on-loopback-without-the-person-credential.org=):
+  an approval surface's =wayvnc= (=--unix-socket=) and noVNC bridge
+  (=websockify --web <noVNC client> --unix-listen --unix-target=; the
+  =novnc= launcher has no Unix-socket options) listen on Unix sockets in
+  =$XDG_RUNTIME_DIR/ah-approval-surfaces/<id>/=, which the daemon creates
+  =0700= (=ah_domain_types::login_surface::prepare_approval_surface_socket_dir=,
+  no surface without a runtime directory) and removes with the surface. The
+  daemon passes =--vnc unix:…= / =--novnc unix:…=; =ah desktop login-session=
+  refuses an approval surface on any TCP endpoint or a socket outside an
+  owner-only directory; =WayvncProvider= never bridges a Unix-socket VNC
+  server to a TCP port. The =/novnc/{id}/…= proxy forwards an approval
+  request's page only to that request's own socket, re-checking that its
+  directory is still owner-only, and refuses a loopback upstream (503) even
+  with the person credential. Other local users cannot connect (directory
+  search permission), and an agent's Linux sandbox hides the whole runtime
+  directory with the host's =/run= (=sandbox_fs::policy::plan_write_policy=,
+  "Host session IPC is hidden in every posture"); it also has no route to the
+  host's loopback (=specs/Sandboxing/Local-Sandboxing-on-Linux.md= § network,
+  slirp4netns =--disable-host-loopback=). An unsandboxed process of the same
+  user can still enter its own runtime directory; a per-user daemon cannot
+  contain it (documented in =docs/guides/deciding-approval-requests.md=). The
+  websockify invocation was run by hand on this host (websockify 0.13.0,
+  noVNC 1.6.0): =vnc.html= and the VNC WebSocket are served over the socket.
+- Payment capability: =apr_areq6_status= (single-user deployment and an
+  available OS confirmation) gates =POST /capability-grants=, workspace
+  defaults and profiles that pay (refused and audited, message naming
+  APR-AREQ6), default materialization, and =reserve_cover= (an earlier
+  payment grant covers nothing). A ceiling may still name it. Review added the same check to
+  =fill_payment= (a request covered before the deployment stopped meeting
+  APR-AREQ6 is not filled) and a test of the earlier-grant and profile paths
+  (=an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met=).
+- AQ9 QUESTION: a multi-tenant (hosted) deployment has no UI credential and no
+  OS of the person's for the server to ask. There the decision still tells a
+  person from an agent by the validated credential (AQ2), and the deployment
+  does not meet APR-AREQ6, so no payment capability. Whether the hosted person
+  credential should be a WebAuthn assertion with user verification (a passkey
+  confirmed by the person's own OS) is open. Raised to the operator; it does
+  not block AQ9, whose deliverables are the local server's person credential
+  and the refusal of the payment capability where APR-AREQ6 is not met, which
+  is what APR-AREQ6 asks of such a deployment ("Until a deployment meets this
+  requirement, the payment capability (APR-AREQ5) cannot be granted there").
+- Not exercised on this Linux host: the macOS LocalAuthentication and Windows
+  Hello prompts (existing code, unchanged), a successful polkit prompt (the
+  action is not installed here; the D-Bus path was exercised against the real
+  polkitd with an unregistered action), the noVNC/compositor path of a real
+  login-session (=--cdp-pipe= hand-off), and the macOS branches of
+  =approval_surface_browser_has_no_debugging_port= (=ps=/=lsof=).
+- The polkit policy is installed by the Linux packages: the nFPM configs of
+  =agent-harbor= and =agent-harbor-cli= (=/usr/share/polkit-1/actions/=,
+  =${POLKIT_DIR}= expanded by =scripts/build-lightweight-packages.sh= and the
+  package upgrade tests) and the Nix =agent-harbor= package
+  (=share/polkit-1/actions=, Linux only). Checked by
+  =e2e_native_linux_nfpm_packages_install_the_approval_polkit_action=
+  (=ah-activation-store=) and
+  =the_packaged_policy_declares_the_action_and_always_asks=
+  (=ah-user-presence=). No package was built on this host.
+- Behaviour documented in =docs/guides/deciding-approval-requests.md=.
+- Review of the untested parts (2026-11-16, home-pc, on the branch merged
+  with =origin/agents= 347 commits ahead of =bf793012a6=). The merge
+  conflicted only in this file's =:next_steps:=; the one compile error was
+  AQ8's =compute_orders.rs= calling =decide_approval_request= without the new
+  =HeaderMap= (fixed as =approval_requests.rs= was: the person's UI token and
+  a confirming stand-in presence, also needed for its payment grants). The
+  Unix-socket surfaces (=login_surface=, =novnc_proxy=, =wayvnc_provider=,
+  =login_session_cmd=, =handlers::login=) and the polkit policy were read
+  against wayvnc 0.9.1 (=-u/--unix-socket= takes the address as a path),
+  websockify 0.13.0 (=--unix-listen=, =--unix-listen-mode= parsed as octal,
+  =--unix-target=, no positional port needed) and polkit's D-Bus API; no
+  defect there. Defects found and fixed in =ah_user_presence::polkit=:
+  1. =PolkitUserPresence::availability= made blocking zbus calls on the
+     caller's thread. The daemon's graph enables zbus's =tokio= feature
+     (=secret-service= =rt-tokio-crypto-rust=), under which a blocking call
+     runs zbus's own runtime, so every availability check from an async
+     handler (each decision, surface handle and payment grant on Linux) would
+     panic with "Cannot start a runtime from within a runtime"; the stand-in
+     presence of the tests hid it. Also, two threads using zbus's blocking API
+     at once stall behind each other, so an open prompt would block the
+     check. The module now uses zbus's async API on tokio only; the
+     availability check runs on a thread and runtime of its own and is reused
+     for 10 s. Test:
+     =availability_answers_from_async_code_even_while_a_prompt_is_open=.
+  2. A prompt the daemon stopped waiting for (the 120 s timeout, or the HTTP
+     request dropped) stayed on the person's screen, and the timeout released
+     the one-prompt lock so a second dialog could stack on it. It is now
+     withdrawn with =CancelCheckAuthorization= under its cancellation id, on
+     the connection that asked (polkit's rule). Test:
+     =a_prompt_nobody_waits_for_any_more_is_withdrawn=.
+  The D-Bus shape of the check (action, flags, subject) is now tested
+  against a stand-in polkit on a private =dbus-daemon=
+  (=the_check_names_the_action_asks_interactively_and_reads_polkits_answer=).
+  The guide and =person_credential= said the prompt names the request; polkit
+  shows the action's fixed message, so both now say so. The review's
+  =fill_payment= re-check had no test; it now has one
+  (=a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met=).
+- The surface browser's attach (review, 2026-11-16): a real-Chromium test
+  failed once in the ah-approval-surface package run with "the surface's
+  browser did not answer in time" on the first =Target.getTargets=, on a
+  host at load 50 to 110. =CdpPageDriver::attach= documents waiting up to its
+  =wait= (=ATTACH_WAIT=, 30 s) for a browser just started, but bounded the
+  first command by the 20 s command timeout. The first command now has the
+  whole remaining wait
+  (=a_browser_slower_to_start_than_one_command_is_attached_within_the_wait=);
+  the package then passed 32 of 32.
+- Failures in the 2026-11-16 =just test-rust-package ah-rest-server= run, all
+  in code AQ9 does not touch, each run once on =4840fd2ce3= (an
+  =origin/agents= ancestor 15 commits behind its tip, without AQ9):
+  =account_limits_api e2e_mock_account_limits_routes_are_absent_from_the_real_server=
+  and =complete_rest_m17_feedback test_a_derived_mockup_names_its_source_capture=
+  (stack overflow, also there; =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=,
+  evidence appended), =complete_rest_m17_feedback test_session_feedback_respond_resumes_dormant_session=
+  (stack overflow, passed there once; the same issue records the overflow as
+  intermittent), =acp_models acp_session_new_includes_model_catalog= and
+  =complete_rest_m19_sdk e2e_complete_rest_m19_sdk_token_inside_manager_agent=
+  (also fail there; the latter sees the command-trace shim's
+  =AH_CMDTRACE_SOCKET= in the agent's environment).
+- Review agent's verification (2026-11-16, home-pc). Re-ran
+  =ah-user-presence= (9 passed), =ah-approval-surface= (32 passed) and
+  =--test approval_person_credential --test approval_surfaces= (11 passed),
+  plus =approval_requests=, =compute_orders=, =email_correspondence= and
+  =email_first_message=, whose calls the fix below changed: 38 passed, 0
+  failed in one run of the six binaries after the fix. Re-did the
+  debugging-port mutation cleanly and spot-checked the noVNC proxy one (see
+  the test statuses). Defect found and fixed: on a deployment meeting
+  APR-AREQ6, =POST /capability-grants= granted the payment capability (and
+  =PUT /capability-policy/workspace= made it a default) for any caller the
+  server takes for the person, which on a local daemon with REST
+  authentication off is every process of the user on the loopback port, with
+  no UI credential and no prompt. That process could grant its own session
+  the payment capability and have a covered payment filled from the vault
+  with nobody deciding it, around the decision route's person credential.
+  Both now need the person, confirmed by the operating system each time
+  (=person_credential::require_person_for_payment=). The same held for every
+  other standing approval, which the closed decision-route issue named
+  ("the decision and standing-approval routes"): any capability grant and any
+  capability policy change now needs the person's UI credential on a
+  single-user daemon (=person_credential::require_person_ui_credential=). The
+  test of =payment_capability_refused_without_aprareq6= covers both. The
+  =approval_requests= harness boxes the two handler futures: with the new
+  argument, =granted_step_waits_cancel_window= overflowed its 2 MiB debug test
+  thread (=issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=). Residual recorded,
+  not fixed: an unsandboxed process of the user can open the surface
+  browser's debugging pipe through =/proc/<pid>/fd=
+  (=issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=).
+- Polkit on this host (2026-11-16): polkitd runs on the system bus, the
+  approval action is not installed and =sudo= needs a password, so a real
+  prompt was not shown and no confirmation came from the real polkitd. What
+  ran against the real polkitd: =an_action_that_is_not_installed_is_unavailable_and_never_confirms=
+  (an unregistered action is unavailable and never confirms). Everything
+  else of the polkit path ran against the stand-in on a private bus.

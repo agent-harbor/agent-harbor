@@ -1193,6 +1193,69 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
     ) -> std::result::Result<(), sqlx::Error>;
 }
 
+/// The org-context provider of the single-owner PostgreSQL mode
+/// ([`Database::open_single_owner_postgres`]): it establishes nothing.
+///
+/// The hosted provider signs an org id into a transaction-local setting that
+/// row-level-security policies read. A single-owner database has no such
+/// policies (its schema is created by the plain migration set, and
+/// [`ensure_no_hosted_security_layer`] refuses one that has them), so there is
+/// no context to establish and the owner's transactions see every row. The type
+/// carries no state on purpose: nothing in it can be configured into a
+/// multi-tenant authority by accident.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SingleOwnerTenantContext;
+
+#[async_trait::async_trait]
+impl TenantTransactionContext for SingleOwnerTenantContext {
+    async fn establish(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Ok(())
+    }
+}
+
+/// Refuse a PostgreSQL database that carries the hosted multi-tenant security
+/// layer: the `ah_security` schema (signed org context) or any row-level
+/// security policy in the connection's current schema.
+///
+/// Run before the single-owner open migrates anything, over a throwaway
+/// connection, so a refused database is left untouched. A database that does
+/// not exist yet fails here with the connection error, which names it.
+async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::Result<()> {
+    use sqlx::Row;
+    let mut connection = options.clone().connect().await.map_err(|e| {
+        crate::Error::generic(format!(
+            "single-owner PostgreSQL mode could not connect to the hub database: {e}"
+        ))
+    })?;
+    let row = sqlx::query(
+        "SELECT \
+           EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'ah_security') AS has_security, \
+           (SELECT count(*) FROM pg_policies WHERE schemaname = current_schema()) AS policies",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .map_err(|e| {
+        crate::Error::generic(format!(
+            "single-owner PostgreSQL mode could not inspect the hub database: {e}"
+        ))
+    })?;
+    let has_security: bool = row.get("has_security");
+    let policies: i64 = row.get("policies");
+    let _ = connection.close().await;
+    if has_security || policies > 0 {
+        return Err(crate::Error::generic(
+            "refusing to open a hosted multi-tenant PostgreSQL database in single-owner mode: it \
+             carries the signed-org-context security layer (the ah_security schema or \
+             row-level-security policies). Point the hub at an empty database of its own",
+        ));
+    }
+    Ok(())
+}
+
 /// Connections in [`Database::read_pool`] of a SQLite file database. A few
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
@@ -1244,6 +1307,10 @@ pub struct Database {
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
     tenant_transaction_context: Option<Arc<dyn TenantTransactionContext>>,
+    /// Set only by [`Database::open_single_owner_postgres`]: the database was
+    /// opened in the explicitly selected single-owner PostgreSQL deployment
+    /// mode (specs/One-Click-Cloud-Launchers.md § Single-owner PostgreSQL).
+    single_owner_postgres: bool,
     /// Optional SQLite pool kept alive for shared memory databases.
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
@@ -1668,6 +1735,7 @@ impl Database {
                 reader_pool: None,
                 sqlite_read_pool,
                 tenant_transaction_context: None,
+                single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
             })
@@ -1745,6 +1813,7 @@ impl Database {
             reader_pool: None,
             sqlite_read_pool: None,
             tenant_transaction_context: None,
+            single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
         })
@@ -1846,6 +1915,56 @@ impl Database {
     ) -> Self {
         self.tenant_transaction_context = Some(context);
         self
+    }
+
+    /// Open the hub's own database on PostgreSQL in the explicitly selected
+    /// **single-owner PostgreSQL** deployment mode.
+    ///
+    /// The mode exists for the OSS fleet hub whose `database.backend` is
+    /// `postgresql`: one owner principal, the connection's own role, no JWT
+    /// tenancy and no row-level security. It is never inferred from a URL:
+    /// [`Database::open`] on a PostgreSQL URL keeps its multi-tenant meaning,
+    /// and the only way into this mode is to call this function, which the hub
+    /// does when its configuration selects it (`AH_HUB_POSTGRES_URL`).
+    ///
+    /// What it does, in order:
+    ///
+    /// 1. refuses a URL that is not a PostgreSQL URL;
+    /// 2. refuses a database that carries the hosted multi-tenant security
+    ///    layer ([`ensure_no_hosted_security_layer`]): serving it without an
+    ///    org context would see no rows, or, as the table owner, would bypass
+    ///    isolation the hosted plane relies on;
+    /// 3. migrates the database to the current schema exactly as
+    ///    [`Database::open`] does (the PostgreSQL migration set, under the
+    ///    SQLx advisory lock, so concurrent opens serialize and a re-open of a
+    ///    current database is a no-op);
+    /// 4. attaches [`SingleOwnerTenantContext`], which establishes no org
+    ///    context, so tenant-store transactions run as the owner.
+    ///
+    /// Every failure is returned, never swallowed: a hub that cannot reach or
+    /// prepare its database must not start serving from an empty one.
+    pub async fn open_single_owner_postgres(url: &str, config: &PoolConfig) -> crate::Result<Self> {
+        match DatabaseBackend::from_url(url) {
+            Some(DatabaseBackend::Postgres) => {}
+            _ => {
+                return Err(crate::Error::generic(
+                    "single-owner PostgreSQL mode requires a PostgreSQL URL (postgres:// or postgresql://)",
+                ));
+            }
+        }
+        ensure_drivers_installed();
+        let options = PgConnectOptions::from_str(url)
+            .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {e}")))?;
+        ensure_no_hosted_security_layer(&options).await?;
+        let mut db = Self::open(url, config).await?;
+        db.tenant_transaction_context = Some(Arc::new(SingleOwnerTenantContext));
+        db.single_owner_postgres = true;
+        Ok(db)
+    }
+
+    /// Whether this handle was opened by [`Database::open_single_owner_postgres`].
+    pub fn is_single_owner_postgres(&self) -> bool {
+        self.single_owner_postgres
     }
 
     /// Whether hosted request org-context authority is attached.
@@ -2119,6 +2238,7 @@ impl Database {
             reader_pool: None,
             sqlite_read_pool: None,
             tenant_transaction_context: None,
+            single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
         })

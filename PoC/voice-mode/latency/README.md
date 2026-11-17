@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -1182,6 +1182,85 @@ result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
 the voice browser a bot-challenge page headless and its sign-in page headed,
 and Gemini shows Google's consent gate, which the voice path does not answer
 (VMP-M7).
+
+## Cloud talker: Gemini Live on m1-mini (VMP-M8): everyday-use figures (2026-11-16)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host
+figures and are not comparable in absolute terms with the m4 VMP-M2 baseline.
+
+The `gemini` preset runs the conductor's Gemini Live adapter
+(`--talker gemini`, `../conductor/talkers.py` `GeminiTalker`, model
+`gemini-2.5-flash-native-audio-preview-09-2025`) over the baseline's four
+utterances. It runs only when named (never in `--preset all`), needs the
+Gemini key in the environment (`../keys/with-gemini-key`; the bench refuses
+the preset without it, and the key goes into no argv or file), and stops on
+a quota or rate refusal instead of running the next case into it. A cloud
+talker has no host of ours and reports no client count: each run records
+`guard.cloud_talker()` in their place, and the talker-host, GPU and client
+conditions do not apply to it. That holds only for a run whose configuration
+declares the cloud talker and which carries its records: a cloud record in
+any other run counts for nothing, so a gpu run keeps every gpu check.
+`check_results.py --cloud gemini` checks the export, and without `--cloud`
+it rejects a run that carries a cloud record.
+
+```bash
+../keys/with-gemini-key -- ./run.sh --preset gemini --repeat 3 --brain none --host-mode m1-mini \
+    --attempts 1 --stamp 20261116-m1-gemini2     # run one --utts U --repeat k at a time, as below
+./run.sh --summarize --preset gemini --host-mode m1-mini --stamp 20261116-m1-gemini2 \
+    --export results/2026-11-16-m1-mini-gemini-live
+python3 check_results.py results/2026-11-16-m1-mini-gemini-live.json --cloud gemini --repeat 3 --host-mode m1-mini
+```
+
+The run: a fresh m1-mini checkout of agents `187b1317f` with the cloud path
+(`.noindex`, its caches in `cache.noindex/`), 19:21-19:25 EET, one
+invocation per utterance and repeat with the desktop's load checked before
+each, STT on gpu-server-002 as in every preset (not in the reply's path):
+[results/2026-11-16-m1-mini-gemini-live.md](results/2026-11-16-m1-mini-gemini-live.md)
+and its `.json`. 12 of 12 runs accepted, each answered audibly; no quota or
+rate refusal; the check passes.
+
+End of speech → first audible reply (seconds, median / p90 / n):
+
+| utterance          | median | p90  | n   | runs             | commit sent → response.created (median) |
+| ------------------ | ------ | ---- | --- | ---------------- | --------------------------------------- |
+| smalltalk          | 2.48   | 2.70 | 3   | 1.90, 2.76, 2.48 | 1.41                                    |
+| question           | 2.06   | 2.08 | 3   | 1.86, 2.06, 2.08 | 1.23                                    |
+| long               | 2.06   | 2.53 | 3   | 2.64, 2.06, 1.68 | 1.22                                    |
+| bargein (2nd part) | 3.78   | 4.28 | 3   | 3.78, 2.50, 4.40 | 1.98                                    |
+| all                | 2.28   | 3.68 | 12  | 1.68-4.40        |                                         |
+
+Per step, from the export's breakdown (medians; single-turn utterances):
+true end → VAD pause 0.18-0.22, VAD pause → turn complete (Smart Turn)
+0.07-0.08, turn complete → commit sent 0.00, then **commit sent →
+response.created 1.22-1.41** (Gemini Live sends nothing before its reply, so
+this is the model's own wait; the steps "commit sent → committed" and
+"committed → response.created" are empty, and their sum leaves this out),
+response.created → first audible audio received 0.47-0.79, received →
+audible in playback
+0.00-0.03. Gemini stopped talking 0.32-0.34 s after the user started speaking
+over it (bargein).
+
+Load beside them (before each run): m1-mini's 1-minute load 3.4-5.2
+(median 3.8), memory pressure warning in every run (its everyday level;
+memory free 34-39 %), swap 8.8-8.9 GB and steady, feed lag at most 0.019 s.
+
+- Gemini Live is slower to the first audible reply than the gpu talker on
+  the same desktop: 2.06 s median over the nine single-turn runs against
+  1.45 s for the VMP-M3 talker on m1-mini (median over its 36 cases), almost
+  all of it in the model's 1.2-1.4 s before its first content.
+- A turn split at a pause (the long utterance, and the barge-in's "Never
+  mind" part) first got no audible reply: Gemini Live answers only the last
+  activity of a split turn, and the conductor paired that reply with the
+  first part's request and cut it off as stale. The first 12-run session
+  (`20261116-m1-gemini`, not exported to the repository) shows it: none of
+  its 6 long and barge-in runs had an audible reply, while all 6 smalltalk
+  and question runs did (one more attempt had failed at once on a
+  `GeminiTalker` without `session`, also fixed). `GeminiTalker.answers_superseded_requests` (False)
+  now makes the conductor drop such unanswered requests
+  (`Conductor._supersede_requests`), and the session above ran with that fix
+  (`../conductor/tests/test_gemini.py`,
+  `test_a_split_turn_gets_the_reply_to_its_last_part`).
 
 ## Next
 

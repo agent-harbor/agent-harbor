@@ -154,6 +154,12 @@ pub enum BrowserCommands {
     /// their measurements
     Handoffs(HandoffsArgs),
 
+    /// Run the live real-site suite: read-only flows against the sites of the
+    /// operator's user-level suite file, each classified pass, challenge or
+    /// block (never in CI)
+    #[command(name = "real-sites")]
+    RealSites(crate::browser_real_sites::RealSitesArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -214,6 +220,7 @@ impl BrowserArgs {
                 args.run().await
             }
             BrowserCommands::Handoffs(args) => args.run(global_json).await,
+            BrowserCommands::RealSites(args) => args.run(global_json).await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::InternalRun => internal_run().await,
             BrowserCommands::ElectronProbe => Ok(()),

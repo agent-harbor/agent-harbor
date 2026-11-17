@@ -68,7 +68,7 @@
 //!
 //! - OpenCode project: https://github.com/sst/opencode
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -273,17 +273,28 @@ fn text_part(text: &str) -> serde_json::Value {
 /// Build a finished `tool` part block in opencode's shape: `completed` with
 /// its `output`, or, for a failed call, `error` with the message in `error`
 /// and no `output` (`ToolStateError` in opencode's `message-v2.ts`, which
-/// opencode validates a stored part against).
+/// opencode validates a stored part against). A dangling call
+/// (`ToolResult::no_result`) is closed as opencode closes a call its turn
+/// ended before: `error` with [`OpenCodeSessionWriter::ABORTED_TOOL_ERROR`]
+/// and `metadata.interrupted`.
 fn tool_part(
     call_id: &str,
     tool_name: &str,
     input: &serde_json::Value,
-    output: &str,
-    is_error: bool,
+    result: &ah_core::ToolResult,
     start_ms: i64,
     end_ms: i64,
 ) -> serde_json::Value {
-    let state = if is_error {
+    let state = if result.is_no_result() {
+        serde_json::json!({
+            "status": "error",
+            "input": input,
+            "error": OpenCodeSessionWriter::ABORTED_TOOL_ERROR,
+            "metadata": { "interrupted": true },
+            "time": { "start": start_ms, "end": end_ms },
+        })
+    } else if result.is_error {
+        let output = &result.content;
         serde_json::json!({
             "status": "error",
             "input": input,
@@ -292,6 +303,7 @@ fn tool_part(
             "time": { "start": start_ms, "end": end_ms },
         })
     } else {
+        let output = &result.content;
         serde_json::json!({
             "status": "completed",
             "input": input,
@@ -346,6 +358,28 @@ impl OpenCodeSessionWriter {
         WriterLoss::SubAgentBoundary,
         WriterLoss::LlmRequest,
     ];
+
+    /// The error opencode itself records on a tool part its turn ended
+    /// before: when a turn stops, `SessionProcessor.cleanup` sets every
+    /// unfinished tool part to `{"status":"error","error":"Tool execution
+    /// aborted","metadata":{"interrupted":true}}` (opencode 1.14.31, the
+    /// bundled `SessionProcessor.cleanup`; the TypeScript source is not
+    /// checked out). Its `toModelMessage` sends such a part as the call
+    /// with an error result of this text.
+    pub const ABORTED_TOOL_ERROR: &'static str = "Tool execution aborted";
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`):
+    /// the registry declares that a dangling call corrupts an opencode session
+    /// (`SessionCorrupts`: a call without a result reaches the provider
+    /// unanswered, anomalyco/opencode#21326), so the writer never leaves one
+    /// open and closes it as opencode itself closes an interrupted call
+    /// ([`Self::ABORTED_TOOL_ERROR`]). It never writes a result the tool did
+    /// not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling =
+        DanglingCallHandling::ClosedAsInterrupted {
+            native_form: "a tool part in state `error` with \"Tool execution aborted\" and \
+                      `metadata.interrupted` (opencode 1.14.31 SessionProcessor.cleanup)",
+        };
 
     /// Create a new OpenCode session writer with the minimal fallback schema.
     pub fn new() -> Self {
@@ -442,15 +476,9 @@ impl OpenCodeSessionWriter {
                     let start = tool_clock;
                     let end = tool_clock + (*duration_ms as i64).max(0);
                     tool_clock = end + 1;
-                    ensure_assistant(&mut messages).parts.push(tool_part(
-                        &call_id,
-                        &oc_tool,
-                        args,
-                        &result.content,
-                        result.is_error,
-                        start,
-                        end,
-                    ));
+                    ensure_assistant(&mut messages)
+                        .parts
+                        .push(tool_part(&call_id, &oc_tool, args, result, start, end));
                 }
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
