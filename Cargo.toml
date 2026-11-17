@@ -293,6 +293,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # Reprobuild project materializer: maps Reprobuild projects, repo-sets,
+  # repo fragments and lock records onto the project materializer protocol
+  "crates/ah-reprobuild-materializer",
   # ReproOS agent integration protocol, provider side: canonical records,
   # identities, grants and the integration-host client.
   "crates/ah-reproos-protocol",
@@ -640,6 +643,7 @@ ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
+ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }

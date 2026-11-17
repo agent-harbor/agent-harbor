@@ -9605,6 +9605,13 @@ pub struct WorkspaceSourceRef {
     /// `db-only` source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The project materializer the workspace names: the id of a registered
+    /// materializer (`plain-git`, `reprobuild`, ...) that plans its
+    /// membership (`specs/Workspace-Repositories.md` "Tracked branches"). The
+    /// server looks it up in its own registry. Absent means the built-in
+    /// plain Git materializer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materializer: Option<String>,
 }
 
 /// A workspace's enrollment record.
