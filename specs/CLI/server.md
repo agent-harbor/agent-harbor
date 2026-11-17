@@ -42,6 +42,22 @@ one. The `ah server` group is removed, and no subcommand exists under both
 | `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
 | `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
 
+**The on-demand spawn, already in effect** (operator decision, 2026-11-17,
+[Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
+Every internal spawner of the per-user daemon runs the hidden
+`ah daemon serve --daemon-child`, which `ah daemon start` keeps. `ah daemon
+serve` no longer appears in `ah daemon --help`. Run by a person, it prints that
+it is deprecated, to stderr and to the daemon's log. Run with
+`--daemon-child`, the hidden flag that every internal spawner passes and no
+person needs, it prints nothing of the kind. The flag is the only signal. It
+is part of the argv, so a process listing shows a spawned daemon for what it
+is, and the daemon's own children do not inherit it, as they would an
+environment variable. The per-user startup service and a hot upgrade's
+successor are not on-demand spawns: they still run `ah server start
+--no-access-point-loop` until `ah daemon start` exists. Neither does the
+daemon a VM or devcontainer session starts with `--fleet-listen`, a listener
+`ah daemon serve` does not host.
+
 The commands that act on this machine (its daemon, its service units, its
 enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
 machine plays, executor host and VM included (operator decision, 2026-11-04).
@@ -462,14 +478,17 @@ OPTIONS (developer aids)
                               and exit. Useful for publishing the API
                               spec or for client codegen.
 
-OPTIONS (hidden / internal — used by the auto-daemonization spawner)
+OPTIONS (hidden / internal — used by the per-user daemon's starters)
   --no-access-point-loop      Skip the ACP+fleet listener loops; run
                               only the daemon-style services (REST +
                               control socket + recording aggregator +
-                              ACP-bridge socket + PID file). Set by the
-                              auto-daemonization spawn target so the
-                              spawned process behaves identically to
-                              the pre-SC2 `ah daemon serve`.
+                              ACP-bridge socket + PID file), as
+                              `ah daemon serve` does. Set by the
+                              per-user startup service, a hot
+                              upgrade's successor and a VM session's
+                              daemon (`--fleet-listen`). The on-demand spawn
+                              runs `ah daemon serve --daemon-child`
+                              instead (Planned Changes, above).
   --idle-timeout <SECS>       Idle-shutdown timer of the per-user
                               daemon (`--no-access-point-loop`);
                               overrides `daemon.idle-timeout-secs`
@@ -502,9 +521,10 @@ BEHAVIOR:
   pass `--fleet-listen <addr>` explicitly.
 - The auto-daemonization spawner (used by `ah webui`, `ah tui`,
   REST-backed `ah session` commands, and the ACP fallback path) invokes
-  `ah server start --no-access-point-loop` to opt into the legacy daemon
-  shape — REST + control socket + recording aggregator + ACP-bridge socket,
-  no fleet QUIC.
+  the hidden `ah daemon serve --daemon-child`, the daemon shape that
+  `ah server start --no-access-point-loop` also runs — REST + control
+  socket + recording aggregator + ACP-bridge socket, no fleet QUIC
+  ([Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
 - The PID file's canonical name is `server.pid` (SC2 (B)). A
   backward-compatible `daemon.pid` shim is written next to it with
   identical contents and removed atomically on graceful shutdown so

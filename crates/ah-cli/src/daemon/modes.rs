@@ -156,13 +156,16 @@ impl AutostartArgs {
 
 /// The registration `ah server autostart` writes.
 ///
-/// The argv is the **production** daemon spawn recipe, taken from the same
-/// builder `ensure_daemon_running` uses, so a daemon started at login is
-/// byte-identical to one any `ah` command spawns on demand. A second spawn
-/// recipe would be a second daemon identity, and the two would churn each other
-/// on every alternation.
+/// The argv comes from the same builder `ensure_daemon_running` uses, so a
+/// daemon started at login has the executable, log file, sockets and
+/// environment of one any `ah` command spawns on demand: one payload identity.
+/// A second identity would make the two churn each other on every
+/// alternation. Only the command differs: the on-demand spawn runs the hidden
+/// `ah daemon serve --daemon-child`, the service `ah server start
+/// --no-access-point-loop` (Auto-Daemonization.md AD-AREQ7), because
+/// `--at-startup` is a flag of `ah server start` alone.
 pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
-    let options = crate::rest_cli::strict_local_daemon_ensure_options()
+    let options = crate::rest_cli::startup_service_local_daemon_ensure_options()
         .context("resolve the daemon spawn recipe for the login registration")?;
     let mut argv = options.spawn_args.into_iter();
     let program = argv
@@ -177,8 +180,8 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
         .collect::<Result<Vec<_>>>()?;
     // `--at-startup` makes the service read the run-at-startup setting before
     // anything else and exit 0 when it is off (CLI/server.md § `ah server
-    // start`). The rest of the argv is the on-demand recipe unchanged, so the
-    // daemon it does start is the one every `ah` command expects.
+    // start`). The rest of the argv is the startup service's recipe, which
+    // starts the daemon every `ah` command expects.
     let args = args.into_iter().chain([AT_STARTUP_FLAG.to_owned()]);
     // Started at login beside a daemon that is already running, the unit's
     // daemon exits with DAEMON_ALREADY_RUNNING_EXIT_STATUS: that daemon is

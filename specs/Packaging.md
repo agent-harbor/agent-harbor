@@ -1434,7 +1434,7 @@ activation step is not implemented yet: the app starts `ah` directly from
 `Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
 an `ah` process started from the bundle may still need files at its path.
 Quitting the app does not stop these processes. The app runs `ah webui`, which
-starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+starts the per-user daemon (the hidden `ah daemon serve --daemon-child`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
 every `ah` client and exits by itself only after its idle timeout
