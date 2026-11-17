@@ -1,0 +1,397 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The persisted per-session wait state (`session_wait_state`; migration
+//! `20261118000100_session_wait_state`, specs/Session-Activity-States.md,
+//! milestone M1 of the persisted wait state).
+//!
+//! One row per session: the wait state the REST server projected from the
+//! session's events when it last wrote the row, the fold it projected it
+//! from, and the high-water mark of each event stream it applied. The REST
+//! server owns what the columns mean (`ah_rest_server::wait_state`); this
+//! store only keeps the rows. It writes the row inside the transaction of the
+//! session event that changed it through a [`crate::SessionEventHook`], so
+//! the event and the row commit together or not at all.
+//!
+//! Reads ([`SessionWaitStateStore::get`], [`SessionWaitStateStore::get_many`],
+//! [`SessionWaitStateStore::waiting`]) copy rows; nothing here folds.
+
+use sqlx::{AnyConnection, AnyPool, Row};
+
+use crate::db_time::conn_is_postgres;
+use crate::dialect::{portable, portable_conn};
+
+/// How a row came to be, which says whether it is complete
+/// (design note §7, "Backfill").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaitStateOrigin {
+    /// Created with its session, so every event of the session was applied
+    /// to it: complete.
+    Live,
+    /// Built by replaying the session's history: complete as of the replay.
+    Backfill,
+    /// Created by a live event of a session that had no row: the events
+    /// before it were never applied, so the backfill must rebuild it.
+    Partial,
+}
+
+impl WaitStateOrigin {
+    /// The spelling stored in the `origin` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Backfill => "backfill",
+            Self::Partial => "partial",
+        }
+    }
+
+    /// The origin `text` spells; `None` for an unknown spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "live" => Some(Self::Live),
+            "backfill" => Some(Self::Backfill),
+            "partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+}
+
+/// One `session_wait_state` row. The column meanings are the migration's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWaitStateRecord {
+    pub session_id: String,
+    pub org_id: Option<String>,
+    pub team_id: Option<String>,
+    /// The projected `SessionActivity.state`; `None` when the fold knows
+    /// nothing.
+    pub state: Option<String>,
+    pub state_source: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    pub state_since: Option<i64>,
+    /// The projected `awaiting_input`.
+    pub needs_input: bool,
+    /// The wait's inbox item kind, in snake case, when [`Self::needs_input`].
+    pub kind: Option<String>,
+    /// The wait's start (RFC 3339, milliseconds): the inbox item id's time.
+    pub entered_at: Option<String>,
+    pub question: Option<String>,
+    pub request_id: Option<String>,
+    /// JSON `BudgetPauseState` of a budget pause.
+    pub budget: Option<String>,
+    /// JSON of the last published state's counts.
+    pub counts: Option<String>,
+    /// JSON of the last published state's unobservable sources.
+    pub unobservable: Option<String>,
+    /// JSON of the sources that agreed (milestone M3); `None` before it.
+    pub sources: Option<String>,
+    /// The session status the row was projected with, as the REST contract
+    /// spells it.
+    pub status: Option<String>,
+    /// JSON of the fold the next event is applied to.
+    pub fold: String,
+    /// The version of the fold's rules that wrote [`Self::fold`].
+    pub fold_version: i64,
+    pub origin: WaitStateOrigin,
+    /// The highest `session_events.seq` applied.
+    pub store_seq: i64,
+    /// The highest recording position (event index plus one) applied.
+    pub recording_seq: i64,
+    /// Milestone M2 (liveness lease and routing): written as `None` until
+    /// then.
+    pub route: Option<String>,
+    pub alive: Option<bool>,
+    pub runner_lease_until: Option<String>,
+    pub manager_due_at: Option<String>,
+    /// When the row was last written (RFC 3339). Set by the store on every
+    /// write; the value a caller passes is ignored.
+    pub updated_at: String,
+}
+
+/// The columns, in the order [`SessionWaitStateStore::upsert_in_tx`] binds
+/// them (`updated_at` last).
+const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
+    needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
+    sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
+    runner_lease_until, manager_due_at, updated_at";
+
+/// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
+/// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
+const IN_CHUNK: usize = 400;
+
+/// Access to `session_wait_state` (module docs).
+pub struct SessionWaitStateStore;
+
+impl SessionWaitStateStore {
+    fn map(row: &sqlx::any::AnyRow) -> crate::Result<SessionWaitStateRecord> {
+        let origin: String = row.try_get("origin")?;
+        Ok(SessionWaitStateRecord {
+            session_id: row.try_get("session_id")?,
+            org_id: row.try_get("org_id")?,
+            team_id: row.try_get("team_id")?,
+            state: row.try_get("state")?,
+            state_source: row.try_get("state_source")?,
+            state_since: row.try_get("state_since")?,
+            needs_input: row.try_get::<i64, _>("needs_input")? != 0,
+            kind: row.try_get("kind")?,
+            entered_at: row.try_get("entered_at")?,
+            question: row.try_get("question")?,
+            request_id: row.try_get("request_id")?,
+            budget: row.try_get("budget")?,
+            counts: row.try_get("counts")?,
+            unobservable: row.try_get("unobservable")?,
+            sources: row.try_get("sources")?,
+            status: row.try_get("status")?,
+            fold: row.try_get("fold")?,
+            fold_version: row.try_get("fold_version")?,
+            // An origin this build does not know is read as `partial`, so the
+            // backfill rebuilds the row rather than trusting it.
+            origin: WaitStateOrigin::parse(&origin).unwrap_or(WaitStateOrigin::Partial),
+            store_seq: row.try_get("store_seq")?,
+            recording_seq: row.try_get("recording_seq")?,
+            route: row.try_get("route")?,
+            alive: row.try_get::<Option<i64>, _>("alive")?.map(|alive| alive != 0),
+            runner_lease_until: row.try_get("runner_lease_until")?,
+            manager_due_at: row.try_get("manager_due_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    /// The row of `session_id` inside the caller's transaction, locked
+    /// against the session's other row writers until the transaction ends.
+    ///
+    /// On SQLite the caller's transaction must already hold the write lock
+    /// (it wrote first, as an event append does), so no other writer can
+    /// change the row before it commits. On PostgreSQL a transaction-scoped
+    /// advisory lock on the session serializes the writers, including two
+    /// that both find no row and would otherwise both create one.
+    pub async fn get_in_tx(
+        conn: &mut AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<Option<SessionWaitStateRecord>> {
+        if conn_is_postgres(conn) {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(format!("session_wait_state:{session_id}"))
+                .execute(&mut *conn)
+                .await?;
+        }
+        let sql = portable_conn(
+            conn,
+            &format!("SELECT {COLUMNS} FROM session_wait_state WHERE session_id = ?"),
+        );
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(&mut *conn).await?;
+        row.as_ref().map(Self::map).transpose()
+    }
+
+    /// Write `record`, replacing the session's row, inside the caller's
+    /// transaction. `updated_at` is set to the database's now.
+    pub async fn upsert_in_tx(
+        conn: &mut AnyConnection,
+        record: &SessionWaitStateRecord,
+    ) -> crate::Result<()> {
+        let now = crate::db_time::db_now_conn(conn).await?;
+        let updates = COLUMNS
+            .split(", ")
+            .filter(|column| *column != "session_id")
+            .map(|column| format!("{column} = excluded.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = vec!["?"; COLUMNS.split(", ").count()].join(", ");
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "INSERT INTO session_wait_state ({COLUMNS}) VALUES ({placeholders}) \
+                 ON CONFLICT (session_id) DO UPDATE SET {updates}"
+            ),
+        );
+        sqlx::query(&sql)
+            .bind(&record.session_id)
+            .bind(&record.org_id)
+            .bind(&record.team_id)
+            .bind(&record.state)
+            .bind(&record.state_source)
+            .bind(record.state_since)
+            .bind(i64::from(record.needs_input))
+            .bind(&record.kind)
+            .bind(&record.entered_at)
+            .bind(&record.question)
+            .bind(&record.request_id)
+            .bind(&record.budget)
+            .bind(&record.counts)
+            .bind(&record.unobservable)
+            .bind(&record.sources)
+            .bind(&record.status)
+            .bind(&record.fold)
+            .bind(record.fold_version)
+            .bind(record.origin.as_str())
+            .bind(record.store_seq)
+            .bind(record.recording_seq)
+            .bind(&record.route)
+            .bind(record.alive.map(i64::from))
+            .bind(&record.runner_lease_until)
+            .bind(&record.manager_due_at)
+            .bind(&now)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Remove the row of `session_id` inside the caller's transaction.
+    pub async fn delete_in_tx(conn: &mut AnyConnection, session_id: &str) -> crate::Result<()> {
+        let sql = portable_conn(conn, "DELETE FROM session_wait_state WHERE session_id = ?");
+        sqlx::query(&sql).bind(session_id).execute(&mut *conn).await?;
+        Ok(())
+    }
+
+    /// Open a transaction that will write `session_wait_state`, taking the
+    /// write lock first on SQLite: a deferred transaction that reads before
+    /// it writes pins a snapshot a concurrent commit makes unpromotable, and
+    /// its write then fails with `SQLITE_BUSY` whatever the busy timeout
+    /// (<https://www.sqlite.org/rescode.html#busy_snapshot>;
+    /// specs/State-Persistence.md, "A transaction that will write must write
+    /// first").
+    pub async fn begin_write(
+        pool: &AnyPool,
+    ) -> crate::Result<sqlx::Transaction<'static, sqlx::Any>> {
+        let mut tx = pool.begin().await?;
+        if !conn_is_postgres(&mut tx) {
+            sqlx::query("UPDATE session_wait_state SET store_seq = store_seq WHERE 1 = 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
+    }
+
+    /// The row of `session_id`.
+    pub async fn get(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<SessionWaitStateRecord>> {
+        let sql = portable(
+            pool,
+            &format!("SELECT {COLUMNS} FROM session_wait_state WHERE session_id = ?"),
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        row.as_ref().map(Self::map).transpose()
+    }
+
+    /// The rows of `session_ids` that exist, in no particular order.
+    pub async fn get_many(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let mut records = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {COLUMNS} FROM session_wait_state WHERE session_id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+        }
+        Ok(records)
+    }
+
+    /// The rows that need input, of `org_id` when given, oldest wait first.
+    /// Served by the `(org_id, needs_input, entered_at)` index.
+    pub async fn waiting(
+        pool: &AnyPool,
+        org_id: Option<&str>,
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let rows = match org_id {
+            Some(org_id) => {
+                let sql = portable(
+                    pool,
+                    &format!(
+                        "SELECT {COLUMNS} FROM session_wait_state \
+                         WHERE org_id = ? AND needs_input = 1 ORDER BY entered_at"
+                    ),
+                )
+                .await?;
+                sqlx::query(&sql).bind(org_id).fetch_all(pool).await?
+            }
+            None => {
+                let sql = portable(
+                    pool,
+                    &format!(
+                        "SELECT {COLUMNS} FROM session_wait_state \
+                         WHERE needs_input = 1 ORDER BY entered_at"
+                    ),
+                )
+                .await?;
+                sqlx::query(&sql).fetch_all(pool).await?
+            }
+        };
+        rows.iter().map(Self::map).collect()
+    }
+
+    /// The backfill's next batch: up to `limit` ids of sessions of the
+    /// `sessions` table that have no row, or whose row is `partial` or was
+    /// written by a fold version other than `current_fold_version`, newest
+    /// session first. Recording-only sessions are not in `sessions`; the
+    /// caller finds those itself.
+    pub async fn missing_or_stale(
+        pool: &AnyPool,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT s.id AS session_id FROM sessions s \
+             LEFT JOIN session_wait_state w ON w.session_id = s.id \
+             WHERE w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ? \
+             ORDER BY s.started_at DESC, s.id DESC LIMIT ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// The backfill's compare-and-set: write `record` only when the session
+    /// has no row, or its row's two marks still equal `expected_store_seq`
+    /// and `expected_recording_seq` (what the backfill read before it
+    /// replayed), so a live event that landed during the replay is never
+    /// overwritten. Returns whether the row was written; the backfill
+    /// retries a session it lost later.
+    pub async fn replace_if_unchanged(
+        pool: &AnyPool,
+        record: &SessionWaitStateRecord,
+        expected_store_seq: Option<i64>,
+        expected_recording_seq: Option<i64>,
+    ) -> crate::Result<bool> {
+        let mut tx = Self::begin_write(pool).await?;
+        let current = Self::get_in_tx(&mut tx, &record.session_id).await?;
+        let unchanged = match &current {
+            None => expected_store_seq.is_none() && expected_recording_seq.is_none(),
+            Some(row) => {
+                Some(row.store_seq) == expected_store_seq
+                    && Some(row.recording_seq) == expected_recording_seq
+            }
+        };
+        if !unchanged {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        Self::upsert_in_tx(&mut tx, record).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Remove the row of `session_id`, if any.
+    pub async fn delete(pool: &AnyPool, session_id: &str) -> crate::Result<()> {
+        let sql = portable(pool, "DELETE FROM session_wait_state WHERE session_id = ?").await?;
+        sqlx::query(&sql).bind(session_id).execute(pool).await?;
+        Ok(())
+    }
+}

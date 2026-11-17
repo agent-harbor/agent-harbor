@@ -81,6 +81,7 @@ pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_wait_state;
 pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
@@ -386,6 +387,7 @@ pub use session_delivery_operations::{
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
+pub use session_wait_state::{SessionWaitStateRecord, SessionWaitStateStore, WaitStateOrigin};
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
     HOSTED_SHARE_GRANT_RESOLVER_FUNCTION, HOSTED_SHARE_GRANT_RESOLVER_POLICY,
@@ -650,7 +652,8 @@ pub use command_journal::{
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
 pub use session_events::{
-    ACCOUNT_EVENT_KINDS, SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+    ACCOUNT_EVENT_KINDS, AppendedSessionEvent, SessionEvent, SessionEventError, SessionEventHook,
+    SessionEventResult, SessionEventStore, SharedSessionEventHook,
 };
 
 /// Executor event-spool + append-ack contract + data-class drop policy
