@@ -1020,18 +1020,18 @@
 
 ** M12e: Per-user preferences storage in multi-tenant mode
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :END:
 
-   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
+   Stores multi-tenant user preferences per user, not per organization. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
 
-   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. Every organization-level file of the earlier layout (=<root>/<org>/preferences.json=) therefore stops showing for every user of a multi-tenant deployment (users start from empty preferences, so for example a saved =theme= reverts to the default) until the operator answers the issue's migration question and deliverable 2 lands. No file is lost: the store leaves them untouched.
+   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. After the hub deploy a user with no document of their own starts from empty preferences (for example a saved =theme= is the default), and the organization-level files of the earlier layout (=<root>/<org>/preferences.json=) are not read; the store leaves them untouched.
 
 *** Deliverables
     - [X] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub= or the user id of a hosted browser session; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The document is =<root>/<org>/users/<component>.json=; the user id is encoded into one path component (=x-= plus the lowercase hex of its UTF-8 bytes, or =h-= plus the SHA-256 of an id longer than 100 bytes; an empty id is refused with 400), which cannot leave the preferences root and cannot collide with another user's, also on a case-insensitive filesystem. Single-user mode is unchanged. The ApiKey scheme is refused in multi-tenant mode and an SDK token is refused on this route, so no credential accepted there lacks a user identity; the deployment owner's document is covered by a unit test of the path.
-    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one). Today the store neither copies nor deletes them: the files are left untouched and unread.
-    - [ ] The issue file is deleted in the commit that implements deliverable 2, once the operator has answered its open question; it is narrowed to that question meanwhile. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour already.
+    - [X] No migration of the organization-level files (=<root>/<org>/preferences.json=): the operator decided on 2026-11-17 that a user with no document of their own starts from empty preferences. The store neither copies, reads nor deletes those files (REST-Service/API.md § User Preferences).
+    - [X] The issue file about the organization-level files is deleted. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour.
 
 *** Verification
     - test_name: just test-rust-package-focused ah-rest-server user_preferences_per_user

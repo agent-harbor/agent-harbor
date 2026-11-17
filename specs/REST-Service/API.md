@@ -4339,12 +4339,11 @@ ApiKey scheme is not accepted in multi-tenant mode (so no API key has a
 document) and an SDK token is refused. The user id is encoded into a single
 file name that cannot leave the preferences root and cannot collide with
 another user's (lowercase hex of its UTF-8 bytes, or the SHA-256 of an id
-longer than 100 bytes); an empty user id is refused. The store neither copies
-nor deletes the organization-level files of the earlier layout
-(`<root>/<org>/preferences.json`): they are left untouched and unread, and a
-user without a document starts from an empty one
-([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)
-for the open question of migrating them).
+longer than 100 bytes); an empty user id is refused. A user with no
+preferences document of their own starts from empty preferences (approved by
+the operator on 2026-11-17). The organization-level files of the earlier
+layout (`<root>/<org>/preferences.json`) are neither migrated nor read: the
+store leaves them untouched.
 PUT requests use merge semantics: only the fields present in the request body
 are updated.
 
