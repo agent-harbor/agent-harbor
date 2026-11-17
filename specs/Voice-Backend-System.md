@@ -1,7 +1,7 @@
 ---
 title: Voice Backend System
 status: Draft
-last_updated: 2026-11-03
+last_updated: 2026-11-17
 ---
 
 <!-- cspell:words ASR VAD TTS WebRTC PipeWire WASAPI BlackHole Kokoro Parakeet Nemotron sherpa onnx lessac noloop -->
@@ -131,6 +131,19 @@ provider UIs change. They should be opt-in and health-checked before each use.
 Official ASR, TTS, and realtime APIs may be supported as another backend family.
 They are useful as baselines and for teams that prefer contractual APIs, but they
 are not the primary design assumption.
+
+Measured in the voice prototypes (VMP-M8, 2026-11-16, on the operator's
+desktop under its everyday load): Gemini Live
+(`gemini-2.5-flash-native-audio-preview-09-2025`, free tier) as the live
+responder answered 12 of 12 turns, with a median of 2.28 s from the end of
+speech to the first audible reply (p90 3.68 s), against 1.45 s for the
+self-hosted speech-to-speech talker on the same desktop. Almost all of it is
+the model's own wait before its first content (1.22-1.41 s). Gemini Live
+answers only the last part of a turn the client split at a pause, so a
+client must not wait for replies to the earlier parts. OpenAI Realtime has
+not been measured.
+
+_From the voice prototypes' findings (SP6 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 ## Web Interface Grounding
 
