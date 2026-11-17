@@ -19,15 +19,20 @@ Use this template to document how agents‑workflow integrates with a specific t
 - Send keys / scripted answers: [How]
 - Startup layout recipe: [Provide]
 
-## Creating a New Tab With Split Layout
+## Creating a Task Window and Opening a Workspace Tool
 
-Reference TUI PRD requirements for the “agent coding session” layout (editor/logs/shell splits). Provide exact commands.
+Reference the TUI PRD's task window: one pane running the session TUI, and workspace tools
+(terminal, changes viewer, editor) opened from it as a new window or a pane beside the
+session pane ([TUI-PRD.md → Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)).
+Provide exact commands for both steps, including marking the tool's pane or window so it can
+be found and focused again.
 
 Example
 
 ```
-# commands to create new tab and two splits, with sizes
-# commands to run in each pane
+# commands to create a new tab/window running the session TUI in the workspace
+# commands to open a tool as a new window, and as a split beside a given pane
+# commands to mark, find and focus that pane or window
 ```
 
 Notes

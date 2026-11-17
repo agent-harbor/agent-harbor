@@ -56,3 +56,73 @@
 
   issues/2026-11-02-ah-session-logs-of-a-placed-session-omit-its-terminal-output.org
   (the other read path that fails to reach the executor).
+
+* The same gap for direct sessions (2026-11-17)
+
+  A session started with =ai= or =ah claude= on one machine and registered
+  with a hub by that machine's daemon (a /direct/ session) fails the same way
+  through the hub, while the same prompt through its own daemon is accepted:
+
+  #+begin_example
+  $ ah session prompt --server macbook-2012 nixos-ci-bare-001:land-queue2@agent-upgrades --message "..."
+  Error: the prompt was not delivered ...: structured_prompt_unavailable (... no live prompt
+  subscriber; terminal delivery also failed: no recorder connection available ...); delivery state rejected
+  #+end_example
+
+  Cause: the hub reaches a direct session's origin over the daemon's reverse
+  stream (=GET /api/v1/daemon-channel=), which had request kinds for attach,
+  logs, diff, files, participants and snapshots, but none for a prompt.
+  =prompt_session= looked only for a recorder connection of the hub's own.
+  Found by the agents landing queue, whose notices to sessions on other hosts
+  were all counted as failed.
+
+* Resolution plan
+
+  Two separate changes, because the two kinds of session reach the hub over
+  different channels.
+
+** Direct sessions: a =prompt= request on the daemon channel
+
+   Specified in specs/REST-Service/API.md (§ Send Prompt to Existing
+   Session, "A direct session"; § =GET /api/v1/daemon-channel=, kind
+   =prompt=) and specs/Auto-Daemonization.md § Daemon as local proxy,
+   item 6. The hub checks the request, the session and =from=, then sends
+   =prompt= with an =operationId= (the caller's, or one it generates) down
+   the origin's stream and relays the origin's answer. The origin delivers it
+   through its own =POST /api/v1/sessions/{id}/prompt=, re-authorizing
+   =from= as a local caller without a credential. A missing answer is
+   =503 origin_no_answer= with the =operationId=, so the caller can retry the
+   same operation. Built by land-queue3@agent-upgrades (2026-11-17).
+
+** Executor-placed sessions: still open
+
+   The enrollment channel has no prompt message. It needs a =PullRpcRequest=
+   variant (=crates/ah-executor-control-proto/src/lib.rs=), its dispatch on
+   the executor (=crates/ah-cli/src/server/pull_rpc_dispatcher.rs=), and the
+   hub's exhaustive matches over that enum
+   (=crates/ah-rest-server/src/executor_routing.rs=,
+   =durable_session_inspection.rs=, =handlers/vm_sessions.rs=). Until then the
+   hub answers a prompt to a placed session =structured_prompt_unavailable=,
+   as observed above. This issue stays open for it.
+
+** Follow-ups from the relay's review (2026-11-17)
+
+   Not built with the relay; each needs its own decision.
+
+   - *Attribution of a relayed prompt.* The origin authorizes =from= as a
+     local caller without a credential, so a prompt without =from= is
+     recorded as the machine owner's, and nothing records that a server
+     relayed it or who called that server. A hub caller with a credential
+     of their own cannot attribute the message to themselves (=--as= is
+     refused by the origin). Recording the relaying server and its caller
+     in the delivery's participant origin would keep the trust boundary
+     and make the history honest.
+   - *Daemons that predate the =prompt= kind.* Such a daemon drops the
+     request, and every prompt costs the hub's 30 s answer timeout before
+     =origin_no_answer=, which says the prompt may have been delivered when
+     it was not. A capability list in the reverse stream's =hello= would
+     let the hub answer at once that the origin does not support it.
+   - *Write access by a relayed attach.* The origin serves a read-write
+     =attach= for any session a server names. The =prompt= kind serves only
+     sessions this machine uploads to that server (as =sessionDeleted=
+     does); =attach= has no such check yet.

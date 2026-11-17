@@ -2737,16 +2737,17 @@ controlling TTY is available for tmux.",
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            // SC2 (B): spawn via `ah server start --no-access-point-loop`
-            // (the unified server payload; same code as the legacy
-            // `ah daemon serve`, surfaced under the canonical SC2 name).
+            // The on-demand spawn's argv (`specs/Auto-Daemonization.md`
+            // AD-AREQ7): the hidden `ah daemon serve`, whose `--daemon-child`
+            // keeps the deprecation banner meant for a person out of the
+            // daemon's log.
             let spawn_args: Vec<std::ffi::OsString> = vec![
                 exe.clone().into(),
                 "--log-file".into(),
                 log_file.into(),
-                "server".into(),
-                "start".into(),
-                "--no-access-point-loop".into(),
+                "daemon".into(),
+                "serve".into(),
+                "--daemon-child".into(),
             ];
             let payload_version = crate::daemon::payload_version_for_executable(&exe);
             let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =

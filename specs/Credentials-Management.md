@@ -491,7 +491,9 @@ starts an agent process without passing through this selection is a defect.
 For an ACP adapter the agent whose accounts are chosen among is the agent it
 bridges to: the ACP client (`--agent acp`) selects among its bridged agent's
 accounts. What an ACP server does, including keying its adapter processes by
-(agent, account) and where an access-point session's account is recorded, is
+(agent, account), where an access-point session's account is recorded, and
+the operator's `--account` pin of `ah agent access-point` that makes every
+session use one named account and never another (approved 2026-11-17 by Zahary Karadjov), is
 [ACP.md § Credentials](ACP.md#credentials). A REST or daemon task reaches the
 selection because its executor starts the agent with `ah <agent>`, which runs
 it.
@@ -655,7 +657,10 @@ whose agent has active accounts in the registry uses one of them:
   launcher's (approved 2026-11-12 by Zahary Karadjov): an ACP server's adapter
   is chosen for and projected exactly as a host-home, unsandboxed,
   non-interactive launch of the agent the adapter bridges to
-  ([ACP.md § Credentials](ACP.md#credentials)). Claude's claude.ai login is
+  ([ACP.md § Credentials](ACP.md#credentials)); an access point given an
+  operator's `--account` pin chooses for it as that launch with `--account`
+  ([ACP.md § An operator's account pin](ACP.md#an-operators-account-pin),
+  approved 2026-11-17 by Zahary Karadjov). Claude's claude.ai login is
   handed to an adapter as `ANTHROPIC_AUTH_TOKEN` (refreshed first when it has
   expired), since an adapter does not read `AH_CLAUDE_CREDENTIALS_JSON_FILE`.
 
@@ -4505,7 +4510,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
   a reserve, covers the expected consumption of its live sessions and the new one up to their end or
   the reset lets such an account carry more sessions than the cap of 2, so the expiry ordering can
   use it, without sessions being cut off by the weekly limit. _Validation_: SEL-T-126 to SEL-T-132,
-  `SEL-P-S32`, `SEL-P-L24`, `X15`. _Threshold_: the measures of `MAS-AREQ9` (`OD-36`).
+  `SEL-T-134`, `SEL-P-S32`, `SEL-P-L24`, `X15`. _Threshold_: the measures of `MAS-AREQ9` (`OD-36`).
   _Fallback_: the shipped behavior, the cap of 2 for an `absent` account (AL48-SEL row 3).
 
 **Experiment `X14`** (same rules as [Experiments](#mas-experiments)): replay the recorded weekly
@@ -4541,8 +4546,8 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   There is no stored "verified" flag and no operator list of such accounts: the choice is a function
   of the telemetry the proxy and the hub already hold (`MAS-INV31`, `MAS-INV29`).
 - **The rule.** Let `Ĉ_w` be the weekly capacity in the unit of the weekly row (a percent-only row
-  has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve
-  (`OD-37`), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
+  has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve at
+  this moment (`OD-37`: `R = R(T_r)`, which tapers to 0 before the reset), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
   `b_i` its expected consumption per hour from the session-burn estimator ladder (rungs 1 to 4, the
   rung-4 default always present once the agent is known) at the quantile of the 5-hour gate's burn
   (`X4`) and `d_i` its expected remaining duration (`OD-39`). The candidate is admitted when
@@ -4552,8 +4557,9 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   This makes the rule generous near the reset (the quota would be lost: `MAS-AREQ7`) and strict early
   in the week.
 - **The cap is a fail-safe.** `[credentials.selection] max-concurrent-per-account` still bounds
-  an account; a separate configurable bound for `absent` accounts (`OD-40`) replaces it for them
-  while the weekly gate is available, and the shipped cap of 2 applies while it is `Unavailable`
+  an account, an `absent` one as any other: the operator decided on 2026-11-17 (`OD-40`) that it gets
+  the same cap as the rest, 25 on the fleet, which `X15` may revisit. The weekly gate, not the cap,
+  limits it while the gate is available, and the shipped cap of 2 applies while it is `Unavailable`
   (weekly reading older than the staleness of `OD-41`, or no estimator level). This takes up row 3
   of the [AL48-SEL decisions](#al48-sel-decisions): its trigger, a measurement of how many
   concurrent sessions a verified account's weekly share sustains, is `X15`.
@@ -4572,21 +4578,24 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   used; the exporter counts admissions and refusals by `window="five_hour"|"weekly"` and
   interrupted sessions at a weekly limit.
 
-**`MAS-AREQ9` decisions (proposed — pending operator).** A table of its own, not rows of the MAS
+**`MAS-AREQ9` decisions (`OD-37` and `OD-40` decided by the operator on 2026-11-17; the other rows
+proposed — pending operator).** A table of its own, not rows of the MAS
 operator decisions table, numbered after it. The operator approved the requirement on 2026-11-17;
 approving a row as written is enough and an override names the row. Until `OD-36` is approved the
-measure numbers are proposals; until `OD-40` is approved, `absent` accounts keep the cap of 2.
+measure numbers are proposals; `OD-37` and `OD-40` are decided (rows below).
 
 <a id="mas-areq9-decisions"></a>
 
-| Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                       | Why                                                                                                                                        |
-| ----- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                  | The baseline is not measured yet; `X15` measures it before the numbers are fixed                                                           |
-| OD-37 | The weekly reserve `R`                            | 10% of the weekly capacity, no lower than one hour of the account's observed live burn                                                                                                                  | A margin for estimator error and for sessions that run longer than expected; a larger reserve wastes quota the boost wants spent           |
-| OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                            | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                       |
-| OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                         | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                        |
-| OD-40 | The fail-safe cap for an `absent` account         | Configurable per fleet; the first value is set from `X15` (candidates 25, 50, 100); until then 25, never below the cap of a 5-hour-limited account of the same agent                                    | The operator expects a higher cap for these accounts; the weekly gate, not the cap, is meant to limit them                                 |
-| OD-41 | Staleness of the weekly reading for the gate      | The `telemetry-max-age` of the 5-hour gate (15 minutes): an older weekly reading makes the gate `Unavailable` for that decision and the cap of 2 applies; the reading refreshes when the account serves | The proxy refreshes a reading only with served responses; the weekly window moves slowly, so a longer age is the first candidate for `X15` |
+| Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                                                                                                                                              | Why                                                                                                                                                                                                                                                                  |
+| ----- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | The baseline is not measured yet; `X15` measures it before the numbers are fixed                                                                                                                                                                                     |
+| OD-37 | The weekly reserve `R`                            | **Decided by the operator on 2026-11-17, as a rule.** `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity; `taper` = 1 while more than 48 h remain to the weekly reset, falling linearly to 0 at 6 h before it, and 0 from then on. The floor of one hour of the account's observed live burn applies only while `R(T_r) > 0`, so it reaches 0 too. 48 h and 6 h are proposals, tuned by `X15`. | The reserve is a margin for estimator error and for sessions that run longer than expected, but the quota unspent at the weekly reset is the loss this campaign exists to remove, so the reserve must not be a reason to leave quota unspent near the reset (below). |
+| OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                                                                                                                                                                                                                                   | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                                                                                                                                                 |
+| OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                                                                                                                                                                                                                                | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                                                                                                                                                  |
+| OD-40 | The fail-safe cap for an `absent` account         | **Decided by the operator on 2026-11-17: 25, the same as the cap of a 5-hour-limited account of the same agent** (`max-concurrent-per-account`, 25 on the fleet). Revisited only if `X15` shows a reason.                                                                                                                                                                                                      | The operator had said these accounts should have a higher cap "if anything" and chose 25 on 2026-11-17; the weekly gate, not the cap, is meant to limit them.                                                                                                        |
+| OD-41 | Staleness of the weekly reading for the gate      | The `telemetry-max-age` of the 5-hour gate (15 minutes): an older weekly reading makes the gate `Unavailable` for that decision and the cap of 2 applies; the reading refreshes when the account serves                                                                                                                                                                                                        | The proxy refreshes a reading only with served responses; the weekly window moves slowly, so a longer age is the first candidate for `X15`                                                                                                                           |
+
+**The weekly reserve tapers (`OD-37`, decided by the operator on 2026-11-17).** The reserve `R` in the weekly rule is not constant: `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity, `taper` = 1 above 48 h to the reset, linear down to 0 at 6 h before the reset, and 0 from then on; the floor of one hour of observed live burn applies only while `R(T_r) > 0`, so it tapers too. Why: the quota still unspent at the weekly reset is lost (`MAS-AREQ7`), and removing that loss is what this campaign is for, so the margin must not itself become a reason to leave quota unspent near the reset. Near the reset each session's counted horizon `min(d_i, T_r)` also shrinks by itself, so the burn the test adds up falls with it. What is not guaranteed: the taper removes the reserve as a reason for unspent quota; it cannot guarantee that the weekly limit is spent, which depends on demand and on the expected-burn test, and a session cut off by the weekly limit within the last 6 h loses at most those hours. The numbers 48 h and 6 h are proposals, replaceable, tuned by `X15` (`SEL-T-131`); the test is `SEL-T-134`, its falsifying mutation `MUT-114`.
 
 <a id="mas-experiments"></a>
 

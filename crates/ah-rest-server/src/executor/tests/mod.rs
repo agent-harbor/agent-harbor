@@ -3931,6 +3931,7 @@ async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> a
         repository: None,
         path: None,
         revision: None,
+        materializer: None,
     };
     let mut tx = db.begin_tenant_tx(org).await?;
     let enrolled = ah_local_db::WorkspaceCatalog::enroll(

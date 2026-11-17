@@ -263,8 +263,11 @@ CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,a
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
-# (`ah` serves the same adapter itself as its built-in `plain-git`.)
-CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-project-materializer"
+# (`ah` serves the same adapter itself as its built-in `plain-git`.) The
+# Reprobuild materializer (WA2b) is a standalone executable only: the
+# ah-reprobuild-materializer tests spawn it, and the ah-rest-server workspace
+# feed test registers it as the server's materializer for a workspace.
+CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-reprobuild-materializer -p ah-project-materializer"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
@@ -4999,8 +5002,10 @@ test-git-hook-install:
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
 
-# What the landing queue did with your registered branch: its last landing
-# and recent bounces, read from the workspace record store.
+# The landing queue's own health (gate host, user unit, running since,
+# heartbeat, depth, last landing) and, per registered branch, its last landing
+# and recent bounces, read from the workspace record store. `--branch <b>`
+# shows that branch only, without the queue's health.
 land-status *args:
     cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 

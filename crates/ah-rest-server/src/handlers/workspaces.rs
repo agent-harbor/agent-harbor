@@ -186,6 +186,7 @@ fn to_contract(workspace: CatalogWorkspace) -> Workspace {
                 kind: source.kind.as_str().to_string(),
                 repository: source.repository,
                 path: source.path,
+                materializer: source.materializer,
             }),
             source.revision,
         ),
@@ -291,11 +292,25 @@ fn accepted_source(request: &EnrollWorkspaceRequest) -> ServerResult<AcceptedSou
             }
         }
     }
+    // Only the id's shape is checked here: whether this server can run the
+    // materializer is not an enrollment's business (the workspace is accepted,
+    // and the feed sweep and previews report one the server cannot run).
+    if let Some(materializer) = source
+        .materializer
+        .as_deref()
+        .filter(|id| !ah_project_materializer::registry::is_valid_id(id))
+    {
+        return Err(ServerError::BadRequest(format!(
+            "materializer {materializer:?} is not an id: lowercase letters, digits, '-' and '_', \
+             at most 64"
+        )));
+    }
     Ok(AcceptedSource {
         kind,
         repository: request.source.repository.clone(),
         path: request.source.path.clone(),
         revision: request.revision.clone(),
+        materializer: request.source.materializer.clone(),
     })
 }
 
@@ -1038,6 +1053,7 @@ mod tests {
                 kind: kind.to_string(),
                 repository: repository.map(str::to_string),
                 path: path.map(str::to_string),
+                materializer: None,
             },
             revision: revision.map(str::to_string),
         }

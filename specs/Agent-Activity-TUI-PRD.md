@@ -634,6 +634,12 @@ context-sensitive shortcuts with key labels sourced from the live keymap:
   `F1` Dashboard • `F2` Context sidebar
 - **View switching**: `F4` switch native ⇄ Agent Activity UI • `F6` view
   switcher • `Ctrl+Shift+T` sandbox execution follower
+- **Workspace tools**: `keys:open-workspace-terminal` terminal •
+  `keys:open-workspace-changes` changes viewer • `keys:open-workspace-editor`
+  editor in the task's workspace (leader `t`, `g`, `e`); the command palette's
+  "Open another …" commands open a second one instead of focusing the open one ([TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
+  These are also listed in the status row (Session-Viewer-Status-Bar.md
+  SVSB-AREQ13), the one exception to keeping shortcut hints out of it.
 - **Search Mode** footer: `keys:incremental-search-forward` Next •
   `keys:incremental-search-backward` Prev • `keys:activate-current-item` Select •
   `keys:dismiss-overlay` Cancel

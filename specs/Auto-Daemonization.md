@@ -220,7 +220,14 @@ that is down, slow or refusing; the daemon reconnects in the background.
 
 When this machine is connected to more than one upstream server, AD-AREQ1 to
 AD-AREQ4 hold for each of them independently: one server being down, slow or
-refusing delays nothing that goes to another. Each session goes to the one
+refusing delays nothing that goes to another. Within one server, likewise,
+a session the server keeps answering `5xx` about (any `5xx` but `502`, `503`
+and `504`) is retried after a backoff of its own, doubling up to the
+upstream's maximum, and delays nothing else that goes to that server: the
+daemon goes on to its other sessions. A server that cannot be reached, does
+not answer in time, or answers `502`, `503` or `504` stops the pass and is
+tried again after the server's backoff, since every session would fail the
+same way. Each session goes to the one
 server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
 daemon shows the sessions of every server (SR-AREQ3).
 
@@ -278,6 +285,47 @@ session's estimate stays unknown.
   against the server name the session's host, its agent's version and model
   and its description, and print no working directory, prompt or placeholder
   for them.
+
+### AD-AREQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
+
+✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
+and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+
+Decision of the operator, 2026-11-17, settling the two argv this spec and
+[CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
+the spawn: CLI/server.md, the later decision, is followed. Every on-demand
+spawner of the per-user daemon — an `ah` command that finds no daemon
+(`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
+--execution server`), the recorder, the background service, the daemon port
+helper, the footprint measurement — runs the hidden
+`ah daemon serve --daemon-child`, never `ah server start
+--no-access-point-loop`. The deprecation banner of `ah daemon serve` is
+addressed to a person who runs it; a spawn writes none, to its stderr or to
+the daemon's log. The spawner marks itself with `--daemon-child`
+([CLI/server.md § Planned Changes](CLI/server.md#planned-changes) says how).
+A spawned `ah daemon serve` serves as `ah server start --no-access-point-loop`
+does with the same environment, including the persistent token-signing key of
+an API-key daemon.
+
+Not covered: the per-user startup service and a hot upgrade's successor are
+not on-demand spawns. They still start `ah server start --no-access-point-loop`
+(§ Toggling afterwards, [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+until the `ah daemon start` of [CLI/server.md § Planned Changes](CLI/server.md#planned-changes)
+replaces it. The startup service's registration takes the on-demand spawn's
+executable, log file, sockets and environment, so the daemon it starts has
+the same payload identity, but keeps its own command, because
+`--at-startup` is a flag of `ah server start` alone. The per-user daemon a
+VM or devcontainer session starts also keeps `ah server start
+--no-access-point-loop --fleet-listen …`: it needs the fleet listener, which
+`ah daemon serve` does not host.
+
+- _Rationale:_ one argv for the spawn, named the same in both specs; a notice
+  nobody can act on, written into every spawned daemon's log, only hides the
+  lines that matter there.
+- _Observed:_ a daemon an `ah` command started lists as
+  `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
+  saying `ah daemon serve` is deprecated.
 
 ## Architecture
 
@@ -429,10 +477,16 @@ and its reports name it
   recorder-IPC UDS (`task_manager_socket_path()` in
   [`task_manager_wire.rs:156`](../crates/ah-core/src/task_manager_wire.rs)).
   Foreground agent processes (recorders) write
-  `TaskManagerMessage::SessionEvent`/`PtyData`/… here. AH-managed
-  auto-spawn paths that use an AH_HOME-scoped daemon must also set a
-  private `AH_SOCKET_DIR` so the task-manager socket does not collide
-  with the normal per-user daemon.
+  `TaskManagerMessage::SessionEvent`/`PtyData`/… here. When `AH_HOME` is
+  set and `AH_SOCKET_DIR` is not, the default task-manager socket is
+  `$AH_HOME/task-manager.sock`, joined like `$AH_HOME/daemon.sock`,
+  matching the AH_HOME-scoped PID file and
+  control socket, so an AH_HOME-scoped daemon and the recorders started
+  in its environment never use the normal per-user daemon's socket.
+  `AH_SOCKET_DIR`, when set, still names the directory. (Until
+  2026-11-17 the default ignored `AH_HOME`; a recorder's auto-spawned
+  daemon then took over the per-user socket, issue
+  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).)
 - **ACP socket** (`acp_sock`): the existing
   `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
   IDEs/CLIs; behavior is unchanged from today's
@@ -484,6 +538,23 @@ path still points at the same socket entry. This prevents an older daemon's
 drop guard from unlinking a newer daemon's replacement socket after a stale
 PID/socket recovery.
 
+A daemon with a state root of its own (a non-empty `AH_HOME` or
+`AH_SOCKET_DIR`) unlinks an existing socket path before binding it only when nothing
+serves it: the path is missing or not a socket, or the connection is refused.
+A path another process accepts a connection on, or keeps one pending on for
+2 s, is not stale: the daemon refuses to start, naming the path and the
+serving process's pid, rather than taking it over. The instance lock keeps the
+daemons of one PID file apart, but not a daemon of another PID file that names
+the same socket. The user's own daemon still reclaims its default paths from
+whatever serves them (a stray daemon an older build left there), and a
+hot-upgrade successor rebinds the sockets its drained predecessor hands over.
+The check runs before the startup work that precedes binding; a daemon that
+binds the path in between is not detected. A daemon
+of a dev-mode worktree with no such root still binds the per-user
+task-manager socket on Unix and is not refused
+([Local-State-Channels.md](Local-State-Channels.md) § State roots places its
+socket under `ah-dev/<checkout>/`, which is not implemented yet).
+
 ## Daemon lifecycle
 
 ### On-demand spawn
@@ -503,11 +574,14 @@ cmd.envs(std::env::vars())     // forward env so PATH / agent
 
 The new spawn path uses the same primitives. Differences:
 
-- Subcommand becomes `ah server start --no-access-point-loop --pid-file <path>
---control-sock <path> --task-manager-sock <path> --acp-sock <path>
---rest-host 127.0.0.1 --idle-timeout <secs>` (a single new
-  internal subcommand replaces both `ah acp server --daemon-child` and
-  the foreground `ah webui`).
+- Subcommand becomes the hidden `ah daemon serve --daemon-child`, with
+  `--pid-file <path> --control-sock <path> --task-manager-sock <path>
+--acp-sock <path> --rest-port <port> --idle-timeout <secs>` as a spawner
+  needs them (a single internal subcommand replaces both
+  `ah acp server --daemon-child` and the foreground `ah webui`). It is the
+  argv of every internal spawner, and `--daemon-child` keeps the deprecation
+  banner a person running `ah daemon serve` is shown out of the daemon's log
+  (AD-AREQ7, operator decision of 2026-11-17).
 - A daemon-mode log file (`ah_logging::get_standard_log_path_for_component("daemon")`)
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
@@ -593,8 +667,9 @@ that never itself waits for the child.
 
 ### Activity and idle shutdown
 
-The per-user daemon — `ah server start --no-access-point-loop`, the argv both
-the on-demand spawn and the resident registration start — shuts itself down
+The per-user daemon — `ah daemon serve --daemon-child`, the argv of the
+on-demand spawn (AD-AREQ7), and `ah server start --no-access-point-loop`, the
+one the resident registration starts — shuts itself down
 once it has been idle for `daemon.idle-timeout-secs`. That includes the
 per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
 listener holds it up only while an executor is connected (below). Only the
@@ -1387,7 +1462,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -2147,7 +2222,8 @@ Required updates (out of scope here, listed for traceability):
   reference Auto-Daemonization for the daemon lifecycle.
 - **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
   Management_** — `ah webui` becomes an alias / thin wrapper that
-  delegates to `ah server start --no-access-point-loop`; the PID-file path moves to
+  starts the per-user daemon with the on-demand spawn
+  (`ah daemon serve --daemon-child`, AD-AREQ7); the PID-file path moves to
   `server.pid` (with a deprecation period accepting `webui.pid` as
   fallback for older GUI builds).
 - **[REST-Service/API.md](REST-Service/API.md)** — add the AHR

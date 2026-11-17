@@ -242,6 +242,17 @@ _session_ah_vars=(
 unset "${_installed_ah_vars[@]}" "${_session_ah_vars[@]}"
 unset _installed_ah_vars _session_ah_vars
 
+# ── The test snapshots daemon ─────────────────────────────────────────────
+# Select this checkout's per-worktree snapshots daemon (the test daemon
+# `scripts/start-ah-fs-snapshots-daemon.sh` starts, which serves only the test
+# pool's dataset) and the worktree-isolated state paths. The dev shell does not
+# select it: every `ah` started there that is not a test reaches the production
+# daemon, so each test entry point selects it itself
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode"; guarded by
+# scripts/check_test_daemon_selection.py). Exported before anything below runs,
+# so the cleanup and leak checks this script performs see the same daemon.
+export AH_DEV_MODE=1
+
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
 # between parallel test runs.  The Rust code in ah-mux/src/tmux.rs already

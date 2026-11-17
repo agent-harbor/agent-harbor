@@ -2445,6 +2445,7 @@
     "ptrace",
     "ptraceable",
     "PTRACER",
+    "PTYE",
     "ptyrun",
     "ptys",
     "pubin",

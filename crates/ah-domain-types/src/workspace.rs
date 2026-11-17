@@ -26,8 +26,12 @@
 //!
 //! # Environment Variables
 //!
-//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation in a `dev` build
-//!   (automatically set by the nix dev shell)
+//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation in a `dev` build.
+//!   It selects the checkout's test snapshots daemon, so only the test entry
+//!   points set it (the test runner, the nextest guard, `cargo test` through
+//!   `dev-bin/cargo`); the dev shell does not, and an `ah` started there
+//!   outside a test reaches the production daemon
+//!   (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode")
 //! - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override the daemon socket path directly
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases

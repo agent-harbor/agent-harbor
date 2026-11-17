@@ -381,6 +381,10 @@ impl ViewerContextBreakdown {
                 anchor,
                 &self.usage,
                 &mut self.widgets,
+                // The replay viewer cannot open the version popup: it has
+                // no leader-mode row (Session-Viewer-Status-Bar.md § Open
+                // questions, question 3).
+                None,
                 theme,
             );
         }

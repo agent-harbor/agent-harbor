@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-29
   :observed_in: agent-harbor @ 631577865d7 (code read on =agents=; the sandbox runs no daemon, so nothing below is a timing)
   :reconfirmed: 2026-10-30 @ b1435724947 (=agents=), from a CLI-surface audit; every citation below re-read, none moved
@@ -201,3 +201,20 @@
   - =specs/CLI/session.md= § "ah session children / ah session tree" — what =show= must print.
   - =specs/REST-Service/API.md= § "API Conventions", § "List Sessions" — the filters and pagination the surface claims.
   - =milestones/2026-10-01-agentic-ux-improvements.milestones.org= § M2 — where =show='s child count was added (=0e85a193d77=).
+
+* Resolution (2026-11-17)
+
+  Shape (2) was taken, because the fleet hub needed the same list filters
+  for handles and managers
+  ([[file:2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org]],
+  where =show= by handle never answered on a hub with 4,106 sessions):
+  =GET /api/v1/sessions= takes =parentSessionId=, evaluated in SQL
+  (=instr= / =strpos= over =parent_session_ids=, case-sensitive), and
+  =show= counts the children of the session's own id
+  (=fetch_direct_child_ids=, pages of 500) instead of calling
+  =fetch_all_sessions=. A server older than the filter answers sessions that
+  are not children, and =show= then reads =unknown=. Spec:
+  [[file:../specs/CLI/session.md][CLI/session.md]] § ah session children /
+  ah session tree, [[file:../specs/REST-Service/API.md][API.md]] § List
+  Sessions. =children= and =tree= still fetch the table; that part stays with
+  [[file:2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.org]].

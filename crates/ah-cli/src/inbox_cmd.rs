@@ -108,7 +108,19 @@ pub async fn handle_inbox_command(
         }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let inbox = target.rest_client().get_inbox().await?;
+            // A cold hub reads every session's history before it answers
+            // (minutes, issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org):
+            // say so on stderr, so a slow read does not look like a hang or
+            // an empty inbox, and stdout keeps only the list (or the JSON).
+            let inbox = with_progress(
+                target.rest_client().get_inbox(),
+                SLOW_READ_AFTER,
+                SLOW_READ_EVERY,
+                |elapsed| {
+                    let _ = crate::rest_cli::write_stderr_line(still_loading_line(elapsed));
+                },
+            )
+            .await?;
             let inbox = filter(inbox, &args)?;
             let handoffs = if args.wants_handoffs() {
                 open_handoffs(target.rest_client()).await?
@@ -134,6 +146,44 @@ pub async fn handle_inbox_command(
                     crate::rest_cli::write_stderr_line("Nothing waits for you.")?;
                 }
                 Ok(())
+            }
+        }
+    }
+}
+
+/// How long a read of the inbox runs before `ah inbox list` says it is still
+/// loading.
+const SLOW_READ_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How often it says so again while the read runs.
+const SLOW_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The stderr line of a read still running after `elapsed`.
+fn still_loading_line(elapsed: std::time::Duration) -> String {
+    format!(
+        "still loading the inbox ({} s); a server that restarted reads every session's history first",
+        elapsed.as_secs()
+    )
+}
+
+/// Await `read`, calling `report` with the time spent once it has run for
+/// `after`, and again every `every` until it finishes. The read's own result
+/// is returned unchanged.
+async fn with_progress<T>(
+    read: impl std::future::Future<Output = T>,
+    after: std::time::Duration,
+    every: std::time::Duration,
+    mut report: impl FnMut(std::time::Duration),
+) -> T {
+    let started = tokio::time::Instant::now();
+    tokio::pin!(read);
+    let mut next = started + after;
+    loop {
+        tokio::select! {
+            result = &mut read => return result,
+            () = tokio::time::sleep_until(next) => {
+                report(started.elapsed());
+                next += every;
             }
         }
     }
@@ -361,6 +411,43 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read slower than [`SLOW_READ_AFTER`] is reported on stderr after it,
+    /// then every [`SLOW_READ_EVERY`], and a quick read is not reported at
+    /// all. The clock is tokio's paused test clock, so the times are exact.
+    ///
+    /// @spec specs/CLI/inbox.md
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_inbox_read_says_it_is_still_loading() {
+        let mut reports = Vec::new();
+        let result = with_progress(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                7
+            },
+            SLOW_READ_AFTER,
+            SLOW_READ_EVERY,
+            |elapsed| reports.push(elapsed.as_secs()),
+        )
+        .await;
+        assert_eq!(result, 7);
+        assert_eq!(reports, vec![3, 13, 23]);
+        assert_eq!(
+            still_loading_line(std::time::Duration::from_secs(13)),
+            "still loading the inbox (13 s); a server that restarted reads every session's history first"
+        );
+
+        let mut quick = Vec::new();
+        let result = with_progress(
+            async { "fast" },
+            SLOW_READ_AFTER,
+            SLOW_READ_EVERY,
+            |elapsed| quick.push(elapsed),
+        )
+        .await;
+        assert_eq!(result, "fast");
+        assert!(quick.is_empty());
+    }
 
     fn row(state: &str, answer_by: Option<&str>, kind: &str) -> serde_json::Value {
         let mut extras = serde_json::json!({
