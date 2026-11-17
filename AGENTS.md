@@ -198,6 +198,17 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 The queue runs as a service on the gate host (`scripts/land_queue.py run`, unit
 `scripts/land-queue.service`). Its tests are `just test-land-queue`.
 
+It is a **user** unit, `agent-harbor-land-queue.service` in the gate host
+user's service manager, not a system unit. On the gate host check it with
+`systemctl --user status agent-harbor-land-queue.service` and
+`journalctl --user -u agent-harbor-land-queue.service`: the system-level
+`systemctl is-active agent-harbor-land-queue` answers `inactive` while the
+queue runs. From any host, `just land-status` (without `--branch`) prints the
+queue's own health first, from the lease it publishes in the record store: the
+gate host, the unit and the `systemctl` level that shows it, since when it
+runs, its last heartbeat (`STALE` when the queue may be down), its depth and
+the last landing.
+
 ## 🧪 Testing Tips
 
 When the test suite fails and you want to test potential fixes, try running only the affected

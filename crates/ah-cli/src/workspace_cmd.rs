@@ -2210,6 +2210,16 @@ mod tests {
             absent.contains("workspace-coordinator") && !absent.contains("spec-driven-development"),
             "{absent}"
         );
+        // The department practices are built in (operator decision K), so the
+        // template enables them instead of reporting them.
+        for practice in ["accounting-operations", "marketing-operations"] {
+            assert_eq!(
+                at(&config, &["extensions", practice, "enabled"]).as_bool(),
+                Some(true),
+                "{practice}"
+            );
+            assert!(!absent.contains(practice), "{practice}: {absent}");
+        }
         // The built-in `agents-branch-workflow` requires `repository-class`,
         // which the template does not set: enabled without it, every launch
         // assembling its fragment would refuse, so it is a hint naming the

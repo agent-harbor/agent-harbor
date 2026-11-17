@@ -122,9 +122,45 @@ impl SpendGate {
         &self.scopes
     }
 
-    /// The enforcer over this gate's limits (cheap: it borrows the prices).
-    fn enforcer(&self) -> SpendEnforcer<'_> {
-        SpendEnforcer::new(&self.prices, self.policy, self.limits.clone())
+    /// The enforcer over `limits` (cheap: it borrows the prices).
+    fn enforcer(&self, limits: Vec<SpendLimit>) -> SpendEnforcer<'_> {
+        SpendEnforcer::new(&self.prices, self.policy, limits)
+    }
+
+    /// This gate's limits as they stand at `now_ms`: each policy cap raised
+    /// by the top-ups approved for its window (`spend_budget_overrides`), so
+    /// the ceiling every decision weighs is `base_policy_ceiling +
+    /// sum(active_overrides)` (`specs/Spend-Circuit-Breakers.md` § "Authority
+    /// Check and Audit Trail"). A top-up raises only a unit the policy caps;
+    /// an uncapped unit stays uncapped. The order is the policy's, so an
+    /// index into the result is an index into [`Self::limits`].
+    ///
+    /// Boxed: it is awaited inside the admission futures of the server's
+    /// request handlers, whose frames an unoptimized build keeps close to a
+    /// test thread's stack, so it hands them a pointer instead of its state.
+    pub fn effective_limits(
+        &self,
+        now_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SpendLimit>>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let store = SpendLedgerStore::new(&self.pool);
+            let org_id = self.scopes.org_id.as_str();
+            let mut limits = Vec::with_capacity(self.limits.len());
+            for limit in &self.limits {
+                let mut effective = limit.clone();
+                if let Some(key) =
+                    self.scopes.rollup_key(limit.scope_kind, &limit.scope_id, limit.window, now_ms)
+                {
+                    let (usd, tokens) = store.override_totals(org_id, &key).await?;
+                    effective.usd_microdollars =
+                        effective.usd_microdollars.map(|cap| cap.saturating_add(usd));
+                    effective.tokens = effective.tokens.map(|cap| cap.saturating_add(tokens));
+                }
+                limits.push(effective);
+            }
+            Ok(limits)
+        })
     }
 
     /// The committed spend of every scope-window row a turn of this session
@@ -147,7 +183,8 @@ impl SpendGate {
     /// the committed spend at `now_ms`.
     pub async fn admit(&self, request: &TurnRequest<'_>, now_ms: i64) -> Result<TurnAdmission> {
         let spend = self.committed_spend(now_ms).await?;
-        Ok(self.enforcer().check_turn_admission(request, &spend))
+        let limits = self.effective_limits(now_ms).await?;
+        Ok(self.enforcer(limits).check_turn_admission(request, &spend))
     }
 
     /// Settle a completed turn: record it in the ledger, then report the
@@ -162,7 +199,8 @@ impl SpendGate {
         request: &TurnRequest<'_>,
         turn: &SettledTurn<'_>,
     ) -> Result<Settlement> {
-        let enforcer = self.enforcer();
+        let limits = self.effective_limits(turn.recorded_at_ms).await?;
+        let enforcer = self.enforcer(limits.clone());
         let cost_microdollars =
             self.prices.cost_microdollars(request.model, &turn.usage, request.on);
         let store = SpendLedgerStore::new(&self.pool);
@@ -191,7 +229,7 @@ impl SpendGate {
         let mut warnings = Vec::new();
         let mut breakers = Vec::new();
         for crossing in settlement.crossings {
-            let limit = &self.limits[crossing.limit_index];
+            let limit = &limits[crossing.limit_index];
             let Some(key) = self.scopes.rollup_key(
                 limit.scope_kind,
                 &limit.scope_id,
@@ -292,7 +330,8 @@ impl SpendGate {
         now_ms: i64,
     ) -> Result<DispatchAdmission> {
         let committed = self.committed_by_limit(now_ms).await?;
-        Ok(self.enforcer().check_dispatch_admission(
+        let limits = self.effective_limits(now_ms).await?;
+        Ok(self.enforcer(limits).check_dispatch_admission(
             &DispatchScope {
                 committed: &committed,
                 reserved,
@@ -306,7 +345,10 @@ impl SpendGate {
     /// ([`active_warning`]). `None` when no scope is in that band.
     pub async fn warning(&self, now_ms: i64) -> Result<Option<BudgetWarning>> {
         let committed = self.committed_by_limit(now_ms).await?;
-        Ok(active_warning(&self.limits, &committed))
+        Ok(active_warning(
+            &self.effective_limits(now_ms).await?,
+            &committed,
+        ))
     }
 }
 

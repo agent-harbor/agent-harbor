@@ -1963,6 +1963,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            ah_version: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -3272,6 +3273,41 @@ fn session_event_from_spend_signal(
             ),
         )),
         _ => None,
+    }
+}
+
+/// Keeps one `BudgetCircuitBreakerTripped` per tripped ceiling and window
+/// epoch in a session's recording (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`").
+///
+/// While the session is paused, every retry its agent makes is refused by the
+/// turn gate, and every refusal raises the breaker signal again. Only the
+/// first is a pause: the others would append the same trip to the timeline
+/// and hand the server's coordinator the same pause once per retry. The key
+/// is the ceiling (scope, window, unit and the limit in force, which an
+/// approval raises) and the start of the window the trip fell in, so a trip
+/// after an approval, or in the next calendar window, is written. Other
+/// events pass.
+#[derive(Debug, Default)]
+struct BudgetTripDedupe {
+    written: std::collections::HashSet<String>,
+}
+
+impl BudgetTripDedupe {
+    /// Whether `event` is to be written: `false` for a trip already written.
+    fn admits(&mut self, event: &SessionEvent) -> bool {
+        let SessionEvent::BudgetCircuitBreakerTripped(trip) = event else {
+            return true;
+        };
+        let pause = trip.budget_pause();
+        let window_start = ah_domain_types::spend::SpendWindowKind::parse(&pause.window)
+            .map_or(0, |window| {
+                window.window_start_ms(i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX))
+            });
+        self.written.insert(format!(
+            "{}|{}|{}|{}|{}",
+            pause.scope, pause.window, pause.unit, window_start, pause.limit_value
+        ))
     }
 }
 
@@ -5013,6 +5049,15 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The version line of the `ah` binary that runs this recorder, as
+    /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
+    /// `long_version_string`): the live viewer's leader-mode row and its
+    /// version popup show it (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ12). Set in process by that binary, never a flag; `None`
+    /// reads `unknown`.
+    #[arg(skip)]
+    pub ah_version: Option<String>,
 
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
@@ -11611,6 +11656,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_modifying_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_tool_result_ids = std::collections::HashSet::<String>::new();
+                // One trip event per tripped ceiling and window epoch.
+                let mut budget_trips = BudgetTripDedupe::default();
                 // Trace log for debugging snapshot correlation
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
@@ -11845,7 +11892,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 .send(session_event_from_rate_limit_absorbed(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
-                            if let Some(event) = session_event_from_spend_signal(&data) {
+                            if let Some(event) = session_event_from_spend_signal(&data)
+                                .filter(|event| budget_trips.admits(event))
+                            {
                                 let _ = llm_request_event_tx.send(event);
                             }
                         }
@@ -12905,6 +12954,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        // The version item and the version popup (SVSB-AREQ12): the `ah`
+        // binary's version, this process's daemon, and the agent CLI's
+        // version the launcher probed.
+        switchable.set_version_sources(crate::view_model::version_popup::VersionSources {
+            local: args
+                .ah_version
+                .as_deref()
+                .map(crate::view_model::version_popup::LocalVersion::from_version_line),
+            daemon_pid_file: None,
+            agent_software: facts.agent_software,
+            agent_version: args.agent_version.clone(),
+        });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
@@ -15445,9 +15506,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
-        needs_redraw |=
-            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
+        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
+        // flags are taken (`|`, not `||`), so neither is left set.
+        needs_redraw |= viewer_setup
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
 
         if needs_redraw {
             frame_pacer.request();
@@ -22308,6 +22372,27 @@ mod spend_signal_tests {
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_retry_writes_no_second_trip_for_the_same_ceiling() {
+        let mut dedupe = BudgetTripDedupe::default();
+        let trip = |limit: u64, at_ms: u64| {
+            let mut tripped = signal(1);
+            tripped.limit = limit;
+            tripped.spent = 300_400;
+            tripped.recorded_at_ms = at_ms;
+            session_event_from_spend_signal(&tripped).expect("a trip event")
+        };
+        assert!(dedupe.admits(&trip(300_000, 1_800_000_000_999)));
+        // The agent's retries are refused against the same ceiling.
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_001_999)));
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_060_000)));
+        // An approval raised the ceiling: a trip of the raised one is new.
+        assert!(dedupe.admits(&trip(400_000, 1_800_000_120_000)));
+        // Warnings are never held back.
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
     }
 
     #[test]

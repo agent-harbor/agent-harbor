@@ -471,7 +471,11 @@ as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
 event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
 agy instance holding the journal, and each event is a `ForkConversation` fork of
 it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
-several events can be evaluated at once. Codex and OpenCode keep their
+several events can be evaluated at once. "Rule 4" ships as both of the proxy's agy
+rules, `agy_conversation_id` and `agy_fork_notice` (operator, 2026-11-16, as
+relayed by the Manager's upgrade agent): every parity row the decision rests on
+ran both, and the operator requires that all approaches have equal caching
+results ([Active Proxy → Prefix normalization](Active-Proxy.md#prefix-normalization-manager-forks)). Codex and OpenCode keep their
 provisional order until they are measured against a hub that can pin their
 accounts. Observed (☐ not yet): through the production proxy, each decided
 mechanism reads and writes the cache within run-to-run noise of its row in
@@ -1049,7 +1053,12 @@ already drive against both agents' mocks.
   is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
   Code (the same prefix test: a seed that no longer extends what was fed starts a
   new baseline session). For claude-code-acp the proxy's feed stage answers
-  those turns; agy's are real model turns, as measured.
+  those turns; agy's are real model turns, as measured. The process's capture
+  wrapper runs the feed stage in role `host`, and the host registers each
+  baseline and fork session with it before the session's first prompt
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline),
+  "Long-lived host"); agy's process takes `ah agent start
+--prefix-normalization` with both agy rules instead.
 - **Forks through the agent's own fork.** claude-code-acp: ACP `session/fork` of
   the baseline session, then `session/prompt` with the event. agy:
   `ForkConversation` on agy's language server at the baseline's last step

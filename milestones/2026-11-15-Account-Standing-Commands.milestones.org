@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: ASC1 (the spec text) is on agents; ASC2 (the record and its sync) is committed on the driver's agents branch, not yet pushed. One driver, a fresh session, `acc-a@selection-and-accounts`, runs ASC2, ASC3 and ASC4 in that order on a Linux host the manager picks after `fleet-campaign capacity`. The manager then does ASC5 (landing through infra and agent-upgrades, and the operator-supervised data fix for the two accounts).
-  :last_updated: 2026-11-16
-  :current_milestone: ASC3
-  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `simeon-paunov` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `zahary-karadjov-agent-harbor-dev` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
+  :next_steps: ASC1 (the spec text) and ASC2 (the record and its sync) are on agents; ASC3 (the verbs, the shown standing and the audit event) is committed on the driver's agents branch, reviewed, not yet pushed. One driver, `acc-a@selection-and-accounts`, runs ASC4 next on a Linux host the manager picks after `fleet-campaign capacity`. The manager then does ASC5 (landing through infra and agent-upgrades, and the operator-supervised data fix for the two accounts).
+  :last_updated: 2026-11-17
+  :current_milestone: ASC4
+  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `account-A` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `account-B` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
   :END:
 
 * Introduction
@@ -25,7 +25,7 @@
   free-text =note= (RLP-AREQ7). Neither has enable or disable. =AccountStatus= is only
   =active=, =inactive=, =expired=, =error=, =retired=: no reason, no since-time, no source.
   =ah credentials retire= removes the secret from every device, which is the opposite of a
-  disable. The vault holds =credentials/vault/objects/acct_simeon-paunov_claude.json= and
+  disable. The vault holds =credentials/vault/objects/acct_account-A_claude.json= and
   its =cred_*= object on the operator's Mac, yet no registry lists the account.
 
   *Order and scope.* ASC2 is the record and its sync (nothing user-visible by itself);
@@ -129,41 +129,123 @@
 
 ** ASC3: =ah accounts disable|enable=, list, show and the audit event (OB10)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: ASC2
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] =ah accounts disable <label> [--reason <state>] [--detail <text>]= and
+    - [X] =ah accounts disable <label> [--reason <state>] [--detail <text>]= and
       =ah accounts enable <label> [--force]=, the same verbs on =ah credentials=, both with
       =--json=; reasons =suspended=, =payment_expired=, =disabled= (default),
       =credential_revoked=; =active= and =unknown= refused; a detail that looks like a secret
       refused; exit codes 0, 1, 2, 3 as in the spec.
-    - [ ] Idempotence (=changed: false=, no new =since=, no event); =enable= refuses over a
+    - [X] Idempotence (=changed: false=, no new =since=, no event); =enable= refuses over a
       live automatic non-active read (none exists until MRP16; the check reads the record's
       =source=) unless =--force=, which is recorded.
-    - [ ] =ah accounts list|show= and =ah credentials list|status= show the state, reason and
+    - [X] =ah accounts list|show= and =ah credentials list|status= show the state, reason and
       since; =--json= adds =standing=; a non-active account is never shown as available and has
       no "available in" time.
-    - [ ] One event =account.standing.changed= per real change, never carrying the detail
+    - [X] One event =account.standing.changed= per real change, never carrying the detail
       text.
-    - [ ] =disable= touches no credential, no vault secret and no bound session.
+    - [X] =disable= touches no credential, no vault secret and no bound session.
 
 *** Verification
     - test_name: test_accounts_disable_enable_records_and_clears
       file: crates/ah-cli/tests/accounts_standing.rs
       description: ASC-T-1, ASC-T-2, ASC-T-3, ASC-T-4 and ASC-T-7 through the real binary on a temp credentials root: disable then enable, the idempotent repeats, the refused reasons and secret-looking detail, the enable refusal and --force, the audit event and its absence on a no-op; the credential files are byte-identical before and after.
-      status: pending
+      status: passing 2026-11-16 (`just test-rust-package ah-cli -E 'binary(accounts_standing)'`, then `just test-rust-package-focused ah-cli -E 'binary(accounts_standing)'`: 3 passed; also covers exit 1, 2 and 3 (a closed loopback port as the hub) and the `ah credentials` aliases. Mutations applied, run and reverted: ASC-MUT-1 (disable rewrites the credential file) red at the byte-identical check; ASC-MUT-3 (a live automatic read ignored) red at the exit-2 check; ASC-MUT-6 (the detail in the event) red at the event's fields)
       allowed_mocks: none
       falsifying_mutation: ASC-MUT-1 (disable rotates or deletes the credential), ASC-MUT-3 (enable ignores a live non-active source) and ASC-MUT-6 (the event stores the detail text) turn it red.
     - test_name: test_standing_shown_by_list_show_and_json
       file: crates/ah-cli/tests/accounts_standing.rs
       description: ASC-T-6: list, show and --json carry state and reason; a non-active account never reads as available and has no available-in time, on ah accounts and ah credentials.
-      status: pending
+      status: passing 2026-11-16 (same runs; vacuity guard: before the disable the status table shows the account available "in 22m" from a limited weekly window and the other account "now". Mutations: `ah credentials status` ignoring the standing red ("in 21m" shown); `ah accounts list` printing the registry status red ("active" shown))
       allowed_mocks: none
       falsifying_mutation: a list that prints the account as available while its state is non-active turns it red.
+    - test_name: test_standing_reaches_the_vault_object_and_the_hub
+      file: crates/ah-cli/tests/accounts_standing.rs
+      description: the ASC2 review's gap, through the binary, against a real hub (`ah server start`, SQLite, a per-client API key) and a vault created by `ah credentials init` with an account sealed by `ah credentials mint`: a disable with the vault locked and the hub unreachable exits 3 and leaves the vault object alone; the next `ah credentials sync` seals the record into the account object it uploads and the hub stores it; `enable` with the vault unlocked seals the local object and shares at once. No credential object of the vault and no credential file changes. Then a second device joins the vault (an enrollment grant the first approves) and lists from it an account whose secret only the first device holds (a Claude login, which rotates, so its entry carries no secret); it disables the account with its vault locked, and its next unlocked `ah credentials sync` seals the record into the account object it uploads.
+      status: passing 2026-11-17 (review: `just test-rust-package-focused ah-cli -E 'binary(accounts_standing)'`, 3 passed. Mutations: `ah credentials sync` without `standing_hub::share` red ("the hub stores the record"); the verb's seal skipped red at `vault: sealed`; the seal call inside `vault_accounts::publish` removed red at the second device's uploaded object (`standing` null). On the first device alone that call is not observable, because `vault_bridge::reconcile_registry_into_vault_selected` reseals a held account's entry with its record too; the second device's account is a metadata entry, which only that call seals)
+      allowed_mocks: the vault relay only (`common/mock_vault_relay.rs`; the real relay is in the commercial platform), justified in the file header
+
+*** Notes
+    - Design: one implementation for both command groups,
+      =crates/ah-cli/src/credentials/standing_cmd.rs=, glue over =ah_credentials::standing=:
+      =set_standing= writes the record and now appends the audit event itself (so the automatic
+      sources of MRP16 are logged too); =live_automatic_read= (window
+      =LIVE_AUTOMATIC_READ_WINDOW=, one hour), =describe_standing= and =standing_json= serve every
+      surface. The vault write is the one function =vault_accounts::seal_standings=, called by
+      =publish= and, through =publish_standing=, by the verbs; the hub exchange is
+      =standing_hub::share=. =StandingExit= carries exit codes 1, 2 and 3 to =main=.
+    - Spec amended (=specs/Account-Onboarding.md=, § "=ah accounts disable= and =ah accounts
+      enable="): the live automatic read and its one-hour window, enable of an active account a
+      no-op even with =--force=; the "history line" is the audit event (=from= = =to= for a
+      detail change) and a no-op contacts no hub; the verbs seal the local vault entry when it
+      opens without an unanswerable prompt; =disable= touches no *credential* object (the
+      account entry carries the record); the shown forms (UTC date, five-key =standing=,
+      =status= of =ah accounts=, =no: …= availability, =unavailable= JSON availability); the
+      event log file and format; exit 1 for a refused reason or detail, clap's own errors exit 2;
+      the =--json= shapes; the actor's parts. =specs/CLI/credentials.md=: =--json= before the verb
+      and the two list surfaces.
+    - Also run (2026-11-16): =just test-rust-package-focused ah-credentials standing= (9 passed);
+      the =ah-cli= tests on the changed paths (=accounts_standing=, =credentials_status=,
+      =credentials_commands=, =vault_account_credentials_e2e=, =credentials_setup_token_accounts=,
+      =credentials_mint_vault_seal=, =vault_sync_e2e=, =accounts_rotate= and the lib's
+      =standing_cmd=, =credentials::status= and =accounts= units): 188 of 190, then the one this
+      change broke (=credentials_status= expects the new =standing= key, updated) passed on
+      re-run. The other failure, the unit test
+      =credentials::status::tests::the_single_account_view_breaks_the_credentials_down=, expects no
+      =Weekly reset= / =Unspent= lines, which come from =dense::expiry_lines= (EWS5, e2e2b2e7b5e)
+      that this change does not touch: it predates ASC3 and is left to its owner. Clippy on both
+      crates and =prek run --files= on every changed file are clean.
+    - Not done here: =--from-vault= and =--dry-run= are ASC4's (not added to the clap
+      definition).
+    - Review (2026-11-17): accepted. Re-applied and reverted ASC-MUT-1 (disable rewrites the
+      credential file: red in both binary tests at the byte-identical check), ASC-MUT-3 (live
+      read ignored: red at the exit-2 check), ASC-MUT-6 (the detail in the event's =actor=: red
+      at the event's fields), the AVAILABLE cell ignoring the standing (red, "in 21m") and
+      =ah accounts list= printing the registry status (red, "active"). Added the second-device
+      case above (the publish seal was the gap the implementation left open) and an assertion
+      that the event log is mode =0600=. The failing unit test
+      =credentials::status::tests::the_single_account_view_breaks_the_credentials_down= is
+      pre-existing: its expected text has no =Weekly reset= / =Unspent= lines, which
+      =dense::expiry_lines= adds since e2e2b2e7b5e (EWS5), and with no standing record the ASC3
+      paths it runs (=HeldCells::available=, the =Standing= line) print what they printed
+      before. Clap's own parse errors exit =2= for these verbs as for every =ah= command (the
+      amendment in § Exit codes); mapping them to =1= would need a parse hook for two verbs and
+      was not done. Residual: the single view of a non-active account still prints the
+      =Weekly reset= line and the windows' reset times (limit data, not an availability); the
+      =STATUS= column of the =ah accounts list= text is 10 wide and a state such as
+      =payment_expired= overflows it; the live-read check of =enable= reads the record before
+      =set_standing= takes the registry lock, so an automatic read written in between is
+      overridden without =--force= (MRP16 writes the automatic sources).
+    - Review follow-up (2026-11-17): both residual concerns above are resolved.
+      - The =enable= race: the decision moved into the library, under the registry lock it
+        writes under. =ah_credentials::standing::enable_standing= (the operator's =enable=)
+        and =set_standing= share one write path (the private =edit_standing=, which runs a
+        decision on the record read inside =storage::edit_registry_document=); over a live
+        automatic read without =force= it refuses with the typed
+        =Error::LiveAutomaticRead(LiveAutomaticRead)= and writes nothing, with =force= it
+        records =detail = "forced over <state>"=, and an active account is a no-op as before.
+        The CLI calls it and maps that error to exit =2= with the same message; the audit
+        event is unchanged (appended by the one write path for a real change).
+        =clear_standing= stays unconditional, for an automatic source's =active= answer.
+        Tests (=crates/ah-credentials/tests/account_standing_concurrency.rs=):
+        =standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorded= (the refusal leaves
+        =accounts.toml= and the event log byte-for-byte; the forced record and its event; the
+        no-op; a read older than the window) and, on Linux,
+        =standing_enable_decides_on_the_record_written_while_it_waited_for_the_lock=: the test holds
+        the registry lock, starts the enable, waits until the enable holds its own descriptor
+        of the lock file (=/proc/self/fd=), lands the automatic write and releases the lock;
+        the enable must refuse. Mutation: a pre-lock =load_registry= check in
+        =enable_standing= (the old shape) turns it red (the enable overrides =suspended=).
+      - The list column: =ah accounts list= sizes each text column to its widest cell
+        (=accounts::list_lines=, never narrower than the old 32/10), so =payment_expired= and
+        =credential_revoked= rows stay aligned. =test_standing_shown_by_list_show_and_json=
+        adds a =credential_revoked= account and asserts the three columns start at the same
+        place on every row; the fixed =10= width turns it red.
 
 ** ASC4: =enable --from-vault=, the restore of an account in the vault and in no registry (OB11)
    :PROPERTIES:
@@ -187,7 +269,7 @@
 *** Verification
     - test_name: test_enable_from_vault_registers_a_sealed_unlisted_account
       file: crates/ah-cli/tests/accounts_standing.rs
-      description: ASC-T-8 and ASC-T-9: a temp vault with a sealed account and credential object in the shape of acct_simeon-paunov_claude.json (generated, no real secret) and no registry entry is re-registered by --from-vault; no secret in any output; a missing, a retired and an identity-mismatched object are refused; a locked vault does not guess; --dry-run changes nothing.
+      description: ASC-T-8 and ASC-T-9: a temp vault with a sealed account and credential object in the shape of acct_account-A_claude.json (generated, no real secret) and no registry entry is re-registered by --from-vault; no secret in any output; a missing, a retired and an identity-mismatched object are refused; a locked vault does not guess; --dry-run changes nothing.
       status: pending
       allowed_mocks: none
       falsifying_mutation: ASC-MUT-5 (the entry is written without reading the object, or a retired object is accepted) turns it red.
@@ -205,8 +287,8 @@
     - [ ] The commits are on agents; agent-upgrades takes them into the next Agent Harbor pin
       (the hub and the proxy are deployed through the infra repository's deploy agent).
     - [ ] On the operator's Mac, with the vault passphrase typed by the operator in a split
-      pane (=fleet-campaign ask-creds=): =ah accounts enable simeon-paunov --from-vault=
-      (payment renewed) and =ah accounts disable zahary-karadjov-agent-harbor-dev --reason
+      pane (=fleet-campaign ask-creds=): =ah accounts enable account-A --from-vault=
+      (payment renewed) and =ah accounts disable account-B --reason
       payment_expired --detail "payment method expired"=; both read back with =ah accounts show=
       on a second device and in the hub.
     - [ ] MRP16 is told the record exists (its executor reuses it).
@@ -214,7 +296,7 @@
 *** Verification
     - test_name: manager check
       file: n/a
-      description: the two accounts show the right standing on the operator's Mac, a second device and the hub, and simeon-paunov is listed again.
+      description: the two accounts show the right standing on the operator's Mac, a second device and the hub, and account-A is listed again.
       status: pending
       allowed_mocks: none
 
@@ -223,5 +305,5 @@
    - The operator asked for the two commands on 2026-11-15, preferring =ah accounts= as the
      front door; this plan specifies and builds them. The reason set is the MAS-AREQ8 state
      set; =--reason= takes the state name.
-   - =simeon-paunov= is not a Pro (lower-limit) account, so no cap concern follows from
+   - =account-A= is not a Pro (lower-limit) account, so no cap concern follows from
      re-enabling it.

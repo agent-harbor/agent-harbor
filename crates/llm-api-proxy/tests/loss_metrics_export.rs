@@ -26,6 +26,15 @@
 //!   is made by live `403` traffic, which `remote_org_refusal_recheck.rs`
 //!   already covers end to end. Here it supplies the fault span that makes a
 //!   window `unreachable` while no standing source exists.
+//! - **`ScriptedHub`** (the zero-born and pruned-history tests) is the same
+//!   stand-in with histories the test edits between scrapes: the hub's
+//!   pruning (AL18) is the thing under test, and a real hub cannot be told to
+//!   prune on cue. Its rows are the fixture's rows shifted by whole weeks.
+//! - **`prom_increase`** reimplements, in a dozen lines, what Prometheus'
+//!   `increase()` does with two scrapes of a counter (a series absent from the
+//!   first has no base and yields nothing; a rise yields the difference; a fall
+//!   is a reset and yields the new value). The same rule was checked against
+//!   the real `promtool` (see the LSM2 notes of the plan).
 //! - **The clock** is the `now_ms` the feed is given, and the
 //!   `generated_at_ms` of the rendered status: the at-risk test moves both
 //!   through fixed instants around the fixture's reset.
@@ -39,7 +48,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ah_credentials::account_health::{
     AccountHealthRecord, HealthState, SecondChannelOutcome, SecondChannelResult, UnhealthyCause,
 };
-use ah_credentials::unspent_loss::{LimitHistorySource, MAX_SERIES};
+use ah_credentials::unspent_loss::{
+    EndedWindow, LimitHistorySource, LossLedger, LossTotals, MAX_SERIES, Outcome, WindowClass,
+};
 use ah_rest_api_contract::AccountLimitHistory;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -706,4 +717,415 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
         assert_eq!(lost(&text, "acct-05"), loss_once, "the loss moved again");
         assert_eq!(ended_loss(&text, "acct-05"), 1.0, "the window ended twice");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-born series and the pruned-history guard (LSM2 follow-up, 2026-11-17;
+// LOSS-AREQ1, LOSS-INV2, LOSS-INV3, LOSS-T-4, LOSS-T-5, "every counter never
+// decreases").
+// ---------------------------------------------------------------------------
+
+type Sample = (String, BTreeMap<String, String>, f64);
+
+const WEEK_MS: i64 = 7 * 24 * HOUR_MS;
+
+/// A series' identity in a scrape: family and sorted labels.
+fn series_id(sample: &Sample) -> String {
+    format!("{} {:?}", sample.0, sample.1)
+}
+
+/// What `increase()` over the two scrapes `before` and `after` gives for each
+/// series that has a sample in both: the rise, or the new value after a
+/// reset. A series born in `after` has no base and is absent from the result
+/// (https://prometheus.io/docs/prometheus/latest/querying/functions/#increase).
+fn prom_increase(before: &[Sample], after: &[Sample]) -> BTreeMap<String, f64> {
+    let base: BTreeMap<String, f64> = before.iter().map(|s| (series_id(s), s.2)).collect();
+    after
+        .iter()
+        .filter_map(|s| {
+            let id = series_id(s);
+            let was = *base.get(&id)?;
+            Some((id, if s.2 >= was { s.2 - was } else { s.2 }))
+        })
+        .collect()
+}
+
+/// The hub of the fixture's lossy account with two weekly windows (one a week
+/// before the other), each ending with 0.38 unspent, plus whatever the test
+/// removes from it later.
+struct ScriptedHub {
+    histories: std::sync::Mutex<BTreeMap<String, AccountLimitHistory>>,
+}
+
+impl ScriptedHub {
+    /// `accounts` each replay the fixture's weekly loss history twice: the
+    /// window ending at `reset_ms` and the one a week before it.
+    fn new(fixture: &Fixture, accounts: &[&str], windows: usize) -> Self {
+        let template = fixture
+            .entries
+            .iter()
+            .map(|entry| &entry.history)
+            .find(|h| h.account_id == "claude:acct-loss" && h.window_kind == "weekly")
+            .expect("the recorded loss history");
+        let histories: BTreeMap<String, AccountLimitHistory> = accounts
+            .iter()
+            .map(|name| {
+                let mut history = template.clone();
+                history.account_id = format!("claude:{name}");
+                history.rows = (0..windows as i64)
+                    .rev()
+                    .flat_map(|back| {
+                        template.rows.iter().cloned().map(move |mut row| {
+                            row.observed_at_ms -= back * WEEK_MS;
+                            row.reset_at_ms = row.reset_at_ms.map(|at| at - back * WEEK_MS);
+                            row.observation_id = format!("{}-{back}", row.observation_id);
+                            row
+                        })
+                    })
+                    .collect();
+                (history.account_id.clone(), history)
+            })
+            .collect();
+        Self {
+            histories: histories.into(),
+        }
+    }
+
+    /// The hub prunes the oldest window of `account` (AL18 retention).
+    fn prune_oldest_window(&self, account: &str, reset_ms: i64) {
+        let mut all = self.histories.lock().unwrap();
+        let history = all.get_mut(&format!("claude:{account}")).unwrap();
+        history.rows.retain(|row| row.reset_at_ms == Some(reset_ms));
+    }
+
+    /// The hub prunes everything of `account`.
+    fn prune_all(&self, account: &str) {
+        let mut all = self.histories.lock().unwrap();
+        all.get_mut(&format!("claude:{account}")).unwrap().rows.clear();
+    }
+}
+
+impl LimitHistorySource for ScriptedHub {
+    fn history<'a>(
+        &'a self,
+        account_id: &'a str,
+        window_kind: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<AccountLimitHistory>> {
+        Box::pin(async move {
+            let all = self.histories.lock().unwrap();
+            match all.get(account_id) {
+                Some(history) if window_kind == "weekly" => Ok(history.clone()),
+                Some(history) => Ok(AccountLimitHistory {
+                    window_kind: window_kind.to_string(),
+                    rows: Vec::new(),
+                    ..history.clone()
+                }),
+                None => anyhow::bail!("no history of {account_id}"),
+            }
+        })
+    }
+}
+
+/// A Claude account with one weekly window, named `name`.
+fn weekly_account(name: &str, now_ms: i64) -> AccountStatus {
+    let mut account = fleet(now_ms).remove(0);
+    account.account = name.to_string();
+    account.windows.retain(|window| window.window_kind == "weekly");
+    account
+}
+
+/// One scrape: collect and render.
+async fn scrape(feed: &LossFeed, accounts: &[AccountStatus], now_ms: i64) -> Vec<Sample> {
+    let loss = feed
+        .collect(&LossInputs {
+            accounts,
+            health: &[],
+            now_ms,
+        })
+        .await;
+    samples(&exposition(loss, accounts.to_vec(), now_ms))
+}
+
+fn find<'a>(
+    found: &'a [Sample],
+    family: &str,
+    account: &str,
+    label: (&str, &str),
+) -> Option<&'a f64> {
+    found
+        .iter()
+        .find(|(name, labels, _)| {
+            name == family
+                && labels["account"] == account
+                && labels["window"] == "weekly"
+                && labels.get(label.0).map(String::as_str) == Some(label.1)
+        })
+        .map(|(_, _, value)| value)
+}
+
+/// The first loss of a series is visible to `increase()`: every series is
+/// exported at 0 before any window ended, so the scrape that first shows 0.38
+/// has a base to rise from. The control is the same loss seen by a series that
+/// was born at its value, which `increase()` cannot see.
+#[tokio::test]
+async fn test_the_first_loss_of_a_series_is_visible_to_increase() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let reset = fixture.reset_ms;
+    // One window only: it ends at `reset`, with 0.38 unspent and no limit.
+    let hub = Arc::new(ScriptedHub::new(&fixture, &["acct-first"], 1));
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    let accounts = vec![weekly_account("acct-first", reset)];
+
+    // Before the reset: the window is still open, nothing has been lost.
+    let before = scrape(&feed, &accounts, reset - HOUR_MS).await;
+    // Vacuity guard: the series exist at 0 now, both families, and the
+    // outcomes the dashboards sum (LOSS-AREQ1).
+    let expired = ("cause", "expired");
+    assert_eq!(
+        find(&before, ULL_FAMILIES[0], "acct-first", expired),
+        Some(&0.0)
+    );
+    for outcome in ["loss", "spent", "limited", "unknown", "unreachable"] {
+        assert_eq!(
+            find(&before, ULL_FAMILIES[1], "acct-first", ("outcome", outcome)),
+            Some(&0.0),
+            "outcome {outcome} is not born at 0"
+        );
+    }
+
+    // After the reset, past the refresh interval.
+    let after = scrape(&feed, &accounts, reset + HOUR_MS).await;
+    let rose = prom_increase(&before, &after);
+    let loss = |text: &[Sample]| find(text, ULL_FAMILIES[0], "acct-first", expired).copied();
+    assert!(
+        (loss(&after).expect("series") - 0.38).abs() < 1e-9,
+        "{after:?}"
+    );
+    let id = |family: &str, label: (&str, &str)| {
+        series_id(
+            &after
+                .iter()
+                .find(|(name, labels, _)| {
+                    name == family
+                        && labels["account"] == "acct-first"
+                        && labels[label.0] == label.1
+                })
+                .cloned()
+                .expect("series"),
+        )
+    };
+    let seen = rose[&id(ULL_FAMILIES[0], expired)];
+    assert!(
+        (seen - 0.38).abs() < 1e-9,
+        "increase() saw {seen}, not 0.38"
+    );
+    assert_eq!(rose[&id(ULL_FAMILIES[1], ("outcome", "loss"))], 1.0);
+
+    // Control: the same loss on a process that first saw the account after the
+    // window ended (a series born at 0.38) has no base, so increase() has
+    // nothing to say about it. This is the defect the zero-born series cure.
+    let late = LossFeed::default();
+    assert!(late.set_history_source(hub));
+    let born_late = scrape(&late, &accounts, reset + HOUR_MS).await;
+    assert!(
+        prom_increase(&[], &born_late).is_empty(),
+        "a series without a base must give no increase"
+    );
+    assert!((loss(&born_late).expect("series") - 0.38).abs() < 1e-9);
+}
+
+/// A hub that prunes its history lowers no exported value, in either family,
+/// whether it prunes one window of an account or everything of another, and
+/// the five-minute cache serves the same values in between. The control is a
+/// process started after the pruning (a restart), whose recomputed totals are
+/// lower: the limit the exporter cannot remove without state outside the hub
+/// (MAS-INV29).
+#[tokio::test]
+async fn test_a_pruned_history_never_lowers_an_exported_counter() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let reset = fixture.reset_ms;
+    let now = reset + HOUR_MS;
+    let hub = Arc::new(ScriptedHub::new(
+        &fixture,
+        &["acct-a", "acct-b", "acct-c"],
+        2,
+    ));
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    let accounts: Vec<_> = ["acct-a", "acct-b", "acct-c", "acct-unread"]
+        .iter()
+        .map(|name| weekly_account(name, now))
+        .collect();
+    let expired = ("cause", "expired");
+    let lost = ("outcome", "loss");
+
+    let first = scrape(&feed, &accounts, now).await;
+    // Vacuity guard: two windows ended with 0.38 each, and the account whose
+    // history cannot be read has no series (LOSS-INV1).
+    for name in ["acct-a", "acct-b", "acct-c"] {
+        let ratio = *find(&first, ULL_FAMILIES[0], name, expired).expect("series");
+        assert!((ratio - 0.76).abs() < 1e-9, "{name}: {ratio}");
+        assert_eq!(find(&first, ULL_FAMILIES[1], name, lost), Some(&2.0));
+    }
+    assert!(first.iter().all(|(_, labels, _)| labels["account"] != "acct-unread"));
+
+    // The hub prunes the older window of `acct-a` and all of `acct-b`.
+    hub.prune_oldest_window("acct-a", reset);
+    hub.prune_all("acct-b");
+
+    // Inside the refresh interval: the cache answers.
+    let cached = scrape(&feed, &accounts, now + 1_000).await;
+    assert_eq!(cached, first);
+    // After it: the hub is read again and the recomputation is lower.
+    let second = scrape(&feed, &accounts, now + REFRESH_INTERVAL_MS + 1).await;
+    for (family, labels, value) in &first {
+        let id = series_id(&(family.clone(), labels.clone(), *value));
+        let now_value = second
+            .iter()
+            .find(|s| series_id(s) == id)
+            .unwrap_or_else(|| panic!("series vanished: {id}"))
+            .2;
+        assert!(now_value >= *value, "{id} fell from {value} to {now_value}");
+    }
+    // No decrease means no reset for Prometheus: the increase is 0 everywhere
+    // in the pruned family, not the recomputed value.
+    assert!(prom_increase(&first, &second).values().all(|rise| *rise == 0.0));
+
+    // Control: a process started after the pruning computes less, which is
+    // what a restart exposes (see the module docs of `loss_metrics`).
+    let restarted = LossFeed::default();
+    assert!(restarted.set_history_source(hub));
+    let fresh = scrape(&restarted, &accounts, now + REFRESH_INTERVAL_MS + 1).await;
+    let fresh_a = find(&fresh, ULL_FAMILIES[0], "acct-a", expired).copied().unwrap();
+    assert!(
+        (fresh_a - 0.38).abs() < 1e-9,
+        "a restart recomputes from what the hub holds"
+    );
+    assert_eq!(find(&fresh, ULL_FAMILIES[0], "acct-b", expired), Some(&0.0));
+}
+
+/// The ledger keeps the `claimed` and the `expired` series apart and keeps
+/// both, and the outcome counts, when a recomputation holds less (LOSS-T-5).
+#[test]
+fn test_the_ledger_keeps_the_claimed_and_expired_split_monotone() {
+    let window = |outcome, unspent, claimed| EndedWindow {
+        agent: "claude".to_string(),
+        account: "acct-x".to_string(),
+        window: WindowClass::Weekly,
+        reset_at_ms: 0,
+        ended_at_ms: 0,
+        u_end: Some(1.0 - unspent),
+        unspent: Some(unspent),
+        outcome,
+        claimed,
+        standing: None,
+    };
+    let big = LossTotals::from_windows(&[
+        window(Outcome::Loss, 0.4, false),
+        window(Outcome::Loss, 0.2, false),
+        window(Outcome::Spent, 0.5, true),
+    ]);
+    let small = LossTotals::from_windows(&[window(Outcome::Loss, 0.2, false)]);
+    let ledger = LossLedger::default();
+    let first = ledger.absorb(&big);
+    let second = ledger.absorb(&small);
+    assert_eq!(first, second, "a smaller recomputation lowered something");
+    let x =
+        |totals: &LossTotals, cause| totals.ratio("claude", "acct-x", WindowClass::Weekly, cause);
+    assert!((x(&second, "expired") - 0.6).abs() < 1e-9);
+    assert!((x(&second, "claimed") - 0.5).abs() < 1e-9);
+    assert_eq!(
+        second.ended("claude", "acct-x", WindowClass::Weekly, Outcome::Loss),
+        2
+    );
+    // The series an emptied history no longer has survive too.
+    assert_eq!(first, ledger.absorb(&LossTotals::default()));
+}
+
+/// Zero-born series respect the 400-series bound (LOSS-INV3): the fleet of 33
+/// accounts with a weekly and a 5-hour window (66 account-windows) is seeded
+/// with six of the seven series each (396), and with a third, `other`, window
+/// per account (99 account-windows) the seeding gives way to four levels (396)
+/// instead of exceeding the bound.
+#[tokio::test]
+async fn test_zero_born_series_stay_within_the_series_bound() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let hub = Arc::new(FixtureHub::new(&fixture));
+    hub.pruned.store(true, Ordering::SeqCst); // no window ever ended: zero-born only
+    let now = fixture.now_ms;
+
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    let accounts = fleet(now);
+    let found = scrape(&feed, &accounts, now).await;
+    assert_eq!(found.len(), 66 * 6, "six levels of 66 account-windows");
+    assert!(found.iter().all(|(_, _, value)| *value == 0.0));
+    assert!(
+        found
+            .iter()
+            .all(|(_, labels, _)| labels.get("cause").map(String::as_str) != Some("claimed"))
+    );
+    assert!(found.len() <= MAX_SERIES);
+
+    let mut three_kinds = fleet(now);
+    for account in &mut three_kinds {
+        let mut other = account.windows[0].clone();
+        other.window_kind = "per_minute".to_string();
+        account.windows.push(other);
+    }
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub));
+    let found = scrape(&feed, &three_kinds, now).await;
+    assert_eq!(found.len(), 99 * 4, "four levels of 99 account-windows");
+    assert!(found.len() <= MAX_SERIES);
+    // The expired loss is the first level: every account-window has it.
+    let expired = found
+        .iter()
+        .filter(|(family, labels, _)| family == ULL_FAMILIES[0] && labels["cause"] == "expired")
+        .count();
+    assert_eq!(expired, 99);
+}
+
+/// A fleet that grows after the first scrape keeps every series it exported
+/// (a granted level is never taken back, so nothing flaps) and the accounts
+/// that arrive later are seeded only as far as the bound still allows: the
+/// total stays at or under [`MAX_SERIES`] instead of growing with the fleet.
+#[tokio::test]
+async fn test_a_growing_fleet_keeps_its_series_and_the_bound() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let hub = Arc::new(FixtureHub::new(&fixture));
+    hub.pruned.store(true, Ordering::SeqCst);
+    let now = fixture.now_ms;
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub));
+
+    let accounts = fleet(now);
+    let first = scrape(&feed, &accounts, now).await;
+    assert_eq!(first.len(), 66 * 6);
+
+    // Eleven more accounts (22 account-windows) join before the next refresh.
+    let mut grown = accounts.clone();
+    for (index, template) in accounts.iter().take(11).enumerate() {
+        let mut account = template.clone();
+        account.account = format!("late-{index:02}");
+        grown.push(account);
+    }
+    let second = scrape(&feed, &grown, now + REFRESH_INTERVAL_MS + 1).await;
+    let ids: std::collections::BTreeSet<String> = second.iter().map(series_id).collect();
+    for sample in &first {
+        assert!(
+            ids.contains(&series_id(sample)),
+            "a series of the first scrape vanished: {sample:?}"
+        );
+    }
+    assert!(second.len() <= MAX_SERIES, "{} series", second.len());
+    assert!(
+        grown.iter().take(33).all(|account| second
+            .iter()
+            .filter(|(_, labels, _)| labels["account"] == account.account)
+            .count()
+            == 12),
+        "the accounts of the first scrape lost or gained series"
+    );
 }

@@ -285,7 +285,10 @@ async fn record_ahr_session_within_phase_budget(
 ) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir, PathBuf)> {
     for attempt in 1..=AHR_CAPTURE_MAX_ATTEMPTS {
         let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
-        let capture = tokio::time::timeout(remaining, record_ahr_session(scenario_file))
+        // Boxed, as the cell arms are: the capture builds the REST server's
+        // whole state on the polling thread, and its future overflows the
+        // test thread's 2 MiB stack when it is held inline.
+        let capture = tokio::time::timeout(remaining, Box::pin(record_ahr_session(scenario_file)))
             .await
             .with_context(|| {
             format!(
@@ -538,13 +541,15 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
         ..Default::default()
     };
 
-    let deps = DefaultServerDependencies::new(config.clone())
+    let deps = Box::pin(DefaultServerDependencies::new(config.clone()))
         .await
         .context("Failed to create server dependencies")?;
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state).await.context("Failed to create server")?;
+    let server = Box::pin(Server::with_state(config, state))
+        .await
+        .context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -660,7 +665,7 @@ async fn record_ahr_session(
     let recordings_dir = temp_dir.path().join("recordings");
     let db_path = temp_dir.path().join("capture.sqlite");
 
-    let server = start_test_server(&db_path, &recordings_dir).await?;
+    let server = Box::pin(start_test_server(&db_path, &recordings_dir)).await?;
     let api_url = server.url();
     tracing::info!("REST server started at {}", api_url);
 

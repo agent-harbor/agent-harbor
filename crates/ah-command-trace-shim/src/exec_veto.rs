@@ -410,15 +410,20 @@ fn write_refusal(args: &[Vec<u8>], reason: &str) {
 /// Report `EPERM` to the caller of an `exec*` hook: set `errno` and return
 /// `-1`, exactly as a kernel refusal would.
 pub fn eperm() -> libc::c_int {
+    fail_with(libc::EPERM)
+}
+
+/// Fail an `exec*` hook's call with `code`: set `errno` and return `-1`.
+pub fn fail_with(code: libc::c_int) -> libc::c_int {
     // SAFETY: both accessors return a valid pointer to this thread's errno.
     unsafe {
         #[cfg(target_os = "linux")]
         {
-            *libc::__errno_location() = libc::EPERM;
+            *libc::__errno_location() = code;
         }
         #[cfg(target_os = "macos")]
         {
-            *libc::__error() = libc::EPERM;
+            *libc::__error() = code;
         }
     }
     -1

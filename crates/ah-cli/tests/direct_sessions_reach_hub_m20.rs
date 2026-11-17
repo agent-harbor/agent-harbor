@@ -197,6 +197,11 @@ impl Machine {
             // override (`ah_device_id::DEVICE_NAME_ENV`), so the host name a
             // hub records is this test's and not the build machine's.
             .env("AH_DEVICE_NAME", self.device_name())
+            // Each machine here has its own `AH_HOME`, `AH_SOCKET_DIR` and
+            // device id, so by the production rule its daemon is not the
+            // primary one and holds no reverse stream. Mark it primary: the
+            // hub reaches each machine's sessions only through that stream.
+            .env(ah_server::direct_upstream::TEST_DAEMON_IS_PRIMARY_ENV, "1")
             .env_remove("AH_SERVERS_CONFIG")
             .env_remove("AH_API_KEY")
             .env_remove("AH_API_KEY_FILE")
@@ -1079,6 +1084,7 @@ async fn direct_launch_files_file_and_file_diff_are_answered_through_the_hub() -
         "ah session files --server hub must fail as unreachable while the host is offline; {}",
         log.context()
     );
+    end_sessions(&host, &hub, &[session_id.as_str()], &mut log).await?;
     hub_process.stop();
     Ok(())
 }
@@ -1217,6 +1223,7 @@ async fn a_slow_first_capture_says_so_through_the_hub_and_on_the_host() -> Resul
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+    end_sessions(&host, &hub, &[session_id.as_str()], &mut log).await?;
     hub_process.stop();
     Ok(())
 }
@@ -1413,6 +1420,167 @@ async fn participants_and_snapshots_of_a_watched_session_without_snapshots() -> 
     launch.type_line("QUIT")?;
     log.record(format!("the session's terminal:\n{}", launch.screen()));
     drop(launch);
+    hub_process.stop();
+    Ok(())
+}
+
+/// End `session_ids` on `host` and stop its daemon once the hub has seen each
+/// end. A session left running keeps its recorder, which starts the daemon
+/// again after the test stops it, and the suite's daemon check then fails the
+/// run ("outlived the tests that started them"). `QUIT` makes the stand-in
+/// agent exit; asking for it starts the daemon if a test stopped it.
+async fn end_sessions(
+    host: &Machine,
+    hub: &Hub,
+    session_ids: &[&str],
+    log: &mut TestLog,
+) -> Result<()> {
+    for id in session_ids {
+        let output = host.run(&["session", "prompt", id, "QUIT"], log)?;
+        ensure!(output.status.success(), "{}", log.context());
+    }
+    for id in session_ids {
+        wait_for_hub(
+            hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the hub learns the session ended",
+            DEADLINE,
+            log,
+            |body| body["status"].as_str().is_some_and(is_terminal),
+        )
+        .await?;
+    }
+    host.stop_daemon();
+    Ok(())
+}
+
+/// How many lines the agent on `machine` received that are exactly `line`.
+fn received_count(machine: &Machine, line: &str) -> usize {
+    std::fs::read_to_string(&machine.received)
+        .unwrap_or_default()
+        .lines()
+        .filter(|received| received.trim_end_matches('\r') == line)
+        .count()
+}
+
+/// A prompt sent through the hub from another machine reaches a direct
+/// session: the hub relays it down the origin's reverse stream (`prompt`
+/// request) and the origin delivers it as its own `POST
+/// /api/v1/sessions/{id}/prompt` would (specs/REST-Service/API.md § Send
+/// Prompt to Existing Session, "A direct session"). A retry of the same
+/// operation is answered from the origin's journal and not delivered again; the
+/// same operation id with different text is refused, as it is locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_through_the_hub_reaches_a_direct_session_on_another_machine() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "prompt_through_the_hub")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20q")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let (session_id, _) = host.launch_detached(&mut log)?;
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+
+    // The origin's reverse stream may open a moment after the registration:
+    // until it does the hub answers `503 origin_unreachable`, and the caller
+    // retries the same operation, as the landing queue does.
+    let message = "relayed-through-the-hub-7c41";
+    let operation = "m20-relay-7c41";
+    let prompt = [
+        "--json",
+        "session",
+        "prompt",
+        session_id.as_str(),
+        "--server",
+        "hub",
+        "--message",
+        message,
+        "--operation-id",
+        operation,
+    ];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let first = loop {
+        let output = other.run(&prompt, &mut log)?;
+        if output.status.success() {
+            break output;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "ah session prompt --server must deliver to a direct session on another machine; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let answered: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap_or_default();
+    ensure!(
+        answered["accepted"] == true && answered["operationId"] == operation,
+        "the hub must relay the origin's acceptance of the operation, got {answered}; {}",
+        log.context()
+    );
+    ensure!(
+        host.wait_for_received(message, Duration::from_secs(30)),
+        "the agent on the session's machine must receive the prompt sent through the hub; {}",
+        log.context()
+    );
+
+    // The same operation again: the origin's journal answers, and the agent
+    // does not get the message twice.
+    let again = other.run(&prompt, &mut log)?;
+    let replayed: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap_or_default();
+    ensure!(
+        again.status.success() && replayed["operationId"] == operation,
+        "a retry of the same operation must be answered with it, got {replayed}; {}",
+        log.context()
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ensure!(
+        received_count(&host, message) == 1,
+        "a retried operation must be delivered once; {}",
+        log.context()
+    );
+
+    // The same operation id with other text is refused by the origin, and
+    // the refusal is relayed.
+    let changed = other.run(
+        &[
+            "session",
+            "prompt",
+            session_id.as_str(),
+            "--server",
+            "hub",
+            "--message",
+            "a-different-message-7c41",
+            "--operation-id",
+            operation,
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        !changed.status.success()
+            && String::from_utf8_lossy(&changed.stderr).contains("reused with different input"),
+        "reusing an operation id with other text must be refused through the hub; {}",
+        log.context()
+    );
+    ensure!(
+        !host.wait_for_received("a-different-message-7c41", Duration::from_secs(3)),
+        "a refused prompt must not reach the agent; {}",
+        log.context()
+    );
+
+    end_sessions(&host, &hub, &[session_id.as_str()], &mut log).await?;
+    other.stop_daemon();
     hub_process.stop();
     Ok(())
 }
@@ -1760,9 +1928,13 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
     );
     ensure_no_placeholders(&shown_text, &work, "show --server of the bare launch", &log)?;
 
-    for id in [&session_id, &bare_id] {
-        let _ = host.run(&["session", "prompt", id, "QUIT"], &mut log)?;
-    }
+    end_sessions(
+        &host,
+        &hub,
+        &[session_id.as_str(), bare_id.as_str()],
+        &mut log,
+    )
+    .await?;
     hub_process.stop();
     Ok(())
 }

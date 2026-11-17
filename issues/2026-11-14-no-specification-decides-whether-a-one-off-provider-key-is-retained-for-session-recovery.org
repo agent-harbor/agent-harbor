@@ -69,9 +69,11 @@
   automatically when the session is cleaned up. The other two are not taken: (a)
   (variable name only; a session started with a one-off key waits in
   =recovery_blocked= until the owner supplies the key again) and (c) (refuse a
-  one-off key for any launch that needs recovery). The decision does not settle the
-  vault's unlock policy for an unattended launch or the enterprise-permit rule for
-  a key the organisation did not register; both stay open for the operator.
+  one-off key for any launch that needs recovery). On 2026-11-17 the operator added: a launch
+  with a one-off key is refused when the vault is locked, and retaining the key
+  needs its own permit that an organisation can switch off; with the permit off
+  the launch proceeds without retention and warns that the session cannot recover
+  unattended (2026-11-17).
 
 * Agent-authored amendments approved by the operator
 

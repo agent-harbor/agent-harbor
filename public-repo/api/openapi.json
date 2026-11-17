@@ -5306,6 +5306,101 @@
           "reject"
         ]
       },
+      "ApproveBudgetRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/sessions/{id}/approve-budget` and\n`POST /api/v1/tasks/{taskId}/approve-budget`.",
+        "required": [
+          "unit",
+          "mode",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Microdollars for `usd`, tokens for `tokens`.",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetTopUpMode",
+            "description": "Whether the amount is a top-up or the new ceiling."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note, kept in the audit row."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of [`Self::amount`]."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApproveBudgetResponse": {
+        "type": "object",
+        "description": "The answer of an approval that was recorded.",
+        "required": [
+          "overrideId",
+          "scope",
+          "window",
+          "unit",
+          "delta",
+          "newLimit",
+          "spent",
+          "approvedBy",
+          "resumed"
+        ],
+        "properties": {
+          "approvedBy": {
+            "type": "string",
+            "description": "The approving `[[org.people]]` id, or the account (or `owner`) in a\nworkspace with no organization context."
+          },
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, in the unit's integer.",
+            "minimum": 0
+          },
+          "newLimit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The effective ceiling after it.",
+            "minimum": 0
+          },
+          "overrideId": {
+            "type": "string",
+            "description": "The `spend_budget_overrides` audit row."
+          },
+          "resumed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetResumedSession"
+            },
+            "description": "The sessions paused on this ceiling that the approval resumed."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The raised ceiling's scope (`campaign`, `role:<id>`, ...)."
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the window has spent.",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "string",
+            "description": "Its unit."
+          },
+          "window": {
+            "type": "string",
+            "description": "Its window."
+          }
+        }
+      },
       "ApproveSuggestionRequest": {
         "type": "object",
         "description": "Request body for `POST /suggestions/{sid}/approve`. An `editedBody` turns the\napprove into **edit-and-approve** (deliver the edited text).",
@@ -6098,6 +6193,52 @@
             "description": "`per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`."
           }
         }
+      },
+      "BudgetResumedSession": {
+        "type": "object",
+        "description": "One session the approval resumed.",
+        "required": [
+          "sessionId",
+          "status",
+          "woken"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not, when it was not."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "Its status after the approval: `running`, or `paused` when it had no\nlive agent process and its continuation is being launched (it is\n`running` once that process starts)."
+          },
+          "woken": {
+            "type": "boolean",
+            "description": "Whether the waiting agent was handed its continuation."
+          }
+        }
+      },
+      "BudgetTopUpMode": {
+        "type": "string",
+        "description": "Whether [`ApproveBudgetRequest::amount`] is added to the tripped ceiling or\nis the new ceiling.",
+        "enum": [
+          "add",
+          "set"
+        ]
+      },
+      "BudgetTopUpUnit": {
+        "type": "string",
+        "description": "The unit of a top-up; it must be the tripped ceiling's.",
+        "enum": [
+          "usd",
+          "tokens"
+        ]
       },
       "BudgetUnit": {
         "type": "string",
@@ -28184,6 +28325,35 @@
         },
         "additionalProperties": false
       },
+      "SpendApprovalErrorBody": {
+        "type": "object",
+        "description": "The body of a refused approval.",
+        "required": [
+          "error",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "One human sentence saying why and what to do."
+          },
+          "error": {
+            "type": "string",
+            "description": "One of the codes of this module ([`SPEND_ENVELOPE_EXCEEDED`], ...)."
+          },
+          "nextApprover": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpendNextApprover",
+                "description": "Who to ask instead, for an authority or envelope refusal in an\norganization whose chain has a next role."
+              }
+            ]
+          }
+        }
+      },
       "SpendEnvelopeNode": {
         "type": "object",
         "description": "A role's (or person's) spend envelope, from `[org.spend]`.",
@@ -28202,6 +28372,27 @@
           "unlimited": {
             "type": "boolean",
             "description": "`true` for `monthly-usd = \"unlimited\"`; `monthlyUsd` is then absent."
+          }
+        }
+      },
+      "SpendNextApprover": {
+        "type": "object",
+        "description": "The people the caller can turn to instead: the next role of the\n`[org.escalation]` `spend.approve` chain.",
+        "required": [
+          "role",
+          "people"
+        ],
+        "properties": {
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `[[org.people]]` who hold it."
+          },
+          "role": {
+            "type": "string",
+            "description": "The role."
           }
         }
       },

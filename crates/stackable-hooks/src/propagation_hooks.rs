@@ -54,15 +54,20 @@ unsafe fn child_env(envp: *const *mut libc::c_char) -> Result<*mut *mut libc::c_
 /// An `exec*` refused for want of a child environment: `ENOMEM`, as the
 /// kernel reports an exec it has no memory for.
 fn refuse_exec() -> libc::c_int {
+    fail_with(libc::ENOMEM)
+}
+
+/// `-1` with `errno` set to `code`, as an `exec*` reports failure.
+fn fail_with(code: libc::c_int) -> libc::c_int {
     // SAFETY: both accessors return this thread's errno.
     unsafe {
         #[cfg(target_os = "linux")]
         {
-            *libc::__errno_location() = libc::ENOMEM;
+            *libc::__errno_location() = code;
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            *libc::__error() = libc::ENOMEM;
+            *libc::__error() = code;
         }
     }
     -1
@@ -336,6 +341,11 @@ hook! {
         envp: *const *mut libc::c_char,
         flags: libc::c_int
     ) -> libc::c_int => propagate_execveat {
+        // glibc 2.34; on an older C library a caller only reaches this
+        // hook through `dlsym` (`crate::ld_preload::real_exists`).
+        if !crate::real_exists!("execveat") {
+            return fail_with(libc::ENOSYS);
+        }
         if !propagation_hooks_enabled() {
             return call_next!(dirfd, pathname, argv, envp, flags);
         }
@@ -616,6 +626,12 @@ hook! {
         argv: *const *mut libc::c_char,
         envp: *const *mut libc::c_char
     ) -> libc::c_int => propagate_pidfd_spawn {
+        // glibc 2.39; on an older C library a caller only reaches this
+        // hook through `dlsym` (`crate::ld_preload::real_exists`), and the
+        // function returns its error rather than setting `errno`.
+        if !crate::real_exists!("pidfd_spawn") {
+            return libc::ENOSYS;
+        }
         if !propagation_hooks_enabled() {
             return call_next!(pidfd, path, file_actions, attrp, argv, envp);
         }
@@ -642,6 +658,12 @@ hook! {
         argv: *const *mut libc::c_char,
         envp: *const *mut libc::c_char
     ) -> libc::c_int => propagate_pidfd_spawnp {
+        // glibc 2.39; on an older C library a caller only reaches this
+        // hook through `dlsym` (`crate::ld_preload::real_exists`), and the
+        // function returns its error rather than setting `errno`.
+        if !crate::real_exists!("pidfd_spawnp") {
+            return libc::ENOSYS;
+        }
         if !propagation_hooks_enabled() {
             return call_next!(pidfd, file, file_actions, attrp, argv, envp);
         }

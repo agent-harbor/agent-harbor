@@ -23,8 +23,13 @@
  * "No, thank you", "Enter voice mode", "Exit voice mode", the voice-mode text
  * box and `[data-message-role]` messages) and answers a typed message with a
  * text message and a short Web Audio tone, so each branch of the side-channel
- * check (voice kept or ended by typing, no composer, a text-only answer) is
- * chosen by the test, which the real provider never allows. The login check
+ * check (voice kept or ended by typing, no composer, a text-only answer, no
+ * transcript on the page as on chatgpt.com, a transcript without the typed
+ * message) is
+ * chosen by the test, which the real provider never allows. On request it
+ * carries chatgpt.com's voice-mode text box instead (observed 2026-11-17: a
+ * contenteditable `[role="textbox"][aria-label="Type"]`, with a hidden twin
+ * ahead of the shown one), and a hidden twin of the stop control. The login check
  * is a function returning a fixed status where the property tested is the
  * backend's refusal to start voice mode (or the probe's refusal to click) on
  * anything but `authenticated`; the adapters' own `verifyLogin` has its tests
@@ -355,7 +360,10 @@ const SIDE_PAGE = `<!doctype html><html><body>
 <script>
   var q = new URLSearchParams(location.search);
   document.getElementById('no').onclick = function () { document.getElementById('overlay').remove(); };
+  // transcript=none: no message is shown (chatgpt.com's voice mode, 2026-11-17);
+  // user=drop: the assistant's are shown, the typed one is not.
   function add(role, t) {
+    if (q.get('transcript') === 'none' || (role === 'user' && q.get('user') === 'drop')) return;
     var d = document.createElement('div'); d.setAttribute('data-message-role', role); d.textContent = t;
     document.getElementById('msgs').appendChild(d);
   }
@@ -368,14 +376,34 @@ const SIDE_PAGE = `<!doctype html><html><body>
       window.__stream = s;
       var stop = document.createElement('button');
       stop.setAttribute('aria-label', 'Exit voice mode'); stop.textContent = 'x';
-      var ta = document.createElement('textarea'); ta.setAttribute('aria-label', 'How can Grok help?');
-      stop.onclick = function () { stop.remove(); ta.remove(); };
+      // box=chatgpt: chatgpt.com's voice-mode box; twin=hidden: a hidden copy
+      // of the box and of the stop control ahead of the shown ones.
+      function box() {
+        if (q.get('box') !== 'chatgpt') {
+          var t = document.createElement('textarea'); t.setAttribute('aria-label', 'How can Grok help?'); return t;
+        }
+        var d = document.createElement('div'); d.setAttribute('role', 'textbox');
+        d.setAttribute('aria-label', 'Type'); d.contentEditable = 'true'; d.style.minHeight = '20px'; return d;
+      }
+      function valueOf(b) { return b.tagName === 'TEXTAREA' ? b.value : b.textContent; }
+      function clear(b) { if (b.tagName === 'TEXTAREA') b.value = ''; else b.textContent = ''; }
+      var ta = box();
+      var twins = [];
+      if (q.get('twin') === 'hidden') {
+        var tb = box(); tb.style.display = 'none';
+        var ts = document.createElement('button'); ts.setAttribute('aria-label', 'Exit voice mode');
+        ts.textContent = 'x'; ts.style.display = 'none';
+        twins = [ts, tb];
+        document.body.appendChild(ts); document.body.appendChild(tb);
+      }
+      function endVoice() { stop.remove(); ta.remove(); twins.forEach(function (t) { t.remove(); }); }
+      stop.onclick = endVoice;
       document.body.appendChild(stop);
       if (q.get('composer') !== 'none') document.body.appendChild(ta);
       ta.addEventListener('keydown', function (e) {
         if (e.key !== 'Enter') return;
-        e.preventDefault(); var t = ta.value; ta.value = ''; add('user', t);
-        if (q.get('typing') === 'ends-voice') { stop.remove(); }
+        e.preventDefault(); var t = valueOf(ta); clear(ta); add('user', t);
+        if (q.get('typing') === 'ends-voice') { stop.remove(); twins.forEach(function (t) { t.remove(); }); }
         setTimeout(function () { add('assistant', 'Four.'); if (q.get('speak') !== 'no') tone(); }, 200);
       });
     });
@@ -425,8 +453,9 @@ test.describe('provider voice session steps', () => {
     const frame = browser.page.mainFrame();
     const session = await PageVoiceSession.start(frame, SIDE_CONTROLS, { startTimeoutMs: 5000 });
     await expect(browser.page.locator('#overlay')).toHaveCount(0);
-    // Voice mode is on once the page has opened the microphone and shows its stop control.
-    await browser.page.locator(SIDE_CONTROLS.stop[0]).waitFor();
+    // Voice mode is on once the page has opened the microphone and shows its
+    // stop control (the shown one: a hidden twin may come first).
+    await browser.page.locator(SIDE_CONTROLS.stop[0]).filter({ visible: true }).waitFor();
     return { browser, frame, session };
   }
 
@@ -497,13 +526,101 @@ test.describe('provider voice session steps', () => {
         in_conversation: true,
         answered_audibly: true,
         answered_in_text: true,
+        transcript_shown: true,
+        transcript_unknown_reason: null,
         assistant_after: 'Four.',
         problems: [],
       });
       expect(r.sent_at).not.toBeNull();
+      // The page's boxes are evidence: attributes and geometry, never content.
+      expect(r.text_boxes).toContainEqual(
+        expect.objectContaining({
+          tag: 'textarea',
+          ariaLabel: 'How can Grok help?',
+          visible: true,
+        }),
+      );
+      expect(JSON.stringify(r.text_boxes)).not.toContain('two plus two');
       await session.stop();
     } finally {
       await browser.close();
+    }
+  });
+
+  test("chatgpt.com's voice-mode box is found and typed into behind a hidden twin", async () => {
+    test.setTimeout(60_000);
+    // The ChatGPT composer candidates as providers.ts has them; the page's
+    // other controls are the stand-in's.
+    const controls: VoiceModeControls = {
+      ...SIDE_CONTROLS,
+      composer: voiceModeControlsFor('chatgpt').composer,
+    };
+    const { browser, frame, session } = await startedSession('?box=chatgpt&twin=hidden');
+    try {
+      const r = await typeDuringVoice(frame, controls, 'what is two plus two', { waitMs: 8000 });
+      expect(r).toMatchObject({
+        composer: '[role="textbox"][aria-label="Type"]',
+        voice_active_before: true,
+        voice_active_after: true,
+        in_conversation: true,
+        answered_audibly: true,
+        answered_in_text: true,
+        assistant_after: 'Four.',
+        problems: [],
+      });
+      // Both boxes are recorded, the hidden one first, as chatgpt.com showed them.
+      const typeBoxes = (r.text_boxes ?? []).filter(b => b.ariaLabel === 'Type');
+      expect(typeBoxes.map(b => b.visible)).toEqual([false, true]);
+      expect(typeBoxes[1]).toMatchObject({ role: 'textbox', tag: 'div', contentEditable: true });
+      expect(typeBoxes[1].rect.width).toBeGreaterThan(0);
+      // Ending voice clicks the shown stop control, not its hidden twin.
+      await session.stop();
+      await expect(browser.page.locator(SIDE_CONTROLS.stop[0])).toHaveCount(0);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test('no transcript on the page is unknown, not false; a transcript without the message is false', async () => {
+    test.setTimeout(60_000);
+    for (const [query, expected] of [
+      [
+        // chatgpt.com's voice mode on 2026-11-17: answered aloud, no message shown.
+        '?transcript=none',
+        {
+          voice_active_after: true,
+          answered_audibly: true,
+          in_conversation: null,
+          answered_in_text: null,
+          transcript_shown: false,
+          assistant_after: null,
+        },
+      ],
+      [
+        '?user=drop',
+        {
+          answered_audibly: true,
+          in_conversation: false,
+          answered_in_text: true,
+          transcript_shown: true,
+          transcript_unknown_reason: null,
+        },
+      ],
+    ] as const) {
+      const { browser, frame, session } = await startedSession(query);
+      try {
+        const r = await typeDuringVoice(frame, SIDE_CONTROLS, 'what is two plus two', {
+          waitMs: 3000,
+        });
+        expect(r, query).toMatchObject(expected);
+        if (query === '?transcript=none')
+          expect(r.transcript_unknown_reason).toMatch(
+            /no transcript message .*\[data-message-role="user"\].* cannot be read/,
+          );
+        await session.stop();
+      } finally {
+        await browser.close();
+      }
     }
   });
 
@@ -517,7 +634,13 @@ test.describe('provider voice session steps', () => {
       ['?speak=no', { voice_active_after: true, answered_audibly: false, answered_in_text: true }],
       [
         '?composer=none',
-        { composer: null, sent_at: null, in_conversation: false, voice_active_after: true },
+        {
+          composer: null,
+          sent_at: null,
+          in_conversation: false,
+          transcript_shown: null,
+          voice_active_after: true,
+        },
       ],
     ] as const) {
       const { browser, frame } = await startedSession(query);
@@ -577,7 +700,7 @@ test.describe('the observed provider voice-mode controls', () => {
     expect(chatgpt.composer).toContain('[role="textbox"][aria-label*="Chat with ChatGPT"]');
     // "Dictate" is speech-to-text, not voice mode: no candidate may match it.
     expect(chatgpt.start.some(s => /dictat/i.test(s))).toBe(false);
-    // Seen, but still unverified as a whole: no transcript, and the side channel failed.
+    // Seen, but still unverified as a whole: no transcript (see providers.ts).
     expect(chatgpt.verification).toMatchObject({ status: 'unverified', observedAt: '2026-11-17' });
   });
 

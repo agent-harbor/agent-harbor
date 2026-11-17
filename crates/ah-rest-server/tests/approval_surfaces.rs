@@ -43,7 +43,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ah_approval_surface::testkit::{Browser, FixtureShop, OTHER_HOST, SHOP_HOST};
+use ah_approval_surface::testkit::{
+    Browser, FixtureShop, OTHER_HOST, SHOP_HOST, START_PAGE_WAIT, wait_for_start_page,
+};
 use ah_approval_surface::{CdpPageDriver, PageDriver, PaymentDetails, PaymentMethod};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{LoginRequestFilter, LoginRequestStore, TenantContext};
@@ -635,12 +637,9 @@ impl World {
         // The person's view of the page and the test's: a session of its own
         // over the browser's pipe.
         let mut peek = browser.driver().await.expect("attach to Chromium");
-        for _ in 0..100 {
-            if peek.url().await.is_ok_and(|u| u.contains(SHOP_HOST)) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        wait_for_start_page(&mut peek, SHOP_HOST, &shop, START_PAGE_WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
         Self {
             harness,
             shop,

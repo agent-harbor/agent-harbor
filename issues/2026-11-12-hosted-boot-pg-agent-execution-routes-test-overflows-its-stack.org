@@ -65,3 +65,15 @@
   with =PlatformMigration= ("shared crypto executor role privileges or
   membership drifted"), the cascade described above and in
   =issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=.
+
+* Additional evidence, 2026-11-17 (=origin/agents= =739491efcd=)
+
+  A third test of the same class overflows on an unmodified
+  =origin/agents= =739491efcd=, the base before the Public-Telemetry-Badges M4
+  landing (=3bc00c690f=), run alone with =--test-threads 1=:
+  =hosted_boot_pg::real_hosted_byo_task_command_roundtrip_uses_restricted_roles=
+  (=SIGABRT= after about 149 s, "has overflowed its stack"). The overflow
+  therefore predates that landing; M4 did not introduce it. The run was
+  =just test-rust-package-focused ah-rest-server --test-threads 1 -E
+  'binary(hosted_boot_pg) & test(=real_hosted_byo_task_command_roundtrip_uses_restricted_roles)'=
+  with =CARGO_INCREMENTAL=0= and =CARGO_BUILD_JOBS=8=.

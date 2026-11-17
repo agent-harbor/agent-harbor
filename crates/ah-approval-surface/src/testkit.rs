@@ -205,6 +205,67 @@ impl Drop for FixtureShop {
     }
 }
 
+/// How long a test waits for a just-started Chromium to answer over its pipe.
+///
+/// Longer than the server's own wait because of where tests run: the test
+/// runner gives every run a fresh `XDG_CACHE_HOME`, so the first Chromium of a
+/// run builds the fontconfig cache there before it answers anything. On a
+/// loaded host that took 15 to 30 s (measured on home-pc, 2026-11-17, where a
+/// 30 s wait failed the first test of a run with "did not answer in time");
+/// every later Chromium of the run starts in about a second.
+pub const TEST_ATTACH_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a test waits for the start page to load once Chromium answers.
+pub const START_PAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait until the page `driver` drives is at an address containing
+/// `address_part` and `shop` has received a request, so a test drives the
+/// fixture page and not a page that never loaded.
+///
+/// The error says what was seen, so a page that never loaded is reported as
+/// that rather than as a missing element or an insecure origin later on. A
+/// Chromium that connects to the shop and then sends nothing is the signature
+/// of a browser blocked on the desktop keyring (a locked login keyring holds
+/// up its cookie store, and every request waits for the cookie store), which
+/// `--password-store=basic` in [`crate::browser::surface_browser_args`]
+/// prevents.
+pub async fn wait_for_start_page(
+    driver: &mut crate::cdp::CdpPageDriver,
+    address_part: &str,
+    shop: &FixtureShop,
+    within: Duration,
+) -> Result<(), String> {
+    use crate::driver::PageDriver;
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let url = driver.url().await;
+        let received = shop.received().len();
+        if received > 0 && url.as_ref().is_ok_and(|u| u.contains(address_part)) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let at = match url {
+                Ok(url) => format!("is at {url}"),
+                Err(error) => format!("cannot be read ({error})"),
+            };
+            let hint = if received == 0 {
+                "; the fixture shop received no request at all, so Chromium never asked \
+                 for the page (a browser that connects and then sends nothing is what a \
+                 locked desktop keyring does to one without --password-store=basic)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "the start page did not load: after {} s the page {at}, not an address \
+                 containing {address_part}, and the fixture shop received {received} \
+                 request(s){hint}",
+                within.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A headless Chromium hosting a surface, started the way the server starts
 /// one (driven over its debugging pipe, [`crate::browser::SurfaceBrowser`]),
 /// killed on drop.
@@ -267,9 +328,9 @@ impl Browser {
     }
 
     /// A driver attached to the browser's page (each call attaches a new
-    /// session over the same pipe).
+    /// session over the same pipe), waiting up to [`TEST_ATTACH_WAIT`].
     pub async fn driver(&self) -> Result<crate::cdp::CdpPageDriver, String> {
-        self.surface.driver(Duration::from_secs(30)).await.map_err(|e| e.to_string())
+        self.surface.driver(TEST_ATTACH_WAIT).await.map_err(|e| e.to_string())
     }
 
     /// The browser itself: its process and its pipe.

@@ -546,9 +546,14 @@ pub struct SwitchableSession {
     /// Where the palette was drawn by the last render, for click-outside.
     palette_rect: Option<Rect>,
     /// The one open status-row popup (`specs/Session-Viewer-Status-Bar.md`
-    /// SVSB-AREQ11): the context breakdown, the cost popup or a contributed
-    /// widget's panel. While it is open it takes every key and every click.
+    /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
+    /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The version popup's sources and its requests
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12): the local version
+    /// the leader-mode row's version item shows, and the hubs asked when the
+    /// popup opens.
+    versions: crate::view_model::version_popup::VersionPopupModel,
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ9).
     status_widgets: crate::status_widgets::StatusWidgetHost,
@@ -729,6 +734,7 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             inbox: None,
             frame_cursor: FrameCursor::default(),
@@ -875,6 +881,51 @@ impl SwitchableSession {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
     }
 
+    /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Version popup).
+    pub fn version_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Version)
+    }
+
+    /// Open the version popup over either view (SVSB-AREQ12): a click on the
+    /// leader-mode row's version item, the leader followed by
+    /// `keys:show-version-popup` (`v`), or the palette's "Show the Agent
+    /// Harbor versions". Opening asks the daemon for its hubs and each hub
+    /// for its version.
+    pub fn open_version_popup(&mut self) {
+        self.status_popup = Some(crate::view::version_popup::version_popup());
+        self.versions.open();
+    }
+
+    /// The version popup's sources and the state of its requests.
+    pub fn version_popup(&self) -> &crate::view_model::version_popup::VersionPopupModel {
+        &self.versions
+    }
+
+    /// Set what the version popup and the version item show besides the
+    /// hubs: the local version the `ah` binary hands over, the daemon whose
+    /// hubs are listed, and the agent CLI's recorded version.
+    pub fn set_version_sources(
+        &mut self,
+        sources: crate::view_model::version_popup::VersionSources,
+    ) {
+        self.versions.set_sources(sources);
+        self.refresh_live_status();
+    }
+
+    /// Whether a hub or the daemon answered the version popup since the last
+    /// check: the live loop redraws the popup.
+    pub fn version_popup_changed(&self) -> bool {
+        self.versions.changed()
+    }
+
+    /// Close the open status-row popup; the version popup's requests still
+    /// awaited are not asked for any more.
+    fn close_status_popup(&mut self) {
+        self.status_popup = None;
+        self.versions.close();
+    }
+
     /// Run what a status-row popup's content key or click target does.
     fn run_popup_action(&mut self, action: PopupAction) {
         match action {
@@ -892,7 +943,7 @@ impl SwitchableSession {
             return LiveKeyOutcome::Consumed;
         };
         match popup.handle_key(&key) {
-            PopupKeyOutcome::Close => self.status_popup = None,
+            PopupKeyOutcome::Close => self.close_status_popup(),
             PopupKeyOutcome::Action(action) => self.run_popup_action(action),
             PopupKeyOutcome::Taken => {}
         }
@@ -906,7 +957,7 @@ impl SwitchableSession {
             return;
         };
         match popup.handle_click(col, row) {
-            PopupClickOutcome::Close => self.status_popup = None,
+            PopupClickOutcome::Close => self.close_status_popup(),
             PopupClickOutcome::Action(action) => self.run_popup_action(action),
             PopupClickOutcome::Taken => {}
         }
@@ -1717,6 +1768,7 @@ impl SwitchableSession {
         // model the `F2` sidebar reads too.
         let status_popup = &mut self.status_popup;
         let usage = self.activity.session_usage();
+        let versions = Some(&self.versions);
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -1754,7 +1806,15 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(f, popup, anchor, usage, status_widgets, theme);
+                        render_status_popup(
+                            f,
+                            popup,
+                            anchor,
+                            usage,
+                            status_widgets,
+                            versions,
+                            theme,
+                        );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                         apply_frame_cursor(f, cursor);
                     }
@@ -1786,7 +1846,15 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(f, popup, anchor, usage, status_widgets, theme);
+                        render_status_popup(
+                            f,
+                            popup,
+                            anchor,
+                            usage,
+                            status_widgets,
+                            versions,
+                            theme,
+                        );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                     }
                     if let Some(palette) = palette {
@@ -2332,6 +2400,13 @@ impl SwitchableSession {
                             self.open_cost_popup_at(at);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // The leader-mode row's version item ends leader
+                        // mode and opens the version popup (SVSB-AREQ12).
+                        SessionViewerMouseAction::OpenVersionPopup => {
+                            self.leader_pending = false;
+                            self.open_version_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         // A contributed widget runs its plugin's action
                         // (SVSB-AREQ9).
                         SessionViewerMouseAction::ContributedWidget(index) => {
@@ -2386,6 +2461,7 @@ impl SwitchableSession {
             leader_caption_short: leader_caption_short(&keymap, self.leader_form),
             leader_key: leader_caption_key(&keymap, self.leader_form),
             leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
+            version_item: self.leader_pending.then(|| self.versions.item_version()),
             inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
     }
@@ -2480,6 +2556,11 @@ impl SwitchableSession {
             }
             KeyboardOperation::ToggleRealCost => {
                 self.toggle_real_cost();
+                LiveKeyOutcome::Consumed
+            }
+            // The version popup (SVSB-AREQ12), over either view.
+            KeyboardOperation::ShowVersionPopup => {
+                self.open_version_popup();
                 LiveKeyOutcome::Consumed
             }
             KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),

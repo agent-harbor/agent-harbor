@@ -3,7 +3,8 @@
 > **Status:** Draft — awaiting operator approval. Nothing here is
 > implemented. TDM-AREQ1 and TDM-AREQ8 restate the operator's own
 > requirements. Every other requirement is `[status:proposed]` until the
-> operator confirms it.
+> operator confirms it. The operator's decisions of 2026-11-17 (below)
+> settle parts of this draft; they do not approve it as a whole.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -11,9 +12,30 @@
 [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)
 (FSA12); the SDS3 store
 ([Encrypted-Chat-History-Database.md § Page-level encryption](Encrypted-Chat-History-Database.md#-page-level-encryption-of-the-history-database-sds2-sds3))
-and its PostgreSQL counterpart; and, for moves between commercial
-deployments, one PostgreSQL database per tenant
+and its PostgreSQL counterpart; and, for every move into a commercial
+deployment, one PostgreSQL database per tenant
 ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)).
+
+Operator decisions (2026-11-17, Zahary Karadjov), each applied below:
+
+- **Moves from OSS into the commercial platform wait for per-tenant
+  databases.** An import into a commercial deployment writes only into the
+  target tenant's own database. No import path is built into today's
+  shared tables.
+- **Moves from the commercial platform to OSS wait for per-tenant
+  databases too.** An export reads only from the source tenant's own
+  database. No export path is built from today's shared tables.
+- **The database lift between commercial deployments belongs to the
+  platform repo's on-premise migration spec**,
+  `specs/Platform-On-Prem-Migration.md`. This spec covers only moves
+  between OSS and commercial deployments.
+- **Per-tenant history keys** on the commercial platform arrive with the
+  per-tenant database
+  ([Encrypted-Chat-History-Database.md, "Keys"](Encrypted-Chat-History-Database.md#keys-fsa12)).
+- **The PostgreSQL content store requires `pg_trgm`** for substring search
+  (Encrypted-Chat-History-Database.md, "The PostgreSQL content store").
+  The target of a move rebuilds its search indexes with it
+  ([What moves](#what-moves)).
 
 ## Overview
 
@@ -23,53 +45,60 @@ commercial one (a multi-tenant server, `DeploymentMode::MultiTenant` on
 PostgreSQL, either hosted by Metacraft Labs or licensed on-premise). A
 **tenant data move** copies one tenant's sessions, recordings and history
 from a **source** deployment into a **target** tenant of another
-deployment, in either direction:
+deployment, between an OSS deployment and the commercial platform, in
+either direction:
 
 - **OSS → commercial:** tenant zero of a workstation or a fleet hub becomes,
   or joins, an organization on the hosted platform or an on-premise
-  installation.
+  installation. The target tenant must have its own PostgreSQL database
+  (TDM-AREQ8). By the operator's decision of 2026-11-17 no import is built
+  into today's shared tables, so these moves wait for the per-tenant
+  database.
 - **Commercial → OSS:** one member's share of an organization becomes
-  tenant zero of a local deployment.
-- **Commercial → commercial:** an organization moves between the hosted
-  platform and an on-premise installation, in either direction, or between
-  two installations.
+  tenant zero of a local deployment. By the operator's decision of
+  2026-11-17 no export is built from today's shared tables either, so these
+  moves also wait for the source tenant's own database.
 
 The design rests on one model: every deployment holds per-tenant data, and
 an OSS deployment is the case with one tenant. A move therefore never
-converts between two schemas. Two mechanisms follow from it:
+converts between two schemas. The source runs SQLite, with SQLCipher under
+SDS3, and the target runs PostgreSQL, or the other way round. The engines
+differ, so the move is an **item move**: it reads the tenant's rows in one
+deployment and writes them, item by item, into one tenant of the other
+([Protocol](#protocol)).
 
-- **Between OSS and commercial: an item move.** The source runs SQLite,
-  with SQLCipher under SDS3, and the target runs PostgreSQL, or the other
-  way round. The engines differ, so the move reads the tenant's rows in
-  one deployment and writes them, item by item, into one tenant of the
-  other ([Protocol](#protocol)).
-- **Between commercial deployments: a database lift.** Under the operator's
-  requirement of 2026-11-17, each commercial tenant has its own PostgreSQL
-  database. Moving the tenant then moves that database whole, with no
-  per-row export ([Database lift](#database-lift-commercial--commercial)).
-  The lift needs the per-tenant database, which is not built.
-
-The platform repo already specifies a hosted → on-premise migration of a
-whole organization: `specs/Platform-On-Prem-Migration.md` (a signed export
-bundle, with the governance manifest of the Enterprise Control Plane).
-Its plan `specs/Confidential-Per-Org-Databases.milestones.org` CPO.M8
-replaces that bundle's tenant data with a database lift. This spec owns
-two things: the item move, and the part of the lift that concerns
-sessions, recordings and history. The governance state, identity
-configuration, executor re-homing and cutover stay in those platform
-specs.
+**Moves between commercial deployments are not specified here.** An
+organization that moves between the hosted platform and an on-premise
+installation, or between two installations, moves its tenant database
+whole (a database lift). By the operator's decision of 2026-11-17 the lift,
+including its sessions, recordings and history, is specified in the
+platform repo's `specs/Platform-On-Prem-Migration.md`, together with the
+governance state, identity configuration, executor re-homing and cutover
+that spec already owns. At the platform checkout's `8ec8983a`
+(2026-11-15) that spec describes a signed export bundle for hosted →
+on-premise moves and no lift. Its plan
+`specs/Confidential-Per-Org-Databases.milestones.org` CPO.M8 plans a lift
+for confidential organizations only. Specifying the lift for every tenant
+is an amendment of that spec, made in the platform repo.
 
 ## Implementation Status
 
-| Component                                        | Status | Notes                                    |
-| ------------------------------------------------ | ------ | ---------------------------------------- |
-| Tenant-scoped history store (prerequisite)       | ☐      | FSA12 first deliverable                  |
-| Move archive format (`AHT1`)                     | ☐      |                                          |
-| Export (`ah tenant export`, hosted export route) | ☐      |                                          |
-| Import, resume and verification                  | ☐      |                                          |
-| Move state relations (`tenant_moves`, `…_items`) | ☐      | class R on PostgreSQL when they land     |
-| Identity mapping (users, teams, executors)       | ☐      |                                          |
-| Database lift (commercial ↔ commercial)         | ☐      | needs one PostgreSQL database per tenant |
+| Component                                        | Status | Notes                                       |
+| ------------------------------------------------ | ------ | ------------------------------------------- |
+| Tenant-scoped history store (prerequisite)       | ☐      | FSA12 first deliverable                     |
+| Move archive format (`AHT1`)                     | ☐      |                                             |
+| Export (`ah tenant export`, hosted export route) | ☐      |                                             |
+| Import, resume and verification                  | ☐      | into a commercial tenant: see below         |
+| Move state relations (`tenant_moves`, `…_items`) | ☐      | class R on PostgreSQL when they land        |
+| Identity mapping (users, teams, executors)       | ☐      |                                             |
+| One PostgreSQL database per tenant (TDM-AREQ8)   | ☐      | Hosted-Tenant-Isolation.md; not implemented |
+
+An import into a commercial deployment waits for one PostgreSQL database
+per tenant: no import path is built into today's shared tables (operator
+decision, 2026-11-17). An import into an OSS deployment does not wait for
+it. The database lift between commercial deployments is not tracked here;
+it belongs to the platform repo's `specs/Platform-On-Prem-Migration.md`
+(operator decision, 2026-11-17).
 
 ## Authoritative Requirements
 
@@ -85,19 +114,11 @@ or conversation (test 1 below).
 
 ### TDM-AREQ2: Tenant zero's key never leaves its workstation, and no key travels in the clear `[status:proposed]`
 
-- An item move never carries a history key: the target re-seals what it
-  receives.
-- A database lift carries the tenant database's key only wrapped to the
-  target's custody, and only when the source holds the key at all. When
-  the tenant holds its own key (an AgentHarborOS confidential VM, or a key
-  broker of its own), the key does not move: the lifted database is
-  released again at the target by the same holder.
-
+A move never carries a history key: the target re-seals what it receives.
 _Rationale:_ tenant zero's key is the daemon's master key. It also roots the
 workstation's `.ahr` archive keys and, under SDS3, its SQLCipher key. A
 commercial tenant's key belongs to that tenant's custody. _Observed by:_ no
-item archive holds a history key, and no lift artifact holds an unwrapped
-one (test 6).
+archive holds a history key (test 6).
 
 ### TDM-AREQ3: A move is idempotent and resumable `[status:proposed]`
 
@@ -130,10 +151,12 @@ _Observed by:_ test 5.
 
 This is the operator's requirement of 2026-11-17
 ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)),
-restated here because the database lift rests on it. _Rationale:_ moving a
-tenant to an on-premise PostgreSQL stays simple, and a tenant's database
-can be encrypted with keys the Agent Harbor team cannot read. _Observed
-by:_ test 8.
+restated here because a move into a commercial deployment writes only into
+the target tenant's own database (operator decision, 2026-11-17).
+_Rationale:_ moving a tenant to an on-premise PostgreSQL stays simple, and
+a tenant's database can be encrypted with keys the Agent Harbor team cannot
+read. _Observed by:_ test 5, whose two commercial tenants are two
+databases.
 
 ## Non-goals
 
@@ -182,8 +205,8 @@ recorded sessions (Fleet-Session-Archive.md §4) and the FTS5 indexes
 recordings and conversations under the target tenant's key. A move
 therefore does not depend on the target using the same index format as the
 source. That matters because SQLite searches with FTS5 and PostgreSQL with
-its own full-text search (Encrypted-Chat-History-Database.md, "The
-PostgreSQL content store").
+its own full-text search and the required `pg_trgm` extension
+(Encrypted-Chat-History-Database.md, "The PostgreSQL content store").
 
 **Completeness is enforced, not remembered.** The implementation keeps a
 list of every relation that carries a tenant column, in each dialect. Each
@@ -212,11 +235,10 @@ be left out of moves without a decision.
   ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)),
   and an organization vault belongs to its organization. Agent credentials,
   browser profiles and API keys do not move.
-- **Audit chains and read budgets (item moves).** In an item move, each
-  deployment keeps its own `policy_decision_log` chain. The move itself is
-  recorded in both chains ([Security](#security)). Budgets, step-up grants
-  and lockouts are per deployment. A database lift is different: it carries
-  the chains, as Platform-On-Prem-Migration.md requires.
+- **Audit chains and read budgets.** Each deployment keeps its own
+  `policy_decision_log` chain. The move itself is recorded in both chains
+  ([Security](#security)). Budgets, step-up grants and lockouts are per
+  deployment.
 - **Operational state.** Queues, leases, delivery journals, obligations,
   notifications, scheduled tasks and the SDS4 ingest spool. The spool is
   drained before an export: an export of a locked history refuses with
@@ -290,16 +312,9 @@ unwrapped (`unknown-source`).
 Re-sealing costs one decryption and one encryption of every item. Those are
 the same operations a backfill performs.
 
-**In a database lift**, the data is not re-sealed. The database's key is
-handled according to who holds it:
-
-- **The platform holds it:** the source wraps the key to the target's key
-  custody (HPKE to the target's attested key holder, or to its key
-  management's import key). The source destroys its own copy once the
-  target confirms the lift.
-- **The tenant holds it** (an AgentHarborOS confidential VM or a key broker
-  of its own): nothing is wrapped. The target obtains the key from that
-  holder by attestation, as the source did.
+How a tenant database's key moves in a lift between commercial deployments
+belongs with the lift, in the platform repo's
+`specs/Platform-On-Prem-Migration.md` (operator decision, 2026-11-17).
 
 ## Identity mapping
 
@@ -332,10 +347,6 @@ importing principal confirms before any write:
     Exporting the coding sessions of other teams needs the owner role.
   - The source user ids are kept on the target as descriptive provenance
     (`moved_from_user`). They are never used as references.
-- **Commercial → commercial (lift):** users are platform users, and the
-  shared plane resolves them. Membership and identity configuration follow
-  Platform-On-Prem-Migration.md. Owners in the lifted database are kept
-  as they are.
 
 **Teams.**
 
@@ -357,11 +368,11 @@ importing principal confirms before any write:
 
 **Collisions.**
 
-- An id the target already holds in another tenant refuses that item
-  (`id-conflict`). The other items continue, and the move reports the
-  refusal. In the shared database ids are unique across tenants. With a
-  database per tenant they are unique only within a tenant, so this check
-  applies only to a target that still shares a database.
+- A move writes only into a database that holds the target tenant alone:
+  an OSS deployment's, or a commercial tenant's own database (operator
+  decision, 2026-11-17: no import into today's shared tables). Ids
+  therefore need to be unique only within the target tenant, and no id can
+  collide with another tenant's.
 - An id held in the target tenant itself is decided by
   [Import decisions](#import-decisions).
 
@@ -497,40 +508,15 @@ every item is `inserted`, `updated` or `skipped`.
   content.
 
 - A move is **verified** when every item is present with an equal hash.
-  Items refused by a rule (`id-conflict`, `recording-diverged`) leave the
-  move unverified until a person resolves them.
+  Items refused by a rule (`recording-diverged`) leave the move unverified
+  until a person resolves them.
 
-## Database lift (commercial ↔ commercial)
+## Moves between commercial deployments
 
-`Serves: TDM-AREQ1, TDM-AREQ8`
-
-When each tenant has its own database, a move between commercial
-deployments needs no item archive:
-
-1. **Quiesce.** The source stops the tenant's writers: sessions are drained
-   or completed, as in the cold migration of Platform-On-Prem-Migration.md.
-2. **Copy.** The source copies the tenant's database with PostgreSQL's own
-   tools: a logical dump, or a physical copy for a database whose key the
-   tenant holds, which needs no plaintext access. Recordings stored outside
-   the database move as files, each with its hash.
-3. **Keys.** The database key is handled as in
-   [Keys and re-wrapping](#keys-and-re-wrapping).
-4. **Restore.** The target restores the copy as the tenant's database. It
-   then migrates the copy to its own schema version: one tenant set, one
-   tracking table. Because `org_id` is a constant column, the restored
-   rows need no rewrite.
-5. **The shared plane.** The tenant's shared-plane state moves by
-   Platform-On-Prem-Migration.md's manifest: the organization, members,
-   identity configuration, governance and audit chains. The shared-plane
-   routing indexes (ids to tenant) are rebuilt on the target from the
-   restored database.
-6. **Verify.** Row counts and a hash per table, computed on both sides over
-   a canonical ordering, plus each recording's hash. The source is
-   deleted only after a verified lift, as for an item move (TDM-AREQ4).
-   Deleting it is then dropping its database.
-
-Resuming a lift means restarting the copy of the one database. It is a
-single artifact, so idempotence is by checksum rather than per item.
+A tenant that moves between commercial deployments moves its database
+whole. That lift is specified in the platform repo's
+`specs/Platform-On-Prem-Migration.md`, not here (operator decision,
+2026-11-17). See [Overview](#overview).
 
 ## Security
 
@@ -541,8 +527,7 @@ single artifact, so idempotence is by checksum rather than per item.
     the CLI with step-up. An agent session's capability token is never
     enough.
   - **Commercial source or target:** an owner of the organization for
-    sessions and for a lift. A member's chats move in an item move only
-    when that member is the exporter
+    sessions. A member's chats move only when that member is the exporter
     ([Identity mapping](#identity-mapping)).
 - **Budgets.** An export reads everything, which is what read budgets exist
   to prevent (Sensitive-Data-Sources.md, SDS-AREQ6). An export is therefore
@@ -595,10 +580,10 @@ All tests run real servers: a single-user server on SQLite and a
 multi-tenant server on PostgreSQL through its real request login. They
 exercise the real stores and keys; no store is mocked.
 
-1. **Round trip.** OSS (tenant zero) → hosted tenant → a fresh OSS. The
-   final deployment holds every session, recording frame, conversation and
-   sync-state row of the first, with equal plaintext hashes. A search finds
-   each moved session and conversation.
+1. **Round trip.** OSS (tenant zero) → a hosted tenant in its own database
+   → a fresh OSS. The final deployment holds every session, recording
+   frame, conversation and sync-state row of the first, with equal
+   plaintext hashes. A search finds each moved session and conversation.
 2. **Idempotence.** Importing the same archive twice changes nothing on the
    second run: every item is `skipped, unchanged`, and the target's rows
    and recordings are byte-identical.
@@ -608,20 +593,17 @@ exercise the real stores and keys; no store is mocked.
 4. **Verification.** One item corrupted on the target makes `verify` report
    that item and leaves the move unverified. `finish --delete-source` is
    refused.
-5. **Isolation.** A move into tenant A leaves tenant B unable to see any
-   moved item through any route, and leaves another member of A unable to
-   see the moved member's chats. An archive opened for A's move is refused
-   by B's move (wrong recipient). An archive signed by an unregistered key
-   is refused before any unwrap.
+5. **Isolation.** Tenants A and B each have their own database. A move
+   into tenant A leaves tenant B unable to see any moved item through any
+   route, and leaves another member of A unable to see the moved member's
+   chats. An archive opened for A's move is refused by B's move (wrong
+   recipient). An archive signed by an unregistered key is refused before
+   any unwrap. A commercial server with no database of A's own refuses to
+   open a move into A.
 6. **No key in the archive.** No archive byte equals or contains the source
    tenant's history key, its derived subkeys, or the daemon's master key.
 7. **Catalog completeness.** Every relation with a tenant column, in both
    dialects, is classified as moved, derived or not moved.
-8. **Lift.** A tenant database lifted from one PostgreSQL to another,
-   with both sides running real servers, serves every session, recording
-   and member's chat it served before. The table hashes agree. Under a
-   tenant-held key, no step of the lift reads plaintext outside the
-   holder.
 
 ## Open Questions
 
@@ -632,16 +614,20 @@ exercise the real stores and keys; no store is mocked.
 > or the owner role, acceptable under SDS-AREQ6 and SDS-AREQ12?
 >
 > **Decision Needed:** Does the screen-activity archive move?
->
-> **Decision Needed:** Until tenants have their own databases, may an item
-> move import into the shared hosted database? The alternative is that
-> commercial imports wait for the per-tenant database. Either way, the
-> commercial side needs SDS3's PostgreSQL counterpart first
-> (Encrypted-Chat-History-Database.md, "The PostgreSQL content store").
->
-> **Decision Needed:** Which document owns the lift: this spec, or the
-> platform's `Platform-On-Prem-Migration.md` with CPO.M8 extended from
-> confidential organizations to every tenant?
+
+Decided on 2026-11-17 by the operator (Zahary Karadjov), and applied above:
+
+- **May an item move import into the shared hosted database before tenants
+  have their own databases?** No. Imports into a commercial deployment wait
+  for the per-tenant database. The commercial side also needs SDS3's
+  PostgreSQL counterpart first (Encrypted-Chat-History-Database.md, "The
+  PostgreSQL content store").
+- **May an export to OSS read from today's shared hosted database?** No.
+  Exports from a commercial deployment wait for the per-tenant database,
+  as imports do.
+- **Which document owns the database lift between commercial
+  deployments?** The platform repo's `specs/Platform-On-Prem-Migration.md`.
+  This spec covers only moves between OSS and commercial deployments.
 
 ## Assumptions
 
@@ -649,7 +635,8 @@ exercise the real stores and keys; no store is mocked.
   deployments (UUIDs, or ids derived from provider ids).
 - The platform specs cited by path (`Platform-On-Prem-Migration.md`,
   `Confidential-Per-Org-Databases.*`) were read at the platform checkout's
-  `4d8413fa` (2026-10-21). Its `origin/agents` has moved since.
+  `4d8413fa` (2026-10-21), and read again at `8ec8983a` (2026-11-15) for
+  the decisions of 2026-11-17.
 - Both deployments run versions that understand `AHT1` format version 1.
   An archive of an unknown version is refused, as `AHH1` refuses one.
 
@@ -669,8 +656,10 @@ exercise the real stores and keys; no store is mocked.
 - [Proposed-Database-Schema.md](Proposed-Database-Schema.md): tenant zero
   and the deployment modes.
 - [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md):
-  org moves between cells, which a database lift also serves.
+  org moves between cells of one deployment, which are not tenant data
+  moves.
 - `platform` repo: `specs/Platform-On-Prem-Migration.md` (the whole-organization
-  migration and its governance manifest) and
+  migration, its governance manifest, and the database lift between
+  commercial deployments) and
   `specs/Confidential-Per-Org-Databases.decisions.md` with its milestones
   (CPO.M3, CPO.M8).

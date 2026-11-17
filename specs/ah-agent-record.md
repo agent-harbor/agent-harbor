@@ -193,9 +193,38 @@ relay in the other direction, and nothing either side was given is dropped:
   through the same writer, in order with the frames. When the recorder
   exits, it gives the terminal up to 2 s to take what is still queued and
   then drops the rest, so nothing is painted after the terminal is restored.
-- **The PTY reader waits for readiness.** It waits on the PTY for output
-  (polling with a short timeout so it also notices the agent exiting), and
-  never sleeps while output is waiting to be read.
+- **The PTY reader waits for events.** It blocks until the PTY has output, the
+  agent exits, or the recorder is shut down, and never sleeps while output is
+  waiting to be read (PTYE-AREQ1).
+
+#### PTYE-AREQ1: An idle recorder wakes only when something happens
+
+_Authoritative requirement (operator, 2026-11-06; PTYE = PTY Event-driven)._
+While the recorded child runs and is silent, the recorder's PTY capture thread
+does not wake up: it does not poll the child's state, the PTY, or the child's
+process group on a timer. It wakes only for output on the PTY, the child's exit,
+or shutdown.
+
+_Why:_ about 77 `ah claude --resume` wrappers on one Mac used 15-40% CPU each
+while their agents were idle (measured 2026-11-06); a `sample` showed half the
+capture thread in a process-table snapshot taken every ~10 ms.
+
+_Observed by:_ the capture thread's wake-up count over an idle window of a few
+seconds is a small constant, not proportional to the window (a test in
+`ah-recorder`), and an idle recorded session uses a negligible share of a core
+(`crates/ah-cli/tests/quiet_session_cpu_budget.rs`).
+
+Bounded deadlines are not polls and stay: the 100 ms quiet period after the
+child exits (for output still in flight) and the grace periods when terminating
+the process group. On targets without a kernel exit notification the reader may
+use a timed wait.
+
+_Design (serves PTYE-AREQ1):_ on macOS the capture thread blocks in one `kqueue`
+watching the PTY master (`EVFILT_READ`), the child (`EVFILT_PROC`/`NOTE_EXIT`)
+and a shutdown wake-up (`EVFILT_USER`); on Linux it blocks in `poll(2)` on the
+master, the child's `pidfd` and a wake-up descriptor. The process group is
+refreshed once, when the child exit is reported and before the leader is reaped
+(a zombie leader still pins the group), not on a timer.
 
 While the relay is degraded the live viewer's footer says so, at its left
 edge in the warning color, in both the native view and the Agent Activity
@@ -608,9 +637,11 @@ live loop in `record.rs` neither wrote it to the agent nor acted on it; `?`
 was written to the agent, but `SessionViewerViewModel::handle_key_event` also
 opened the shortcut help on it, which then swallowed the agent's next key). The requirements below are the
 operator's decisions of 2026-11-01 (LRK = Live Recorder Keys). They apply to
-the live recorder's **native view** (the agent's terminal); the post-record
-viewer and `.ahr` replay have no agent to type to and keep their bare keys, and
-the headless overlay (`--no-viewer` with the overlay key) is unchanged.
+the live recorder's **native view** (the agent's terminal). The `.ahr` replay
+viewer has the leader too, beside its bare keys (LRK-AREQ9). The native
+post-record viewer has no agent to type to, keeps its bare keys and has no
+leader, and the headless overlay (`--no-viewer` with the overlay key) is
+unchanged.
 
 #### LRK-AREQ1: Every key reaches the agent unless it follows the leader
 
@@ -835,6 +866,55 @@ terminal**:
 
 A runtime switch (§6.0.2) changes no terminal mode, because the mirrored modes
 follow the agent, not the view.
+
+#### LRK-AREQ9: The `.ahr` replay viewer has the leader
+
+Approved by the operator 2026-11-17: the `.ahr` replay viewer
+(`ah agent replay --viewer`, which the dashboard opens for a finished
+session) has the leader. Defaults set by the manager, 2026-11-17, open to the
+operator's override: its leader-mode row lists only the followers that apply
+in a replay (`c`, `$` and `v`); its status row shows the leader caption; its
+bare keys stay bare beside the leader.
+
+- **The leader.** `keys:ah-leader`, with the user's `[tui.keymap]` overrides,
+  in every spelling LRK-AREQ2 lists. The replay viewer reads its keys as
+  crossterm events through the same vendored parser as the recorder, so the
+  raw byte 0x1E, `Char('6')` or `Char('^')` with Control (with or without
+  Shift), the CSI-u forms and the modifyOtherKeys forms all arrive as the
+  leader. It enters leader mode on a key **press** only: a release and an
+  auto-repeat of a held leader do nothing.
+- **Bare keys stay bare.** The replay viewer has no agent to type to, so its
+  own keys act without the leader, as before: `q`, `i`, `/`, `Up`/`Down`,
+  `PgUp`/`PgDn`, `[`/`]`, the snapshot keys and `Esc` (twice to quit). A bare
+  `c`, `$` or `v` opens nothing.
+- **After the leader.** Leader mode lasts until the next key press, with no
+  timeout:
+  - `c` (`keys:show-context-breakdown`) opens the
+    [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown),
+    `$` (`keys:show-cost-breakdown`) the
+    [cost popup](Session-Viewer-Status-Bar.md#cost-popup) and `v`
+    (`keys:show-version-popup`) the
+    [version popup](Session-Viewer-Status-Bar.md#version-popup); a follower
+    matches with or without Shift;
+  - `Esc` leaves leader mode, and does not start the viewer's exit
+    confirmation;
+  - any other key leaves leader mode and is discarded: the leader again, the
+    live recorder's other followers (`h`, `?`, `a`, `t`) and commands
+    (`F4`, `F10`, `F6`), and the viewer's own bare keys (leader `q` does not
+    quit).
+
+  The replay viewer has no command palette (LRK-AREQ4); its leader opens only
+  the three popups.
+
+- **Focus.** While the instruction overlay, an incremental search or a
+  status-row popup has the focus, it takes the leader like any other key.
+- **The status row.** The row names the leader with the caption of LRK-AREQ5,
+  in the same forms and place, and a click on it enters leader mode. While
+  leader mode is active the row is the replay viewer's leader-mode row
+  ([Session-Viewer-Status-Bar.md § Leader mode](Session-Viewer-Status-Bar.md#leader-mode)).
+- **The mouse.** LRK-AREQ8 does not apply: the replay viewer keeps the mouse
+  for itself, as before. Its wheel scrolls its view, and its row's segments
+  open their popups on a click.
 
 ### 6.0.6 The Cursor
 
