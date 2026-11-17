@@ -420,6 +420,13 @@ pub struct CaptureSessionParams {
     /// not take it refuses the request, and the launch fails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    /// The Manager's prefix-normalization stage for this session
+    /// (`specs/Manager-Agent.md` FM-AREQ37): the proxy rewrites the session's
+    /// requests by the rules it names. Never sent when `None`; a proxy that
+    /// does not take it refuses the request, and the launch fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_normalization:
+        Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.

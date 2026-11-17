@@ -124,4 +124,78 @@ impl RecordingGenerations {
             .await?;
         Ok(row.map(|row| row.try_get::<i64, _>(0)).transpose()?)
     }
+
+    /// The PostgreSQL data step that converts the retired imported marker
+    /// into the property: every session marked `imported` whose
+    /// `recording_generation` is still `NULL` takes the generation of its
+    /// `imported_sessions` row (1 when the row has none). Returns the number
+    /// of sessions it converted.
+    ///
+    /// Migration `20261107000100_sessions_recording_generation` makes this
+    /// copy for the rows it finds, on PostgreSQL in a `DO` block that lifts
+    /// FORCE, and its compatibility trigger converts a row marked later. That
+    /// `DO` block is released (`v0.6.17`) and stays; the `dev` range check
+    /// refuses it, a known finding for the DBISO-M10 flatten. A conversion
+    /// after the migration belongs here instead (`specs/Fleet-Session-Archive.md`
+    /// §3 "Session properties"; milestone FSA10b): a converged hosted database
+    /// forces row-level security on both tables, the owner included, and the
+    /// migration login matches none of their policies, so the copy has to
+    /// lift FORCE, which the range check refuses in a migration. It converts
+    /// what neither the migration nor the trigger saw, such as a marked row
+    /// written with triggers suppressed (`session_replication_role =
+    /// replica`: logical replication's apply, `pg_restore
+    /// --disable-triggers`). [`crate::migrate_postgres_to_current`] runs it
+    /// after the migrations, on its connection and under its advisory lock;
+    /// that is the product phase of `ah-migrate` on a hosted database and the
+    /// migrating open path of a single-tenant one.
+    ///
+    /// Idempotent: a converted session is no longer `NULL`, and nothing sets
+    /// the property back to `NULL`, so a later run converts nothing. It runs
+    /// in one transaction of its own: FORCE is lifted only on a table that
+    /// has it (which needs the table's owner; a single-tenant database has
+    /// none to lift) and set again before the commit. `ALTER TABLE` holds
+    /// the table's lock to the commit, so no other session ever sees the
+    /// relaxed state, and a failure rolls everything back, FORCE included.
+    /// See <https://www.postgresql.org/docs/current/ddl-rowsecurity.html>.
+    pub async fn backfill_postgres(conn: &mut sqlx::PgConnection) -> crate::Result<u64> {
+        use sqlx::Connection as _;
+
+        let mut tx = conn.begin().await?;
+        // Unqualified names resolve through the search path, as the
+        // migrations that created the tables did.
+        let forced: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT relname::text, relforcerowsecurity FROM pg_catalog.pg_class \
+             WHERE oid IN ('sessions'::regclass, 'imported_sessions'::regclass)",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        // Fixed identifiers only: `relname` comes from this match, never
+        // from the catalog row, so nothing read is interpolated.
+        let forced_tables: Vec<&'static str> = ["sessions", "imported_sessions"]
+            .into_iter()
+            .filter(|table| forced.iter().any(|(name, force)| name == table && *force))
+            .collect();
+        for table in &forced_tables {
+            sqlx::query(&format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let converted = sqlx::query(
+            "UPDATE sessions SET recording_generation = COALESCE( \
+                 (SELECT imported_sessions.recording_generation FROM imported_sessions \
+                   WHERE imported_sessions.session_id = sessions.id), \
+                 1) \
+             WHERE imported = 1 AND recording_generation IS NULL",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        for table in &forced_tables {
+            sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(converted)
+    }
 }

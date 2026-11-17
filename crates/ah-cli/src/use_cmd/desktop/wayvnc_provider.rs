@@ -21,6 +21,12 @@
 //! - `web_client_url` — when set, the `host:port` at which to serve the noVNC
 //!   browser client (e.g. `0.0.0.0:6080`); the resolved browser URL is logged.
 //!
+//! Either endpoint may instead be `unix:<path>` (both or neither): `wayvnc`
+//! then listens on that Unix-domain socket and `websockify` serves the noVNC
+//! client and bridges to it on the other. An approval request's surface is
+//! hosted this way, in an owner-only directory, so no loopback port reaches
+//! its page (APR-AREQ6 of `specs/Interactive-Login-Requests.md`).
+//!
 //! The Wayland display to attach to is taken from `WAYLAND_DISPLAY` in the
 //! environment (the active desktop session's nested compositor).
 
@@ -103,6 +109,86 @@ pub(crate) fn wayvnc_args(control_socket: &str, host: &str, port: u16) -> Vec<St
         host.to_string(),
         port.to_string(),
     ]
+}
+
+/// Build the `wayvnc` argument vector for a VNC server on the Unix-domain
+/// socket `socket` (pure; testable): `--unix-socket` makes the address
+/// argument a socket path (wayvnc 0.6 and later, `wayvnc --help`). An approval
+/// request's surface listens only on such a socket, in an owner-only
+/// directory (APR-AREQ6 of `specs/Interactive-Login-Requests.md`).
+pub(crate) fn wayvnc_unix_args(control_socket: &str, socket: &std::path::Path) -> Vec<String> {
+    vec![
+        "--socket".to_string(),
+        control_socket.to_string(),
+        "--render-cursor".to_string(),
+        "--unix-socket".to_string(),
+        socket.display().to_string(),
+    ]
+}
+
+/// Build the `websockify` argument vector that serves the noVNC client from
+/// `web_root` and bridges its WebSocket to the VNC server, listening on the
+/// Unix-domain socket `listen` (owner-only, `0600`) and connecting to the VNC
+/// server's socket `target` (pure; testable). The `novnc` launcher has no
+/// Unix-socket options, so `websockify` is run directly
+/// (<https://github.com/novnc/websockify>, `--unix-listen` / `--unix-target`).
+pub(crate) fn websockify_unix_args(
+    web_root: &std::path::Path,
+    listen: &std::path::Path,
+    target: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "--web".to_string(),
+        web_root.display().to_string(),
+        format!("--unix-listen={}", listen.display()),
+        "--unix-listen-mode=600".to_string(),
+        format!("--unix-target={}", target.display()),
+    ]
+}
+
+/// The directory of the noVNC web client (`vnc.html` and its modules):
+/// `AH_NOVNC_WEB_ROOT` when set, otherwise beside the `novnc` launcher on
+/// `PATH` (`<prefix>/share/webapps/novnc` in Nix's package,
+/// `<prefix>/share/novnc` elsewhere), otherwise the distributions' locations.
+fn novnc_web_root() -> Option<std::path::PathBuf> {
+    let has_client = |dir: &std::path::Path| dir.join("vnc.html").is_file();
+    if let Some(dir) = std::env::var_os("AH_NOVNC_WEB_ROOT") {
+        let dir = std::path::PathBuf::from(dir);
+        return has_client(&dir).then_some(dir);
+    }
+    let beside_launcher = ["novnc", "novnc_proxy"]
+        .into_iter()
+        .filter_map(|name| which::which(name).ok())
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .filter_map(|path| Some(path.parent()?.parent()?.to_path_buf()))
+        .flat_map(|prefix| {
+            [
+                prefix.join("share/webapps/novnc"),
+                prefix.join("share/novnc"),
+            ]
+        });
+    let system = ["/usr/share/novnc", "/usr/share/webapps/novnc"].map(std::path::PathBuf::from);
+    beside_launcher.chain(system).find(|dir| has_client(dir))
+}
+
+/// Poll until the Unix-domain socket `socket` accepts a connection (wayvnc is
+/// serving), with the budget of [`wait_for_listener`].
+fn wait_for_unix_listener(socket: &std::path::Path) -> bool {
+    let total_ms: u64 = std::env::var("AH_WAYVNC_LISTEN_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(8000);
+    for _ in 0..(total_ms / 100).max(1) {
+        #[cfg(unix)]
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            return true;
+        }
+        #[cfg(not(unix))]
+        let _ = socket;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 /// Per-host wayvnc control-socket path.
@@ -226,6 +312,9 @@ pub struct WayvncProvider {
     host_pid: Option<u32>,
     /// Per-host wayvnc control-socket path to clean up on stop.
     control_socket: Option<String>,
+    /// The Unix sockets the VNC server and the noVNC bridge listen on, removed
+    /// on stop.
+    listen_sockets: Vec<std::path::PathBuf>,
     wayland_display_override: Option<String>,
     xdg_runtime_dir_override: Option<String>,
 }
@@ -239,6 +328,7 @@ impl WayvncProvider {
             novnc: None,
             host_pid: None,
             control_socket: None,
+            listen_sockets: Vec::new(),
             wayland_display_override: None,
             xdg_runtime_dir_override: None,
         }
@@ -287,6 +377,26 @@ impl RemoteViewOperations for WayvncProvider {
         }
 
         let (vnc_host, requested_port) = parse_host_port(&config.server_endpoint, DEFAULT_VNC_PORT);
+        // A VNC server on a Unix socket (an approval surface's, APR-AREQ6) is
+        // bridged only to a Unix socket: a TCP bridge in front of it would be
+        // the loopback port the socket exists to avoid.
+        let vnc_socket =
+            ah_domain_types::login_surface::unix_endpoint_path(&config.server_endpoint)
+                .map(std::path::Path::to_path_buf);
+        let web_socket = config
+            .web_client_url
+            .as_deref()
+            .and_then(ah_domain_types::login_surface::unix_endpoint_path)
+            .map(std::path::Path::to_path_buf);
+        if let Some(web) = &config.web_client_url {
+            if web_socket.is_some() != vnc_socket.is_some() {
+                return Err(format!(
+                    "the VNC server ({}) and the noVNC bridge ({web}) must both listen on Unix \
+                     sockets or both on TCP ports",
+                    config.server_endpoint
+                ));
+            }
+        }
 
         if dry_run() {
             // Validate resolution without spawning. Record state as if running.
@@ -300,8 +410,16 @@ impl RemoteViewOperations for WayvncProvider {
         let runtime_dir = self.xdg_runtime_dir().unwrap_or_default();
 
         // Use a free VNC port (the default 5900 is usually taken by a VM
-        // console on hosts running libvirt/QEMU).
-        let vnc_port = pick_free_vnc_port(&vnc_host, requested_port);
+        // console on hosts running libvirt/QEMU). Unused on a Unix socket.
+        let vnc_port = if vnc_socket.is_some() {
+            requested_port
+        } else {
+            pick_free_vnc_port(&vnc_host, requested_port)
+        };
+        let vnc_endpoint = match &vnc_socket {
+            Some(socket) => socket.display().to_string(),
+            None => format!("{vnc_host}:{vnc_port}"),
+        };
         // Give this host its own control socket so a still-running or leaked
         // wayvnc from another session on the same XDG_RUNTIME_DIR cannot block
         // startup (see `wayvnc_args`). Remove any stale file at that path first
@@ -309,7 +427,15 @@ impl RemoteViewOperations for WayvncProvider {
         let control_socket = wayvnc_control_socket_path(&runtime_dir, &config.host_id);
         let _ = std::fs::remove_file(&control_socket);
         self.control_socket = Some(control_socket.clone());
-        let wl_args = wayvnc_args(&control_socket, &vnc_host, vnc_port);
+        let wl_args = match &vnc_socket {
+            Some(socket) => {
+                // A stale socket of an earlier surface would make wayvnc fail to bind.
+                let _ = std::fs::remove_file(socket);
+                self.listen_sockets.push(socket.clone());
+                wayvnc_unix_args(&control_socket, socket)
+            }
+            None => wayvnc_args(&control_socket, &vnc_host, vnc_port),
+        };
 
         // Launch wayvnc attached to the session compositor. Capture its
         // stdout+stderr to a per-host log file rather than discarding them: when
@@ -343,7 +469,11 @@ impl RemoteViewOperations for WayvncProvider {
         // Verify wayvnc actually came up on the VNC port. If it died (e.g. it
         // could not attach to the compositor), fail loudly rather than leave a
         // noVNC client pointed at nothing — or, worse, at another VNC server.
-        if !wait_for_listener(&vnc_host, vnc_port) {
+        let listening = match &vnc_socket {
+            Some(socket) => wait_for_unix_listener(socket),
+            None => wait_for_listener(&vnc_host, vnc_port),
+        };
+        if !listening {
             if let Some(mut c) = self.wayvnc.take() {
                 let _ = c.kill();
                 let _ = c.wait();
@@ -365,7 +495,7 @@ impl RemoteViewOperations for WayvncProvider {
                 .map(|t| format!("; wayvnc said: {t}"))
                 .unwrap_or_default();
             return Err(format!(
-                "wayvnc did not start listening on {vnc_host}:{vnc_port}; \
+                "wayvnc did not start listening on {vnc_endpoint}; \
                  it likely failed to attach to the Wayland compositor{detail} \
                  (full log: {})",
                 log_path
@@ -374,14 +504,37 @@ impl RemoteViewOperations for WayvncProvider {
 
         // Optionally serve the noVNC browser client.
         if let Some(web) = &config.web_client_url {
-            let (novnc_host, novnc_port) = parse_host_port(web, DEFAULT_NOVNC_PORT);
-            let nv_args = novnc_args(&vnc_host, vnc_port, &novnc_host, novnc_port);
-            let mut nv_cmd = Command::new("novnc");
-            nv_cmd
-                .args(&nv_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            let mut nv_cmd = match (&web_socket, &vnc_socket) {
+                (Some(listen), Some(target)) => {
+                    let Some(web_root) = novnc_web_root() else {
+                        if let Some(mut c) = self.wayvnc.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        self.host_pid = None;
+                        if let Some(path) = self.control_socket.take() {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        return Err(
+                            "cannot find the noVNC web client (vnc.html); install noVNC or set \
+                             AH_NOVNC_WEB_ROOT"
+                                .to_string(),
+                        );
+                    };
+                    let _ = std::fs::remove_file(listen);
+                    self.listen_sockets.push(listen.clone());
+                    let mut cmd = Command::new("websockify");
+                    cmd.args(websockify_unix_args(&web_root, listen, target));
+                    cmd
+                }
+                _ => {
+                    let (novnc_host, novnc_port) = parse_host_port(web, DEFAULT_NOVNC_PORT);
+                    let mut cmd = Command::new("novnc");
+                    cmd.args(novnc_args(&vnc_host, vnc_port, &novnc_host, novnc_port));
+                    cmd
+                }
+            };
+            nv_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             detach(&mut nv_cmd);
             match nv_cmd.spawn() {
                 Ok(child) => self.novnc = Some(ReapOnDrop::new(child)),
@@ -419,6 +572,9 @@ impl RemoteViewOperations for WayvncProvider {
         self.config = None;
         if let Some(path) = self.control_socket.take() {
             let _ = std::fs::remove_file(&path);
+        }
+        for socket in self.listen_sockets.drain(..) {
+            let _ = std::fs::remove_file(socket);
         }
         Ok(())
     }
@@ -528,6 +684,56 @@ mod tests {
             novnc_args("127.0.0.1", 5900, "0.0.0.0", 6080),
             vec!["--vnc", "127.0.0.1:5900", "--listen", "0.0.0.0:6080"]
         );
+    }
+
+    /// APR-AREQ6: an approval surface's VNC server and noVNC bridge listen on
+    /// Unix sockets, never on a TCP port.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn unix_socket_args_name_sockets_and_no_port() {
+        let vnc = std::path::Path::new("/run/user/1000/ah-approval-surfaces/7/vnc.sock");
+        let novnc = std::path::Path::new("/run/user/1000/ah-approval-surfaces/7/novnc.sock");
+        assert_eq!(
+            wayvnc_unix_args("/run/user/1000/wayvnc-x.ctl", vnc),
+            vec![
+                "--socket",
+                "/run/user/1000/wayvnc-x.ctl",
+                "--render-cursor",
+                "--unix-socket",
+                "/run/user/1000/ah-approval-surfaces/7/vnc.sock",
+            ]
+        );
+        assert_eq!(
+            websockify_unix_args(std::path::Path::new("/share/novnc"), novnc, vnc),
+            vec![
+                "--web",
+                "/share/novnc",
+                "--unix-listen=/run/user/1000/ah-approval-surfaces/7/novnc.sock",
+                "--unix-listen-mode=600",
+                "--unix-target=/run/user/1000/ah-approval-surfaces/7/vnc.sock",
+            ]
+        );
+    }
+
+    /// A VNC server on a Unix socket is never bridged to a TCP port (that port
+    /// would be the way around the socket), nor the other way round. Refused
+    /// before anything is started.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_unix_socket_vnc_server_is_bridged_only_to_a_unix_socket() {
+        for (vnc, web) in [
+            ("unix:/run/user/1/s/vnc.sock", "127.0.0.1:6080"),
+            ("127.0.0.1:5900", "unix:/run/user/1/s/novnc.sock"),
+        ] {
+            let mut provider = WayvncProvider::new();
+            let error = provider.start(&cfg(vnc, Some(web))).expect_err("mixed endpoints");
+            assert!(error.contains("both listen on Unix sockets"), "{error}");
+            assert_eq!(
+                provider.status().state,
+                RemoteViewConnectionState::Disconnected
+            );
+            assert!(provider.pids().is_empty());
+        }
     }
 
     #[test]

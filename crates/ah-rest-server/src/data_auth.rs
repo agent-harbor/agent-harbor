@@ -404,6 +404,16 @@ fn is_endpoint_approval_route(path: &str) -> bool {
     !session.is_empty() && segments.next() == Some(ENDPOINT_APPROVALS_SEGMENT)
 }
 
+/// The approval requests' tree (`/api/v1/approval-requests[/…]`), whose
+/// decision and surface routes need the person credential (APR-AREQ6).
+pub const APPROVAL_REQUESTS_PATH: &str = "/api/v1/approval-requests";
+
+/// Whether `path` is [`APPROVAL_REQUESTS_PATH`] or under it.
+pub fn is_approval_request_route(path: &str) -> bool {
+    path.strip_prefix(APPROVAL_REQUESTS_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// A UI credential's identity: the SHA-256 digest of its secret, which is the
 /// key [`UiAuth`] already stores it under. It names one GUI token or one WebUI
 /// session, so a step-up grant can be bound to exactly the credential that
@@ -421,6 +431,14 @@ impl UiCredentialId {
     /// record or a log line.
     pub fn short(&self) -> String {
         hex::encode(&self.0[..8])
+    }
+
+    /// Equality in constant time: every byte is compared whatever the first
+    /// difference, so the time taken says nothing about where two digests
+    /// differ.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let difference = self.0.iter().zip(other.0.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(difference) == 0
     }
 }
 
@@ -1180,6 +1198,20 @@ pub async fn data_endpoint_auth_middleware(
         }
         if is_human_ui_route(&path) {
             return authorize_human_ui_route(&state, req, next, &path).await;
+        }
+        // APR-AREQ6: deciding an approval request and opening its surface need
+        // the person's UI credential (`crate::person_credential`). A request
+        // carrying a valid one is the deployment owner's, as on the data
+        // endpoints, so on a single-user hub with REST authentication it is
+        // admitted as tenant zero instead of being refused for lacking a REST
+        // credential. Without one it goes on unmarked, and the handlers refuse
+        // what needs the person.
+        if is_approval_request_route(&path) {
+            if let Some(credential) = person_ui_credential(&state, req.headers(), req.method()) {
+                let principal = DataPrincipal::HumanUi { credential };
+                insert_single_user_context(&mut req, &principal);
+                req.extensions_mut().insert(principal);
+            }
         }
         return next.run(req).await;
     };

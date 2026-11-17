@@ -1762,7 +1762,9 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
         }
         extra.retain(|key| !matches!(key.as_str(), "five_hour_limit" | "plan"));
         // AL28 adds the pacing (the dashboard's default order) and the
-        // registry account's creation time; AL44 the ETA to each limit.
+        // registry account's creation time; AL44 the ETA to each limit;
+        // ASC3 the account's standing record (`specs/Account-Onboarding.md`
+        // § Shown), for every account of this host's registry.
         assert_eq!(
             extra,
             [
@@ -1770,6 +1772,7 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
                 "credential_summary",
                 "limit_eta",
                 "pacing",
+                "standing",
                 "vault_credentials"
             ],
             "only additions: {account}"

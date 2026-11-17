@@ -623,16 +623,34 @@ pub(crate) fn launch_own_conversation(
 /// refused for any other agent, for a launch handed to a server (its task
 /// carries no feed spec) and for one run in a devcontainer or VM (it never
 /// reaches the capture wrapper).
+///
+/// Roles `baseline` and `fork` are Claude Code's own launches (`--agent
+/// claude`). Role `host` is the long-lived ACP host's claude-code-acp process
+/// (`specs/Manager-Agent.md` § "The long-lived ACP agent host"): `--agent
+/// acp` whose `--acp-agent-cmd` is a Claude adapter
+/// ([`egress_agent_software`]), and nothing else.
 pub(crate) fn manager_feed_launch_check(
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
     spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
     handed_to_server: bool,
     in_container: bool,
 ) -> anyhow::Result<()> {
-    if spec.is_none() {
+    let Some(spec) = spec else {
         return Ok(());
-    }
-    if agent != AgentSoftware::Claude {
+    };
+    if spec.role == ah_domain_types::manager_feed::ManagerFeedRole::Host {
+        if agent != AgentSoftware::Acp
+            || egress_agent_software(agent, acp_agent_cmd) != AgentSoftware::Claude
+        {
+            anyhow::bail!(
+                "--manager-feed role host is for claude-code-acp launches only (--agent acp with \
+                 a Claude Code ACP adapter as --acp-agent-cmd): the host's sessions are \
+                 claude-code-acp's, and this launch is {}",
+                agent.display_name()
+            );
+        }
+    } else if agent != AgentSoftware::Claude {
         anyhow::bail!(
             "--manager-feed is for Claude Code launches only: the Manager's feed stage answers \
              Anthropic Messages turns, and this launch is {}",
@@ -649,6 +667,45 @@ pub(crate) fn manager_feed_launch_check(
         anyhow::bail!(
             "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
              run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
+/// The Manager's prefix-normalization stage (FM-AREQ37) rewrites agy's
+/// requests in the capture proxy of a launch on this host: its rules are agy's,
+/// so a launch that names one is refused for any other agent, for a launch
+/// handed to a server (its task carries no spec) and for one run in a
+/// devcontainer or VM (it never reaches the capture wrapper). agy is a native
+/// `--agent agy` launch, or `--agent acp` whose `--acp-agent-cmd` runs `agy`
+/// (the long-lived ACP host's), by [`egress_agent_software`].
+pub(crate) fn prefix_normalization_launch_check(
+    agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
+    spec: Option<&ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if spec.is_none() {
+        return Ok(());
+    }
+    if egress_agent_software(agent, acp_agent_cmd) != AgentSoftware::AntiGravity {
+        anyhow::bail!(
+            "--prefix-normalization is for agy launches only: its rules rewrite agy's requests, \
+             and this launch is {}",
+            agent.display_name()
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--prefix-normalization is not carried to a server (--server, --api-base-url): the \
+             task it creates would run without the stage"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--prefix-normalization is not carried into a devcontainer or VM sandbox: the agent \
+             would run without the stage"
         );
     }
     Ok(())
@@ -2772,7 +2829,9 @@ fn carry_limit_ingest_into_sandbox(
 /// such as an empty-start `--agent claude`, which runs `claude-code-acp`), the
 /// concrete agent is named by the adapter command; mapping it back keeps the
 /// default endpoint correct. An unrecognised adapter keeps `agent_software`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The Manager's stage checks ([`manager_feed_launch_check`],
+/// [`prefix_normalization_launch_check`]) name the agent behind an ACP
+/// launch the same way.
 fn egress_agent_software(
     agent_software: AgentSoftware,
     acp_agent_cmd: Option<&str>,
@@ -2792,6 +2851,8 @@ fn egress_agent_software(
         b if b.starts_with("goose") => AgentSoftware::Goose,
         b if b.starts_with("grok") => AgentSoftware::Grok,
         b if b.starts_with("qwen") => AgentSoftware::Qwen,
+        // `agy acp`, the Antigravity CLI's ACP mode.
+        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
         _ => agent_software,
     }
 }
@@ -3763,6 +3824,21 @@ pub struct AgentStartArgs {
         value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
     )]
     pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+
+    /// The Manager's prefix-normalization stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ37, `specs/Active-Proxy.md`
+    /// § "Prefix normalization"): the JSON of a `PrefixNormalizationSpec`,
+    /// e.g. `{"rules":["agy_conversation_id","agy_fork_notice"]}`. Only agy
+    /// takes it, and only behind a capture proxy that runs the stage: like
+    /// `--manager-feed`, a launch that cannot give it one fails.
+    #[arg(
+        long = "prefix-normalization",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::prefix_normalization::PrefixNormalizationSpec::from_json
+    )]
+    pub prefix_normalization:
+        Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
 
     /// The launch's durable account affinity (`RAR4`), filled by `run` from the
     /// daemon session registry before credentials are resolved (not a CLI
@@ -4962,6 +5038,20 @@ impl AgentStartArgs {
             .filter(|backend| !backend.is_empty())
     }
 
+    /// The flag of a Manager proxy stage this launch names (`--manager-feed`,
+    /// FM-AREQ36; `--prefix-normalization`, FM-AREQ37), which it must not run
+    /// without: the refusals of a launch that cannot carry the stage name it.
+    /// `None` when the launch names neither.
+    fn required_proxy_stage_flag(&self) -> Option<&'static str> {
+        if self.manager_feed.is_some() {
+            Some("--manager-feed")
+        } else if self.prefix_normalization.is_some() {
+            Some("--prefix-normalization")
+        } else {
+            None
+        }
+    }
+
     /// Whether this launch's LLM traffic passes through the session's
     /// shielding proxy, the transparent-capture wrapper (Department SaaS
     /// Connectors M7f): not behind the remote LLM proxy's device relay, which
@@ -5540,14 +5630,15 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
-        // FM-AREQ36: a baseline without its feed stage would make model turns,
-        // so a launch that names one and is not captured fails, whatever
-        // `--no-monitoring` says.
-        if self.manager_feed.is_some() && !capture_requested {
+        // FM-AREQ36, FM-AREQ37: a baseline without its feed stage would make
+        // model turns, and a fork without its prefix normalization pays its
+        // prefix on every event, so a launch that names either stage and is
+        // not captured fails, whatever `--no-monitoring` says.
+        if let (Some(flag), false) = (self.required_proxy_stage_flag(), capture_requested) {
             Self::release_host_home_projections_of_this_process().await;
             anyhow::bail!(
-                "--manager-feed needs the capture proxy that runs the Manager's feed stage, \
-                 and this launch does not request request capture"
+                "{flag} needs the capture proxy that runs the Manager's stage, and this launch \
+                 does not request request capture"
             );
         }
         // Decision Q108: the local proxy's device CA is read now, before
@@ -5708,11 +5799,11 @@ impl AgentStartArgs {
                      on this host for this agent",
                 ));
             }
-            if self.manager_feed.is_some() {
+            if let Some(flag) = self.required_proxy_stage_flag() {
                 Self::release_host_home_projections_of_this_process().await;
                 anyhow::bail!(
-                    "no transparent capture wrapper was available for this launch, and \
-                     --manager-feed will not run a baseline without its feed stage"
+                    "no transparent capture wrapper was available for this launch, and {flag} \
+                     will not run the agent without its stage"
                 );
             }
             // Fail open: a trusted session still launches, without capture.
@@ -5766,6 +5857,20 @@ impl AgentStartArgs {
                     return Err(refusal);
                 }
             },
+            None => proxy_args,
+        };
+        // FM-AREQ37: and the prefix-normalization stage, failing the launch
+        // the same way.
+        let proxy_args = match &self.prefix_normalization {
+            Some(spec) => {
+                match crate::agent_launchers::with_prefix_normalization_args(proxy_args, spec) {
+                    Ok(args) => args,
+                    Err(refusal) => {
+                        Self::release_host_home_projections_of_this_process().await;
+                        return Err(refusal);
+                    }
+                }
+            }
             None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
@@ -5882,13 +5987,14 @@ impl AgentStartArgs {
         // (FM-AREQ36): the capture check that refuses one without its feed
         // stage is in `prepare_agent_command_with_optional_request_capture`,
         // and a baseline exec'd past it would send its feed turns to the
-        // model.
+        // model. Nor, for the same reason, a prefix-normalization launch
+        // (FM-AREQ37).
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
-            && self.manager_feed.is_none()
+            && self.required_proxy_stage_flag().is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -8701,7 +8807,15 @@ impl AgentStartArgs {
         // bridged agent, when known, must be served by the label's account.
         manager_feed_launch_check(
             self.agent,
+            self.acp_agent_cmd.as_deref(),
             self.manager_feed.as_ref(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
+        prefix_normalization_launch_check(
+            self.agent,
+            self.acp_agent_cmd.as_deref(),
+            self.prefix_normalization.as_ref(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
@@ -11513,12 +11627,13 @@ impl AgentStartArgs {
 
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
-                // FM-AREQ36: this `exec` reaches no capture wrapper, so a
-                // Manager-feed baseline would send its feed turns to the model.
-                if self.manager_feed.is_some() {
+                // FM-AREQ36, FM-AREQ37: this `exec` reaches no capture
+                // wrapper, so a Manager-feed baseline would send its feed
+                // turns to the model, and a normalized fork its own prefix.
+                if let Some(flag) = self.required_proxy_stage_flag() {
                     anyhow::bail!(
-                        "--manager-feed needs the capture proxy that runs the Manager's feed \
-                         stage, which this platform's launch does not have"
+                        "{flag} needs the capture proxy that runs the Manager's stage, which \
+                         this platform's launch does not have"
                     );
                 }
                 tracing::warn!(
@@ -14186,16 +14301,17 @@ impl AgentStartArgs {
                     launch
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
-                        .with_manager_feed(self.manager_feed.clone()),
+                        .with_manager_feed(self.manager_feed.clone())
+                        .with_prefix_normalization(self.prefix_normalization.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
                 )
                 .await?;
-                if opened.is_none() && self.manager_feed.is_some() {
+                if let (Some(flag), true) = (self.required_proxy_stage_flag(), opened.is_none()) {
                     anyhow::bail!(
-                        "--manager-feed needs a remote LLM proxy capture session to carry the \
-                         Manager's feed stage, and this launch opened none"
+                        "{flag} needs a remote LLM proxy capture session to carry the Manager's \
+                         stage, and this launch opened none"
                     );
                 }
                 if opened.is_none() {

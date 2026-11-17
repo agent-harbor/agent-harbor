@@ -359,6 +359,7 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
     assert!(!ledger_answers(&text_before, conversation, 0));
 
     let turn = FeedTurn {
+        conversation: conversation.to_string(),
         blocks: 1,
         cached_blocks: 0,
         warm: false,

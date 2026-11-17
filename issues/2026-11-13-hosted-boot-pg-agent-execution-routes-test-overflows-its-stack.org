@@ -1,0 +1,40 @@
+#+TITLE: hosted_boot_pg::rest_server_agent_execution_routes_stay_reachable overflows its test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ d475712ae66c (`session-archive`, origin/agents merged)
+  :area: crates/ah-rest-server/tests/hosted_boot_pg.rs (test rest_server_agent_execution_routes_stay_reachable)
+  :END:
+
+* Observed
+
+  Linux x86_64 (gpu-server-002), debug build (=CARGO_PROFILE_DEV_DEBUG=0=),
+  the unmodified tree at d475712ae66c, run alone with
+  =just test-rust-package-focused ah-rest-server -E 'test(=rest_server_agent_execution_routes_stay_reachable)'=:
+
+  #+begin_example
+  thread 'rest_server_agent_execution_routes_stay_reachable' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  (test aborted with signal 6: SIGABRT)
+  #+end_example
+
+  about 7 to 12 s in. In a run of the whole =hosted_boot_pg= binary the abort
+  skips the test's =HostedFixture= release, and every later hosted test in
+  the same cluster then fails at =run_migration= with
+  =MigrationError::PlatformMigration= (43 failures across =hosted_boot_pg=
+  and =hosted_rls_boot= in one FSA10b run), so one overflow reads as dozens
+  of failures. Found while running FSA10b's suites.
+
+* Expected
+
+  The test completes in a debug build, as it did after the 2026-11-08 fix
+  recorded in milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org.
+  =2d0402799= fixed this class of overflow elsewhere by boxing the server
+  start-up futures so the test thread's 2 MiB stack is not spent on them.
+
+* Related
+
+  - =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=

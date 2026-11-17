@@ -38,7 +38,8 @@ pub const SLOT_UPSERT_EVENT: &str = "plugin.slot.upsert";
 
 /// The SSE event name carrying the plugin host's state: whether it is up, and
 /// the status row widgets each of its plugins declares
-/// ([`crate::slot::declared_status_bar_widgets`]). While the host is down its
+/// ([`crate::slot::declared_status_bar_widgets`]) and the titles of its panels
+/// ([`crate::slot::declared_panel_titles`]). While the host is down its
 /// plugins are unhealthy and their widgets take no space.
 pub const HOST_STATE_EVENT: &str = "plugin.host.state";
 
@@ -164,14 +165,18 @@ pub fn slot_upsert_to_sse(params: &SlotUpsertParams) -> SseEvent {
     }
 }
 
-/// One plugin of a [`HostStatePayload`]: its id and the status row widgets
-/// (slot ids) its manifest declares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One plugin of a [`HostStatePayload`]: its id, the status row widgets
+/// (slot ids) its manifest declares, and the titles it gives its panels,
+/// which a widget's panel popup is titled with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPlugin {
     pub id: String,
     #[serde(default)]
     pub status_bar_widgets: Vec<String>,
+    /// Panel id to its manifest title ([`crate::slot::declared_panel_titles`]).
+    #[serde(default)]
+    pub panel_titles: std::collections::BTreeMap<String, String>,
 }
 
 /// The payload of [`HOST_STATE_EVENT`]: whether the plugin host is up, and the

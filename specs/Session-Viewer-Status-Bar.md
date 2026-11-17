@@ -598,7 +598,8 @@ for every popup.
   again in every frame, so the popup follows its item when the row is laid out
   again.
 - **Focus.** While a popup is open it takes every key, the leader included,
-  and no key reaches the agent; the hardware cursor is hidden
+  and no key reaches the agent; a paste is dropped; the hardware cursor is
+  hidden
   ([ah-agent-record.md §6.0.6](ah-agent-record.md)). At most one status-row
   popup is open: while one is, a click outside only closes it and every key is
   the popup's, so nothing can open a second.
@@ -962,8 +963,10 @@ As implemented (M9): the viewer reads the stream the dashboard reads
 (`GET /api/v1/plugin/tui-frames`, behind `experimental.plugins`, at the
 address `AH_PLUGIN_TUI_FRAMES_ADDR` names). The plugin host says `hello` with
 the manifests of the plugins it runs for the viewer's tenant, which declare
-their widgets as `contributes.slots[]` of location `session-viewer.status-bar`;
-an upsert for a widget no manifest declares is dropped. The cap is applied per
+their widgets as `contributes.slots[]` of location `session-viewer.status-bar`
+and their panels as `contributes.panels[]`; the stream's host state carries
+each plugin's widget ids and its panels' titles, sanitized as plugin text.
+An upsert for a widget no manifest declares is dropped. The cap is applied per
 plugin over any one-second window. A plugin is unhealthy while the host
 process that runs it is down (crashed, or restarting): its widgets take no
 space until it upserts them again. The panel popup is the

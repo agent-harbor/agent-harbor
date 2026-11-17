@@ -143,10 +143,13 @@ raised as an approval request
 ([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5))
 that needs `spend.approve`, and `legal.approve` for a contract or lease. The
 person completes it on a surface prepared up to the payment, unless the
-operator granted the session the payment capability, in which case the session
-completes it within that grant's caps and payees. Rationale: the operator,
-2026-11-12: agents carry the acquisition, and what they may do alone, up to
-paying, is the operator's grant. Observed: a review recommending a purchase
+operator granted the session the payment capability and, for a contract or
+lease, the signing capability, in which case the session completes it within
+those grants' limits (the payment grant's caps and payees, the signing grant's
+counterparties and caps). Rationale: the operator, 2026-11-12: agents carry the
+acquisition, and what they may do alone, up to paying, is the operator's grant;
+the manager, 2026-11-16 ([Fleet-Economics.md](Fleet-Economics.md)): a contract
+or lease also needs the signing capability. Observed: a review recommending a purchase
 yields one approval request with the order lines; a session without the
 payment capability cannot complete it; it is marked verified when a machine
 matching the order enrolls.

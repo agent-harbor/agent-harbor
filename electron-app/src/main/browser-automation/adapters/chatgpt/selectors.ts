@@ -244,27 +244,53 @@ export const chatGptFeatureSelectors = {
 /**
  * Voice mode controls (the browser voice-dialogue backend, voice/).
  *
- * UNVERIFIED: not yet observed on a logged-in chatgpt.com. They follow OpenAI's
+ * The first candidates were written before any observation, from OpenAI's
  * help article "Voice Mode FAQ" (https://help.openai.com/articles/8400625),
  * which starts a voice conversation on chatgpt.com from the Voice icon on the
  * right side of the prompt window and shows its transcript in the chat
  * (unless "Separate mode" is on), and the composer's data-testid naming the
  * adapter already relies on. A live probe
  * (voice/web-voice-session.ts `probeVoiceMode`) must confirm them before a
- * benchmark run; the first logged-in run records what the page really has.
+ * benchmark run; the first logged-in run records what the page really has
+ * (2026-11-17, below).
  *
  * Still unverified on 2026-11-03 (VMP-M7): the operator's managed profile was
  * not signed in to chatgpt.com in the voice browser (headless: a Cloudflare
  * challenge page; headed: redirected to /auth/login), so the page with the
  * Voice icon was never reached.
+ *
+ * Observed 2026-11-17 on a signed-in chatgpt.com (VMP-M7, m1-mini; the
+ * installed Google Chrome 157 in the voice backend's `end-user` posture, a
+ * copy of the managed profile `default`): the composer shows a "Dictate"
+ * button and a "Start Voice" button. "Start Voice" opens voice mode in a new
+ * conversation (the fake microphone opens and the reply is audible); voice
+ * mode then shows "Turn off microphone", "Voice settings" and "End Voice", and
+ * a text box labelled "Type" (a contenteditable `div[role="textbox"]`) in
+ * place of the composer "Ask ChatGPT". None of the help-article candidates
+ * below matched; they stay as fallbacks.
  */
 export const chatGptVoiceModeSelectors = {
   /** Candidates for the composer's "start voice mode" button, tried in order. */
   start: [
+    // Observed 2026-11-17. Exact label: "Dictate" (speech-to-text into the
+    // composer, not voice mode) never matches.
+    'button[aria-label="Start Voice"]',
     'button[data-testid="composer-speech-button"]',
     'button[aria-label="Start voice mode"]',
-    'button[aria-label="Start Voice"]',
   ],
   /** Candidates for the control that ends voice mode. */
-  stop: ['button[aria-label="End voice mode"]', 'button[aria-label="End"]'],
+  stop: [
+    // Observed 2026-11-17.
+    'button[aria-label="End Voice"]',
+    'button[aria-label="End voice mode"]',
+    'button[aria-label="End"]',
+  ],
+  /**
+   * The text box voice mode shows in place of the composer (observed
+   * 2026-11-17 just after voice mode started: labelled "Type"; the composer
+   * "Ask ChatGPT" is replaced). Unverified for the side channel: after a
+   * spoken reply the same day, neither it nor any composer candidate was
+   * visible within 5 s.
+   */
+  composer: ['[role="textbox"][aria-label="Type"]'],
 };

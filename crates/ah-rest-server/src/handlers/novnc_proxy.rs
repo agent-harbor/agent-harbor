@@ -40,21 +40,37 @@
 //! The `/novnc/{request_id}/` prefix is stripped before forwarding, so
 //! `/novnc/42/vnc.html` maps to upstream `/vnc.html` and `/novnc/42/websockify`
 //! to upstream `/websockify`.
+//!
+//! **APR-AREQ6:** the surface of an *approval* request (a page prepared up to
+//! a payment, an identity or an address step) is the person's alone. On a
+//! single-user daemon, every request to it, the page and the VNC WebSocket
+//! alike, must carry the person credential of that request
+//! ([`crate::person_credential`]): the person's UI credential (the WebUI's
+//! cookie on a same-origin request, or the desktop app's `AhUiToken`), holding
+//! the operating-system confirmation the surface's handle asked for. Anything
+//! else is refused (`403`) and logged to the audit log; the tenant id alone,
+//! which every unauthenticated loopback caller of a local daemon has, is not
+//! enough. Behind the proxy, such a surface's VNC server and noVNC bridge
+//! listen only on Unix-domain sockets in the request's owner-only directory
+//! (`ah_domain_types::login_surface::approval_surface_novnc_socket`), never on
+//! a loopback TCP port, so the proxy is the only way in for any other local
+//! user and for an agent's sandbox, which hides the user's runtime directory;
+//! an entry naming any other upstream for it is refused.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use ah_domain_types::login_surface;
 use ah_domain_types::remote_view::RemoteViewProvider;
-use ah_local_db::TenantContext;
+use ah_local_db::{LoginRequestId, LoginRequestStore, RequestKind, TenantContext};
 use axum::{
     Extension, Router,
     body::Body,
     extract::{
-        Path, RawQuery,
+        Path, RawQuery, State,
         ws::{CloseFrame, Message as AxumMessage, WebSocket, WebSocketUpgrade},
     },
-    http::{StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -63,6 +79,7 @@ use tokio_tungstenite::tungstenite::Message as WsClientMessage;
 use tracing::{debug, warn};
 
 use crate::handlers::remote_view;
+use crate::state::AppState;
 
 /// Connect/read timeout for the plain-HTTP leg of the proxy. noVNC's static
 /// assets are tiny and served from loopback, so this is deliberately short.
@@ -72,11 +89,13 @@ const HTTP_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 /// long-lived (the VNC session), so only the handshake is bounded.
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build the stateless router exposing the noVNC reverse proxy.
+/// Build the router exposing the noVNC reverse proxy over `state` (the
+/// approval requests and their person credentials, see the module
+/// documentation).
 ///
 /// Returned as a `Router<()>` so the caller can merge it onto the main app
 /// **before** the WebUI SPA fallback (and outside the `/api/v1` nest).
-pub fn router() -> Router {
+pub fn router(state: AppState) -> Router {
     Router::new()
         // A bare `/novnc/` (or `/novnc`) has no request id to scope to — since
         // M6 there is no global remote-view session, so there is nothing to
@@ -91,6 +110,56 @@ pub fn router() -> Router {
         // chunks, and the `websockify` WebSocket, each scoped under
         // `/novnc/{request_id}/…`.
         .route("/novnc/*path", any(proxy_path))
+        .with_state(state)
+}
+
+/// Whether request `request_id` of `tenant` is an approval request, whose
+/// surface needs the person credential (APR-AREQ6). An id that is not a number
+/// or names no request of the tenant is not one (a login request's id is a
+/// number too, and keeps its owner check alone). A store that cannot answer is
+/// taken to mean one, so a failure never lowers the bar.
+async fn is_approval_request(state: &AppState, tenant: &TenantContext, request_id: &str) -> bool {
+    let Ok(id) = request_id.parse::<i64>() else {
+        return false;
+    };
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    match store.get(LoginRequestId(id)).await {
+        Ok(Some(record)) => record.kind == RequestKind::Approval,
+        Ok(None) => false,
+        Err(error) => {
+            warn!(request_id, %error, "novnc proxy: cannot read the request; treating it as an approval request");
+            true
+        }
+    }
+}
+
+/// The person credential of APR-AREQ6 on a request to approval request
+/// `request_id`'s surface: on a single-user daemon, the person's UI credential
+/// holding the operating system's confirmation for this request. A
+/// multi-tenant deployment keeps the owner check alone (see
+/// `crate::person_credential`).
+fn person_credential_admits(
+    state: &AppState,
+    tenant: &TenantContext,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<(), &'static str> {
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        return Ok(());
+    }
+    let credential = crate::data_auth::person_ui_credential(state, headers, &Method::GET)
+        .ok_or("no person UI credential")?;
+    if state
+        .person_credentials
+        .holds(tenant.org_id().as_str(), request_id, &credential)
+    {
+        Ok(())
+    } else {
+        Err("no operating-system confirmation of the person for this request")
+    }
 }
 
 /// Resolve a request-scoped surface, enforce the `owner`, and forward to that
@@ -101,9 +170,15 @@ pub fn router() -> Router {
 /// surface. A non-owner (or a request with no live surface) is rejected. This is
 /// what makes concurrent, multi-tenant login surfaces safe: one tenant's surface
 /// is never reachable through another's path.
+///
+/// An approval request's surface (`approval`) is reached only over its private
+/// Unix socket (APR-AREQ6): an entry naming a TCP upstream for it is refused,
+/// so its remote view is never served from a loopback port another local user
+/// could open directly.
 async fn proxy_scoped(
     tenant_ctx: &TenantContext,
     request_id: &str,
+    approval: bool,
     ws: Option<WebSocketUpgrade>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     path: String,
@@ -119,6 +194,16 @@ async fn proxy_scoped(
             forbidden()
         }
         ScopedUpstream::Unavailable => service_unavailable(),
+        ScopedUpstream::Ready(authority)
+            if approval && !approval_upstream_is_private(&authority) =>
+        {
+            warn!(
+                %authority,
+                request_id,
+                "novnc proxy: an approval surface is served only over its private socket"
+            );
+            service_unavailable()
+        }
         ScopedUpstream::Ready(authority) => match ws {
             Some(upgrade) => proxy_websocket(
                 upgrade,
@@ -139,6 +224,23 @@ fn split_leading_segment(path: &str) -> (&str, &str) {
     match path.split_once('/') {
         Some((head, rest)) => (head, rest),
         None => (path, ""),
+    }
+}
+
+/// Whether `authority` is an approval surface's private upstream: a Unix
+/// socket whose directory is still owner-only (checked again at every
+/// connection, so a directory opened up after the surface started is refused).
+fn approval_upstream_is_private(authority: &str) -> bool {
+    #[cfg(unix)]
+    {
+        login_surface::unix_endpoint_path(authority)
+            .and_then(std::path::Path::parent)
+            .is_some_and(|dir| login_surface::check_private_dir(dir).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = authority;
+        false
     }
 }
 
@@ -183,6 +285,20 @@ fn resolve_scoped_upstream(request_id: &str, caller: Option<&str>) -> ScopedUpst
     let Some(authority) = config.web_client_url.clone() else {
         return ScopedUpstream::Unavailable;
     };
+    // A Unix-socket upstream is an approval surface's (APR-AREQ6), and only the
+    // socket in that request's own private directory is ever reached: a path
+    // planted in the entry, which is a file on disk, names nothing else.
+    if let Some(path) = login_surface::unix_endpoint_path(&authority) {
+        if login_surface::approval_surface_novnc_socket(request_id).as_deref() != Some(path) {
+            warn!(
+                %authority,
+                request_id,
+                "novnc proxy: refusing a Unix-socket upstream outside the request's private socket directory"
+            );
+            return ScopedUpstream::Unavailable;
+        }
+        return ScopedUpstream::Ready(authority);
+    }
     if !is_local_authority(&authority) {
         warn!(
             %authority,
@@ -209,17 +325,36 @@ async fn no_global_surface() -> Response {
 /// `load_entry` refuses traversal ids, so a `..`/`/`-bearing head can never
 /// match and simply resolves to `503`.
 async fn proxy_path(
+    State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
     Path(path): Path<String>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
     ws: Option<WebSocketUpgrade>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
 ) -> Response {
     let (head, rest) = split_leading_segment(&path);
+    // APR-AREQ6: an approval request's surface is the person's, whatever the
+    // registry says about it. Checked before the registry is consulted, so a
+    // caller without the credential never learns whether a surface is live.
+    let approval = is_approval_request(&state, &tenant_ctx, head).await;
+    if approval {
+        if let Err(reason) = person_credential_admits(&state, &tenant_ctx, &headers, head) {
+            warn!(
+                target: "ah_audit",
+                event = "novnc_person_credential_refused",
+                request_id = head,
+                reason,
+                "novnc proxy: an approval surface was refused without the person credential"
+            );
+            return forbidden();
+        }
+    }
     if login_surface::load_entry(head).is_some() {
         return proxy_scoped(
             &tenant_ctx,
             head,
+            approval,
             ws,
             upgrade_activity,
             rest.to_string(),
@@ -322,13 +457,27 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
 /// Proxy a plain HTTP `GET http://<authority>/<path>` to the upstream noVNC
 /// server, streaming the response body back and preserving the status code and
 /// `Content-Type`.
+///
+/// A `unix:` authority (an approval surface's private socket) is reached over
+/// that Unix-domain socket, with `localhost` as the request's host.
 async fn proxy_http(authority: String, path: String, query: Option<String>) -> Response {
+    let mut builder = reqwest::Client::builder().timeout(HTTP_PROXY_TIMEOUT);
+    let host = match login_surface::unix_endpoint_path(&authority) {
+        #[cfg(unix)]
+        Some(socket) => {
+            builder = builder.unix_socket(socket.to_path_buf());
+            "localhost".to_string()
+        }
+        #[cfg(not(unix))]
+        Some(_) => return bad_gateway(),
+        None => authority,
+    };
     let url = match &query {
-        Some(q) if !q.is_empty() => format!("http://{authority}/{path}?{q}"),
-        _ => format!("http://{authority}/{path}"),
+        Some(q) if !q.is_empty() => format!("http://{host}/{path}?{q}"),
+        _ => format!("http://{host}/{path}"),
     };
 
-    let client = match reqwest::Client::builder().timeout(HTTP_PROXY_TIMEOUT).build() {
+    let client = match builder.build() {
         Ok(client) => client,
         Err(err) => {
             warn!(%err, "novnc proxy: failed to build HTTP client");
@@ -500,9 +649,16 @@ fn proxy_websocket(
     path: String,
     query: Option<String>,
 ) -> Response {
+    let socket_path =
+        login_surface::unix_endpoint_path(&authority).map(std::path::Path::to_path_buf);
+    let host = if socket_path.is_some() {
+        "localhost"
+    } else {
+        authority.as_str()
+    };
     let upstream_url = match &query {
-        Some(q) if !q.is_empty() => format!("ws://{authority}/{path}?{q}"),
-        _ => format!("ws://{authority}/{path}"),
+        Some(q) if !q.is_empty() => format!("ws://{host}/{path}?{q}"),
+        _ => format!("ws://{host}/{path}"),
     };
     // noVNC speaks the bare RFB-over-WebSocket subprotocol historically
     // advertised as `binary`; websockify accepts a missing/!binary subprotocol
@@ -510,7 +666,11 @@ fn proxy_websocket(
     upgrade.on_upgrade(move |socket| async move {
         // Activity for as long as the relay runs (`crate::request_activity`).
         let _held = held;
-        if let Err(err) = relay_websocket(socket, &upstream_url).await {
+        let relayed = match socket_path {
+            Some(path) => relay_websocket_over_unix(socket, &path, &upstream_url).await,
+            None => relay_websocket(socket, &upstream_url).await,
+        };
+        if let Err(err) = relayed {
             debug!(%upstream_url, %err, "novnc proxy: websocket relay ended");
         }
     })
@@ -527,7 +687,48 @@ pub(crate) async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Re
     .map_err(|_| "upstream websocket connect timed out".to_string())?
     .map_err(|err| format!("upstream websocket connect failed: {err}"))?;
     let (upstream, _resp) = connect;
+    relay_frames(client, upstream).await
+}
 
+/// [`relay_websocket`] to a WebSocket server listening on the Unix-domain
+/// socket `socket` (an approval surface's noVNC bridge, APR-AREQ6);
+/// `upstream_url` gives the handshake's path and `Host`.
+async fn relay_websocket_over_unix(
+    client: WebSocket,
+    socket: &std::path::Path,
+    upstream_url: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let connect = async {
+            let stream = tokio::net::UnixStream::connect(socket)
+                .await
+                .map_err(|err| format!("upstream socket connect failed: {err}"))?;
+            tokio_tungstenite::client_async(upstream_url, stream)
+                .await
+                .map_err(|err| format!("upstream websocket handshake failed: {err}"))
+        };
+        let (upstream, _resp) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| "upstream websocket connect timed out".to_string())??;
+        relay_frames(client, upstream).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (client, socket, upstream_url);
+        Err("a Unix-socket upstream needs a Unix host".to_string())
+    }
+}
+
+/// Relay frames between the browser's WebSocket and the upstream one in both
+/// directions until either side closes or errors.
+async fn relay_frames<S>(
+    client: WebSocket,
+    upstream: tokio_tungstenite::WebSocketStream<S>,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
 

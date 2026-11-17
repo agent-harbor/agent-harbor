@@ -168,11 +168,14 @@ ah browser instance kill     <ID|NAME>... | --all
 ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
 ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
                              [--limit N] [--output FILE]
+
+ah browser real-sites        [--site ID]... [--output-dir DIR] [--json]
 ```
 
 `handoffs` reads the measurements of past handoffs back (see
 [Handing the page to a person](#handing-the-page-to-a-person)); it drives no
-instance.
+instance. `real-sites` runs the live real-site suite over the operator's
+site list ([The real-site suite](#the-real-site-suite)).
 
 Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
 
@@ -961,6 +964,135 @@ A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 1 MiB, or without both fields, is a failure. The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
 `CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+
+### The real-site suite
+
+`ah browser real-sites` is the live suite of BRW-AREQ1: it runs a read-only
+flow against each site of a list the operator writes, and reports per site
+whether the flow passed, met a challenge or was blocked. The list is the
+operator's, never the repository's; the suite is opt-in and **never runs in
+CI**.
+
+```text
+ah browser real-sites [--site ID]... [--output-dir DIR] [--json]
+just browser-real-sites [ARGS...]      # builds ah, then runs the command above
+```
+
+**Where the site list comes from.** A TOML file named
+`browser-real-sites.toml` in the user's configuration. The first of these
+that exists is used:
+
+1. `$AH_HOME/browser-real-sites.toml` when `AH_HOME` is set (and then only
+   that path);
+2. the directory of the user configuration file
+   ([Configuration.md](../Configuration.md), `AH_USER_CONFIG_LOCATION` and
+   `user-config-location` included): on macOS by default
+   `~/Library/Application Support/agent-harbor/`, on Linux
+   `~/.config/agent-harbor/`;
+3. `$XDG_CONFIG_HOME/agent-harbor/` (or `~/.config/agent-harbor/`).
+
+The configuration file itself may be read-only (a Nix-managed symlink); only
+its directory needs to hold the suite file. With no file the command fails
+and lists the paths it looked at; there is no default list and no repository
+fallback. A suite file, or a report directory, inside a git work tree is
+refused; a relative `--output-dir` is resolved against the current directory
+and through symbolic links first.
+
+**When it refuses to run.** With `CI` or `GITHUB_ACTIONS` set to anything
+non-empty, and inside an agent session (`AH_SESSION_TOKEN`): the suite loads
+live third-party sites and is the operator's, run by hand or from the
+operator's own schedule (`cron`, `launchd`, a scheduled task). No CI recipe
+or workflow runs it.
+
+**The file.**
+
+```toml
+[defaults]                 # values a site may override
+query = "server memory"    # a neutral search term
+results = 3                # result pages to open (1-10)
+retries = 1                # retries of a blocked site (0-3; default 1)
+timeout_secs = 300         # per attempt (10-1800)
+
+[pacing]                   # person-like pauses, uniform in [min, max]
+min_delay_ms = 4000        # between page loads, and between sites
+max_delay_ms = 12000
+retry_delay_ms = 60000     # before a retry, plus up to 50% jitter
+settle_ms = 1500           # after a page's DOM is ready, before it is read
+
+[[sites]]
+id = "shop-a"                      # a-z, 0-9, '-'; names the profile and report
+class = "dealer-shop"              # dealer-shop | classifieds | server-auction
+start_url = "https://shop.example/"
+mode = "read-only"                 # read-only | agent: the site's profile mode
+# site = "shop.example"            # default: start_url's host without "www."
+# search_url = "https://shop.example/search?q={query}"   # else the start page's GET form
+# result_link_pattern = "/product/"                       # a JavaScript regex on path+query
+# result_link_selector = "main a[href]"
+# query, results, retries, timeout_secs as in [defaults]
+```
+
+Unknown keys are refused, as is `mode = "operator-only"` (the suite would
+load a site agents may not use).
+
+**The flow.** One `ah browser run-script` per attempt, on a fresh durable
+instance of the site's own persistent profile `real-sites-<id>` (created on
+first use; its cookies persist between runs, its instance is stopped after
+each attempt). Its steps, with a paced pause before each after the first:
+
+1. load `start_url`;
+2. search: load `search_url` with the URL-encoded query, or, without it, the
+   URL the start page's first GET form with a text field would submit (its
+   action, hidden fields and the query), loaded with `goto`; a POST form is
+   never used, nor a GET form with a password field, a GET form whose action
+   is one of the pages step 3 leaves out (a sign-in or newsletter form), or
+   any form of a start page that is itself such a page (a redirect to a
+   sign-in page);
+3. collect the results page's same-site links (in the main content first),
+   leaving out sign-in, account, cart, checkout, messaging and similar
+   pages, and load the first `results` of them.
+
+Every step is a `browser.goto` (a GET). The flow never clicks, types,
+submits a form, signs in, accepts a banner or sends a message. As defence in
+depth the profile's `siteModes` are `{ "default": "read-only", "sites": [{
+"site": <site>, "mode": <mode> }] }`, so the Electron host refuses any unsafe
+request the pages themselves send ([Site modes](#site-modes)).
+
+**Classification**, at the first step that is not an ordinary page:
+
+| Outcome     | When                                                                                                                                                                                  | `reason`                                                                                    |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `challenge` | a visible captcha widget (not an invisible, score-only one), or a bot-check interstitial; or a consent overlay where the flow finds no search form or no result links (never clicked) | `captcha`, `interstitial`, `consent_wall`                                                   |
+| `block`     | HTTP `403` or `429`, an access-denied page, or a connection that is refused, reset or closed without a response (Chromium's error page)                                               | `http_403`, `http_429`, `access_denied_page`, `connection_refused`, `connection_failed`     |
+| `pass`      | every step loaded an ordinary page                                                                                                                                                    | none                                                                                        |
+| `error`     | the flow could not be judged: another `4xx`/`5xx`, no search form, no result links, a timeout, a refused request                                                                      | `http_<status>`, `no_get_search_form`, `no_result_links`, `timeout`, `site_mode_refused`, … |
+
+`connection_failed` is a load that reached no response page: the automation
+host's error page does not name the network error, so a refusal and, say, a
+name that does not resolve read the same. A challenge is recorded, never
+handed off or solved, and never retried. A
+`block` (or `error`) is retried at most `retries` times after
+`retry_delay_ms`, then the suite moves on to the next site.
+
+**The report.** In `--output-dir`, by default
+`$AH_HOME/browser-real-sites/reports/<UTC time>/` when `AH_HOME` is set,
+otherwise `<local data dir>/agent-harbor/browser-real-sites/reports/<UTC
+time>/` (`~/Library/Application Support/…` on macOS, `~/.local/share/…` on
+Linux), mode `0700`: `report.json` (the run), `sites/<id>.json` (one site)
+and `summary.txt` (a line per site). A site's report holds its class, mode,
+site host, outcome and reason, and per attempt the start time, wall time,
+exit status and, per step, its kind (`start`, `search`, `result`), HTTP
+status, milliseconds, the title's length and whether a consent overlay was
+seen. It never holds page content: no result URL, no title, no text, no
+listing's price or seller; result links are counted (`results_found`,
+`results_opened`). The run-script's own diagnostics, which may quote URLs,
+are discarded.
+
+The command prints the summary (or, with `--json`, the report) and exits
+`0` when every site was classified, `3` when a site's outcome is `error` (the
+report is still written). The code is
+`crates/ah-cli/src/browser_real_sites.rs` and its flow script
+`browser_real_sites_flow.js`; the hermetic tests are
+`crates/ah-cli/tests/browser_real_sites.rs` (loopback fixture sites).
 
 ### Profile resolution semantics
 

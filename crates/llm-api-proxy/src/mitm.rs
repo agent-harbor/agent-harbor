@@ -7009,8 +7009,25 @@ async fn apply_manager_feed_stage(
     if !crate::manager_feed::is_messages_inference(method, path) {
         return FeedStageOutcome::Forward(body);
     }
-    let feed_turn = stage.is_feed_turn(method, path, headers);
-    if !feed_turn && !stage.reads_forwarded_bodies() {
+    let feed_conversation = match stage.feed_conversation(method, path, headers) {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            // A host's registration that exists but cannot be read: the
+            // session may be a baseline, whose feed turn must not reach the
+            // model.
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "manager_feed",
+                "refusing a request whose host session registration cannot be read: {error}"
+            );
+            return FeedStageOutcome::Refuse(
+                500,
+                "Manager feed session registration cannot be read",
+            );
+        }
+    };
+    let feed_turn = feed_conversation.is_some();
+    if !feed_turn && !stage.reads_forwarded_body(headers) {
         return FeedStageOutcome::Forward(body);
     }
     let payload = decode_request_body(headers, &body)
@@ -7026,11 +7043,11 @@ async fn apply_manager_feed_stage(
         }
         return FeedStageOutcome::Forward(body);
     };
-    if !feed_turn {
+    let Some(conversation) = feed_conversation else {
         stage.observe_forwarded(method, path, headers, &payload);
         return FeedStageOutcome::Forward(body);
-    }
-    let turn = stage.turn(&payload);
+    };
+    let turn = stage.turn_of(&conversation, &payload);
     let warm = if turn.warm {
         warm_feed_turn(
             context,

@@ -5097,6 +5097,16 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // WA3: sessions whose contract pins a dependency closure are
+            // prepared through the confined project-materializer preparer.
+            let task_executor =
+                match crate::contract_preparation::ContractWorkspacePreparer::from_config(
+                    &config,
+                    Arc::clone(&side_effects),
+                ) {
+                    Some(preparer) => task_executor.with_contract_preparer(preparer),
+                    None => task_executor,
+                };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this
             // server's own address — so a run it starts is nested under the
@@ -5518,6 +5528,8 @@ impl DefaultServerDependencies {
             sdk_tokens,
             ui_auth,
             data_access,
+            person_credentials: Default::default(),
+            approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,

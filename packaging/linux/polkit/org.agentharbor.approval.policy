@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  The person credential of an Agent Harbor approval request on Linux
+  (APR-AREQ6 of specs/Interactive-Login-Requests.md; ah_user_presence::polkit).
+
+  Install into /usr/share/polkit-1/actions/ (NixOS:
+  security.polkit.extraConfig cannot add actions; put the file in a package
+  listed in environment.systemPackages, whose share/polkit-1/actions polkit
+  reads). Until it is installed the daemon cannot confirm the person on Linux:
+  approval requests can still be decided where the OS confirms (macOS, Windows),
+  and the payment capability cannot be granted.
+
+  auth_self: the user's own password, asked by the authentication agent of
+  their session every time (never auth_self_keep, which would let a later
+  check pass without the person).
+-->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Agent Harbor</vendor>
+  <action id="org.agentharbor.approval.confirm-person">
+    <description>Confirm it is you deciding an Agent Harbor approval request</description>
+    <message>Agent Harbor needs your password to confirm that you, not an agent, are deciding an approval request or opening its page.</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
