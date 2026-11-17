@@ -22,6 +22,9 @@ Operator decisions (2026-11-17, Zahary Karadjov), each applied below:
   databases.** An import into a commercial deployment writes only into the
   target tenant's own database. No import path is built into today's
   shared tables.
+- **Moves from the commercial platform to OSS wait for per-tenant
+  databases too.** An export reads only from the source tenant's own
+  database. No export path is built from today's shared tables.
 - **The database lift between commercial deployments belongs to the
   platform repo's on-premise migration spec**,
   `specs/Platform-On-Prem-Migration.md`. This spec covers only moves
@@ -52,7 +55,9 @@ either direction:
   into today's shared tables, so these moves wait for the per-tenant
   database.
 - **Commercial → OSS:** one member's share of an organization becomes
-  tenant zero of a local deployment.
+  tenant zero of a local deployment. By the operator's decision of
+  2026-11-17 no export is built from today's shared tables either, so these
+  moves also wait for the source tenant's own database.
 
 The design rests on one model: every deployment holds per-tenant data, and
 an OSS deployment is the case with one tenant. A move therefore never
@@ -617,6 +622,9 @@ Decided on 2026-11-17 by the operator (Zahary Karadjov), and applied above:
   for the per-tenant database. The commercial side also needs SDS3's
   PostgreSQL counterpart first (Encrypted-Chat-History-Database.md, "The
   PostgreSQL content store").
+- **May an export to OSS read from today's shared hosted database?** No.
+  Exports from a commercial deployment wait for the per-tenant database,
+  as imports do.
 - **Which document owns the database lift between commercial
   deployments?** The platform repo's `specs/Platform-On-Prem-Migration.md`.
   This spec covers only moves between OSS and commercial deployments.

@@ -943,6 +943,35 @@ pub async fn queue_write_on_stream(
     }
 }
 
+/// What looking for the running local daemon found
+/// ([`connect_running_daemon`]).
+pub enum RunningDaemon {
+    /// No daemon runs: its PID file is missing or unreadable, or names a
+    /// process that is gone.
+    NotRunning,
+    /// The PID file names a live daemon, but its control socket did not take
+    /// the connection; the reason in words.
+    Unreachable(String),
+    /// A control stream to the running daemon.
+    Connected(BoxedIpcStream),
+}
+
+/// Connect to the control socket of the daemon the PID file at `pid_file`
+/// describes (`ah_server::paths::resolve_active_pid_file_path` for this
+/// process's daemon). Never starts a daemon: a reader of the daemon's state
+/// must not bring up the thing it reports on. The caller bounds the time the
+/// connection and what it asks take.
+pub async fn connect_running_daemon(pid_file: &std::path::Path) -> RunningDaemon {
+    let control_sock = match crate::pidfile::read_pid_file_opt(pid_file) {
+        Ok(Some(pid)) if crate::pidfile::is_pid_alive(pid.pid) => pid.control_sock,
+        _ => return RunningDaemon::NotRunning,
+    };
+    match ah_ipc::connect(&control_sock).await {
+        Ok(stream) => RunningDaemon::Connected(stream),
+        Err(error) => RunningDaemon::Unreachable(error.to_string()),
+    }
+}
+
 /// Federated-Remote-Daemon M1: ask a running daemon, on an already-connected
 /// control stream, for the state of its persistent upstream connections (one
 /// row per enabled `[servers.<name>]` entry). A daemon without a connection

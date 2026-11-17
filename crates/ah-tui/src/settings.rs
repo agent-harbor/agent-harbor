@@ -212,6 +212,13 @@ pub enum KeyboardOperation {
     /// clicks and the command palette open it too.
     ShowCostBreakdown,
 
+    /// Show the Agent Harbor versions popup (`specs/Session-Viewer-Status-Bar.md`
+    /// § Version popup, SVSB-AREQ12): the local version, each connected hub's
+    /// and the agentic software's. A follower of the live recorder's leader
+    /// only (LRK-AREQ2): default `v`; a click on the leader-mode row's
+    /// version item and the command palette open it too.
+    ShowVersionPopup,
+
     /// Toggle the cost popup's **Show real cost** checkbox: which figure the
     /// status row's cost and spending rate show, persisted as
     /// `tui.status-bar.cost` (SVSB-AREQ6). No default binding: offered in
@@ -401,6 +408,7 @@ impl KeyboardOperation {
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
             KeyboardOperation::ShowContextBreakdown => "shortcut-show-context-breakdown",
             KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
+            KeyboardOperation::ShowVersionPopup => "shortcut-show-version-popup",
             KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
@@ -532,6 +540,7 @@ impl KeyboardOperation {
             KeyboardOperation::ToggleContextSidebar => "Toggle the context sidebar",
             KeyboardOperation::ShowContextBreakdown => "Show the context breakdown",
             KeyboardOperation::ShowCostBreakdown => "Show the session cost",
+            KeyboardOperation::ShowVersionPopup => "Show the Agent Harbor versions",
             KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
                 "Switch between native and Agent Activity UI"
@@ -1056,6 +1065,8 @@ pub struct KeymapConfig {
     pub show_context_breakdown: Option<Vec<KeyMatcher>>,
     // The cost popup and its checkbox (SVSB-AREQ6)
     pub show_cost_breakdown: Option<Vec<KeyMatcher>>,
+    // The version popup's follower (SVSB-AREQ12)
+    pub show_version_popup: Option<Vec<KeyMatcher>>,
     pub toggle_real_cost: Option<Vec<KeyMatcher>>,
     // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
     pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
@@ -1521,6 +1532,11 @@ impl KeymapConfig {
                 KeyboardOperation::ShowCostBreakdown,
                 vec!["$".to_string()],
             ),
+            // `v` the Agent Harbor versions (SVSB-AREQ12).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ShowVersionPopup,
+                vec!["v".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::OpenCommandPalette,
                 vec!["h".to_string()],
@@ -1773,6 +1789,7 @@ impl KeymapConfig {
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
             KeyboardOperation::ShowContextBreakdown => &self.show_context_breakdown,
             KeyboardOperation::ShowCostBreakdown => &self.show_cost_breakdown,
+            KeyboardOperation::ShowVersionPopup => &self.show_version_popup,
             KeyboardOperation::ToggleRealCost => &self.toggle_real_cost,
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
@@ -2016,6 +2033,9 @@ impl KeymapConfig {
             KeyboardOperation::ShowCostBreakdown => {
                 self.show_cost_breakdown.clone().unwrap_or_default()
             }
+            KeyboardOperation::ShowVersionPopup => {
+                self.show_version_popup.clone().unwrap_or_default()
+            }
             KeyboardOperation::ToggleRealCost => self.toggle_real_cost.clone().unwrap_or_default(),
             KeyboardOperation::ToggleAgentActivityUi => {
                 self.toggle_agent_activity_ui.clone().unwrap_or_default()
@@ -2203,6 +2223,7 @@ impl Default for KeymapConfig {
             toggle_context_sidebar: None,
             show_context_breakdown: None,
             show_cost_breakdown: None,
+            show_version_popup: None,
             toggle_real_cost: None,
             toggle_agent_activity_ui: None,
             open_view_switcher: None,
@@ -2444,6 +2465,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ShowCostBreakdown => {
                         config.show_cost_breakdown = Some(matchers)
+                    }
+                    KeyboardOperation::ShowVersionPopup => {
+                        config.show_version_popup = Some(matchers)
                     }
                     KeyboardOperation::ToggleRealCost => config.toggle_real_cost = Some(matchers),
                     KeyboardOperation::ToggleAgentActivityUi => {

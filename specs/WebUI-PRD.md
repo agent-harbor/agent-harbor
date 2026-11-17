@@ -399,12 +399,12 @@ host's daemon, and sessions started from the CLI.
   held all of them and the page's own requests queued behind the streams. A
   card without a slot shows its status and whether it awaits input from the
   session list, refreshed every 30 seconds.
-  `[status:proposed]` Over HTTP/2 (TLS through the load balancer), a card that is on
-  screen would open a per-session watch stream at the `card` level for its status,
-  awaits-input and cost, and the 30-second refresh would keep only list membership and
-  order; the four event-stream slots would stay for the fallback over HTTP/1.1. The
-  design and its open questions are at
-  [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch).
+  Over HTTP/2 (TLS through the load balancer, approved 2026-11-17), a card that is on
+  screen opens a per-session watch stream at the `card` level for its status,
+  awaits-input and cost, and the 30-second refresh keeps only list membership and
+  order. Over HTTP/1.1 the four event-stream slots and the 30-second refresh stay as
+  described above. The design is at
+  [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams).
 
 #### Human Feedback System
 
@@ -1315,15 +1315,15 @@ chip of item 3.
    value ([WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui)): not an inbox item,
    not a card's other lines.
 
-   `[status:proposed]` The card chip's data source and freshness: the figure is
+   The card chip's data source and freshness: the figure is
    the `cost` field of each item of
    [`GET /api/v1/sessions`](REST-Service/API.md#list-sessions), built by the same
    Rust ledger as the summary, and the chip is as fresh as the session list the
-   dashboard already refreshes (WDASH-AREQ1, "Live activity") on HTTP/1.1. `[status:proposed]`
-   Over HTTP/2 the figure between reloads comes from the `card` level of the card's
-   per-session watch stream, [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch),
-   which a card opens while it is on screen. The operator rejected a list-level stream of
-   its own for this on 2026-11-17.
+   dashboard already refreshes (WDASH-AREQ1, "Live activity") on HTTP/1.1. Over HTTP/2
+   the figure between reloads comes from the `card` level of the card's per-session watch
+   stream, [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams),
+   which a card opens while it is on screen (approved 2026-11-17). The operator rejected a
+   list-level stream of its own for this on 2026-11-17.
 
 ##### Session Tabs/Pills
 
@@ -1630,13 +1630,15 @@ solution. We can make it a toggle in the configuration (on by default)."
 
 ##### LECHO-AREQ2 — On by default, configurable, and toggleable per viewer
 
-- **Outcome:** local echo is on for every viewer unless the configuration key
-  `terminal-local-echo` ([Configuration.md](Configuration.md#keys)) is `false`, or the viewer
-  turns it off in the panel. The per-viewer toggle is local to that browser and changes
-  nothing for other viewers or for the agent.
+- **Outcome:** local echo is on by default for every viewer. Each viewer can turn it off in
+  the terminal panel; that choice is stored in that browser only and changes nothing for other
+  viewers or for the agent. Read-only views never predict, whatever the setting.
 - **Decision record:** operator, 2026-11-06, "We can make it a toggle in the configuration (on by default)."
-- **Observed:** the default is `true`, and a toggled-off panel writes no prediction
-  (milestone M2, `config-default-on`, `viewer-toggle-off`).
+  Operator, 2026-11-17: local echo is ON BY DEFAULT for every viewer, with a per-viewer toggle
+  in the terminal panel stored in the browser. A served `terminal-local-echo` setting (an
+  admin's fleet-wide off switch) is a later step and is not part of this milestone.
+- **Observed:** with no stored choice, a live writable panel predicts; a toggled-off panel
+  writes no prediction (milestone M2, `config-default-on`, `viewer-toggle-off`).
 
 ##### LECHO-AREQ3 — Predictions appear only when the link is slow
 
@@ -1679,14 +1681,12 @@ solution. We can make it a toggle in the configuration (on by default)."
   and the GPL code cannot be copied into it.
 - **Observed:** the notice is present in `webui/shared/src/lib/terminal-local-echo.ts`.
 
-##### Open questions (for the developer)
+##### Decisions (operator, 2026-11-17)
 
-1. **How the browser learns `terminal-local-echo`.** The key lives in the agent's
-   configuration; a browser has no access to it. The panel's default is on either way. The
-   served-settings path is to be confirmed before M2.
-2. **Threshold values.** The predictor uses 30 ms on and 15 ms off (VS Code's default,
-   with its half-threshold hysteresis). Mosh's SRTT trigger is 30 ms on and 20 ms off. Confirm
-   or choose.
+1. **Default and toggle.** On by default for every viewer, with the per-viewer toggle in the
+   panel (LECHO-AREQ2). The served `terminal-local-echo` setting is deferred.
+2. **Thresholds.** Keep VS Code's values: 30 ms on, 15 ms off, with more than five samples and
+   accuracy above 0.3 before predictions turn on. Mosh's 30/20 ms is not adopted.
 
 #### Scheduled Tasks View (PLANNED)
 

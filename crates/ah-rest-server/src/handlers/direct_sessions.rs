@@ -988,16 +988,21 @@ pub async fn daemon_channel_answer(
 /// The `503 origin_unreachable` (or no-answer) refusal of a request for a
 /// direct session whose machine cannot be reached.
 pub fn origin_unreachable_response(error: &crate::daemon_channel::ChannelError) -> Response {
-    let code = match error {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "code": origin_error_code(error), "message": error.to_string() })),
+    )
+        .into_response()
+}
+
+/// The `code` of the `503` a request relayed to a direct session's origin is
+/// answered when the origin could not be asked or did not answer.
+pub fn origin_error_code(error: &crate::daemon_channel::ChannelError) -> &'static str {
+    match error {
         crate::daemon_channel::ChannelError::OriginUnreachable => "origin_unreachable",
         crate::daemon_channel::ChannelError::NoAnswer => "origin_no_answer",
         crate::daemon_channel::ChannelError::Malformed(_) => "origin_malformed_answer",
-    };
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "code": code, "message": error.to_string() })),
-    )
-        .into_response()
+    }
 }
 
 #[cfg(test)]

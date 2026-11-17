@@ -1335,6 +1335,154 @@ mod tests {
 }
 
 #[cfg(test)]
+mod department_practice_support {
+    //! Checks shared by the finance (M4) and marketing (M5) tests for what
+    //! operator decision K packages: a department practice that wraps one
+    //! ah-lib skill (`specs/Enabled-Practices.md` § "The Standard Practice
+    //! Set") and a department preset that depends on its department's
+    //! connectors and that practice (`specs/Department-SaaS-Connectors.md` §
+    //! "Department Preset Bundles"). They read the embedded built-ins through
+    //! the real catalog, schema validation, payload loader and `--with`
+    //! expansion; nothing is mocked.
+
+    use super::*;
+    use crate::schema::DEPARTMENT_PRESET_CATEGORY;
+    use crate::store::DirExtensionStore;
+    use crate::with_selection::expand_connector_selection_in;
+
+    /// The packaged skill is `ah-lib/skills/<stem>.md` with its links re-rooted
+    /// from `ah-lib/skills/` to `ah-lib/extensions/<name>/skills/`; this is the
+    /// only rewrite the packaging makes.
+    fn repackaged(standalone: &str) -> String {
+        standalone.replace("](../../specs/", "](../../../../specs/")
+    }
+
+    /// The practice `name` is an opt-in, embedded built-in of exactly the
+    /// `practice` category whose only part is one `[[skills]]` entry,
+    /// `skills/<name>.md`; the payload loader accepts it; it ships its README;
+    /// and the skill it ships is the standalone `ah-lib/skills/<stem>.md`
+    /// (re-rooted links aside), whose front matter names the practice. Every
+    /// relative link of the packaged copy resolves in the source tree.
+    pub(super) fn assert_practice_wraps_skill(catalog: &BuiltinCatalog, name: &str, stem: &str) {
+        let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+        assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+        let manifest = &entry.manifest;
+        manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(manifest.categories, ["practice"], "{name}");
+        assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+        assert!(
+            manifest.provides.is_empty()
+                && manifest.depends_on.is_empty()
+                && manifest.conflicts.is_empty()
+                && manifest.options.is_empty(),
+            "{name} takes no slot, needs nothing and has no options"
+        );
+        assert!(
+            manifest.mcp_servers.is_empty()
+                && manifest.credentials.is_empty()
+                && manifest.connector_policy.is_none()
+                && manifest.prompt_fragments.is_empty()
+                && manifest.schedules.is_empty(),
+            "{name} contributes only its skill"
+        );
+        let skill_path = format!("skills/{name}.md");
+        assert_eq!(
+            manifest.skills.iter().map(|skill| skill.path.as_str()).collect::<Vec<_>>(),
+            [skill_path.as_str()],
+            "{name} has exactly one skill"
+        );
+
+        let dir = catalog.materialized_dir(name).unwrap().unwrap();
+        let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(loaded.name(), name);
+        assert!(dir.join("README.md").is_file(), "{name} ships its README");
+
+        let packaged = std::fs::read_to_string(dir.join(&skill_path))
+            .unwrap_or_else(|e| panic!("{name}: {skill_path}: {e}"));
+        let standalone = AhLib::embedded()
+            .skill(stem)
+            .unwrap_or_else(|e| panic!("ah-lib/skills/{stem}.md: {e}"));
+        assert!(
+            standalone.starts_with(&format!("---\nname: {name}\n")),
+            "ah-lib/skills/{stem}.md is the {name} skill"
+        );
+        assert_eq!(
+            packaged,
+            repackaged(&standalone),
+            "{name}: {skill_path} is ah-lib/skills/{stem}.md with re-rooted links"
+        );
+
+        // The re-rooted links point at files that exist, read from the source
+        // tree (the embedded tier has no `specs/`).
+        let source_skills = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ah-lib")
+            .join(BUILTIN_CATEGORY)
+            .join(name)
+            .join("skills");
+        let mut relative_links = 0;
+        for (at, _) in packaged.match_indices("](") {
+            let rest = &packaged[at + 2..];
+            let target = rest.split(')').next().unwrap_or_default();
+            let target = target.split('#').next().unwrap_or_default();
+            if target.is_empty() || target.contains("://") || target.starts_with("mailto:") {
+                continue;
+            }
+            relative_links += 1;
+            assert!(
+                source_skills.join(target).exists(),
+                "{name}: {skill_path} links to {target}, which does not exist"
+            );
+        }
+        assert!(
+            relative_links > 0,
+            "{name}: the skill's spec links are checked"
+        );
+    }
+
+    /// The preset `name` is an embedded, opt-in pure `department-preset`
+    /// bundle whose `depends_on` is exactly `members`, in that order; it
+    /// ships its README; and `--with <name>` through the layered store (an
+    /// empty installed store over the built-ins) selects the preset followed
+    /// by exactly `members`, each resolving to an Extension of the catalog.
+    pub(super) fn assert_preset_expands_to(catalog: &BuiltinCatalog, name: &str, members: &[&str]) {
+        let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+        assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+        let manifest = &entry.manifest;
+        manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(manifest.has_category(DEPARTMENT_PRESET_CATEGORY), "{name}");
+        assert_eq!(manifest.categories, [DEPARTMENT_PRESET_CATEGORY], "{name}");
+        assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+        assert_eq!(manifest.depends_on, members, "{name}");
+        assert!(
+            manifest.connector_policy.is_none()
+                && manifest.mcp_servers.is_empty()
+                && manifest.credentials.is_empty()
+                && manifest.skills.is_empty(),
+            "{name} only bundles"
+        );
+        let dir = catalog.materialized_dir(name).unwrap().unwrap();
+        assert!(dir.join("README.md").is_file(), "{name} ships its README");
+
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, catalog);
+        let mut expected = vec![name];
+        expected.extend_from_slice(members);
+        assert_eq!(
+            expand_connector_selection_in(&[name.to_string()], &store)
+                .unwrap_or_else(|e| panic!("--with {name}: {e}")),
+            expected
+        );
+        for member in members {
+            assert!(
+                catalog.get(member).is_some(),
+                "{name}: {member} is a built-in"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod finance_connector_tests {
     //! The four built-in Finance & Billing connector Extensions of milestone M4
     //! (`specs/Department-SaaS-Connectors.md` § "Finance & Billing
@@ -1344,6 +1492,9 @@ mod finance_connector_tests {
     //! the only fixture is an empty installed-Extension store in a tempdir, so
     //! that what resolves is the built-in.
 
+    use super::department_practice_support::{
+        assert_practice_wraps_skill, assert_preset_expands_to,
+    };
     use super::*;
     use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
     use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
@@ -1600,9 +1751,7 @@ mod finance_connector_tests {
     /// `--with <connector>` through the layered store (an empty installed
     /// store over the built-ins) resolves each packaged finance connector to
     /// itself (they declare no `depends_on`), all four together in the order
-    /// given with a duplicate folded, an explicit version pin kept, and the
-    /// unpackaged `finance-suite` preset still refused, listing the four as
-    /// known.
+    /// given with a duplicate folded, and an explicit version pin kept.
     #[test]
     fn test_with_expands_each_finance_connector() {
         let (catalog, _cache) = catalog();
@@ -1628,12 +1777,72 @@ mod finance_connector_tests {
             expand_connector_selection_in(&strings(&["xero-accounting@1.0.0"]), &store).unwrap(),
             ["xero-accounting@1.0.0"]
         );
-        let error = expand_connector_selection_in(&strings(&["finance-suite"]), &store)
-            .expect_err("finance-suite is not packaged (decision K)")
-            .to_string();
+    }
+
+    /// Decision K: `accounting-operations` is a built-in practice wrapping
+    /// `ah-lib/skills/Accounting-Operations.md` as its one skill.
+    #[test]
+    fn test_accounting_operations_practice_wraps_the_skill() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        assert_practice_wraps_skill(&catalog, "accounting-operations", "Accounting-Operations");
+    }
+
+    /// Decision K: `--with finance-suite` selects the preset, the four finance
+    /// connectors (Xero included) in catalog order and the
+    /// `accounting-operations` practice, and nothing else. A connector named
+    /// beside it keeps its pin and is not repeated, and requesting the
+    /// practice first puts it first. Until credential brokering (decision C,
+    /// M7d) a launch of the expanded stack is refused by its first
+    /// credentialed write-gated connector.
+    #[test]
+    fn test_with_finance_suite_expands_to_the_practice_and_four_connectors() {
+        let (catalog, _cache) = catalog();
+        let members = [
+            "stripe-finance",
+            "quickbooks-accounting",
+            "xero-accounting",
+            "mercury-brex-treasury",
+            "accounting-operations",
+        ];
+        assert_preset_expands_to(&catalog, "finance-suite", &members);
         for (name, _) in FINANCE_CONNECTORS {
-            assert!(error.contains(name), "{error}");
+            assert!(members.contains(&name), "finance-suite enables {name}");
         }
+
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            expand_connector_selection_in(
+                &strings(&[
+                    "accounting-operations",
+                    "finance-suite",
+                    "xero-accounting@1.0.0"
+                ]),
+                &store
+            )
+            .unwrap(),
+            [
+                "accounting-operations",
+                "finance-suite",
+                "xero-accounting@1.0.0",
+                "stripe-finance",
+                "quickbooks-accounting",
+                "mercury-brex-treasury",
+            ]
+        );
+
+        let stack: Vec<(&str, &ExtraManifest)> = members
+            .iter()
+            .map(|name| (*name, &catalog.get(name).unwrap().manifest))
+            .collect();
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials(stack),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == "stripe-finance"
+        ));
     }
 
     /// Operator decision C, as it stands until credential brokering (M7d): a
@@ -1690,6 +1899,9 @@ mod marketing_connector_tests {
     //! empty installed-Extension store in a tempdir, so that what resolves is
     //! the built-in.
 
+    use super::department_practice_support::{
+        assert_practice_wraps_skill, assert_preset_expands_to,
+    };
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
     use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
@@ -2089,9 +2301,7 @@ mod marketing_connector_tests {
 
     /// `--with <connector>` through the layered store resolves each packaged
     /// marketing connector to itself, all four in the order given with a
-    /// duplicate folded and a version pin kept, and still refuses the
-    /// unpackaged `marketing-suite` preset (decision K), listing the four as
-    /// known.
+    /// duplicate folded and a version pin kept.
     #[test]
     fn test_with_expands_each_marketing_connector() {
         let (catalog, _cache) = catalog();
@@ -2118,12 +2328,58 @@ mod marketing_connector_tests {
                 .unwrap(),
             ["cms-social-publisher@1.0.0"]
         );
-        let error = expand_connector_selection_in(&strings(&["marketing-suite"]), &store)
-            .expect_err("marketing-suite is not packaged (decision K)")
-            .to_string();
-        for (name, _) in MARKETING_CONNECTORS {
-            assert!(error.contains(name), "{error}");
-        }
+    }
+
+    /// Decision K: `marketing-operations` is a built-in practice wrapping
+    /// `ah-lib/skills/Marketing-Operations.md` as its one skill.
+    #[test]
+    fn test_marketing_operations_practice_wraps_the_skill() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        assert_practice_wraps_skill(&catalog, "marketing-operations", "Marketing-Operations");
+    }
+
+    /// Decision K: `--with marketing-suite` selects the preset, the three
+    /// connectors § Department Preset Bundles names (not `salesforce-crm`)
+    /// and the `marketing-operations` practice, and nothing else; naming
+    /// `salesforce-crm` beside it adds it. Until credential brokering
+    /// (decision C, M7d) a launch of the expanded stack is refused by its
+    /// first credentialed write-gated connector.
+    #[test]
+    fn test_with_marketing_suite_expands_to_the_practice_and_its_connectors() {
+        let (catalog, _cache) = catalog();
+        let members = [
+            "hubspot-crm",
+            "google-analytics-search-console",
+            "cms-social-publisher",
+            "marketing-operations",
+        ];
+        assert_preset_expands_to(&catalog, "marketing-suite", &members);
+
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["marketing-suite", "salesforce-crm"]), &store)
+                .unwrap(),
+            [
+                "marketing-suite",
+                "salesforce-crm",
+                "hubspot-crm",
+                "google-analytics-search-console",
+                "cms-social-publisher",
+                "marketing-operations",
+            ]
+        );
+
+        let stack: Vec<(&str, &ExtraManifest)> =
+            members.iter().map(|name| (*name, manifest(&catalog, name))).collect();
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials(stack),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == "hubspot-crm"
+        ));
     }
 
     /// Operator decision C, as it stands until credential brokering (M7d): a

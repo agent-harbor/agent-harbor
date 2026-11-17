@@ -1,0 +1,89 @@
+#+TITLE: commitlint, clippy, eslint and webui-type-check skip themselves when a =nix develop= shell runs them under =env -u IN_NIX_SHELL=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 72886df1aa in =~/ah/vmp-land= on home-pc (Linux), prek 0.3.11, nix-direnv @ 7f5a8d0d (the =.envrc= pin)
+  :area: =.pre-commit-config.yaml= (the =clippy=, =clippy-workspace=, =commitlint= and =webui-type-check= entries), =scripts/hooks/run-eslint.py=
+  :END:
+
+* Observed
+
+  Five hooks decide that they run inside a Nix package build, and exit 0
+  without checking anything, when =NIX_BUILD_TOP= is set and =IN_NIX_SHELL=
+  is not. The =commitlint= entry:
+
+  #+begin_example
+  # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+  # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+  # too, together with IN_NIX_SHELL, which a package build never sets.
+  if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
+    echo "Skipping commitlint in nix build." >&2
+    exit 0
+  fi
+  #+end_example
+
+  The same test guards =clippy= and =clippy-workspace= (one entry, the
+  =&clippy-entry= anchor), =webui-type-check=, and =eslint=
+  (=scripts/hooks/run-eslint.py=, =main=). Unsetting =IN_NIX_SHELL= is a
+  common prefix for cargo commands in our agent briefs (=env -u IN_NIX_SHELL
+  cargo ...=), so a user of a =nix develop= shell who carries that prefix over
+  to a hook run turns these gates into silent passes.
+
+  Run directly (the entry read from =.pre-commit-config.yaml= with PyYAML,
+  given a scratch message file whose subject is =spec(voice): ...=, a type
+  =.commitlintrc.mjs= rejects):
+
+  | shell                        | =NIX_BUILD_TOP= | as is               | under =env -u IN_NIX_SHELL=                   |
+  |------------------------------+-----------------+---------------------+-----------------------------------------------|
+  | =nix develop -c=             | set             | exit 1, =type-enum= | *exit 0*, "Skipping commitlint in nix build." |
+  | =direnv exec .= (nix-direnv) | not set         | exit 1, =type-enum= | exit 1, =type-enum=                           |
+
+  A message with an accepted subject exits 0 (checked under =direnv exec=),
+  so exit 1 is commitlint's verdict and exit 0 under =env -u= is the skip.
+
+  Two things narrow where this bites:
+
+  - Under direnv the skip does not trigger: nix-direnv does not export
+    =NIX_BUILD_TOP= (checked: unset in =direnv exec .= on home-pc), so the
+    comment's "direnv export it too" is wrong for this checkout's =.envrc=.
+  - The installer's wrapped shims (=.git/hooks/pre-commit.repro-local=,
+    =pre-push.repro-local=) treat an empty =IN_NIX_SHELL= as "outside the dev
+    shell" and re-enter it through =scripts/nix-env.sh=, whose =nix develop=
+    sets =IN_NIX_SHELL= again. So a =git commit= or =git push= through those
+    shims should still run the hooks (read from the wrapper's code, not run).
+    The skip hits =prek run= from such a shell, a bare =prek install= shim
+    (which =.pre-commit-config.yaml='s header calls supported), and any hook
+    started without the wrapper.
+
+  =commitlint= is not reachable from =git commit= at all today; see Related.
+
+* Expected
+
+  The entries' own comment states the intent: skip "inside a Nix package
+  build", which "never sets" =IN_NIX_SHELL=. The test instead keys on the
+  absence of a variable a user can unset, so a developer shell passes as a
+  package build. A gate must not turn into a pass because of an unrelated
+  environment change; the shared instructions require running the gates
+  locally on =agents= (metacraft-dev-guidelines
+  =policies/branching-policy.md=, "=agents= Has No CI: Local Gates Only").
+
+  Proposed: detect a package build by a marker a developer shell does not
+  carry (for example =HOME= being =/homeless-shelter=, which Nix sets for
+  every derivation build), in one shared helper rather than five copies; and
+  correct the comment about direnv.
+
+* Evidence
+
+  - =nix develop --accept-flake-config -c bash <script>= and =direnv exec .
+    bash <script>= in =~/ah/vmp-land/agent-harbor= on 2026-11-17; the script
+    printed whether =NIX_BUILD_TOP= was set and the exit code and output of
+    the entry, as is and under =env -u IN_NIX_SHELL=.
+  - =grep -n NIX_BUILD_TOP .pre-commit-config.yaml scripts/hooks/*=: lines
+    605, 865 and 1286, and =run-eslint.py:78=.
+
+* Related
+
+  - issues/2026-11-17-no-commit-msg-hook-is-installed-so-commitlint-never-runs-on-a-local-commit-and-agents-takes-subjects-it-rejects.org
+  - issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-so-a-host-home-launch-from-a-foreign-nix-shell-builds-cold.org (another check keyed on =IN_NIX_SHELL=)

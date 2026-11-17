@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-15
+last_updated: 2026-11-17
 ---
 
 # Session Viewer Status Bar
@@ -48,7 +48,10 @@ stays put across a runtime UI switch
   recorded `ah <agent>` launch, where keys are the agent's
   ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
 - **Native post-record viewer**: the native view of `ah session view` and
-  `.ahr` replay.
+  `.ahr` replay. The `.ahr` replay viewer (`ah agent replay --viewer`) has
+  the leader ([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
+  its caption and its own [leader-mode row](#leader-mode); the post-record
+  viewer has none of them.
 - **Agent Activity view**: [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md),
   live or recorded.
 
@@ -56,7 +59,8 @@ stays put across a runtime UI switch
 
 Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 (SVSB-AREQ1 to SVSB-AREQ10), and of 2026-11-15, approved 2026-11-15
-(SVSB-AREQ11, SVSB-AREQ12).
+(SVSB-AREQ11, SVSB-AREQ12), with SVSB-AREQ12's replay-viewer and
+attach-viewer parts approved 2026-11-17.
 
 <a id="svsb-areq1"></a>
 
@@ -83,7 +87,8 @@ carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
 the remote LLM proxy. Clicking it, or the leader followed by `c` in the
-native live recorder, opens the [context breakdown](#context-breakdown).
+native live recorder and the `.ahr` replay viewer, opens the
+[context breakdown](#context-breakdown).
 _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
 opens the breakdown.
@@ -105,14 +110,17 @@ session events (`llm_usage`, bridged into the core session event
 A view with no records (a recording made before the recorder wrote them, a
 structured-only ACP session, which runs outside the recorder) shows no
 segment. The `.ahr` replay viewer, which is not a switchable view, opens the
-same popup from its row's `N% ctx` cells, and closes it on `Esc` or a click
+same popup from its row's `N% ctx` cells and as its leader followed by `c`
+(ah-agent-record.md §6.0.5 LRK-AREQ9), and closes it on `Esc` or a click
 outside.
 `ah session attach` draws its own one-line
 chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
-row; its leader followed by `t` or `F4` opens the AH TUI.
+row; its leader followed by `t` or `F4` opens the AH TUI, and followed by `v`
+the [version popup](#the-version-popup-in-the-attach-viewer).
 
 The follower is `c` (`keys:show-context-breakdown`, ah-agent-record.md
-§6.0.5 LRK-AREQ2), in either view of the live recorder. `F2`
+§6.0.5 LRK-AREQ2), in either view of the live recorder and in the `.ahr`
+replay viewer (LRK-AREQ9). `F2`
 (`keys:toggle-context-sidebar`) is the Agent Activity view's own key for its
 context sidebar (Agent-Activity-TUI-PRD.md § Context Sidebar), which shows the
 same content; it opens no popup in the native view, the post-record viewer or
@@ -242,7 +250,8 @@ behaviour passes against every popup.
 
 ### SVSB-AREQ12: The Agent Harbor version in the leader-mode row, and the version popup
 
-Approved by the operator 2026-11-15.
+Approved by the operator 2026-11-15; its replay-viewer and attach-viewer
+parts approved by the operator 2026-11-17.
 
 While leader mode is active, the rightmost item of the leader-mode row is the
 Agent Harbor version (`Agent Harbor 0.6.17`), flush with the row's right end.
@@ -253,15 +262,20 @@ then each hub this machine is connected to with its Agent Harbor version,
 then the agentic software the session runs under with its versions. Every
 value comes from a real source, and one that cannot be found reads `unknown`,
 never a guess. `Esc` or a click outside closes the popup (SVSB-AREQ11). This
-applies in the session viewer and in the replay viewer, and the leader opens
-the same row in both. The replay viewer has no leader
-([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
-so how it reaches the row is [open question 3](#open-questions). _Why_: the
-operator needs to see which builds a session involves, in the row that lists
-the commands. _Observed_: in leader mode the row ends in
+applies in the live recorder and in the `.ahr` replay viewer, whose leader
+([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder))
+opens a leader-mode row that ends in the same item
+([Leader mode](#leader-mode)). In a replay the popup notes that its agent
+rows are the recording's and its Agent Harbor and hub rows are the versions
+in use now ([Version popup](#version-popup)). The attach viewer (`ah session attach`)
+opens the same popup as its leader followed by `v`
+([The version popup in the attach viewer](#the-version-popup-in-the-attach-viewer)).
+_Why_: the operator needs to see which builds a session involves, in the row
+that lists the commands. _Observed_: in leader mode the row ends in
 `Agent Harbor <version>`; a click on it shows the local version, each
 connected hub's version as the hub's `GET /api/v1/version` answers it, and
-the agent CLI's version as the session recorded it.
+the agent CLI's version as the session recorded it; in a replay the agent
+row reads the version the recording holds.
 
 ## Segments
 
@@ -278,7 +292,7 @@ the agent CLI's version as the session recorded it.
 | Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                    | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
 | Switch affordance | `<key> Switch to <destination> TUI` | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                          | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
 | ACP label         | `<agent> (ACP)`                     | same                                    | a structured-only ACP session                                                  | none (passive)                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5)                                               | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
+| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9)             | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
 | Version           | `Agent Harbor <version>`            | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
 
 Label details:
@@ -322,8 +336,13 @@ The default templates:
 | View                      | Default template                                                                                   |
 | ------------------------- | -------------------------------------------------------------------------------------------------- |
 | Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {leader}`       |
-| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch}`                        |
+| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch} {leader}`               |
 | Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {switch} {acp}` |
+
+The `.ahr` replay viewer is laid out from the native post-record viewer's
+template (`template-post-record`): it shows the leader caption where the
+post-record viewer shows the switch affordance, and neither viewer shows the
+other's widget.
 
 Native live recorder of a Claude Code session, 202 columns:
 
@@ -459,6 +478,22 @@ Native live recorder of a Claude Code session in leader mode, 120 columns:
   h All commands   t Switch to AH TUI   c Context   $ Cost   F10 Close session   F6 Views          Agent Harbor 0.6.17
 ```
 
+The `.ahr` replay viewer has a leader-mode row of its own
+([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
+It lists only the followers that apply in a replay, from the left gutter, in
+this order, each with its resolved key: `c Context`, `$ Cost`, `Esc Cancel`,
+separated by three blank columns, and the [version item](#the-version-item)
+at its right end, by the same rules as the live recorder's row. Like that
+row it lists no `v` follower of its own: the version item is that entry,
+and it is not a template. Leaving leader mode restores the ordinary row.
+Defaults set by the manager, 2026-11-17, open to the operator's override.
+
+`.ahr` replay viewer in leader mode, 120 columns, gutter 2:
+
+```text
+  c Context   $ Cost   Esc Cancel                                                                  Agent Harbor 0.6.17
+```
+
 ### The version item
 
 Serves: SVSB-AREQ12.
@@ -469,7 +504,9 @@ Serves: SVSB-AREQ12.
   (the `+` and what follows it, [SemVer §10](https://semver.org/#spec-item-10)):
   `0.6.17` for a release build, `0.6.17-dev` for a development build whose
   version is `0.6.17-dev+a1b2c3d.status-bar`. The popup shows the whole
-  version. `Agent Harbor` is `color:muted`, the version `color:text`.
+  version. A viewer no `ah` binary handed its version reads `unknown`
+  there (`Agent Harbor unknown`), as the popup's first row does.
+  `Agent Harbor` is `color:muted`, the version `color:text`.
 - **Place.** Its last column is the last one before the row's right gutter
   (SVSB-AREQ5, § Gutters), the column the ordinary row's rightmost widget ends
   in. At least three blank columns separate it from the last follower drawn.
@@ -490,8 +527,9 @@ Serves: SVSB-AREQ12.
 - **Click and keys.** The item registers a hit zone for exactly its cells. A
   click on it ends leader mode and opens the version popup, as the leader
   followed by `v` (`keys:show-version-popup`, ah-agent-record.md §6.0.5
-  LRK-AREQ2) does; the follower acts in either view of the live recorder.
-  The command palette
+  LRK-AREQ2) does; the follower acts in either view of the live recorder and
+  in the `.ahr` replay viewer (LRK-AREQ9), whose leader-mode row draws the
+  item by the same rules. The command palette
   lists the popup as "Show the Agent Harbor versions" (`Ctrl+6 v`). The
   leader-mode row lists no `v` follower of its own: the version item is that
   entry. The followers in the row register no click target.
@@ -540,11 +578,14 @@ The followers are the mnemonic ones of LRK-AREQ2:
 | `a`      | the [account popup](#account-popup)         | runway                           |
 | `v`      | the [version popup](#version-popup)         | the version item, in leader mode |
 
-They act in either view of the live recorder. The version item is drawn only
-in the leader-mode row; a click on it ends leader mode as it opens the popup.
-The post-record and replay viewers have no leader; their popups open from the
-segments. `F2` is the Agent Activity view's context sidebar key and opens no
-popup.
+They act in either view of the live recorder. In the `.ahr` replay viewer
+`c`, `$` and `v` act too (ah-agent-record.md §6.0.5 LRK-AREQ9), and its leader
+caption is a click target that enters leader mode; its popups also open from
+its segments, as they do without the leader. The version item is drawn only
+in a leader-mode row; a click on it ends leader mode as it opens the popup.
+The followers in a leader-mode row register no click target. The native
+post-record viewer has no leader; its popups open from the segments. `F2` is
+the Agent Activity view's context sidebar key and opens no popup.
 
 ## Popups
 
@@ -565,7 +606,9 @@ Serves: SVSB-AREQ11.
 
 One implementation in `ah-tui` draws and drives every status-row popup, in
 every view that opens one: the live recorder's two views, the native
-post-record viewer and the `.ahr` replay viewer. A popup supplies its
+post-record viewer and the `.ahr` replay viewer. The attach viewer, which
+draws no ratatui frame, writes the same popup's cells to its terminal
+([The version popup in the attach viewer](#the-version-popup-in-the-attach-viewer)). A popup supplies its
 **content**: its title, its width in columns (border included), its rows
 (lines of styled text, and a one-row widget drawn over a row, such as the cost
 popup's sparkline), the keys it acts on besides the shared ones, and the click
@@ -816,24 +859,33 @@ never a guess.
      prints: `name`, `url`, `state`). Every row is listed, whatever its state.
    - Each hub's version is the `version` of its `GET /api/v1/version` answer
      ([REST API § Health and Version](REST-Service/API.md#health-and-version)),
-     which needs no credential. The viewer asks every listed hub when the
-     popup opens, at most 5 seconds each, and draws each answer as it
-     arrives; reopening the popup asks again, and nothing is asked while the
-     popup stays open or is closed.
-   - While a hub's answer is awaited its value is `checking…`. When the
-     request fails the value is `unknown` and the note gives the reason after
-     the URL: `no answer` (refused, unreachable or out of time),
-     `HTTP <status>`, or `not a version answer` (a body without a string
-     `version`). A reported version is shown with its control characters
-     removed and at most 64 characters, a longer one cut with `…`.
+     which needs no credential. When the popup opens the viewer asks the
+     daemon for its hubs, at most 5 seconds for connecting to its control
+     socket and its answer together, then asks every listed hub at once, at
+     most 5 seconds each, and draws each answer as it arrives; reopening the
+     popup asks again, and nothing is asked while the popup stays open or is
+     closed: closing it drops the requests still awaited.
+   - While the daemon's list is awaited the group is one row `Hubs` whose
+     value is `checking…`. While a hub's answer is awaited its value is
+     `checking…`. When the request fails the value is `unknown` and the note
+     gives the reason after the URL: `no answer` (refused, unreachable or out
+     of time), `HTTP <status>` (a redirect among them: none is followed), or
+     `not a version answer` (a body without a non-empty string `version`, or
+     one longer than 64 KiB, which is not read past that). The note's parts,
+     the URL, the state and the reason, are joined by a middle dot with a
+     space on each side
+     (`http://10.0.0.5:8080 · offline · no answer`). A reported version is
+     shown with its control characters and escape sequences removed and at
+     most 64 characters, a longer one cut with `…`.
    - With no daemon running the group is one note, `no daemon is running, so
 no hub is connected`; when the daemon is running and has no enabled
      server, `no hub is connected`; when the daemon does not answer the
-     request, one row `Hubs` whose value is `unknown`, noted `the daemon did
-not answer`.
+     request (its control socket refuses the connection, it answers with an
+     error, or it takes more than the 5 seconds), one row `Hubs` whose value
+     is `unknown`, noted `the daemon did not answer`.
 3. **Agentic software.** Two rows:
-   - The third-party agent CLI, labelled with its concise name (`Claude
-Code`, `Codex`, the names of the switch affordance), its value the
+   - The third-party agent CLI, labelled with its name (`Claude Code`,
+     `Codex`; `Agent` when the launch does not name its agent), its value the
      version the session recorded: the launcher's probe of the agent's
      `--version` at launch (`recorded_agent_version` in
      `crates/ah-cli/src/agent_launchers.rs`), which the recording keeps as the
@@ -853,6 +905,93 @@ Code`, `Codex`, the names of the switch affordance), its value the
    Nothing else in the session's stack is recorded, so the popup lists
    nothing else: no launch records the agent's runtime (such as Node.js),
    its MCP servers or its extensions.
+
+**In a replay.** The `.ahr` replay viewer opens the popup as its leader
+followed by `v` or from the version item of its leader-mode row
+(ah-agent-record.md §6.0.5 LRK-AREQ9), with the same groups and rules, and
+one row more: its first row, above the `Agent Harbor` heading, is the note
+
+```text
+Agent and model: as recorded. Agent Harbor and hubs: now.
+```
+
+in `color:muted`, cut with `…` like any note on a screen too narrow for it.
+It says where each value comes from:
+
+- `This machine` is the version of the `ah` binary that runs
+  `ah agent replay --viewer`, which hands it to the viewer as
+  `ah agent record` does, and the hubs are asked when the popup opens: both
+  are the versions in use now, not those of the recorded session.
+- The agent row reads the recording's `session_metadata` event: the label
+  is the name of its `agent.agent.software`, the value its
+  `agent.agent.version`, the version the launcher's probe recorded. The same
+  stand-ins, an empty value, and a recording without the event (or whose
+  event does not parse) read `unknown`, labelled `Agent` when the event names
+  no agent.
+- `Model` is the model of the recording's last main-conversation request, from
+  its usage records, the replay viewer's usage source (SVSB-AREQ3), the
+  request its `N% ctx` measures; `unknown` for a recording with no usage
+  records.
+
+### The version popup in the attach viewer
+
+Serves: SVSB-AREQ12.
+
+`ah session attach` draws its own chrome: the one status row and the command
+palette are escape sequences written around the session's passthrough output
+(`crates/ah-cli/src/attach_chrome.rs`), not a ratatui frame. Its leader
+followed by `v` (or `V`, a follower matching with or without Shift) opens the
+version popup, with the content of § Version popup and the rules of
+[the shared status-row popup](#the-shared-status-row-popup), from the shared
+code:
+
+- **Drawing.** The shared popup (`StatusPopup` with the version popup's
+  content and the default theme) draws into an off-screen ratatui buffer the
+  size of the window, and the viewer writes the popup's rectangle of that
+  buffer to the terminal, row by row: each row positioned with `CUP`, each
+  cell's colors and modifiers as SGR, attributes reset at the end. The frame,
+  title, padding, size, scroll markers and colors are therefore the shared
+  popup's. Nothing outside the rectangle is written.
+- **Placement.** The attach row draws no item the popup belongs to, so the
+  anchor is the status row's right end: the popup's right edge is the
+  window's right edge and its bottom border is on the row above the status
+  row (the window's last row).
+- **While it is open.** As while the palette is open, the session's output
+  updates the screen model only, so it cannot draw over the popup, and no key
+  reaches the session. The viewer reads the keys from its raw input: `Esc` (an
+  `ESC` byte alone in its read) closes the popup; `Up` and `Down`, `PgUp` and
+  `PgDn`, `Home` and `End` (their CSI and SS3 forms) scroll it as the shared
+  keys do; every other byte, the leader included, does nothing. A mouse
+  report, which reaches the viewer only while the session's agent tracks the
+  mouse, closes the popup when it is a left press outside it and otherwise
+  does nothing; none reaches the session. A resize draws the popup again for
+  the new window.
+- **Closing.** Closing repaints the agent's screen from the screen model and
+  the status row, as closing the palette does.
+- **Requests.** The hubs are asked when the popup opens and the requests
+  still awaited are dropped when it closes, by the rules of § Version popup;
+  each answer draws the popup again.
+
+The rows' sources:
+
+- `This machine`: the version line of the `ah` binary that runs the attach
+  (`long_version_string`), split into the version and its note as above.
+- The hubs: this machine's daemon and each hub's `GET /api/v1/version`, as
+  above; the daemon is never started for this.
+- The agent row: the session record, `GET /api/v1/sessions/{id}`, asked of
+  the server the attach asks the session's snapshot mode of (the attach's own
+  server on a fleet route, else this machine's daemon, never started for
+  this), once, in the background when the attach starts, with the snapshot
+  mode's limit of 3 seconds. The label is the name of the record's
+  `agent.agent.software`, the value its `agent.agent.version`: the agent and
+  version as the server records them, for a recorded launch those of its
+  `session_metadata` event. While the answer
+  is awaited the value reads `checking…`; with no server to ask, a failed or
+  late answer, a stand-in or an empty value it reads `unknown`.
+- `Model`: `unknown`. The attach viewer has no usage source.
+
+The attach palette's row "Show the Agent Harbor versions" (`Ctrl+6 v`) names
+the same popup.
 
 ## Configuration
 
@@ -920,7 +1059,8 @@ separated by spaces:
 | `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                 |
 
 A widget in a view where it means nothing (`leader` outside the native live
-recorder, `switch` in it) is shown nowhere and is not an error. A name that is
+recorder and the `.ahr` replay viewer, `switch` in either of them) is shown
+nowhere and is not an error. A name that is
 neither built in nor contributed by an enabled Extension, a second `{spacer}`,
 or text outside braces is a configuration error: `ah config` reports it with
 the key's origin, the viewer shows the default template's widgets for that
@@ -991,13 +1131,6 @@ the panel for it, so the panel popup never scrolls.
    label?
 2. Should the WebUI task header's chips follow SVSB-AREQ1 too (hide the changes
    chip without snapshots)?
-3. SVSB-AREQ12 puts the version item in the replay viewer's leader-mode row,
-   but the replay viewer has no leader and no leader-mode row
-   ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder),
-   [Click targets and mouse](#click-targets-and-mouse)). Does the replay viewer
-   get a leader and a leader-mode row, and with which followers, or does it
-   show the version item another way?
-   (issues/2026-11-15-svsb-areq12-puts-the-version-item-in-the-replay-viewers-leader-mode-row-but-the-replay-viewer-has-no-leader.org)
 
 ## Implementation
 
@@ -1018,6 +1151,11 @@ the panel for it, so the panel popup never scrolls.
   implements. `crates/ah-tui/src/switchable.rs` (`SwitchableSession`) and
   `crates/ah-tui/src/viewer.rs` (`ViewerContextBreakdown`, the `.ahr` replay
   viewer) each hold the one open popup and route keys and clicks to it.
+  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) and
+  hands its caption and leader-mode row to the view model;
+  `crates/ah-tui/src/replay.rs` reads the recording's `session_metadata`
+  event and receives the local version from the `ah` binary for the replay
+  viewer's version popup.
 - `crates/ah-tui/src/view_model/context_breakdown.rs` and
   `view/context_breakdown.rs`: the context breakdown's rows, its content and
   the sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
@@ -1030,12 +1168,23 @@ the panel for it, so the panel popup never scrolls.
 - `crates/ah-tui/src/view_model/version_popup.rs` and
   `view/version_popup.rs`: the version popup's rows, its request for the
   daemon's hub connections and its `GET /api/v1/version` requests;
+  `crates/ah-server/src/rpc/client.rs` (`connect_running_daemon`): the
+  running daemon found through its PID file, never started, as
+  `ah servers status` finds it;
   `crates/ah-cli/src/version.rs` (`version_string`, `long_version_string`):
-  the local version, which the `ah` binary hands to the viewer it runs.
-- `crates/ah-tui/src/live_keys.rs`: the leader-mode row's followers
-  (`leader_followers`) and the version item's forms;
+  the local version, which the `ah` binary hands to the viewer it runs
+  (`RecordArgs::ah_version`).
+- `crates/ah-tui/src/live_keys.rs`: the leader-mode rows' followers (the
+  live recorder's `leader_followers`, and the replay viewer's) and the
+  version item's forms;
   `crates/ah-tui/src/view/session_viewer.rs` (`render_leader_followers`): the
   leader-mode row's layout, the version item at its right end.
+- `crates/ah-cli/src/attach_chrome.rs` and
+  `crates/ah-cli/src/session_attach_terminal.rs`: the attach viewer's `v`
+  follower, its version popup written from the shared popup's buffer and the
+  popup's keys; `crates/ah-cli/src/session_cmd.rs` (`attach_rest_client`,
+  `ATTACH_SNAPSHOT_MODE_TIMEOUT`): the server the attach asks, and the limit,
+  for the session record its agent row reads.
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`,
   `render_leader_followers`) and `view/agent_session_view.rs`: hit-zone
