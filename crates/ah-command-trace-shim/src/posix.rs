@@ -1167,6 +1167,12 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execveat(dirfd: libc::c_int, pathname: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char, flags: libc::c_int) -> libc::c_int => my_execveat {
+        // glibc 2.34: reached on an older C library only through `dlsym`,
+        // and answered as an absent entry point would be
+        // (`stackable_hooks::ld_preload::real_exists`).
+        if !stackable_hooks::real_exists!("execveat") {
+            return crate::exec_veto::fail_with(libc::ENOSYS);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -2137,6 +2143,12 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn pidfd_spawn(pidfd: *mut libc::c_int, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawn {
+        // glibc 2.39: reached on an older C library only through `dlsym`,
+        // and answered as an absent entry point would be
+        // (`stackable_hooks::ld_preload::real_exists`).
+        if !stackable_hooks::real_exists!("pidfd_spawn") {
+            return libc::ENOSYS;
+        }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
         if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
@@ -2148,6 +2160,12 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn pidfd_spawnp(pidfd: *mut libc::c_int, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawnp {
+        // glibc 2.39: reached on an older C library only through `dlsym`,
+        // and answered as an absent entry point would be
+        // (`stackable_hooks::ld_preload::real_exists`).
+        if !stackable_hooks::real_exists!("pidfd_spawnp") {
+            return libc::ENOSYS;
+        }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
         if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;

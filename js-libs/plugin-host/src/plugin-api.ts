@@ -22,6 +22,12 @@ export interface PanelContribution {
   id: string;
   title?: string;
   minSize?: { w: number; h: number };
+  /**
+   * Placement hint: `"row"` asks the WebUI Analytics screen for the whole row of
+   * its plugin-panel grid; the TUI ignores it. Any other value is ignored at
+   * runtime, never rejected (see `panel-span.ts`).
+   */
+  span?: PanelSpan;
   [key: string]: unknown;
 }
 
@@ -45,6 +51,7 @@ export type ContributionEventHandler = (event: ContributionEvent) => void | Prom
 // consumer sees one shape across the batch and live paths (imported, not
 // re-exported, to keep a single export site).
 import type { ProviderRef, RepoRef } from './services.js';
+import type { PanelSpan } from './panel-span.js';
 
 /**
  * A provider's `service/invoke` handler (X4/X5). Runs **in the provider's own

@@ -1,10 +1,59 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-10-29
+last_updated: 2026-11-17
 ---
 
 # Remote Mode Architecture
+
+<!-- cspell:ignore RMODE -->
+
+## Authoritative Requirements
+
+Namespace `RMODE`.
+
+### RMODE-AREQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
+
+☐ Not yet implemented: today `run_add`
+([`crates/ah-cli/src/server_catalog.rs`](../crates/ah-cli/src/server_catalog.rs))
+moves the key into `keys/` only when the user configuration is a
+dotfiles-managed symlink, and otherwise writes it inline. Operator decision of
+2026-11-17, settling the "Inline keys" item of
+[the issue on the sandbox and the stored API keys](../issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org).
+
+`ah servers add <name> <url> --api-key <key>` always writes the key to its own
+file, `keys/<name>.apikey` (mode `0600`, directory `0700`) in the key store
+beside the user configuration file it edits, and records it in the
+`[servers.<name>]` entry as `auth_mode = "api_key"` and `api_key_file`. It
+never writes the key inline into `config.toml`, whether that file is a plain
+file or a dotfiles-managed symlink. The key store is the link's directory, not
+the target's, as for a symlinked configuration today; where that directory is
+itself a symlink, the command refuses and points to `--api-key-file`, as it
+does now. `--api-key-file <path>` still records the reference it is given.
+
+An `api_key` already written inline into a user configuration's
+`[servers.<name>]` entry is migrated: the key is moved into
+`keys/<name>.apikey` and the entry rewritten to reference it with
+`api_key_file`, leaving no key material in `config.toml`. The trigger of the
+migration is not yet specified. Inline keys in the system and managed layers
+are outside this requirement: Agent Harbor does not write those files.
+
+Rationale: the user `config.toml` is a configuration layer, so it stays
+readable inside the sandbox, while the `keys/` store beside it is hidden from
+sandboxed workloads on every backend
+([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md),
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md) §5.2).
+An inline key is therefore readable by a sandboxed agent, and a key in
+`keys/` is not. Writing every key to the store, not only those behind a
+symlink, closes that, and it keeps the key out of a configuration file that
+may later be committed to a dotfiles repository.
+
+Observed when it holds: after `ah servers add` with `--api-key`, into a plain
+user configuration and into a symlinked one, the configuration holds no
+`api_key` value and its entry names `keys/<name>.apikey`, which holds the key
+with mode `0600`; a user configuration that held an inline key holds none
+after the migration and the server still authenticates; and a sandboxed
+workload reading the user configuration finds no key.
 
 ## 1. Overview
 
