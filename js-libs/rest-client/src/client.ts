@@ -4457,7 +4457,7 @@ export class ApiClient {
 
   /**
    * Resolves one path token against the session's workspace
-   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Click-To-Open-File.md
+   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Clickable-Identifiers.md
    * § Transport). The server runs the executor's resolver on the workspace it
    * holds or reaches; the candidates are ranked, and none means the token names
    * nothing there.

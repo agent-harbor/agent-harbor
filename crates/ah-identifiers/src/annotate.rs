@@ -10,7 +10,7 @@
 //! annotation stage").
 
 use crate::kind::{EntryRef, Kind};
-use crate::registry::{LookupContext, Registry, Scratch};
+use crate::registry::{LookupContext, Registry, RegistryKey, Scratch};
 use crate::token;
 
 /// One marked identifier in a line.
@@ -49,6 +49,58 @@ pub fn annotate_line(
                 char_start: candidate.char_start,
                 char_end: candidate.char_end,
                 entries: entries.clone(),
+            });
+        }
+    });
+}
+
+/// A candidate token of a line that resolved to nothing but has the shape of
+/// a kind's key: what the stage files in its miss table so a later addition
+/// to the registry reaches the text it came from
+/// (`specs/Clickable-Identifiers.md` § "Registry sources").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Miss {
+    /// The key the token was looked up by.
+    pub key: RegistryKey,
+    /// The token as cited.
+    pub token: String,
+    /// First char of the token in the line.
+    pub char_start: usize,
+    /// One past its last char.
+    pub char_end: usize,
+}
+
+/// [`annotate_line`], also appending to `misses` every candidate that
+/// resolved to nothing, once per key it was looked up by.
+pub fn annotate_line_with_misses(
+    registry: &Registry,
+    ctx: &LookupContext<'_>,
+    line: &str,
+    scratch: &mut Scratch,
+    out: &mut Vec<Mark>,
+    misses: &mut Vec<Miss>,
+) {
+    let mut entries = Vec::new();
+    let mut keys = Vec::new();
+    token::for_each_candidate(line, |candidate| {
+        entries.clear();
+        if let Some(kind) = registry.resolve(&candidate, ctx, scratch, &mut entries) {
+            out.push(Mark {
+                kind,
+                char_start: candidate.char_start,
+                char_end: candidate.char_end,
+                entries: entries.clone(),
+            });
+            return;
+        }
+        keys.clear();
+        registry.miss_keys(&candidate, ctx, scratch, &mut keys);
+        for key in keys.drain(..) {
+            misses.push(Miss {
+                key,
+                token: candidate.text.to_string(),
+                char_start: candidate.char_start,
+                char_end: candidate.char_end,
             });
         }
     });

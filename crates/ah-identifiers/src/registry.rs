@@ -12,6 +12,7 @@
 use crate::exact::ExactIndex;
 use crate::hex_prefix::{HexIndexError, HexPrefixIndex, HexToken};
 use crate::kind::{EntryRef, Kind};
+use crate::sources::{Applied, SourceUpdate};
 use crate::token::{self, Candidate};
 
 /// Shortest abbreviated commit the registry answers: 7 hex digits, git's
@@ -107,6 +108,9 @@ pub struct Registry {
     /// Absolute workspace root, `/` separated, without a trailing `/`.
     root: String,
     files: Vec<Option<Box<str>>>,
+    /// Slots of removed files, reused by the next addition so the table
+    /// follows the files present, not every file the session ever saw.
+    free_files: Vec<u32>,
     /// Full relative path → file (absolute, `./`, `../`, `~/` citations).
     file_by_full: ExactIndex,
     /// Every component suffix of every path → files (`lib.rs`, `src/lib.rs`,
@@ -114,6 +118,8 @@ pub struct Registry {
     /// the number of files sharing its basename.
     file_by_suffix: ExactIndex,
     docs: Vec<Option<(Kind, DocTarget)>>,
+    /// Slots of removed document definitions, reused like `free_files`.
+    free_docs: Vec<u32>,
     milestones: ExactIndex,
     issues: ExactIndex,
     requirements: ExactIndex,
@@ -134,9 +140,11 @@ impl Registry {
         Self {
             root: root.trim_end_matches('/').replace('\\', "/"),
             files: Vec::new(),
+            free_files: Vec::new(),
             file_by_full: ExactIndex::new(),
             file_by_suffix: ExactIndex::new(),
             docs: Vec::new(),
+            free_docs: Vec::new(),
             milestones: ExactIndex::new(),
             issues: ExactIndex::new(),
             requirements: ExactIndex::new(),
@@ -178,12 +186,12 @@ impl Registry {
                 slot,
             });
         }
-        let slot = next_slot(self.files.len());
+        let slot = take_slot(&mut self.free_files, &mut self.files);
         self.file_by_full.insert(&norm, slot);
         for suffix in component_suffixes(&norm) {
             self.file_by_suffix.insert(suffix, slot);
         }
-        self.files.push(Some(norm.into_boxed_str()));
+        self.files[slot as usize] = Some(norm.into_boxed_str());
         self.generation += 1;
         Ok(EntryRef {
             kind: Kind::File,
@@ -205,8 +213,26 @@ impl Registry {
             self.file_by_suffix.remove(suffix, slot);
         }
         self.files[slot as usize] = None;
+        self.free_files.push(slot);
         self.generation += 1;
         true
+    }
+
+    /// The registered file at the normalized relative path `rel`.
+    pub fn file_entry(&self, rel: &str) -> Option<EntryRef> {
+        let mut norm = String::with_capacity(rel.len());
+        if !token::normalize_rel_into(rel, &mut norm) {
+            return None;
+        }
+        self.file_by_full.get(&norm).first().map(|&slot| EntryRef {
+            kind: Kind::File,
+            slot,
+        })
+    }
+
+    /// The absolute workspace root (`/` separated, no trailing `/`).
+    pub fn root(&self) -> &str {
+        &self.root
     }
 
     // ---- milestone, issue and requirement ids ------------------------------
@@ -225,9 +251,9 @@ impl Registry {
                 id: target.id.to_string(),
             });
         }
-        let slot = next_slot(self.docs.len());
+        let slot = take_slot(&mut self.free_docs, &mut self.docs);
         self.doc_index_mut(kind).insert(&target.id, slot);
-        self.docs.push(Some((kind, target)));
+        self.docs[slot as usize] = Some((kind, target));
         self.generation += 1;
         Ok(EntryRef { kind, slot })
     }
@@ -239,6 +265,7 @@ impl Registry {
             return false;
         };
         self.doc_index_mut(kind).remove(&target.id, entry.slot);
+        self.free_docs.push(entry.slot);
         self.generation += 1;
         true
     }
@@ -429,17 +456,38 @@ impl Registry {
         scratch: &mut Scratch,
         out: &mut Vec<EntryRef>,
     ) -> bool {
-        if !token::looks_like_path(core) {
+        let Some(full) = self.file_key(core, ctx, scratch) else {
             return false;
+        };
+        let norm = scratch.normalized.as_str();
+        if full {
+            return push(&self.file_by_full, norm, Kind::File, out);
+        }
+        if push(&self.file_by_suffix, norm, Kind::File, out) {
+            return true;
+        }
+        // A unified-diff header cites `a/<path>` and `b/<path>`; the prefix is
+        // not part of the path (TLINK-AREQ1).
+        match strip_diff_prefix(norm) {
+            Some(rest) => push(&self.file_by_suffix, rest, Kind::File, out),
+            None => false,
+        }
+    }
+
+    /// The key a path token is looked up by, left in `scratch.normalized`:
+    /// `Some(true)` for a full workspace-relative path (an absolute, `~/`,
+    /// `./` or `../` citation, looked up in the full-path table), `Some(false)`
+    /// for any other relative or bare token (looked up in the component-suffix
+    /// table), `None` when the token cannot name a workspace file.
+    fn file_key(&self, core: &str, ctx: &LookupContext<'_>, scratch: &mut Scratch) -> Option<bool> {
+        if !token::looks_like_path(core) {
+            return None;
         }
         let Scratch { joined, normalized } = scratch;
         joined.clear();
         normalized.clear();
         let full = if let Some(rest) = core.strip_prefix("~/") {
-            let Some(home) = ctx.home else {
-                return false;
-            };
-            let home = home.trim_end_matches('/');
+            let home = ctx.home?.trim_end_matches('/');
             // `~/x` is the absolute `<home>/x`; it names a workspace file only
             // when that lies under the root.
             match strip_root(&self.root, home) {
@@ -450,19 +498,11 @@ impl Registry {
                     }
                     joined.push_str(rest);
                 }
-                None => {
-                    let Some(below) = rest_under_root(&self.root, home, rest) else {
-                        return false;
-                    };
-                    joined.push_str(below);
-                }
+                None => joined.push_str(rest_under_root(&self.root, home, rest)?),
             }
             true
         } else if core.starts_with('/') {
-            let Some(rel) = strip_root(&self.root, core) else {
-                return false;
-            };
-            joined.push_str(rel);
+            joined.push_str(strip_root(&self.root, core)?);
             true
         } else if core.starts_with("./") || core.starts_with("../") {
             if let Some(cwd) = ctx.cwd_rel.filter(|c| !c.is_empty()) {
@@ -475,22 +515,343 @@ impl Registry {
             false
         };
         if !token::normalize_rel_into(if full { joined.as_str() } else { core }, normalized) {
-            return false;
+            return None;
         }
-        let norm = normalized.as_str();
-        if full {
-            return push(&self.file_by_full, norm, Kind::File, out);
+        Some(full)
+    }
+
+    // ---- source updates ------------------------------------------------------
+
+    /// Apply one update a source pushed, and report what it changed: the
+    /// entry an addition registered with the keys it is registered under, or
+    /// the target key of the entry a removal took out. An update that changes
+    /// nothing (adding what is there, removing what is not) reports nothing;
+    /// an update the registry refuses (a path outside the workspace, an id of
+    /// the wrong width or shape) is returned as an error and changes nothing.
+    pub fn apply(&mut self, update: &SourceUpdate) -> Result<Applied, RegistryError> {
+        let mut applied = Applied::default();
+        match update {
+            SourceUpdate::AddFile(rel) => {
+                if self.file_entry(rel).is_none() {
+                    let entry = self.add_file(rel)?;
+                    applied.added = Some(entry);
+                }
+            }
+            SourceUpdate::RemoveFile(rel) => {
+                if let Some(entry) = self.file_entry(rel) {
+                    applied.removed_target = self.target_key(entry);
+                    self.remove_file(rel);
+                }
+            }
+            SourceUpdate::AddDoc(kind, target) => {
+                if self.doc_entry(*kind, target).is_none() {
+                    applied.added = Some(self.add_doc(*kind, target.clone())?);
+                }
+            }
+            SourceUpdate::RemoveDoc(kind, target) => {
+                if let Some(entry) = self.doc_entry(*kind, target) {
+                    applied.removed_target = self.target_key(entry);
+                    self.remove_doc(entry);
+                }
+            }
+            SourceUpdate::AddCommit(id) => {
+                if self.commit_entry(id).is_none() {
+                    applied.added = Some(self.add_commit(id)?);
+                }
+            }
+            SourceUpdate::RemoveCommit(id) => {
+                if let Some(entry) = self.commit_entry(id) {
+                    applied.removed_target = self.target_key(entry);
+                    self.remove_commit(entry);
+                }
+            }
+            SourceUpdate::AddSession { id, spellings } => {
+                let spellings: Vec<&str> = spellings.iter().map(String::as_str).collect();
+                applied.added = Some(self.add_session(id, &spellings)?);
+            }
+            SourceUpdate::RemoveSession(id) => {
+                if let Some(entry) = self.session_entry(id) {
+                    applied.removed_target = self.target_key(entry);
+                    self.remove_session(entry);
+                }
+            }
         }
-        if push(&self.file_by_suffix, norm, Kind::File, out) {
-            return true;
+        if let Some(entry) = applied.added {
+            applied.added_keys = self.registered_keys(entry);
         }
-        // A unified-diff header cites `a/<path>` and `b/<path>`; the prefix is
-        // not part of the path (TLINK-AREQ1).
-        match norm.strip_prefix("a/").or_else(|| norm.strip_prefix("b/")) {
-            Some(rest) => push(&self.file_by_suffix, rest, Kind::File, out),
-            None => false,
+        Ok(applied)
+    }
+
+    /// The registered definition of `target.id` in `target.file`, of `kind`.
+    pub fn doc_entry(&self, kind: Kind, target: &DocTarget) -> Option<EntryRef> {
+        let index = match kind {
+            Kind::Milestone => &self.milestones,
+            Kind::Issue => &self.issues,
+            Kind::Requirement => &self.requirements,
+            _ => return None,
+        };
+        index.get(&target.id).iter().copied().find_map(|slot| {
+            match self.docs.get(slot as usize)? {
+                Some((k, doc)) if *k == kind && doc.file == target.file => {
+                    Some(EntryRef { kind, slot })
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// The registered commit whose full object name is `id`.
+    pub fn commit_entry(&self, id: &[u8]) -> Option<EntryRef> {
+        exact_hex_entry(&self.commits, id, Kind::Commit)
+    }
+
+    /// The registered session whose id is `id`.
+    pub fn session_entry(&self, id: &[u8]) -> Option<EntryRef> {
+        exact_hex_entry(&self.sessions, id, Kind::Session)
+    }
+
+    // ---- keys: the miss table and retractions --------------------------------
+
+    /// The keys a candidate token that resolved to nothing was looked up by,
+    /// for each kind whose key shape it has (`specs/Clickable-Identifiers.md`
+    /// § "Registry sources", the miss table). A later addition that registers
+    /// one of these keys ([`Self::registered_keys`]) may make the token
+    /// resolve. Appends nothing for a token no kind could ever know (a URL, a
+    /// plain word).
+    pub fn miss_keys(
+        &self,
+        candidate: &Candidate<'_>,
+        ctx: &LookupContext<'_>,
+        scratch: &mut Scratch,
+        out: &mut Vec<RegistryKey>,
+    ) {
+        if candidate.url {
+            return;
+        }
+        let text = candidate.text;
+        if text.contains([':', '@']) {
+            let mut key = String::new();
+            normalize_session_spelling(text, &mut key);
+            out.push(RegistryKey::new(KeyTable::SessionName, key));
+        }
+        let (core, _location) = token::split_location(text);
+        if let Some(full) = self.file_key(core, ctx, scratch) {
+            let norm = scratch.normalized.as_str();
+            if full {
+                out.push(RegistryKey::new(KeyTable::FileFull, norm));
+            } else {
+                out.push(RegistryKey::new(KeyTable::FileSuffix, norm));
+                if let Some(rest) = strip_diff_prefix(norm) {
+                    out.push(RegistryKey::new(KeyTable::FileSuffix, rest));
+                }
+            }
+        }
+        if token::is_requirement_id(text) {
+            out.push(RegistryKey::new(KeyTable::Requirement, text));
+        }
+        if token::is_milestone_id(text) {
+            out.push(RegistryKey::new(KeyTable::Milestone, text));
+        }
+        if token::is_issue_id(text) {
+            out.push(RegistryKey::new(KeyTable::Issue, text));
+        }
+        if text.len() >= MIN_COMMIT_DIGITS && text.len() <= self.commits_max_digits() {
+            if let Some(hex) = HexToken::parse(text) {
+                out.push(RegistryKey::hex(
+                    KeyTable::CommitPrefix,
+                    &hex,
+                    MIN_COMMIT_DIGITS,
+                ));
+            }
+        }
+        if token::is_session_id_prefix(text, MIN_SESSION_DIGITS) {
+            if let Some(hex) = HexToken::parse_skipping_dashes(text) {
+                out.push(RegistryKey::hex(
+                    KeyTable::SessionPrefix,
+                    &hex,
+                    MIN_SESSION_DIGITS,
+                ));
+            }
         }
     }
+
+    fn commits_max_digits(&self) -> usize {
+        self.commits.width() * 2
+    }
+
+    /// The keys `entry` is registered under, in the namespace of
+    /// [`Self::miss_keys`]: for a file its full path and every component
+    /// suffix, for a milestone, issue or requirement its id, for a commit or a
+    /// session id its first 7 or 8 hex digits, for a session each spelling.
+    /// Empty when `entry` is not registered.
+    pub fn registered_keys(&self, entry: EntryRef) -> Vec<RegistryKey> {
+        let mut keys = Vec::new();
+        match self.target(entry) {
+            Some(Target::File(path)) => {
+                keys.push(RegistryKey::new(KeyTable::FileFull, path));
+                keys.extend(
+                    component_suffixes(path).map(|s| RegistryKey::new(KeyTable::FileSuffix, s)),
+                );
+            }
+            Some(Target::Doc(doc)) => {
+                let table = match entry.kind {
+                    Kind::Milestone => KeyTable::Milestone,
+                    Kind::Issue => KeyTable::Issue,
+                    _ => KeyTable::Requirement,
+                };
+                keys.push(RegistryKey::new(table, &*doc.id));
+            }
+            Some(Target::Commit(id)) => {
+                if let Some(hex) = HexToken::from_bytes(id) {
+                    keys.push(RegistryKey::hex(
+                        KeyTable::CommitPrefix,
+                        &hex,
+                        MIN_COMMIT_DIGITS,
+                    ));
+                }
+            }
+            Some(Target::Session(id)) => {
+                if let Some(hex) = HexToken::from_bytes(id) {
+                    keys.push(RegistryKey::hex(
+                        KeyTable::SessionPrefix,
+                        &hex,
+                        MIN_SESSION_DIGITS,
+                    ));
+                }
+                if let Some(spellings) = self.session_spellings.get(entry.slot as usize) {
+                    keys.extend(
+                        spellings.iter().map(|s| RegistryKey::new(KeyTable::SessionName, &**s)),
+                    );
+                }
+            }
+            None => {}
+        }
+        keys
+    }
+
+    /// The target key of `entry` (`specs/Clickable-Identifiers.md` §
+    /// "Source-map format"): `<kind>:<id>`, the id being the path of a file,
+    /// `<file>#<identifier>` of a milestone, issue or requirement definition,
+    /// the full object name of a commit, the canonical id of a session. A
+    /// retraction names targets by it, because an [`EntryRef`] is valid only
+    /// until the registry next changes.
+    pub fn target_key(&self, entry: EntryRef) -> Option<String> {
+        let id = match self.target(entry)? {
+            Target::File(path) => path.to_string(),
+            Target::Doc(doc) => format!("{}#{}", doc.file, doc.id),
+            Target::Commit(id) => hex_string(id),
+            Target::Session(id) => canonical_session_id(id),
+        };
+        Some(format!("{}:{id}", entry.kind.as_str()))
+    }
+
+    /// The display handle a session source registered first for the
+    /// session in `entry` (its preferred spelling), if any.
+    pub fn session_display_handle(&self, entry: EntryRef) -> Option<&str> {
+        if entry.kind != Kind::Session {
+            return None;
+        }
+        self.session_spellings.get(entry.slot as usize)?.first().map(|s| &**s)
+    }
+}
+
+/// Which lookup table a [`RegistryKey`] belongs to, so a key of one kind never
+/// matches a key of another that happens to be spelled the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum KeyTable {
+    /// The full workspace-relative path of a file.
+    FileFull,
+    /// A component suffix of a file path.
+    FileSuffix,
+    /// A milestone id.
+    Milestone,
+    /// An issue id.
+    Issue,
+    /// A requirement id.
+    Requirement,
+    /// The first [`MIN_COMMIT_DIGITS`] hex digits of a commit.
+    CommitPrefix,
+    /// The first [`MIN_SESSION_DIGITS`] hex digits of a session id.
+    SessionPrefix,
+    /// A normalized session name or handle spelling.
+    SessionName,
+}
+
+/// A key a token was looked up by, or an entry is registered under, in one
+/// table: what the stage's miss table files a missed token under and probes
+/// when a source adds an entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RegistryKey {
+    /// The table.
+    pub table: KeyTable,
+    /// The key text (lowercase hex digits for the two prefix tables).
+    pub text: Box<str>,
+}
+
+impl RegistryKey {
+    /// A key of `table` spelled `text`.
+    pub fn new(table: KeyTable, text: impl Into<Box<str>>) -> Self {
+        Self {
+            table,
+            text: text.into(),
+        }
+    }
+
+    /// The first `digits` hex digits of `hex`, lowercase, as a key of `table`.
+    fn hex(table: KeyTable, hex: &HexToken, digits: usize) -> Self {
+        let text: String = (0..digits.min(hex.len()))
+            .map(|i| char::from_digit(u32::from(hex.digit(i)), 16).unwrap_or('0'))
+            .collect();
+        Self::new(table, text)
+    }
+
+    /// Bytes the key occupies, for a memory bound.
+    pub fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.text.len()
+    }
+}
+
+/// The slot of the id equal to `id` in `index`, as an entry of `kind`.
+fn exact_hex_entry(index: &HexPrefixIndex, id: &[u8], kind: Kind) -> Option<EntryRef> {
+    let token = HexToken::from_bytes(id)?;
+    let mut found = None;
+    index.lookup_each(&token, |slot| {
+        if index.id(slot) == Some(id) {
+            found = Some(EntryRef { kind, slot });
+        }
+    });
+    found
+}
+
+/// `norm` without a unified-diff `a/` or `b/` prefix, when it has one.
+fn strip_diff_prefix(norm: &str) -> Option<&str> {
+    norm.strip_prefix("a/").or_else(|| norm.strip_prefix("b/"))
+}
+
+/// Lowercase hex of `bytes`.
+fn hex_string(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+/// The canonical `8-4-4-4-12` text of a 16-byte session id (other widths:
+/// plain hex).
+pub fn canonical_session_id(id: &[u8]) -> String {
+    let hex = hex_string(id);
+    if hex.len() != 32 {
+        return hex;
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 /// Append the entries `key` names in `index` as `kind`; whether there were any.
@@ -500,8 +861,15 @@ fn push(index: &ExactIndex, key: &str, kind: Kind, out: &mut Vec<EntryRef>) -> b
     !slots.is_empty()
 }
 
-fn next_slot(len: usize) -> u32 {
-    u32::try_from(len).expect("more than u32::MAX registry entries of one kind")
+/// A slot for a new entry of a table: a freed one when there is one, else a
+/// new `None` at the end (the caller fills it).
+fn take_slot<T>(free: &mut Vec<u32>, table: &mut Vec<Option<T>>) -> u32 {
+    if let Some(slot) = free.pop() {
+        return slot;
+    }
+    let slot = u32::try_from(table.len()).expect("more than u32::MAX registry entries of one kind");
+    table.push(None);
+    slot
 }
 
 /// `path` relative to `root`, when it lies under it (`root` itself is "").

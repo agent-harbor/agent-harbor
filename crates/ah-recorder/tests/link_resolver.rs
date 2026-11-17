@@ -1,28 +1,82 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M4 unit tests for the executor-side eager file-link resolver and the
-//! terminal source-map scanner (`specs/Click-To-Open-File.md`).
+//! The file kind's resolution and the terminal source map, on the annotation
+//! stage (`specs/Clickable-Identifiers.md` § "The annotation stage", file kind
+//! resolution; § "Source-map format").
+//!
+//! These cases first tested the executor-side resolver and its byte-stream
+//! scanner (`LinkResolver`, `TerminalLinkScanner`), which the stage replaced.
+//! Each keeps its inputs and expected results and now drives the stage, the
+//! one place that recognizes identifiers: the workspace is a real directory
+//! the stage's file-index source walks, and the terminal case feeds a real
+//! vt100 grid (`TerminalState`).
+//!
+//! No mocks.
 
-use ah_recorder::link_resolver::{LinkResolver, TerminalLinkScanner, WorkspaceIndex};
-use ah_rest_api_contract::{LinkResolution, SPAN_ACTIVITY};
-use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-fn resolver(paths: &[&str], cwd: Option<&str>, modified: &[&str]) -> LinkResolver {
-    let index = WorkspaceIndex::from_paths("/ws", paths.iter().copied());
-    let modified: HashSet<String> = modified.iter().map(|s| s.to_string()).collect();
-    LinkResolver::new(index, cwd.map(|s| s.to_string()), modified)
+use ah_recorder::{AnnotationStage, StageConfig, TerminalState};
+use ah_rest_api_contract::{
+    LinkResolution, LinkSpan, LinkTarget, SPAN_ACTIVITY, SPAN_TERMINAL, SessionEvent,
+};
+
+/// A stage over a real workspace holding `paths`, with the agent in `cwd` and
+/// the session having modified `modified`.
+fn stage(dir: &Path, paths: &[&str], cwd: Option<&str>, modified: &[&str]) -> AnnotationStage {
+    for path in paths {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, b"x").unwrap();
+    }
+    let mut config = StageConfig::for_workspace(dir);
+    config.cwd_rel = cwd.map(str::to_string);
+    let mut stage = AnnotationStage::new(config).expect("walk the workspace");
+    for path in modified {
+        stage.mark_modified(path);
+    }
+    stage
 }
 
-fn target_paths(targets: &[ah_rest_api_contract::LinkTarget]) -> Vec<String> {
+/// The activity `LinkSpans` spans the stage writes after a thought citing
+/// `text`.
+fn activity_spans(stage: &mut AnnotationStage, text: &str) -> Vec<LinkSpan> {
+    let thought = SessionEvent::thought(text.to_string(), None, 1_000);
+    stage
+        .annotate_event(&thought)
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::LinkSpans(batch) => {
+                assert_eq!(batch.source, SPAN_ACTIVITY);
+                Some(batch.spans)
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The targets a token resolves to, as the stage ranks them.
+fn resolve(stage: &mut AnnotationStage, token: &str) -> Vec<LinkTarget> {
+    activity_spans(stage, token)
+        .into_iter()
+        .filter(|span| span.start == 0 && span.end as usize == token.chars().count())
+        .flat_map(|span| span.targets)
+        .collect()
+}
+
+fn target_paths(targets: &[LinkTarget]) -> Vec<String> {
     targets.iter().map(|t| t.path_str()).collect()
 }
 
-/// The eager filter resolves a cited partial-relative path (e.g. `src/foo.rs`)
-/// by basename lookup then prefix filtering, excluding non-matching candidates.
+/// A cited partial-relative path (`src/foo.rs`) resolves to the files ending
+/// in its components, excluding a file that shares only the basename.
 #[test]
 fn test_eager_resolve_relative_prefix_filter() {
-    let r = resolver(
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = stage(
+        dir.path(),
         &[
             "src/foo.rs",
             "other/foo.rs",
@@ -34,14 +88,14 @@ fn test_eager_resolve_relative_prefix_filter() {
     );
 
     // Bare filename: all candidates sharing the basename.
-    let bare = r.resolve("foo.rs");
+    let bare = resolve(&mut r, "foo.rs");
     let bare_paths = target_paths(&bare);
     assert_eq!(bare_paths.len(), 3, "bare filename keeps all candidates");
     assert!(bare_paths.contains(&"other/foo.rs".to_string()));
 
-    // Partial relative path: prefix filter keeps only candidates whose path
-    // ends with the cited suffix, excluding `other/foo.rs`.
-    let filtered = r.resolve("src/foo.rs");
+    // Partial relative path: only candidates whose path ends with the cited
+    // components, excluding `other/foo.rs`.
+    let filtered = resolve(&mut r, "src/foo.rs");
     let filtered_paths = target_paths(&filtered);
     assert!(
         filtered_paths.contains(&"src/foo.rs".to_string()),
@@ -61,13 +115,15 @@ fn test_eager_resolve_relative_prefix_filter() {
 /// candidates ranked (cwd-first, session-modified, shortest path).
 #[test]
 fn test_eager_resolve_bare_filename_multi_target_span() {
-    let r = resolver(
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = stage(
+        dir.path(),
         &["foo.rs", "a/foo.rs", "z/deep/foo.rs"],
         Some("z"),
         &["a/foo.rs"],
     );
 
-    let spans = r.resolve_activity_text("please check foo.rs for details");
+    let spans = activity_spans(&mut r, "please check foo.rs for details");
     assert_eq!(spans.len(), 1, "one span for the bare filename token");
     let span = &spans[0];
     assert_eq!(span.kind, SPAN_ACTIVITY);
@@ -94,56 +150,71 @@ fn test_eager_resolve_bare_filename_multi_target_span() {
     assert_eq!(slice, "foo.rs");
 }
 
-/// When a terminal line is overwritten (`\r`), its link spans are re-emitted
-/// against the new content anchored to the live line/anchor_byte.
+/// When a terminal line is overwritten (`\r`), its link spans are emitted
+/// again against the new content, on the same live line.
+///
+/// The byte scanner this case first tested re-emitted at the `\r` inside one
+/// chunk, marking text the screen never displayed. The stage reads the grid
+/// after each run, so the overwrite comes in a later chunk here (more than a
+/// coalescing interval apart), which is when a screen shows both contents in
+/// turn; the expectations are unchanged.
 #[test]
 fn test_source_map_span_reemitted_on_line_overwrite() {
-    let r = resolver(&["src/foo.rs", "lib/bar.rs"], None, &[]);
-    let mut scanner = TerminalLinkScanner::new(r);
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = stage(dir.path(), &["src/foo.rs", "lib/bar.rs"], None, &[]);
+    let mut grid = TerminalState::new(10, 80);
+    let start = Instant::now();
 
-    // First the line cites src/foo.rs, then a carriage return overwrites it
-    // with a citation of lib/bar.rs on the SAME live line.
-    let emissions = scanner.push(b"edit src/foo.rs\rmove lib/bar.rs\n");
+    let mut emissions = Vec::new();
+    for (n, chunk) in [&b"edit src/foo.rs"[..], &b"\rmove lib/bar.rs\n"[..]].into_iter().enumerate()
+    {
+        grid.process_data(chunk);
+        let now = start + Duration::from_millis(100 * n as u64);
+        emissions.extend(
+            r.on_pty_output(chunk, &grid, now).into_iter().filter_map(|event| match event {
+                SessionEvent::LinkSpans(batch) => {
+                    assert_eq!(batch.source, SPAN_TERMINAL);
+                    Some(batch.spans)
+                }
+                _ => None,
+            }),
+        );
+    }
 
     assert_eq!(
         emissions.len(),
         2,
-        "expected a pre-overwrite emission and a post-overwrite re-emission"
+        "expected a pre-overwrite emission and a post-overwrite re-emission: {emissions:?}"
     );
 
     // First emission: the pre-\r content resolves to src/foo.rs.
-    assert_eq!(emissions[0].line_index, 0);
-    assert_eq!(emissions[0].anchor_byte, 0);
-    assert_eq!(emissions[0].spans.len(), 1);
-    assert_eq!(
-        target_paths(&emissions[0].spans[0].targets),
-        vec!["src/foo.rs"]
-    );
+    assert_eq!(emissions[0].len(), 1);
+    assert_eq!(emissions[0][0].line, 0);
+    assert_eq!(emissions[0][0].anchor_byte, 0);
+    assert_eq!(target_paths(&emissions[0][0].targets), vec!["src/foo.rs"]);
 
     // Second emission: same live line, re-emitted against the overwritten
     // content resolving to lib/bar.rs.
+    assert_eq!(emissions[1].len(), 1);
     assert_eq!(
-        emissions[1].line_index, 0,
+        emissions[1][0].line, 0,
         "re-emitted against the same live line"
     );
     assert_eq!(
-        emissions[1].anchor_byte, 0,
+        emissions[1][0].anchor_byte, 0,
         "anchored to the live line's byte"
     );
-    assert_eq!(emissions[1].spans.len(), 1);
-    assert_eq!(
-        target_paths(&emissions[1].spans[0].targets),
-        vec!["lib/bar.rs"]
-    );
+    assert_eq!(target_paths(&emissions[1][0].targets), vec!["lib/bar.rs"]);
 }
 
 /// `:line:col` is parsed onto the span; URLs and flags produce no span.
 #[test]
 fn test_source_map_strips_line_col_and_rejects_non_paths() {
-    let r = resolver(&["src/foo.rs"], None, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = stage(dir.path(), &["src/foo.rs"], None, &[]);
 
     let text = "open src/foo.rs:12:5 not https://example.com/x and --verbose or plainword";
-    let spans = r.resolve_activity_text(text);
+    let spans = activity_spans(&mut r, text);
 
     assert_eq!(
         spans.len(),
@@ -166,7 +237,7 @@ fn test_source_map_strips_line_col_and_rejects_non_paths() {
     assert_eq!(slice, "src/foo.rs:12:5");
 
     // Sanity: a URL alone and a flag alone resolve to nothing.
-    assert!(r.resolve("https://example.com/x").is_empty());
-    assert!(r.resolve("--verbose").is_empty());
-    assert!(r.resolve("plainword").is_empty());
+    assert!(resolve(&mut r, "https://example.com/x").is_empty());
+    assert!(resolve(&mut r, "--verbose").is_empty());
+    assert!(resolve(&mut r, "plainword").is_empty());
 }

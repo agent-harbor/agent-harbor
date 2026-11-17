@@ -51,8 +51,14 @@ pub const EVENT_TAG_SESSION_INFO: u8 = 5;
 pub const EVENT_TAG_SUB_AGENT_START: u8 = 6;
 pub const EVENT_TAG_SUB_AGENT_END: u8 = 7;
 /// Click-to-open-file link spans (source map). Payload is a JSON-encoded
-/// `SessionEvent::LinkSpans`. See `specs/Click-To-Open-File.md`.
+/// `SessionEvent::LinkSpans`. See `specs/Clickable-Identifiers.md`.
 pub const EVENT_TAG_LINK_SPANS: u8 = 8;
+/// Clickable-identifier spans (the annotation stage's marks of every kind, and
+/// its retractions). Payload is a JSON-encoded `SessionEvent::IdentifierSpans`.
+/// A tag of its own, because readers of [`EVENT_TAG_LINK_SPANS`] decode that
+/// tag's payload as `LinkSpans` (`specs/Clickable-Identifiers.md` §
+/// "Source-map format").
+pub const EVENT_TAG_IDENTIFIER_SPANS: u8 = 9;
 
 /// The event kind tag of a `SessionEvent` payload.
 ///
@@ -106,6 +112,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
+        SessionEvent::IdentifierSpans(_) => EVENT_TAG_IDENTIFIER_SPANS,
         SessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,

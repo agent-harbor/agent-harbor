@@ -1445,6 +1445,18 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Clickable identifiers (CLK2): a real Codex session in its native TUI under the
+# recorder (PTY-backed), the real session viewer driven in a PTY twice, then the
+# WebUI half through `just webui-test`, which may rebuild the WebUI and its
+# servers. The test bounds the WebUI half at 45 minutes itself
+# (`WEBUI_TIMEOUT`); 60 x 60s leaves room for the agent and viewer steps.
+# Placed before the broad PTY override because nextest uses the first matching
+# slow-timeout.
+filter = 'package(acp-client-runs-scenario) & binary(clickable_identifiers_matrix)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 60, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # agentharborfs-core passthrough-FD tests exercise host file descriptor sharing and
 # stat/offset behavior through real filesystem calls. They are fast alone but
 # can block behind the full-suite AgentHarborFS/FUSE burst, so queue them with the
@@ -2201,6 +2213,18 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Clickable identifiers (CLK2): a real Codex session in its native TUI under the
+# recorder (PTY-backed), the real session viewer driven in a PTY twice, then the
+# WebUI half through `just webui-test`, which may rebuild the WebUI and its
+# servers. The test bounds the WebUI half at 45 minutes itself
+# (`WEBUI_TIMEOUT`); 60 x 60s leaves room for the agent and viewer steps.
+# Placed before the broad PTY override because nextest uses the first matching
+# slow-timeout.
+filter = 'package(acp-client-runs-scenario) & binary(clickable_identifiers_matrix)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 60, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile

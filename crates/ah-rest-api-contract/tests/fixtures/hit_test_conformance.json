@@ -1,5 +1,5 @@
 {
-  "description": "Shared cross-language hit-test conformance fixtures (M4). Both the Rust (ah-rest-api-contract) and TypeScript (webui/shared) hit-test implementations run these spans + cursor queries and must produce identical results. See specs/Click-To-Open-File.md.",
+  "description": "Shared cross-language hit-test conformance fixtures (M4). Both the Rust (ah-rest-api-contract) and TypeScript (webui/shared) hit-test implementations run these spans + cursor queries and must produce identical results. See specs/Clickable-Identifiers.md.",
   "spans": [
     { "kind": 1, "line": 12, "start": 5, "end": 15, "anchor_byte": 40, "targets": ["src/foo.rs"] },
     { "kind": 1, "line": 3, "start": 0, "end": 9, "anchor_byte": 0, "targets": ["a/foo.rs", "b/foo.rs"] },

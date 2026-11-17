@@ -560,6 +560,15 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
             }
+            SessionEvent::IdentifierSpans(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] IDENTIFIER_SPANS ({} span(s), {} retracted)",
+                    timestamp,
+                    e.spans.len(),
+                    e.retracted.len()
+                );
+            }
             SessionEvent::SessionWaitingForRateLimitReset(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

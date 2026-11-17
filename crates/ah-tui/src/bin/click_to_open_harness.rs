@@ -4,26 +4,49 @@
 //! Click-to-open-file end-to-end harness (Session-Viewer-UI-Extensions M5).
 //!
 //! Runs the **real** production session-viewer loop (`run_session_viewer` →
-//! `run_agent_activity_loop_sync` → `SwitchableSession`) in a PTY, seeded with a
-//! terminal line that cites a workspace file, and with the M4 source map produced
-//! by the **real** executor-side link scanner over that same recorded terminal.
-//! Clicking the cited path (driven by the `tui-testing` `click_text` primitive in
-//! the E2E test) exercises the full chain: emission → span → hit zone → open,
-//! and — with `file-open-split-mode = none` — hosts the opened file full-screen
-//! so the E2E can assert the file's content is now on screen.
+//! `run_agent_activity_loop_sync` → `SwitchableSession`) in a PTY. Clicking a
+//! cited path (driven by the `tui-testing` `click_text` primitive in the E2E
+//! tests) exercises the chain from the recorder's marks to the open: span →
+//! hit zone → open, and — with `file-open-split-mode = none` — hosts the
+//! opened file full-screen so the E2E can assert the file's content is now on
+//! screen.
+//!
+//! What it shows:
+//!
+//! - `--file <path>`: a terminal seeded with a line that cites `<path>`, with
+//!   the source map the **real** annotation stage of the recorder makes over
+//!   that terminal (this mode stands in for the recorder).
+//! - `--ahr <recording>`: a recording. It replays the recording's terminal and
+//!   places the file marks the recorder's annotation stage wrote into it (the
+//!   recorded `LinkSpans` batches), as a viewer of the recording does; it
+//!   recognizes nothing itself (`specs/Clickable-Identifiers.md` §
+//!   "Transport": replaying a recording reproduces the native TUI and its
+//!   marks). It also hands the recording's session events to the Agent
+//!   Activity view, so `--view activity` shows the recording there.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use ah_domain_types::SplitMode;
-use ah_recorder::{LineIndex, LinkResolver, TerminalState, WorkspaceIndex};
+use ah_recorder::format::EVENT_TAG_LINK_SPANS;
+use ah_recorder::{AnnotationStage, StageConfig, TerminalState};
+use ah_rest_api_contract::{LinkSpan, SPAN_TERMINAL, SessionEvent};
 use ah_tui::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::viewer::ViewerConfig;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+/// The view the viewer starts in.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum View {
+    /// The native-TUI view (the agent's own terminal).
+    Native,
+    /// The Agent Activity view (the session's events as cards).
+    Activity,
+}
 
 #[derive(Parser)]
 struct Args {
@@ -31,8 +54,15 @@ struct Args {
     #[arg(long)]
     workspace: PathBuf,
     /// Workspace-relative path the seeded terminal line cites.
-    #[arg(long)]
-    file: String,
+    #[arg(long, required_unless_present = "ahr")]
+    file: Option<String>,
+    /// A recording to show instead of the seeded line, with its recorded
+    /// marks.
+    #[arg(long, conflicts_with = "file")]
+    ahr: Option<PathBuf>,
+    /// The view to start in.
+    #[arg(long, value_enum, default_value_t = View::Native)]
+    view: View,
     /// PTY columns / rows.
     #[arg(long, default_value_t = 60)]
     cols: u16,
@@ -44,33 +74,24 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Seed a terminal whose (visible) line cites the workspace file. Leading
-    // blank lines keep the cited line off row 0 so it stays visible under the
-    // viewer's bottom-anchored auto-follow.
-    let seed = format!("\r\n\r\n\r\nOpened path: {} in the log\r\n", args.file);
-    let terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
-        args.rows, args.cols, 100_000,
-    )));
-    terminal_state.borrow_mut().process_data(seed.as_bytes());
+    let shown = match (&args.ahr, &args.file) {
+        (Some(ahr), _) => recorded_session(ahr)?,
+        (None, Some(file)) => seeded_terminal(&args, file)?,
+        (None, None) => anyhow::bail!("--file or --ahr is required"),
+    };
 
-    // Real executor-side eager resolution over the recorded terminal (the same
-    // path record.rs uses): build the workspace index and resolve each in-memory
-    // line, producing SPAN_TERMINAL link spans keyed by absolute line index.
-    let terminal_link_spans = {
-        let index = WorkspaceIndex::build(&args.workspace)?;
-        let resolver = LinkResolver::new(index, None, HashSet::new());
-        let ts = terminal_state.borrow();
-        // Absolute indices of the held lines: they start past any lines that
-        // dropped off the top of the scrollback.
-        let first = ts.first_line_index_in_memory().as_usize();
-        let total = ts.total_output_lines_in_memory();
-        let mut spans = Vec::new();
-        for i in first..first + total {
-            if let Some(content) = ts.line_content_by_line_index(LineIndex(i)) {
-                spans.append(&mut resolver.resolve_terminal_line(&content, i as u32, 0));
-            }
+    // The recording's session events reach the Agent Activity view the way a
+    // live session's do: through the viewer's session-event channel, converted
+    // from the wire contract as every client converts them. The sender is
+    // dropped once they are queued, so the channel ends after them.
+    let live_session_event_rx = if shown.events.is_empty() {
+        None
+    } else {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for event in shown.events {
+            tx.send(ah_core::session_event_from_contract(event))?;
         }
-        spans
+        Some(rx)
     };
 
     // Click-to-open on; open files full-screen so the E2E can assert the file's
@@ -92,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let deps = AgentSessionDependencies {
-        recording_terminal_state: terminal_state,
+        recording_terminal_state: shown.terminal_state,
         viewer_config: ViewerConfig {
             terminal_cols: args.cols,
             terminal_rows: args.rows,
@@ -111,12 +132,15 @@ async fn main() -> anyhow::Result<()> {
             bracketed_paste: true,
             ..TerminalConfig::minimal()
         },
-        ui_mode: AgentSessionUiMode::SessionViewer,
+        ui_mode: match args.view {
+            View::Native => AgentSessionUiMode::SessionViewer,
+            View::Activity => AgentSessionUiMode::AgentActivity,
+        },
         activity_entries: Vec::new(),
         live_activity_rx: None,
         prompt_tx: None,
         show_task_entry: false,
-        terminal_link_spans,
+        terminal_link_spans: shown.terminal_link_spans,
         workspace_root: Some(args.workspace),
         session_share_api: None,
         session_id: None,
@@ -129,10 +153,93 @@ async fn main() -> anyhow::Result<()> {
         earliest_buffered_byte: 0,
         backlog_floor_rx: None,
         follower_updates_rx: None,
-        live_session_event_rx: None,
+        live_session_event_rx,
         shared_view_banner: None,
         has_native_view: true,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await
+}
+
+/// What the viewer shows: a terminal, its file marks, and session events for
+/// the Agent Activity view.
+struct Shown {
+    terminal_state: Rc<RefCell<TerminalState>>,
+    terminal_link_spans: Vec<LinkSpan>,
+    events: Vec<SessionEvent>,
+}
+
+/// A terminal whose (visible) line cites `file`, with the marks the
+/// recorder's real annotation stage makes on it.
+fn seeded_terminal(args: &Args, file: &str) -> anyhow::Result<Shown> {
+    // Leading blank lines keep the cited line off row 0 so it stays visible
+    // under the viewer's bottom-anchored auto-follow.
+    let seed = format!("\r\n\r\n\r\nOpened path: {file} in the log\r\n");
+    let terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        args.rows, args.cols, 100_000,
+    )));
+    terminal_state.borrow_mut().process_data(seed.as_bytes());
+
+    // The recorder's real annotation stage over the seeded terminal (the
+    // same call the recorder makes for its post-record viewer): it loads the
+    // workspace into its registry and marks the file citations on every held
+    // line, producing SPAN_TERMINAL link spans keyed by absolute line index.
+    let terminal_link_spans = AnnotationStage::new(StageConfig::for_workspace(&args.workspace))?
+        .link_spans_for_held_lines(&terminal_state.borrow());
+    Ok(Shown {
+        terminal_state,
+        terminal_link_spans,
+        events: Vec::new(),
+    })
+}
+
+/// The recording's terminal at its end, the terminal file marks the recorder
+/// wrote into it, and its session events.
+///
+/// The marks of a line are the spans of the last `LinkSpans` batch that
+/// placed marks on it: the stage writes a line's batch again when the line's
+/// text or row changes, so a later batch for a line replaces the earlier one.
+/// Every other recorded event that is a session event (the span batches
+/// included) goes to the Agent Activity view, in recorded order.
+fn recorded_session(ahr: &std::path::Path) -> anyhow::Result<Shown> {
+    let replay = ah_recorder::replay::replay_ahr_file(ahr)?;
+    let mut state =
+        TerminalState::new_with_scrollback(replay.initial_rows, replay.initial_cols, 100_000);
+    let mut by_line: BTreeMap<u32, Vec<LinkSpan>> = BTreeMap::new();
+    let mut events = Vec::new();
+    for event in &replay.events {
+        match event {
+            ah_recorder::AhrEvent::Data { data, .. } => state.process_data(data),
+            ah_recorder::AhrEvent::Resize { cols, rows, .. } => state.resize(*cols, *rows),
+            ah_recorder::AhrEvent::AgentEvent {
+                event_kind_tag,
+                payload,
+                ..
+            } => {
+                // Records that are not session events (request captures and
+                // the like) carry other payloads; they are not shown.
+                let Ok(session_event) = serde_json::from_slice::<SessionEvent>(payload) else {
+                    continue;
+                };
+                if *event_kind_tag == EVENT_TAG_LINK_SPANS {
+                    if let SessionEvent::LinkSpans(batch) = &session_event {
+                        if batch.source == SPAN_TERMINAL {
+                            let mut lines: BTreeMap<u32, Vec<LinkSpan>> = BTreeMap::new();
+                            for span in &batch.spans {
+                                lines.entry(span.line).or_default().push(span.clone());
+                            }
+                            by_line.extend(lines);
+                        }
+                    }
+                }
+                events.push(session_event);
+            }
+            _ => {}
+        }
+    }
+    Ok(Shown {
+        terminal_state: Rc::new(RefCell::new(state)),
+        terminal_link_spans: by_line.into_values().flatten().collect(),
+        events,
+    })
 }

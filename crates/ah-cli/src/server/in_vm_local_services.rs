@@ -4877,6 +4877,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
+        RestSessionEvent::IdentifierSpans(_) => ah_recorder::format::EVENT_TAG_IDENTIFIER_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)

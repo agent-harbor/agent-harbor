@@ -240,6 +240,11 @@ export default defineConfig({
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/session-viewer-m6-click-to-open.spec.ts',
         '**/session-viewer-m8-terminal.spec.ts',
+        // Clickable identifiers: the WebUI surfaces of a session a real agent
+        // ran under the recorder; driven by
+        // tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs,
+        // which records the session and names it in AH_CLK_RECORDED_SESSION.
+        '**/clickable-identifiers-recorded-session.spec.ts',
         // Fleet-Connect M12: a browser attachment and a CLI attachment to ONE
         // live session. Lives beside the M8 terminal spec because it needs the
         // same real mock server and the same WS bridge; what it adds is the

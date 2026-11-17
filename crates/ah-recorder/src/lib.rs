@@ -14,6 +14,7 @@
 /// protected shell).
 /// @spec specs/Agent-Safety-Prompts.md § "Coverage gaps"
 pub mod agent_shell;
+pub mod annotation_stage;
 /// The settings documents Claude Code merges, enumerated once and read
 /// fail-closed, shared by the two parts of Agent Harbor that ask different
 /// questions of the same files.
@@ -34,7 +35,6 @@ pub mod format;
 pub mod handover;
 pub mod input_gate;
 pub mod ipc;
-pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
 pub mod llm_traffic;
 pub mod non_interactive;
@@ -83,6 +83,10 @@ pub mod viewer_grid;
 pub mod writer;
 
 // Re-export key types for convenience
+pub use annotation_stage::{
+    AnnotationStage, SharedAnnotationStage, StageConfig, resolve_path_token,
+    shared_stage_for_workspace,
+};
 pub use command_exec::{CommandExecution, EnvVar, SpawnAck, SpawnRequest};
 pub use enforcement_self_test::{
     EnforcementSelfTest, SelfTestOutcome, session_is_veto_live, session_veto_status,
@@ -99,10 +103,6 @@ pub use format::{
 pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,
     Response as IpcResponse,
-};
-pub use link_resolver::{
-    LineSpans, LinkResolver, PathToken, TerminalLinkScanner, WorkspaceIndex, resolve_token,
-    scan_path_tokens,
 };
 pub use pty::{
     DataBacklog, PTY_DATA_BACKLOG_LIMIT, PtyEvent, PtyInputModeProbe, PtyRecorder,

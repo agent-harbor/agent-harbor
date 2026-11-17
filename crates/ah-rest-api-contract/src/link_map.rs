@@ -4,8 +4,8 @@
 //! Click-to-open-file source map: link-span types and the shared hit-test
 //! algorithm.
 //!
-//! This module defines the **source map** produced by the executor's eager
-//! path resolver (see `specs/Click-To-Open-File.md`) and the
+//! This module defines the **source map** produced by the recorder's
+//! annotation stage (see `specs/Clickable-Identifiers.md`) and the
 //! self-contained hit-test logic that clients use to answer "is there a link
 //! under this cursor position, and what are its targets?".
 //!
@@ -59,6 +59,12 @@ where
 /// Sentinel used for an absent `u32` position (line / column) so the type stays
 /// SSZ-encodable (SSZ has no `Option`). Serialised to JSON `null`.
 pub const NO_POS: u32 = u32::MAX;
+
+/// [`LinkSpan::anchor_byte`] of a terminal span whose line did not start
+/// right after a newline the recorder saw (a row an agent's TUI addressed by
+/// cursor, the second row of a wrapped line): no PTY byte maps to it, so a
+/// viewer places the span by its `line`.
+pub const UNKNOWN_ANCHOR_BYTE: u64 = u64::MAX;
 
 /// [`LinkSpan::kind`] value: a character range within an activity event's text
 /// (thoughts, tool output, cards). `start`/`end` are char offsets; `line` and
@@ -273,12 +279,318 @@ pub struct SessionLinkSpansEvent {
     pub timestamp: u64,
 }
 
+fn serialize_optional_timestamp<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if *value == NO_EVENT_TIMESTAMP {
+        serializer.serialize_none()
+    } else {
+        serializer.serialize_some(&value.to_string())
+    }
+}
+
+fn deserialize_optional_timestamp<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TimestampWire {
+        Decimal(String),
+        Number(u64),
+    }
+
+    match Option::<TimestampWire>::deserialize(deserializer)? {
+        None => Ok(NO_EVENT_TIMESTAMP),
+        Some(TimestampWire::Decimal(value)) => value.parse().map_err(serde::de::Error::custom),
+        Some(TimestampWire::Number(value)) => Ok(value),
+    }
+}
+
+fn serialize_utf8_list<S>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&String::from_utf8_lossy(item))?;
+    }
+    seq.end()
+}
+
+fn deserialize_utf8_list<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(String::into_bytes)
+        .collect())
+}
+
+/// [`SessionIdentifierSpansEvent::event_timestamp`] of a batch that does not
+/// annotate an event's text (a terminal line, a retraction). JSON `null`.
+pub const NO_EVENT_TIMESTAMP: u64 = 0;
+
+/// One target of an [`IdentifierSpan`]: what a mark names
+/// (`specs/Clickable-Identifiers.md` § "Source-map format").
+///
+/// It keeps every field of [`LinkTarget`] with the same name and meaning and
+/// adds the fields of the other kinds. A field a kind does not use is empty
+/// (text), `false` or [`NO_POS`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct IdentifierTarget {
+    /// The target key, `<kind>:<id>`: what a retraction names.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub key: Vec<u8>,
+    /// Workspace-relative path: the file, or the file holding a milestone,
+    /// issue or requirement definition.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub path: Vec<u8>,
+    /// Whether the file existed at the viewed snapshot.
+    pub exists: bool,
+    /// Whether the file is a directory.
+    pub is_dir: bool,
+    /// Whether the file was modified during this session.
+    pub modified_in_session: bool,
+    /// 1-based line: the cited `:line`, or the line of a definition
+    /// (`NO_POS` when absent; JSON `null`).
+    #[serde(serialize_with = "serialize_pos", deserialize_with = "deserialize_pos")]
+    pub line: u32,
+    /// 1-based cited column (`NO_POS` when absent; JSON `null`).
+    #[serde(serialize_with = "serialize_pos", deserialize_with = "deserialize_pos")]
+    pub col: u32,
+    /// A milestone, issue or requirement identifier.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub id: Vec<u8>,
+    /// A commit's full object name (lowercase hex).
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub commit: Vec<u8>,
+    /// The repository a commit belongs to (its workspace-relative path; empty
+    /// for the session's own repository at the workspace root).
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub repo: Vec<u8>,
+    /// A session's canonical id.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// A session's display handle.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub handle: Vec<u8>,
+    /// A session's short id.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub short_id: Vec<u8>,
+    /// A URL's text.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub url: Vec<u8>,
+}
+
+impl IdentifierTarget {
+    /// The file fields as a [`LinkTarget`], for the `LinkSpans` batch the
+    /// stage writes beside an `IdentifierSpans` batch with file marks.
+    pub fn to_link_target(&self) -> LinkTarget {
+        LinkTarget {
+            path: self.path.clone(),
+            exists: self.exists,
+            is_dir: self.is_dir,
+            modified_in_session: self.modified_in_session,
+            line: self.line,
+            col: self.col,
+        }
+    }
+
+    /// The target key as text (lossy).
+    pub fn key_str(&self) -> String {
+        String::from_utf8_lossy(&self.key).into_owned()
+    }
+}
+
+/// One mark of an `IdentifierSpans` batch.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct IdentifierSpan {
+    /// The batch's source ([`SPAN_ACTIVITY`] or [`SPAN_TERMINAL`]).
+    pub kind: u8,
+    /// First character (Unicode scalar value) of the mark: in the event's
+    /// text, or in the batch's `line_text`.
+    pub start: u32,
+    /// One past its last character.
+    pub end: u32,
+    /// The identifier kind: `file`, `milestone`, `issue`, `requirement`,
+    /// `commit`, `session` or `url`.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub id_kind: Vec<u8>,
+    /// What the mark names, ranked: one is a direct link, several a choice.
+    pub targets: Vec<IdentifierTarget>,
+}
+
+impl IdentifierSpan {
+    /// The identifier kind as text (lossy).
+    pub fn id_kind_str(&self) -> String {
+        String::from_utf8_lossy(&self.id_kind).into_owned()
+    }
+}
+
+/// The identifier-spans session event payload: the annotation stage's marks
+/// of one terminal line or one event's text, and the targets it retracts
+/// (`specs/Clickable-Identifiers.md` § "Source-map format").
+///
+/// It keeps every field of [`SessionLinkSpansEvent`] with the same name and
+/// meaning. A grid batch's spans count characters of `line_text`, and a
+/// viewer places them on every displayed logical line whose text equals it;
+/// an event-text batch adds its spans to the event whose `timestamp` is
+/// `event_timestamp`. A batch that only retracts carries no spans, no line
+/// text and no event timestamp, and applies to the marks of both sources.
+/// Persisted as an AHR `RecAgentEvent` under its own event-kind tag.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionIdentifierSpansEvent {
+    /// [`SPAN_ACTIVITY`] (event text) or [`SPAN_TERMINAL`] (grid).
+    pub source: u8,
+    /// The marks.
+    pub spans: Vec<IdentifierSpan>,
+    /// Unix timestamp (ns), serialized as decimal text; the `LinkSpans`
+    /// batch written beside this one carries the same value.
+    #[serde(
+        serialize_with = "serialize_timestamp",
+        deserialize_with = "deserialize_timestamp"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub timestamp: u64,
+    /// Grid: the logical line's text, which every span of the batch is on.
+    #[serde(
+        serialize_with = "serialize_utf8",
+        deserialize_with = "deserialize_utf8"
+    )]
+    pub line_text: Vec<u8>,
+    /// Event text: the `timestamp` of the event the spans annotate, as that
+    /// event carries it ([`NO_EVENT_TIMESTAMP`], JSON `null`, otherwise).
+    #[serde(
+        serialize_with = "serialize_optional_timestamp",
+        deserialize_with = "deserialize_optional_timestamp"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub event_timestamp: u64,
+    /// Target keys the batch retracts: every viewer drops these targets from
+    /// the marks it shows, and a mark left with no target.
+    #[serde(
+        serialize_with = "serialize_utf8_list",
+        deserialize_with = "deserialize_utf8_list"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub retracted: Vec<Vec<u8>>,
+}
+
+impl SessionIdentifierSpansEvent {
+    /// The batch's line text (lossy).
+    pub fn line_text_str(&self) -> String {
+        String::from_utf8_lossy(&self.line_text).into_owned()
+    }
+}
+
+/// The marks a reader that knows both variants shows for a stream of
+/// session events: every `IdentifierSpans` batch, and each `LinkSpans` batch
+/// that no `IdentifierSpans` batch of the same `timestamp` supersedes (a
+/// recording made before the annotation stage, or a stream from an earlier
+/// pin's executor). The stage writes a batch with file marks as `LinkSpans`
+/// and then `IdentifierSpans` with one timestamp, so each mark is counted once
+/// (`specs/Clickable-Identifiers.md` § "Source-map format").
+pub fn batches_to_show<'a>(
+    events: impl IntoIterator<Item = &'a crate::SessionEvent> + Clone,
+) -> (
+    Vec<&'a SessionLinkSpansEvent>,
+    Vec<&'a SessionIdentifierSpansEvent>,
+) {
+    let superseded: std::collections::HashSet<u64> = events
+        .clone()
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::SessionEvent::IdentifierSpans(batch) => Some(batch.timestamp),
+            _ => None,
+        })
+        .collect();
+    let mut links = Vec::new();
+    let mut identifiers = Vec::new();
+    for event in events {
+        match event {
+            crate::SessionEvent::LinkSpans(batch) if !superseded.contains(&batch.timestamp) => {
+                links.push(batch);
+            }
+            crate::SessionEvent::IdentifierSpans(batch) => identifiers.push(batch),
+            _ => {}
+        }
+    }
+    (links, identifiers)
+}
+
 /// Request body for the on-demand fallback endpoint
 /// `POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).
 ///
 /// The broker forwards this to the executor that owns the workspace; the
-/// executor resolves it with the same index behind `list_session_files`
-/// (`specs/Click-To-Open-File.md` §Transport).
+/// executor looks the token up in the registry its annotation stage uses
+/// (`specs/Clickable-Identifiers.md` § "Transport").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ResolvePathRequest {

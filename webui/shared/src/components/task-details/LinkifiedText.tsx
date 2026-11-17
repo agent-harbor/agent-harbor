@@ -11,7 +11,7 @@
  * (multiple candidate targets) opens a small popover to disambiguate. Text with
  * no target is rendered inert. The component performs NO path detection of its
  * own -- it only consumes the server-provided spans (see
- * `specs/Click-To-Open-File.md`).
+ * `specs/Clickable-Identifiers.md`).
  */
 
 import { Present } from '../common/Present';

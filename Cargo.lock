@@ -70,6 +70,7 @@ dependencies = [
  "anyhow",
  "async-openai",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "ci-skip-tracker",
  "dunce",
@@ -106,6 +107,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
+ "tui-testing",
  "url",
  "uuid",
  "vt100",
@@ -2798,6 +2800,8 @@ version = "0.6.17"
 dependencies = [
  "ah-identifiers",
  "ahash",
+ "ignore",
+ "tempfile",
 ]
 
 [[package]]
@@ -3653,6 +3657,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-vault-crypto",
+ "ahash",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",

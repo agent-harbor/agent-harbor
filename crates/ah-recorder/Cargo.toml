@@ -46,6 +46,10 @@ ah-core = { workspace = true }
 # command argv, cwd and environment names (`src/telemetry.rs`).
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
+# The annotation stage (`src/annotation_stage.rs`) looks every token up in the
+# identifier registry and files misses in its miss table
+# (specs/Clickable-Identifiers.md § "The annotation stage").
+ah-identifiers = { workspace = true }
 ah-ipc = { workspace = true }
 ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
@@ -69,6 +73,7 @@ chrono = { workspace = true }
 crossterm = { workspace = true }
 
 # SSZ serialization for IPC
+ahash = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 libc = { workspace = true }
@@ -104,7 +109,8 @@ ah-command-trace-server = { workspace = true }
 ah-config-types = { workspace = true }
 # `benches/annotation_cost.rs` measures the clickable-identifier annotation
 # stage on this crate's vt100 model against a full-size fixture registry
-# (specs/Clickable-Identifiers.md § "Measurements").
+# (specs/Clickable-Identifiers.md § "Measurements"); the fixtures are a
+# test-only feature.
 ah-identifiers = { workspace = true, features = ["fixtures"] }
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }

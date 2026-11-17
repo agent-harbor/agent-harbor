@@ -1467,6 +1467,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
+        SessionEvent::IdentifierSpans(_) => "identifier_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
@@ -1649,6 +1650,13 @@ fn event_label(event: &SessionEvent) -> String {
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
+        }
+        SessionEvent::IdentifierSpans(event) => {
+            format!(
+                "Identifier spans: {} span(s), {} retracted",
+                event.spans.len(),
+                event.retracted.len()
+            )
         }
         SessionEvent::SessionWaitingForRateLimitReset(event) => {
             let account = String::from_utf8_lossy(&event.account);
@@ -8152,11 +8160,11 @@ struct SessionFileContext {
 /// On-demand fallback path resolution for manually selected text (M4).
 ///
 /// `POST /api/v1/sessions/{id}/resolve-path`. The broker forwards to the
-/// executor that owns the workspace; here (local mode) we resolve against the
-/// session's workspace using the same eager filter the recorder uses, reusing
-/// the file-index machinery behind `list_session_files`. Returns ranked
-/// candidates + a `none | unique | ambiguous` resolution outcome. Off the hot
-/// path (see `specs/Click-To-Open-File.md` §Transport).
+/// executor that owns the workspace; here (local mode) we look the one token
+/// up in the registry the recorder's annotation stage uses for the session's
+/// workspace. Returns ranked candidates + a `none | unique | ambiguous`
+/// resolution outcome. Off the hot path (see
+/// `specs/Clickable-Identifiers.md` § "Transport").
 pub async fn resolve_session_path(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -8198,16 +8206,11 @@ pub fn resolve_path_in_workspace(
     workspace_root: &std::path::Path,
     request: &ah_rest_api_contract::ResolvePathRequest,
 ) -> ServerResult<ah_rest_api_contract::ResolvePathResponse> {
-    // Build the workspace filename index at the viewed snapshot (whole
-    // workspace, honoring ignore rules) and resolve the token.
-    let index = ah_recorder::link_resolver::WorkspaceIndex::build(workspace_root)
-        .map_err(|e| ServerError::Internal(format!("failed to index workspace: {e}")))?;
-    let resolver = ah_recorder::link_resolver::LinkResolver::new(
-        index,
-        request.cwd.clone(),
-        std::collections::HashSet::new(),
-    );
-    let mut candidates = resolver.resolve(&request.token);
+    // One token, looked up in the registry the recorder's annotation stage
+    // builds for the workspace, so an ad-hoc lookup agrees with the marks.
+    let mut candidates =
+        ah_recorder::resolve_path_token(workspace_root, request.cwd.as_deref(), &request.token)
+            .map_err(|e| ServerError::Internal(format!("failed to index workspace: {e}")))?;
 
     // Explicit line/col hints from the request override any suffix on the token.
     if request.line.is_some() || request.col.is_some() {

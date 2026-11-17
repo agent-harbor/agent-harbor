@@ -572,6 +572,10 @@ ah-notification-routing = { workspace = true }
 # the sandbox with the host's root and home read-only (layer 2), the recording
 # removal stubs (layer 4) and the refuse-root check (layer 5).
 ah-safety-harness = { workspace = true }
+# `clickable_identifiers_matrix`: the recorded PTY bytes are handed to the
+# WebUI half of the test base64-encoded, as the broker's terminal stream
+# carries them.
+base64 = { workspace = true }
 mock-agent = { workspace = true }
 # TPWI M29 unit C2
 # (`tests/scenario_session_through_the_real_relay_m29.rs`) drives the two
@@ -600,6 +604,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "postgres",
   "any",
 ] }
+# `clickable_identifiers_matrix`: the real terminal session viewer is driven in
+# a real PTY with content-addressed clicks (`click_text`).
+tui-testing = { workspace = true }
 # WA5 conversation dispatch (`wa5_admission_e2e`): the Telegram Bot API the
 # test channel talks to.
 wiremock = "0.6"
@@ -764,4 +771,12 @@ harness = true
 [[test]]
 name = "claude_headless_permission_prompt_tool"
 path = "tests/claude_headless_permission_prompt_tool.rs"
+harness = true
+
+# Clickable identifiers (milestones/2026-11-16-Clickable-Identifiers.milestones.org,
+# CLK2): a file path a real agent prints is clicked on every surface that
+# shows the session. The path is the one the milestone names.
+[[test]]
+name = "clickable_identifiers_matrix"
+path = "tests/clickable_identifiers_matrix.rs"
 harness = true

@@ -741,6 +741,16 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::IdentifierSpans(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!(
+                "identifier-spans({} span(s), {} retracted)",
+                event.spans.len(),
+                event.retracted.len()
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Reached only when `account_event` could not decode the event (an
         // enum spelling this build does not know): keep it visible as a log
         // line rather than dropping it.

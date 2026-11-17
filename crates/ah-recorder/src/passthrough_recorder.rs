@@ -385,14 +385,16 @@ pub struct PassthroughRecorderConfig {
     /// truth. See `ah_core::session_identity`.
     pub spawn_identity: SpawnIdentity,
 
-    /// M4: workspace root for the executor-side eager file-link resolver.
+    /// Workspace root of the clickable-identifier annotation stage.
     ///
-    /// When set, the recorder builds a workspace filename index (honoring
-    /// ignore rules) at start and scans PTY output for path tokens, appending
-    /// resolved link spans to the AHR as `RecAgentEvent` (`EVENT_TAG_LINK_SPANS`)
-    /// records alongside the `RecData`. When `None`, no link resolution is
-    /// performed and recordings stay byte-identical. See
-    /// `specs/Click-To-Open-File.md`.
+    /// When set, the recorder loads the stage's registry from the workspace
+    /// (honoring ignore rules) at start, annotates the grid after PTY output
+    /// and appends the batches it yields (`LinkSpans` of file marks and
+    /// `IdentifierSpans` of every mark) to the AHR as `RecAgentEvent` records
+    /// after the `RecData`. The caller annotates outgoing session events with
+    /// the same stage ([`PassthroughRecorder::annotation_stage`]). When
+    /// `None`, nothing is annotated and recordings stay byte-identical. See
+    /// `specs/Clickable-Identifiers.md` § "The annotation stage".
     pub link_resolver_root: Option<PathBuf>,
 
     /// The session's OpenTelemetry span bridge
@@ -1630,6 +1632,20 @@ impl RecordingRetirement {
     }
 }
 
+/// Load the annotation stage's registry from the workspace at `root` and
+/// install the stage on `session`. A workspace that cannot be walked leaves
+/// the recording without marks, as one without a root.
+fn install_annotation_stage(
+    session: &mut RecordingSession,
+    root: &std::path::Path,
+    config: &PassthroughRecorderConfig,
+) {
+    if let Some(stage) = crate::annotation_stage::shared_stage_for_workspace(root) {
+        session.set_annotation_stage(stage, config.pty_rows, config.pty_cols);
+        info!(root = %root.display(), "Installed the clickable-identifier annotation stage");
+    }
+}
+
 /// The PTY source for the passthrough recorder.
 ///
 /// This determines whether the recorder spawns its own command or uses
@@ -1931,25 +1947,11 @@ impl PassthroughRecorder {
             recording_session.attach_telemetry(telemetry.clone());
         }
 
-        // M4: install the executor-side eager file-link scanner when a workspace
-        // root is configured. The workspace filename index is built once here
-        // (at the viewed snapshot) and reused for the whole recording.
+        // The clickable-identifier annotation stage, when a workspace root is
+        // configured: its registry is loaded from the workspace once here and
+        // kept current for the whole recording.
         if let Some(ref root) = config.link_resolver_root {
-            match crate::link_resolver::WorkspaceIndex::build(root) {
-                Ok(index) => {
-                    let resolver = crate::link_resolver::LinkResolver::new(
-                        index,
-                        None,
-                        std::collections::HashSet::new(),
-                    );
-                    recording_session
-                        .set_link_scanner(crate::link_resolver::TerminalLinkScanner::new(resolver));
-                    info!(root = %root.display(), "Installed eager file-link scanner");
-                }
-                Err(e) => {
-                    warn!(root = %root.display(), error = %e, "Failed to build workspace index for link resolver");
-                }
-            }
+            install_annotation_stage(&mut recording_session, root, &config);
         }
 
         let running = Arc::new(AtomicBool::new(true));
@@ -2066,6 +2068,31 @@ impl PassthroughRecorder {
     /// upgrade driver types the agent's quit with it.
     pub fn input_sender(&self) -> mpsc::UnboundedSender<Vec<u8>> {
         self.inject_tx.clone()
+    }
+
+    /// The clickable-identifier annotation stage of this recording, when one
+    /// is installed (`link_resolver_root`): the caller annotates the session
+    /// events it records with it, so events and terminal share one registry.
+    pub fn annotation_stage(&self) -> Option<crate::SharedAnnotationStage> {
+        match self.pty_source.as_ref() {
+            Some(PtySource::Spawned(session) | PtySource::Remote { session, .. }) => {
+                session.annotation_stage()
+            }
+            _ => None,
+        }
+    }
+
+    /// Send every batch the annotation stage yields for the terminal to
+    /// `sink` (the session's event stream) as well as to the AHR.
+    pub fn set_annotation_sink(
+        &mut self,
+        sink: mpsc::UnboundedSender<ah_rest_api_contract::SessionEvent>,
+    ) {
+        if let Some(PtySource::Spawned(session) | PtySource::Remote { session, .. }) =
+            self.pty_source.as_mut()
+        {
+            session.set_annotation_sink(sink);
+        }
     }
 
     /// The pid of the command this recorder spawned, when it spawned one
@@ -2806,6 +2833,7 @@ impl PassthroughRecorder {
             }
 
             let recording_flush_deadline = session.recording_flush_deadline();
+            let annotation_deadline = session.annotation_deadline();
             tokio::select! {
                 _ = cleanup_tick.tick(), if self.config.require_confirmed_retirement => {}
                 _ = self.shutdown_notify.notified() => {
@@ -2949,6 +2977,19 @@ impl PassthroughRecorder {
                 } => {
                     if let Err(error) = session.flush_recording_if_due() {
                         warn!(%error, "Failed to flush due passthrough AHR block");
+                    }
+                }
+
+                // The annotation stage coalesces its grid runs; the last run
+                // of a burst of output happens here, when no output follows.
+                _ = async {
+                    match annotation_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Err(error) = session.run_due_annotation() {
+                        warn!(%error, "Failed to write passthrough annotation batches");
                     }
                 }
 
@@ -3316,6 +3357,7 @@ impl PassthroughRecorder {
             }
 
             let recording_flush_deadline = session.recording_flush_deadline();
+            let annotation_deadline = session.annotation_deadline();
             tokio::select! {
                 _ = self.shutdown_notify.notified(), if !shutdown_requested => {
                     info!("Received shutdown notification, terminating remote recording");
@@ -3377,6 +3419,19 @@ impl PassthroughRecorder {
                 } => {
                     if let Err(error) = session.flush_recording_if_due() {
                         warn!(%error, "Failed to flush due remote AHR block");
+                    }
+                }
+
+                // The annotation stage coalesces its grid runs; the last run
+                // of a burst of output happens here, when no output follows.
+                _ = async {
+                    match annotation_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Err(error) = session.run_due_annotation() {
+                        warn!(%error, "Failed to write remote annotation batches");
                     }
                 }
 

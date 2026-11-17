@@ -6,15 +6,15 @@
  * sidebar (Playwright E2E).
  *
  * These tests exercise the REAL chain end-to-end: the Rust mock (the real
- * `ah-rest-server` binary) runs the REAL executor-side path resolver
- * (`ah_recorder::link_resolver`) over the agent's thought text and pushes a
+ * `ah-rest-server` binary) runs the recorder's REAL annotation stage
+ * (`ah_recorder::annotation_stage`) over the agent's thought text and pushes a
  * genuine `SessionEvent::LinkSpans` onto the session's `/events` SSE stream
  * (`context.emitLinkSpans`, no hand-authored spans). The WebUI receives that
  * server-produced source map over the real EventSource/SSE parse path,
  * linkifies the cited path in the activity timeline, and — on click — opens the
  * file in the files sidebar.
  *
- * See specs/Click-To-Open-File.md and
+ * See specs/Clickable-Identifiers.md and
  * milestones/Session-Viewer-UI-Extensions.milestones.org (M6).
  */
 
@@ -205,6 +205,10 @@ async function assertClickOpensFile(
   expect(emitted.targets).toContain('src/foo.rs');
 
   await context.gotoWithMockData(page, `/tasks/${opts.taskId}`, '[data-testid="task-details"]');
+  // A coding session opens on its terminal (specs/WebUI-PRD.md, "View switch
+  // (Activity ⇄ Terminal, Coding Sessions)"); the thought is on the Activity
+  // timeline, so show it as a user would.
+  await page.getByTestId('center-view-tab-activity').click();
 
   // The thought renders, and the server-produced span turns the cited path into
   // a link (linkification of a real LinkSpans event that reached the browser).

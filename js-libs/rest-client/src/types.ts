@@ -1760,9 +1760,9 @@ export type SessionEvent =
 /**
  * One resolved target of a click-to-open link span (wire shape).
  *
- * Produced eagerly by the executor's path resolver and serialized by the Rust
+ * Produced eagerly by the recorder's annotation stage and serialized by the Rust
  * `ah_rest_api_contract::link_map::LinkTarget` type (snake_case fields). See
- * `specs/Click-To-Open-File.md`.
+ * `specs/Clickable-Identifiers.md`.
  */
 export interface LinkTargetWire {
   /** Workspace-relative path (POSIX separators). */
@@ -1781,7 +1781,7 @@ export interface LinkTargetWire {
 
 /**
  * Request body of `POST /api/v1/sessions/{id}/resolve-path`
- * (`ah_rest_api_contract::link_map::ResolvePathRequest`, specs/Click-To-Open-File.md
+ * (`ah_rest_api_contract::link_map::ResolvePathRequest`, specs/Clickable-Identifiers.md
  * § Transport): resolve one path token against the session's workspace.
  */
 export interface ResolvePathRequest {
@@ -2232,7 +2232,7 @@ export const isAgentQuestionEvent = (e: SessionEvent): e is SessionAgentQuestion
 
 /**
  * Type guard for LinkSpansEvent — a click-to-open source-map batch produced by
- * the executor's eager path resolver.
+ * the recorder's annotation stage.
  */
 export const isLinkSpansEvent = (e: SessionEvent): e is LinkSpansEvent => e.type === 'link_spans';
 

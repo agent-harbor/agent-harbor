@@ -974,19 +974,6 @@ fn is_grok_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
         && command.args.iter().any(|arg| arg == "stdio")
 }
 
-/// Extract the human-readable text of a core session event for the M4 eager
-/// link scanner (thoughts, log lines, and command output). Returns `None` for
-/// events with no free-text content worth scanning for path tokens.
-fn core_event_activity_text(event: &ah_core::task_manager::SessionEvent) -> Option<String> {
-    use ah_core::task_manager::SessionEvent as CoreEvent;
-    match event {
-        CoreEvent::Thought { thought, .. } => Some(thought.clone()),
-        CoreEvent::Log { message, .. } => Some(message.clone()),
-        CoreEvent::CommandChunk { data, .. } => Some(String::from_utf8_lossy(data).into_owned()),
-        _ => None,
-    }
-}
-
 fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::Status(_) => "status",
@@ -1027,6 +1014,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
+        SessionEvent::IdentifierSpans(_) => "identifier_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
@@ -7288,10 +7276,6 @@ impl TaskExecutor {
         };
         let agent = session.map(|internal_session| internal_session.session.agent);
 
-        // Keep a copy of the workspace root for the M4 link resolver (the
-        // adapter consumes `workspace_path` below).
-        let workspace_root_for_links = workspace_path.clone();
-
         // Create a ShimEventAdapter for converting events to ObservedEventTimeline
         // The adapter accumulates events for session forking support
         let session_metadata = SessionMetadata::new(session_id.to_string(), workspace_path.clone());
@@ -7375,28 +7359,6 @@ impl TaskExecutor {
             }
         }
 
-        // M4: build the executor-side eager file-link resolver from the
-        // session's workspace. The index (basename -> paths, honoring ignore
-        // rules) is built once here (co-located with the workspace) and reused
-        // to linkify activity text as it is produced. The `ah serve` broker
-        // never resolves — this runs on the workspace-owning executor.
-        let link_resolver: Option<ah_recorder::link_resolver::LinkResolver> =
-            if workspace_root_for_links.is_dir() {
-                match ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root_for_links) {
-                    Ok(index) => Some(ah_recorder::link_resolver::LinkResolver::new(
-                        index,
-                        None,
-                        std::collections::HashSet::new(),
-                    )),
-                    Err(e) => {
-                        warn!(error = %e, "Failed to build workspace index for link resolver");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
         // Create a broadcast sender that forwards events to the session store.
         // We create a channel and spawn a task to forward received events.
         let (event_tx, mut event_rx) =
@@ -7424,34 +7386,6 @@ impl TaskExecutor {
                                     error = %e,
                                     "Failed to forward command trace event to session store"
                                 );
-                            }
-                        }
-
-                        // Path 1b (M4): eagerly scan the produced activity text
-                        // for path tokens and forward a link-span source-map
-                        // event on the same stream (persisted to events.ahr and
-                        // broadcast for SSE catch-up). Executor-side only.
-                        if let Some(resolver) = link_resolver.as_ref() {
-                            if let Some(text) = core_event_activity_text(&core_event) {
-                                let spans = resolver.resolve_activity_text(&text);
-                                if !spans.is_empty() {
-                                    let ts = ah_rest_api_contract::SessionEvent::LinkSpans(
-                                        ah_rest_api_contract::SessionLinkSpansEvent {
-                                            source: ah_rest_api_contract::SPAN_ACTIVITY,
-                                            spans,
-                                            timestamp: chrono::Utc::now().timestamp_millis() as u64,
-                                        },
-                                    );
-                                    if let Err(e) =
-                                        session_store.add_session_event(&session_id_clone, ts).await
-                                    {
-                                        debug!(
-                                            session_id = %session_id_clone,
-                                            error = %e,
-                                            "Failed to forward link-span event to session store"
-                                        );
-                                    }
-                                }
                             }
                         }
 
@@ -10130,87 +10064,6 @@ async fn publish_terminal_recorder_status(
     Ok(())
 }
 
-/// FM3: extract agent-*thought* text from a forwarded contract [`SessionEvent`]
-/// for executor-side link resolution.
-///
-/// Only [`SessionEvent::Thought`] carries agent reasoning text that the WebUI
-/// renders on a *linkable* `thought` card (see
-/// `webui/shared/src/hooks/useActivityTimeline.ts` — `ACTIVITY_TEXT_CARD_TYPES`
-/// is `{thought, ran}`). Assistant *message* text arrives as
-/// [`SessionEvent::Log`] (the "assistant: …" taxonomy wrinkle), which the WebUI
-/// renders on a non-linkable `orchestration` card; resolving it here would emit
-/// spans that mis-attach to the *previous* thought/ran card, so we deliberately
-/// do not. The thought text is delivered verbatim to the client as the thought
-/// card's text, so char offsets from [`LinkResolver::resolve_activity_text`]
-/// correlate exactly with what the WebUI renders.
-fn session_event_thought_text(event: &SessionEvent) -> Option<String> {
-    match event {
-        SessionEvent::Thought(ev) => Some(String::from_utf8_lossy(&ev.thought).into_owned()),
-        _ => None,
-    }
-}
-
-/// FM3: run the executor-side link resolver over a forwarded thought event and,
-/// if any path token resolves, build the [`SessionEvent::LinkSpans`] source-map
-/// event to emit immediately AFTER the thought event.
-///
-/// This reuses the SAME `LinkResolver`/`WorkspaceIndex` machinery that
-/// linkifies command output in `start_command_trace_bridge` — no second path
-/// detector — and produces a `SPAN_ACTIVITY` batch whose char offsets correlate
-/// to the thought text the WebUI renders. Returns `None` when the event is not
-/// a thought or no token resolves (zero-target spans are never emitted).
-fn thought_link_spans_event(
-    resolver: &ah_recorder::link_resolver::LinkResolver,
-    event: &SessionEvent,
-) -> Option<SessionEvent> {
-    let text = session_event_thought_text(event)?;
-    let spans = resolver.resolve_activity_text(&text);
-    if spans.is_empty() {
-        return None;
-    }
-    Some(SessionEvent::LinkSpans(
-        ah_rest_api_contract::SessionLinkSpansEvent {
-            source: ah_rest_api_contract::SPAN_ACTIVITY,
-            spans,
-            timestamp: chrono::Utc::now().timestamp_millis() as u64,
-        },
-    ))
-}
-
-/// FM3: build the executor-side eager file-link resolver for a session's
-/// workspace, mirroring `start_command_trace_bridge`'s M4 resolver.
-///
-/// Executor-side-only constraint: the resolver is built ONLY when the session's
-/// workspace `mount_path` is a real directory on this host. A broker (which does
-/// not own the workspace) sees no local dir and builds no resolver, so it never
-/// resolves and never emits spans — resolution happens exclusively on the
-/// executor that owns the workspace, exactly like command-output linkification.
-async fn build_session_link_resolver(
-    session_store: &Arc<dyn SessionStore>,
-    session_id: &str,
-) -> Option<ah_recorder::link_resolver::LinkResolver> {
-    let session = session_store.get_session(session_id).await.ok().flatten()?;
-    let workspace_root = PathBuf::from(&session.session.workspace.mount_path);
-    if !workspace_root.is_dir() {
-        return None;
-    }
-    match ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root) {
-        Ok(index) => Some(ah_recorder::link_resolver::LinkResolver::new(
-            index,
-            None,
-            std::collections::HashSet::new(),
-        )),
-        Err(e) => {
-            warn!(
-                session_id = %session_id,
-                error = %e,
-                "FM3: failed to build workspace index for thought link resolver"
-            );
-            None
-        }
-    }
-}
-
 /// Serve one structured-prompt subscriber whose `RegisterPromptSubscriber`
 /// opening frame has already been read: register it, acknowledge readiness,
 /// recover the session's undelivered operations, then exchange prompts until
@@ -10444,27 +10297,11 @@ async fn handle_recorder_connection(
         .await;
     }
 
-    // FM3: build the executor-side link resolver for this session's workspace
-    // once per recorder connection, so agent-thought text can be linkified on
-    // the SAME forwarding path M6 uses for command output. `None` on a broker
-    // (no local workspace dir) — resolution stays executor-side.
-    let link_resolver = build_session_link_resolver(&session_store, &session_id).await;
-
-    // FM4: a per-connection terminal link scanner (the M8 deferral). It reuses
-    // the SAME `LinkResolver`/`WorkspaceIndex` machinery FM3 uses for thought
-    // text — no second path detector — but scans the live PTY byte stream a
-    // WebUI-viewed session relays. At each line boundary (`\n`) or overwrite
-    // (`\r`) it emits a `source=terminal` `SessionEvent::LinkSpans` (with
-    // `anchor_byte` + line index + column range) over the SAME `/events` stream
-    // the WebUI already consumes — no new PTY frame kind, no sidecar. Present
-    // only when the workspace resolver was built above, so a broker (no local
-    // workspace dir) never scans: resolution stays executor-side, exactly like
-    // command-output and thought-text linkification. This mirrors the recorder's
-    // `RecordingSession::scan_link_spans` (`crates/ah-recorder/src/pty.rs`) which
-    // does the same at the AHR-write seam for `ah agent record`.
-    let mut terminal_link_scanner = link_resolver
-        .as_ref()
-        .map(|r| ah_recorder::link_resolver::TerminalLinkScanner::new(r.clone()));
+    // The recorder's annotation stage marks identifiers where it writes the
+    // AHR, and its batches (`LinkSpans`, `IdentifierSpans`) arrive here as
+    // ordinary session events: this seam relays them like any other event and
+    // recognizes nothing itself (`specs/Clickable-Identifiers.md` § "Where the
+    // one filter sits").
 
     // M8c: this recorder connection is one session-runner generation. Open at
     // `max_producer_epoch + 1` so a recreated runner never reuses a prior
@@ -10667,14 +10504,6 @@ async fn handle_recorder_connection(
                         next_seq -= 1;
                     }
                 }
-                // FM3: resolve agent-thought text BEFORE the event is moved into
-                // the store so we can emit its link-span source map immediately
-                // AFTER the thought event — the WebUI attaches an activity
-                // `link_spans` batch to the most-recent thought/ran card, so the
-                // ordering (thought, then its spans) is what correlates the spans
-                // to the correct card.
-                let link_event =
-                    link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
                 match session_store.add_session_event(&session_id, event).await {
                     Ok(()) => {
                         if let Some(status) = reported_status {
@@ -10690,18 +10519,6 @@ async fn handle_recorder_connection(
                         );
                     }
                 }
-                if let Some(link_event) = link_event {
-                    if let Err(error) =
-                        session_store.add_session_event(&session_id, link_event).await
-                    {
-                        event_persistence_failed = true;
-                        warn!(
-                            %session_id,
-                            %error,
-                            "Task manager socket: failed to persist thought link event"
-                        );
-                    }
-                }
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {
                 debug!(
@@ -10710,30 +10527,6 @@ async fn handle_recorder_connection(
                 );
             }
             Ok(TaskManagerMessage::PtyData(bytes)) => {
-                // FM4: scan the relayed terminal bytes for path tokens and emit
-                // any resolved `source=terminal` link spans over the existing
-                // `/events` stream BEFORE fanning the bytes out to terminal
-                // followers, so the WebUI xterm.js overlay can map them onto the
-                // grid by `anchor_byte`. Executor-side only (scanner is `None` on
-                // a broker); the raw PTY fan-out is unchanged.
-                if let Some(scanner) = terminal_link_scanner.as_mut() {
-                    for line in scanner.push(&bytes) {
-                        let ts = chrono::Utc::now().timestamp_millis() as u64;
-                        let ev = SessionEvent::link_spans(
-                            ah_rest_api_contract::SPAN_TERMINAL,
-                            line.spans,
-                            ts,
-                        );
-                        if let Err(error) = session_store.add_session_event(&session_id, ev).await {
-                            event_persistence_failed = true;
-                            warn!(
-                                %session_id,
-                                %error,
-                                "Task manager socket: failed to persist terminal link event"
-                            );
-                        }
-                    }
-                }
                 hub.record(&session_id, TaskManagerMessage::PtyData(bytes)).await;
             }
             Ok(TaskManagerMessage::PtyResize(resize)) => {
@@ -10831,14 +10624,10 @@ async fn handle_recorder_connection(
                         )
                         .await;
                     }
-                    // FM3: same thought-text linkification as the plain
-                    // SessionEvent arm (see above), for sequence-numbered frames.
                     let reported_status = match &event {
                         SessionEvent::Status(status) => Some(status.status.clone()),
                         _ => None,
                     };
-                    let link_event =
-                        link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
                     match session_store.add_session_event(&session_id, event).await {
                         Ok(()) => {
                             if let Some(status) = reported_status {
@@ -10851,18 +10640,6 @@ async fn handle_recorder_connection(
                                 %session_id,
                                 %error,
                                 "Task manager socket: failed to persist sequenced SessionEvent"
-                            );
-                        }
-                    }
-                    if let Some(link_event) = link_event {
-                        if let Err(error) =
-                            session_store.add_session_event(&session_id, link_event).await
-                        {
-                            event_persistence_failed = true;
-                            warn!(
-                                %session_id,
-                                %error,
-                                "Task manager socket: failed to persist sequenced thought link event"
                             );
                         }
                     }
@@ -10974,25 +10751,6 @@ async fn handle_recorder_connection(
                         buf.len()
                     );
                 }
-            }
-        }
-    }
-
-    // FM4: flush the scanner's final unterminated line before acknowledging
-    // terminal publication. A launcher may tear down its prompt subscriber as
-    // soon as it receives the acknowledgement, so every event derived from the
-    // drained producer stream must reach durable storage first.
-    if let Some(scanner) = terminal_link_scanner.as_mut() {
-        if let Some(line) = scanner.flush() {
-            let ts = chrono::Utc::now().timestamp_millis() as u64;
-            let ev = SessionEvent::link_spans(ah_rest_api_contract::SPAN_TERMINAL, line.spans, ts);
-            if let Err(error) = session_store.add_session_event(&session_id, ev).await {
-                event_persistence_failed = true;
-                warn!(
-                    %session_id,
-                    %error,
-                    "Task manager socket: failed to persist final terminal link event"
-                );
             }
         }
     }

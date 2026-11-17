@@ -6,7 +6,7 @@
  *
  * The executor's eager path resolver ships a **source map** — a batch of link
  * spans delivered as `SessionEvent::LinkSpans` (see
- * `specs/Click-To-Open-File.md`). This module turns an activity event's
+ * `specs/Clickable-Identifiers.md`). This module turns an activity event's
  * text plus its activity spans into a list of render segments: plain-text runs
  * interleaved with linked runs, each carrying the resolved target(s). The WebUI
  * renders those segments as links — it never scans the text for paths itself.

@@ -56,8 +56,10 @@ impl Kind {
 }
 
 /// A reference to one registry entry: its kind and its slot in that kind's
-/// table. Slots are never reused, so a reference to an entry that was removed
-/// resolves to nothing rather than to another identifier.
+/// table. A removal frees the slot and a later addition reuses it, so a
+/// reference is valid only until the registry next changes: what is kept
+/// longer (a mark already sent, a retraction) names its target by
+/// [`crate::Registry::target_key`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryRef {
     /// The entry's kind.

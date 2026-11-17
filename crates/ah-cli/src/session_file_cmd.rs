@@ -1700,6 +1700,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LoginRequired(_)
         | SessionEvent::ApprovalRequired(_)
         | SessionEvent::LinkSpans(_)
+        | SessionEvent::IdentifierSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)

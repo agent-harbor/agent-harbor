@@ -46,34 +46,6 @@ use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use ah_scenario_format::agent_question::question_agent_from_software;
 use anyhow::{Context, Result};
 
-/// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
-/// M5). Builds the workspace filename index at `root` and resolves each
-/// in-memory terminal line with the M4 [`ah_recorder::LinkResolver`], producing
-/// `SPAN_TERMINAL` [`ah_rest_api_contract::LinkSpan`]s keyed by absolute vt100
-/// line index (the same coordinate the viewer renders with). This is
-/// executor-side eager resolution — the recorder owns the workspace.
-fn scan_recorded_terminal_links(
-    state: &std::rc::Rc<std::cell::RefCell<ah_recorder::TerminalState>>,
-    root: &std::path::Path,
-) -> Vec<ah_rest_api_contract::LinkSpan> {
-    let index = match ah_recorder::WorkspaceIndex::build(root) {
-        Ok(index) => index,
-        Err(_) => return Vec::new(),
-    };
-    let resolver = ah_recorder::LinkResolver::new(index, None, std::collections::HashSet::new());
-    let ts = state.borrow();
-    // Absolute indices of the held lines: they start past any lines that
-    // dropped off the top of the scrollback.
-    let first = ts.first_line_index_in_memory().as_usize();
-    let total = ts.total_output_lines_in_memory();
-    let mut spans = Vec::new();
-    for i in first..first + total {
-        if let Some(content) = ts.line_content_by_line_index(ah_recorder::LineIndex(i)) {
-            spans.append(&mut resolver.resolve_terminal_line(&content, i as u32, 0));
-        }
-    }
-    spans
-}
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
@@ -2642,7 +2614,9 @@ fn write_session_event_record(
         event_idx,
         event_kind_tag,
         payload,
-    )))
+    )))?;
+    // The annotation stage's batches for the event follow it.
+    session.annotate_event(event)
 }
 
 /// Write one event of the notification listener (an `LlmRequest`, a body
@@ -8746,10 +8720,15 @@ fn deep_research_event(
 /// [`forward_passthrough_session_event`] shows every event it records and
 /// [`forward_captured_llm_requests`] hands the current turn to the capture
 /// through (`specs/OpenTelemetry-Observability-Export.md`).
+///
+/// It also carries the recording's annotation stage, which annotates every
+/// event it records (`specs/Clickable-Identifiers.md` § "The annotation
+/// stage"); the batches go the same two ways as the event, right after it.
 #[derive(Clone)]
 struct PassthroughFeed {
     sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     telemetry: Option<ah_recorder::RecorderTelemetry>,
+    annotation: Option<ah_recorder::SharedAnnotationStage>,
 }
 
 impl PassthroughFeed {
@@ -8757,7 +8736,17 @@ impl PassthroughFeed {
         sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
         telemetry: Option<ah_recorder::RecorderTelemetry>,
     ) -> Self {
-        Self { sender, telemetry }
+        Self {
+            sender,
+            telemetry,
+            annotation: None,
+        }
+    }
+
+    /// Annotate the events this feed records with `stage`.
+    fn with_annotation(mut self, stage: Option<ah_recorder::SharedAnnotationStage>) -> Self {
+        self.annotation = stage;
+        self
     }
 }
 
@@ -8774,6 +8763,31 @@ impl Drop for FinishTelemetryOnDrop {
             telemetry.finish();
         }
     }
+}
+
+/// The workspace root of the recording's annotation stage
+/// (`specs/Clickable-Identifiers.md` § "The annotation stage"): the session's
+/// repository, or the working directory, canonicalized; `None` when
+/// `session-viewer.click-to-open` is off, so the recording carries no marks.
+fn annotation_workspace_root(repo: Option<&str>) -> Option<PathBuf> {
+    let click_to_open = crate::settings::Settings::from_config()
+        .map(|s| s.click_to_open())
+        .unwrap_or(true);
+    if !click_to_open {
+        return None;
+    }
+    repo.map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|p| p.canonicalize().ok())
+}
+
+/// Lock the annotation stage. A panic while it was held leaves it usable for
+/// lookups (each registry update is applied whole), so a poisoned lock is
+/// taken over rather than ending the recording.
+fn lock_annotation_stage(
+    stage: &ah_recorder::SharedAnnotationStage,
+) -> std::sync::MutexGuard<'_, ah_recorder::AnnotationStage> {
+    stage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 async fn forward_passthrough_activity(
@@ -8798,17 +8812,32 @@ async fn forward_passthrough_session_event(
     if let Some(telemetry) = feed.telemetry.as_ref() {
         telemetry.observe_session_event(&event);
     }
-    feed.sender
-        .send(ah_recorder::passthrough_recorder::SessionEventFeed {
-            tool_use_id: None,
-            event_kind_tag,
-            payload: serde_json::to_vec(&event)?,
-            expects_snapshot: false,
-        })
-        .await
-        .context("Passthrough activity feed closed")?;
-    if let Some(events) = events {
-        events.send(event).await.context("Passthrough daemon event feed closed")?;
+    // The batches the annotation stage yields for this event go right after
+    // it, on both routes, so a reader correlates them with it.
+    let batches = feed
+        .annotation
+        .as_ref()
+        .map(|stage| lock_annotation_stage(stage).annotate_event(&event))
+        .unwrap_or_default();
+    let mut outgoing = Vec::with_capacity(1 + batches.len());
+    outgoing.push((event, event_kind_tag));
+    outgoing.extend(batches.into_iter().map(|batch| {
+        let tag = ah_recorder::format::session_event_kind_tag(&batch);
+        (batch, tag)
+    }));
+    for (event, event_kind_tag) in outgoing {
+        feed.sender
+            .send(ah_recorder::passthrough_recorder::SessionEventFeed {
+                tool_use_id: None,
+                event_kind_tag,
+                payload: serde_json::to_vec(&event)?,
+                expects_snapshot: false,
+            })
+            .await
+            .context("Passthrough activity feed closed")?;
+        if let Some(events) = events {
+            events.send(event).await.context("Passthrough daemon event feed closed")?;
+        }
     }
     Ok(())
 }
@@ -9007,26 +9036,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let failure_capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(8 * 1024)));
 
-    // M5 (Session-Viewer-UI-Extensions): activate the M4 executor-side file-link
-    // emission for click-to-open. When `session-viewer.click-to-open` is on
-    // (default), point the recorder's eager link scanner at the workspace root
-    // so the recording produces `EVENT_TAG_LINK_SPANS` records alongside the
-    // PTY data — the source map the terminal SessionViewer consumes. Computed
-    // before `args.command`/`args.args` are moved into the config below.
-    let link_resolver_root: Option<PathBuf> = {
-        let click_to_open = crate::settings::Settings::from_config()
-            .map(|s| s.click_to_open())
-            .unwrap_or(true);
-        if click_to_open {
-            args.repo
-                .as_deref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::current_dir().ok())
-                .and_then(|p| p.canonicalize().ok())
-        } else {
-            None
-        }
-    };
+    // The clickable-identifier annotation stage (`specs/Clickable-Identifiers.md`
+    // § "The annotation stage"): when `session-viewer.click-to-open` is on
+    // (default), the recorder annotates the workspace's identifiers on its
+    // grid and in every event it records, writing the batches into the AHR
+    // and to the session's event stream. Computed before
+    // `args.command`/`args.args` are moved into the config below.
+    let link_resolver_root: Option<PathBuf> = annotation_workspace_root(args.repo.as_deref());
 
     // FM1 (passthrough): decide whether to run the agent's native session-file
     // watcher and feed its parsed SessionEvents into the recorder's
@@ -9397,7 +9413,22 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let feed_tx = PassthroughFeed::new(
         recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone()),
         passthrough_telemetry.clone(),
-    );
+    )
+    .with_annotation(recorder.annotation_stage());
+    // The stage's terminal batches reach the session's event stream as well as
+    // the AHR (the WebUI terminal reads them there).
+    if let Some(forwarder) = event_forwarder.as_ref() {
+        let (span_tx, mut span_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        recorder.set_annotation_sink(span_tx);
+        let sender = forwarder.sender();
+        tokio::spawn(async move {
+            while let Some(batch) = span_rx.recv().await {
+                if sender.send(batch).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     // The start profile above claims no request capture, because none is
     // attached yet; the forwarder records the capturing profile once one is.
     let attached_capability = (!passthrough_no_monitoring).then(|| {
@@ -12495,6 +12526,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     );
     session.attach_backlog(pty_backlog);
     debug!("RecordingSession created");
+    // The clickable-identifier annotation stage reads this recording's grid
+    // and annotates every event it records (`specs/Clickable-Identifiers.md`
+    // § "The annotation stage"); the post-record viewer takes its marks from
+    // it.
+    let annotation_stage = annotation_workspace_root(args.repo.as_deref())
+        .and_then(|root| ah_recorder::shared_stage_for_workspace(&root));
+    if let Some(stage) = annotation_stage.clone() {
+        let (rows, cols) = recording_terminal_state.borrow().dimensions();
+        session.set_annotation_stage(stage, rows, cols);
+    }
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
     let handover_context =
@@ -13235,6 +13276,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // flush sleep follows the current block's first-record timestamp, so its
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
+        let annotation_deadline = session.annotation_deadline();
         let tui_submit_due = tui_injection.submit_due();
         // While the relay defers a frame for a terminal still taking the last
         // one, the `drained` arm brings the loop back instead: waking it each
@@ -13263,6 +13305,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         if let Err(error) = session.flush_recording_if_due() {
                             error!(%error, "Failed to flush due AHR recording block");
+                        }
+                    }
+                    // The annotation stage coalesces its grid runs; the last
+                    // run of a burst of output happens here.
+                    _ = async {
+                        match annotation_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Err(error) = session.run_due_annotation() {
+                            error!(%error, "Failed to write annotation batches");
                         }
                     }
                     // The old runner asks this runner to stand down.
@@ -15896,17 +15950,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_activity_rx: None,
             prompt_tx: None,
             show_task_entry: true,
-            // Click-to-open-file (Session-Viewer-UI-Extensions M5): scan the
-            // recorded terminal for file-path links (executor-side eager
-            // resolution; the recorder owns the workspace) so the post-record
+            // Click-to-open-file (Session-Viewer-UI-Extensions M5): the file
+            // marks the recorder's annotation stage makes on every line the
+            // recorded terminal holds, placed by line, so the post-record
             // viewer can offer click-to-open. Gated on the config toggle.
-            terminal_link_spans: if deps.settings.click_to_open() {
-                viewer_workspace_root
-                    .as_deref()
-                    .map(|root| scan_recorded_terminal_links(&recording_terminal_state, root))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            terminal_link_spans: match annotation_stage.as_ref() {
+                Some(stage) if deps.settings.click_to_open() => lock_annotation_stage(stage)
+                    .link_spans_for_held_lines(&recording_terminal_state.borrow()),
+                _ => Vec::new(),
             },
             workspace_root: viewer_workspace_root.clone(),
             // Post-record playback is a local session with no REST server, so the

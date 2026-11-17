@@ -5,7 +5,7 @@
 //! `PassthroughRecorder`, with the executor-side eager link resolver enabled,
 //! and assert the resulting `recording.ahr` contains link-span `RecAgentEvent`
 //! records that survive read-back / replay — no new frame kind or sidecar file
-//! (`specs/Click-To-Open-File.md`).
+//! (`specs/Clickable-Identifiers.md`).
 
 #![cfg(unix)]
 

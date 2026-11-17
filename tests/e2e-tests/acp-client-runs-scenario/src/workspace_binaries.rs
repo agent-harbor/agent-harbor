@@ -46,6 +46,12 @@ pub fn workspace_binary_spec(name: &str) -> Option<WorkspaceBinary> {
             package: "ah-agents",
             bin: "extras_fixture_mcp",
         }),
+        // The production terminal session viewer over a recording, which the
+        // clickable-identifiers E2E (`clickable_identifiers_matrix.rs`) clicks.
+        "click_to_open_harness" => Some(WorkspaceBinary {
+            package: "ah-tui",
+            bin: "click_to_open_harness",
+        }),
         _ => None,
     }
 }

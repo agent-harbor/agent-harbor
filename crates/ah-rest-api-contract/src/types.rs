@@ -7723,9 +7723,9 @@ pub enum SessionEvent {
     /// mirroring `AgentQuestion`. See
     /// `specs/Interactive-Login-Requests.md`.
     LoginRequired(SessionLoginRequiredEvent),
-    /// Click-to-open-file source map: a batch of resolved link spans produced
-    /// eagerly by the executor's path resolver (see
-    /// `specs/Click-To-Open-File.md`). Carried as an ordinary session
+    /// Click-to-open-file source map: a batch of the file marks the
+    /// executor's annotation stage made (see
+    /// `specs/Clickable-Identifiers.md`). Carried as an ordinary session
     /// event and persisted as an AHR `RecAgentEvent` (event-kind tag
     /// `EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content.
     LinkSpans(crate::link_map::SessionLinkSpansEvent),
@@ -7839,6 +7839,16 @@ pub enum SessionEvent {
     /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
     /// Trail"). Appended last so every earlier SSZ union index is unchanged.
     BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent),
+    /// Clickable identifiers: the annotation stage's marks of one terminal
+    /// line or one event's text, with their kinds and targets, and the
+    /// targets it retracts (`specs/Clickable-Identifiers.md` § "Source-map
+    /// format"). A batch with file marks follows a `LinkSpans` batch of its
+    /// file marks with the same `timestamp`, which a reader that knows this
+    /// variant drops. Persisted as an AHR `RecAgentEvent` under its own
+    /// event-kind tag. Appended last so every earlier SSZ union index is
+    /// unchanged; a reader that does not know it drops it and keeps the
+    /// `LinkSpans` batch.
+    IdentifierSpans(crate::link_map::SessionIdentifierSpansEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8038,6 +8048,7 @@ impl SessionEvent {
             SessionEvent::LoginRequired(event) => event.timestamp,
             SessionEvent::ApprovalRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
+            SessionEvent::IdentifierSpans(event) => event.timestamp,
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
             SessionEvent::SessionAccountSwitched(event) => event.timestamp,

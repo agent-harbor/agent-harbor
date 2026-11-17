@@ -591,6 +591,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LoginRequired(_) => "LoginRequired",
         SessionEvent::ApprovalRequired(_) => "ApprovalRequired",
         SessionEvent::LinkSpans(_) => "LinkSpans",
+        SessionEvent::IdentifierSpans(_) => "IdentifierSpans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "SessionWaitingForRateLimitReset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
         SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",

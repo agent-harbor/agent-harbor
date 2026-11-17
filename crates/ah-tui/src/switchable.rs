@@ -1265,7 +1265,7 @@ impl SwitchableSession {
     /// `split_mode` (`none` = full-screen, else split), reachable via the
     /// status-bar view switcher.
     ///
-    /// Per the spec (Click-To-Open-File §"Editor launching and placement"), the
+    /// Per the spec (Clickable-Identifiers § "Opening"), the
     /// in-viewer case **hosts the editor itself**, "running the editor command in
     /// a new pane's PTY". We assemble the editor command from
     /// `editor.open-command` / `editor` / `$EDITOR` (with `{file}`/`{line}`/`{col}`

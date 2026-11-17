@@ -542,6 +542,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::LoginRequired(_)
         | SessionEvent::ApprovalRequired(_)
         | SessionEvent::LinkSpans(_)
+        | SessionEvent::IdentifierSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)

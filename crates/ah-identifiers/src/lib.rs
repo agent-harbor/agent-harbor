@@ -22,20 +22,27 @@
 //! - [`annotate`]: one routine that turns a line of text into marks, the same
 //!   for a terminal row and for event text (CLK-AREQ9).
 //!
-//! Sources that populate and update the registry, and the recorder stage that
-//! runs [`annotate`] on the vt100 grid and on session events, build on these
-//! types (milestone CLK2 of `milestones/2026-11-16-Clickable-Identifiers.milestones.org`).
+//! - [`miss`]: the miss table, through which an entry added while a session
+//!   runs reaches text already annotated;
+//! - [`sources`]: the updates sources push, and the file-index source.
+//!
+//! The recorder's annotation stage (`ah_recorder::annotation_stage`) runs
+//! [`annotate`] on the vt100 grid and on session events with these types.
 
 pub mod annotate;
 pub mod exact;
 pub mod hex_prefix;
 pub mod kind;
+pub mod miss;
 pub mod registry;
+pub mod sources;
 pub mod token;
 
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
 
-pub use annotate::{Mark, annotate_line};
+pub use annotate::{Mark, Miss, annotate_line, annotate_line_with_misses};
 pub use kind::{EntryRef, Kind};
-pub use registry::{LookupContext, Registry, RegistryError, Scratch, Target};
+pub use registry::{
+    DocTarget, KeyTable, LookupContext, Registry, RegistryError, RegistryKey, Scratch, Target,
+};

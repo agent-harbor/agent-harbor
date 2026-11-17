@@ -2344,18 +2344,23 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
     Ok(())
 }
 
-/// FM3: a production `ah serve` activity session emits
+/// FM3: a production `ah serve` activity session carries
 /// `SessionEvent::LinkSpans` for a file path cited in agent *thought* text.
 ///
-/// This drives the REAL executor emission seam (`handle_recorder_connection`
-/// — the same forwarder that persists every forwarded `SessionEvent` and
-/// that M6 already uses for command output) with a real on-disk workspace and
-/// a real `SessionEvent::Thought` frame. Nothing is hand-injected: the
-/// resolver is built from the session's workspace, and the asserted
-/// `LinkSpans` event is the one the executor itself emits right after the
-/// thought event. We assert the span's target resolves to the workspace file
-/// and its char offsets correlate to the path substring within the actual
-/// thought text delivered to the client (the thought card's rendered text).
+/// The recorder's annotation stage marks the thought where it writes the AHR
+/// and sends its batches right after the thought on the recorder connection
+/// (`specs/Clickable-Identifiers.md` § "Where the one filter sits"); `ah
+/// serve` relays them and recognizes nothing. This drives the REAL seam
+/// (`handle_recorder_connection`) with the frames a recorder sends: the real
+/// thought, then the batches the REAL stage yields for it over a real on-disk
+/// workspace. Nothing is hand-authored. We assert the `LinkSpans` batch is
+/// stored right after the thought, its span's target is the workspace file
+/// and its char offsets correlate to the path substring within the thought
+/// text delivered to the client (the thought card's rendered text).
+///
+/// It first tested a resolver of this seam's own, which the stage replaced:
+/// the seam now relays, so the batches come from the stage, and every
+/// assertion on what the client receives is unchanged.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Result<()> {
@@ -2449,15 +2454,22 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
     client.write_all(id_bytes).await?;
 
     // A real agent thought that cites the workspace file (plus a URL and a
-    // flag the resolver must NOT linkify).
+    // flag that must NOT become a file link), followed by the batches the
+    // recorder's annotation stage yields for it, as the recorder sends them.
     let thought_text = "Looking at src/lib.rs — see https://example.com and pass --verbose next.";
     let thought = SessionEvent::thought(
         thought_text.to_string(),
         None,
         chrono::Utc::now().timestamp_millis() as u64,
     );
-    let envelope = TaskManagerMessage::SessionEvent(thought.clone()).to_length_prefixed_bytes();
-    client.write_all(&envelope).await?;
+    let mut stage = ah_recorder::AnnotationStage::new(ah_recorder::StageConfig::for_workspace(
+        workspace.path(),
+    ))?;
+    let batches = stage.annotate_event(&thought);
+    for event in std::iter::once(thought.clone()).chain(batches) {
+        let envelope = TaskManagerMessage::SessionEvent(event).to_length_prefixed_bytes();
+        client.write_all(&envelope).await?;
+    }
     client.shutdown().await?;
     drop(client);
 
@@ -2475,12 +2487,12 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         )
         .expect("thought event should be stored");
 
-    // ...and the executor emitted a LinkSpans event right AFTER it (so the
+    // ...and the recorder's LinkSpans batch is stored right AFTER it (so the
     // WebUI attaches the spans to the thought card it just created).
     let link_idx = events
         .iter()
         .position(|e| matches!(e, SessionEvent::LinkSpans(_)))
-        .expect("executor should emit a LinkSpans event for the thought text");
+        .expect("the seam should store the recorder's LinkSpans event for the thought text");
     assert!(
         link_idx == thought_idx + 1,
         "LinkSpans must immediately follow the thought event (thought at {thought_idx}, link at {link_idx})"
@@ -2536,18 +2548,25 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
     Ok(())
 }
 
-/// FM4: a WebUI-viewed session's terminal produces `anchor_byte`-mapped
+/// FM4: a WebUI-viewed session's terminal carries `anchor_byte`-mapped
 /// `source=terminal` link spans over the `/events` stream (the M8 deferral).
 ///
-/// This drives the REAL executor emission seam (`handle_recorder_connection`)
-/// with a real on-disk workspace and REAL `TaskManagerMessage::PtyData`
-/// frames — the same frames a WebUI-viewed session relays to the xterm.js
-/// panel. Nothing is hand-injected: the executor builds the terminal link
-/// scanner (the SAME `TerminalLinkScanner` the recorder's AHR-write path uses)
-/// from the session workspace and emits the asserted `SessionEvent::LinkSpans`
-/// itself. We assert `source=terminal`, that the `anchor_byte` + line index +
-/// column range map to the right grid location (the path's cell on the second
-/// terminal line), and that the target resolves to the workspace file.
+/// The recorder's annotation stage reads its vt100 grid after the PTY output
+/// and sends its batches on the recorder connection
+/// (`specs/Clickable-Identifiers.md` § "The annotation stage"); `ah serve`
+/// relays them with the PTY bytes and recognizes nothing. This drives the
+/// REAL seam (`handle_recorder_connection`) with the frames a recorder sends:
+/// REAL `TaskManagerMessage::PtyData` frames (the bytes a WebUI-viewed session
+/// relays to the xterm.js panel), each followed by the batches the REAL stage
+/// yields after a real vt100 grid took it, over a real on-disk workspace.
+/// Nothing is hand-authored. We assert `source=terminal`, that the
+/// `anchor_byte` + line index + column range map to the right grid location
+/// (the path's cell on the second terminal line), and that the target
+/// resolves to the workspace file.
+///
+/// It first tested a byte scanner of this seam's own, which the stage
+/// replaced: the seam now relays, so the batches come from the stage, and
+/// every assertion on what the client receives is unchanged.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<()> {
@@ -2644,12 +2663,27 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
     // line, so both the line index (1) and the `anchor_byte` (past the first
     // line) are non-trivial — proving the anchor maps to the right grid cell,
     // not just the first line at byte 0.
-    let first_line = "Building project...\n";
-    let second_line = "Compiling src/lib.rs now\n";
-    for chunk in [first_line, second_line] {
+    // A PTY's output ends lines with `\r\n` (`ONLCR`); the recorder's grid
+    // models the terminal, on which a bare `\n` keeps the column.
+    let first_line = "Building project...\r\n";
+    let second_line = "Compiling src/lib.rs now\r\n";
+    let mut stage = ah_recorder::AnnotationStage::new(ah_recorder::StageConfig::for_workspace(
+        workspace.path(),
+    ))?;
+    let mut grid = ah_recorder::TerminalState::new(24, 80);
+    let start = std::time::Instant::now();
+    for (n, chunk) in [first_line, second_line].into_iter().enumerate() {
         let envelope =
             TaskManagerMessage::PtyData(chunk.as_bytes().to_vec()).to_length_prefixed_bytes();
         client.write_all(&envelope).await?;
+        // The recorder's grid takes the chunk and its stage runs (the chunks
+        // come a frame interval apart, so neither run is coalesced away).
+        grid.process_data(chunk.as_bytes());
+        let now = start + Duration::from_millis(100 * n as u64);
+        for event in stage.on_pty_output(chunk.as_bytes(), &grid, now) {
+            let envelope = TaskManagerMessage::SessionEvent(event).to_length_prefixed_bytes();
+            client.write_all(&envelope).await?;
+        }
     }
     client.shutdown().await?;
     drop(client);
@@ -2660,8 +2694,8 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
 
     let events = store.get_session_events(&session_id).await?;
 
-    // The executor emitted exactly one terminal LinkSpans event (only the
-    // second line carries a resolvable path).
+    // The seam stored exactly one terminal LinkSpans event (only the second
+    // line carries a resolvable path).
     let link_events: Vec<&ah_rest_api_contract::SessionLinkSpansEvent> = events
         .iter()
         .filter_map(|e| match e {
@@ -2699,7 +2733,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
     );
 
     // The column range maps to the `src/lib.rs` cells on that line.
-    let content = second_line.trim_end_matches('\n');
+    let content = second_line.trim_end_matches(['\r', '\n']);
     let expected_start = content.find("src/lib.rs").unwrap() as u32;
     let expected_end = expected_start + "src/lib.rs".len() as u32;
     assert_eq!(span.start, expected_start, "span start = path column");

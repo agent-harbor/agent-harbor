@@ -5,9 +5,9 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
+use crate::annotation_stage::SharedAnnotationStage;
 use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
-use crate::format::{EVENT_TAG_LINK_SPANS, RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
-use crate::link_resolver::TerminalLinkScanner;
+use crate::format::{RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
 use crate::queued_writer::{QueuedWriter, QueuedWriterStatus, WritableWait};
 use crate::writer::{AhrWriter, now_ns};
 use ah_domain_types::redact_cli_args_for_diagnostics;
@@ -1344,14 +1344,15 @@ pub struct RecordingSession {
     /// The session's OpenTelemetry span bridge, when attached
     /// ([`Self::attach_telemetry`]).
     telemetry: Option<crate::telemetry::RecorderTelemetry>,
-    /// Executor-side eager file-link scanner (M4). When present, PTY output is
-    /// scanned for path tokens and resolved link spans are appended to the AHR
-    /// alongside the `RecData` (as `RecAgentEvent` link-span records), so replay
-    /// linkifies the terminal for free. `None` disables the feature so ordinary
-    /// recordings stay byte-identical.
-    link_scanner: Option<TerminalLinkScanner>,
-    /// Monotonic event index for emitted link-span records.
-    link_event_idx: u32,
+    /// The clickable-identifier annotation stage
+    /// (`specs/Clickable-Identifiers.md` § "The annotation stage"). When
+    /// present, the grid is annotated after PTY output and the batches it
+    /// yields are appended to the AHR after the `RecData` (as `RecAgentEvent`
+    /// records), so replay reproduces the marks. `None` disables the feature
+    /// so ordinary recordings stay byte-identical.
+    annotation: Option<AnnotationHook>,
+    /// Monotonic event index for the span records the stage emits.
+    link_event_idx: std::sync::atomic::AtomicU32,
     /// Counts every write to the agent's PTY for the upgrade input rule
     /// ([`crate::input_gate`]); `None` unless an upgrade driver installed one.
     input_gate: Option<Arc<crate::input_gate::InputGate>>,
@@ -1400,8 +1401,8 @@ impl RecordingSession {
             recording_terminal_state,
             fusion_buffer: None,
             telemetry: None,
-            link_scanner: None,
-            link_event_idx: 0,
+            annotation: None,
+            link_event_idx: std::sync::atomic::AtomicU32::new(0),
             input_gate: None,
             backlog: None,
         };
@@ -1437,45 +1438,142 @@ impl RecordingSession {
         self.residual_process_group = Some(process_group);
     }
 
-    /// Install the executor-side eager file-link scanner (M4).
+    /// Install the clickable-identifier annotation stage.
     ///
-    /// Once set, every PTY `Data` chunk is fed through the scanner and any
-    /// resolved link spans are appended to the AHR as `RecAgentEvent`
-    /// (`EVENT_TAG_LINK_SPANS`) records alongside the `RecData`.
-    pub fn set_link_scanner(&mut self, scanner: TerminalLinkScanner) {
-        self.link_scanner = Some(scanner);
+    /// From then on the recorder's grid is annotated after PTY output (at
+    /// most once per coalescing interval; [`Self::annotation_deadline`]) and
+    /// the batches the stage yields are appended to the AHR as `RecAgentEvent`
+    /// records after the `RecData`, and sent to the sink of
+    /// [`Self::set_annotation_sink`] when there is one. A recording that keeps
+    /// no terminal model for a viewer gets one of `rows` x `cols` for the
+    /// stage.
+    pub fn set_annotation_stage(&mut self, stage: SharedAnnotationStage, rows: u16, cols: u16) {
+        let own_grid = self
+            .recording_terminal_state
+            .is_none()
+            .then(|| crate::TerminalState::new(rows.max(1), cols.max(1)));
+        self.annotation = Some(AnnotationHook {
+            stage,
+            own_grid,
+            sink: None,
+        });
     }
 
-    /// Feed a PTY data chunk to the link scanner (if installed) and build the
-    /// resulting `RecAgentEvent` link-span records.
-    fn scan_link_spans(&mut self, data: &[u8], ts: u64) -> Vec<Record> {
-        let Some(scanner) = self.link_scanner.as_mut() else {
+    /// Also send every batch the stage yields to `sink` (the session's event
+    /// stream), in the order it is written to the AHR.
+    pub fn set_annotation_sink(
+        &mut self,
+        sink: mpsc::UnboundedSender<ah_rest_api_contract::SessionEvent>,
+    ) {
+        if let Some(hook) = self.annotation.as_mut() {
+            hook.sink = Some(sink);
+        }
+    }
+
+    /// The annotation stage, when one is installed: the recorder's event path
+    /// annotates outgoing events with the same instance.
+    pub fn annotation_stage(&self) -> Option<SharedAnnotationStage> {
+        self.annotation.as_ref().map(|hook| Arc::clone(&hook.stage))
+    }
+
+    /// When a coalesced annotation run of the grid is due, if one is pending.
+    pub fn annotation_deadline(&self) -> Option<Instant> {
+        let hook = self.annotation.as_ref()?;
+        lock_stage(&hook.stage).deadline()
+    }
+
+    /// Run the annotation stage over the grid if a run is due, and write what
+    /// it yields.
+    pub fn run_due_annotation(&self) -> Result<()> {
+        let events =
+            self.with_annotation_grid(|stage, grid| stage.run_if_due(grid, Instant::now()));
+        self.write_span_events(events.unwrap_or_default())
+    }
+
+    /// Annotate an outgoing session event's text and write the batches the
+    /// stage yields right after it (the event itself is written by the
+    /// caller first).
+    pub fn annotate_event(&self, event: &ah_rest_api_contract::SessionEvent) -> Result<()> {
+        let Some(hook) = self.annotation.as_ref() else {
+            return Ok(());
+        };
+        let events = lock_stage(&hook.stage).annotate_event(event);
+        self.write_span_events(events)
+    }
+
+    /// The `LinkSpans` spans of every terminal line the recorder's grid still
+    /// holds (screen and scrollback), at their absolute line indices: what a
+    /// viewer opened on the finished recording places by line.
+    pub fn held_terminal_link_spans(&self) -> Vec<ah_rest_api_contract::LinkSpan> {
+        self.with_annotation_grid(|stage, grid| stage.link_spans_for_held_lines(grid))
+            .unwrap_or_default()
+    }
+
+    /// Call `f` with the stage and the grid it annotates.
+    fn with_annotation_grid<R>(
+        &self,
+        f: impl FnOnce(&mut crate::AnnotationStage, &crate::TerminalState) -> R,
+    ) -> Option<R> {
+        let hook = self.annotation.as_ref()?;
+        let mut stage = lock_stage(&hook.stage);
+        match (&hook.own_grid, &self.recording_terminal_state) {
+            (Some(grid), _) => Some(f(&mut stage, grid)),
+            (None, Some(state)) => Some(f(&mut stage, &state.borrow())),
+            (None, None) => None,
+        }
+    }
+
+    /// Feed PTY output to the stage's grid (when it keeps its own) and the
+    /// stage, and return the batches it yields now.
+    fn annotate_output(&mut self, data: &[u8]) -> Vec<ah_rest_api_contract::SessionEvent> {
+        let Some(hook) = self.annotation.as_mut() else {
             return Vec::new();
         };
-        let emissions = scanner.push(data);
-        let mut records = Vec::new();
-        for line in emissions {
-            let event = ah_rest_api_contract::SessionEvent::link_spans(
-                ah_rest_api_contract::SPAN_TERMINAL,
-                line.spans,
-                ts,
-            );
-            let payload = match serde_json::to_vec(&event) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(error = %e, "Failed to serialize link-span event");
-                    continue;
-                }
-            };
-            records.push(Record::AgentEvent(RecAgentEvent::new(
-                ts,
-                self.link_event_idx,
-                EVENT_TAG_LINK_SPANS,
-                payload,
-            )));
-            self.link_event_idx += 1;
+        if let Some(grid) = hook.own_grid.as_mut() {
+            grid.process_data(data);
         }
-        records
+        let mut stage = lock_stage(&hook.stage);
+        match (&hook.own_grid, &self.recording_terminal_state) {
+            (Some(grid), _) => stage.on_pty_output(data, grid, Instant::now()),
+            (None, Some(state)) => stage.on_pty_output(data, &state.borrow(), Instant::now()),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// Append the stage's batches to the AHR (each under its event-kind tag)
+    /// and send them to the sink.
+    fn write_span_events(&self, events: Vec<ah_rest_api_contract::SessionEvent>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let ts = now_ns();
+        for event in events {
+            match serde_json::to_vec(&event) {
+                Ok(payload) => {
+                    let idx =
+                        self.link_event_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.append_record(Record::AgentEvent(RecAgentEvent::new(
+                        ts,
+                        idx,
+                        crate::format::session_event_kind_tag(&event),
+                        payload,
+                    )))?;
+                }
+                Err(e) => warn!(error = %e, "Failed to serialize an identifier-span event"),
+            }
+            if let Some(sink) = self.annotation.as_ref().and_then(|hook| hook.sink.as_ref()) {
+                // A closed sink means the event stream ended; the AHR keeps
+                // the batch.
+                let _ = sink.send(event);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a pending annotation of the grid now: the recording is ending.
+    fn flush_annotation(&self) -> Result<()> {
+        let events = self.with_annotation_grid(|stage, grid| stage.flush(grid));
+        self.write_span_events(events.unwrap_or_default())
     }
 
     /// Get the current global byte offset from the AHR writer
@@ -1783,19 +1881,15 @@ impl RecordingSession {
                     rts.borrow_mut().process_data(&data);
                 }
 
-                // Executor-side eager link scan (M4): feed the same bytes to the
-                // link scanner and append any resolved link spans as
-                // RecAgentEvent records alongside the RecData so replay
-                // linkifies the terminal for free.
-                let link_records = self.scan_link_spans(&data, ts);
+                // The annotation stage reads the grid the chunk produced; its
+                // batches follow the RecData so replay reproduces the marks.
+                let span_events = self.annotate_output(&data);
 
                 // Write to .ahr file
                 let record = Record::Data(RecData::new(ts, start_byte_off, data));
                 self.append_record(record)?;
 
-                for record in link_records {
-                    self.append_record(record)?;
-                }
+                self.write_span_events(span_events)?;
             }
             PtyEvent::Resize { cols, rows } => {
                 crate::validate_terminal_dimensions(cols, rows)
@@ -1805,6 +1899,12 @@ impl RecordingSession {
                 // Update TerminalState if available
                 if let Some(ref rts) = self.recording_terminal_state {
                     rts.borrow_mut().resize(cols, rows);
+                }
+                if let Some(hook) = self.annotation.as_mut() {
+                    if let Some(grid) = hook.own_grid.as_mut() {
+                        grid.resize(cols, rows);
+                    }
+                    lock_stage(&hook.stage).on_resize();
                 }
 
                 // Write resize record
@@ -2032,6 +2132,11 @@ impl RecordingSession {
         // credit, or it would hold the join below until its timeout.
         self.disengage_backlog();
 
+        // A coalesced annotation run may still be pending for the last output.
+        if let Err(error) = self.flush_annotation() {
+            warn!(%error, "Failed to write the last annotation batches");
+        }
+
         // Wait for the recorder (PTY capture) thread to finish.
         //
         // The capture thread normally exits on its own once the child closes
@@ -2088,6 +2193,24 @@ impl RecordingSession {
 
         Ok(())
     }
+}
+
+/// The annotation stage as a [`RecordingSession`] runs it.
+struct AnnotationHook {
+    stage: SharedAnnotationStage,
+    /// The stage's grid, when the recording keeps no terminal model of its
+    /// own (the headless passthrough recorder).
+    own_grid: Option<crate::TerminalState>,
+    /// Where the stage's batches go besides the AHR: the session's event
+    /// stream.
+    sink: Option<mpsc::UnboundedSender<ah_rest_api_contract::SessionEvent>>,
+}
+
+/// Lock the stage. A panic while it was held leaves it consistent for
+/// lookups (each update is applied whole or not at all), so a poisoned lock
+/// is taken over rather than ending the recording.
+fn lock_stage(stage: &SharedAnnotationStage) -> std::sync::MutexGuard<'_, crate::AnnotationStage> {
+    stage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Join every retained piped reader, reporting panics only after all owned

@@ -555,11 +555,13 @@ pub struct StateResponse {
 
 /// Body for `POST /__mock__/emit-link-spans` (Click-to-Open-File M6).
 ///
-/// Runs the REAL executor-side path resolver (`ah_recorder::link_resolver`)
-/// over `text` against the workspace at `workspace_dir`, then pushes the
-/// resulting `SessionEvent::LinkSpans` onto the session's event stream — the
-/// same activation the production executor performs, exercised end-to-end so
-/// the WebUI receives a server-produced source map (not a hand-authored one).
+/// Stands in for the recorder: runs the REAL annotation stage
+/// (`ah_recorder::annotation_stage`) over `text` as a thought against the
+/// workspace at `workspace_dir`, then pushes the batches it yields
+/// (`SessionEvent::LinkSpans` of the file marks, then
+/// `SessionEvent::IdentifierSpans`) onto the session's event stream — what
+/// the production recorder writes after a thought, exercised end-to-end so the
+/// WebUI receives a stage-produced source map (not a hand-authored one).
 #[derive(Deserialize)]
 pub struct EmitLinkSpansBody {
     pub org_id: String,
@@ -1096,16 +1098,16 @@ async fn set_state(
 /// Handler for `POST /__mock__/emit-link-spans`.
 ///
 /// This is the E2E activation seam for click-to-open (M6): it runs the same
-/// executor-side resolver the production recorder installs and emits a real
-/// `SessionEvent::LinkSpans` onto the session's `/events` stream, so a WebUI
-/// client linkifies a server-produced source map.
+/// annotation stage the production recorder installs and emits its real
+/// batches onto the session's `/events` stream, so a WebUI client linkifies a
+/// stage-produced source map.
 async fn emit_link_spans(
     State(state): State<MockControlState>,
     Json(body): Json<EmitLinkSpansBody>,
 ) -> Result<Json<EmitLinkSpansResponse>, (StatusCode, String)> {
     let key = TenantKey::new(body.org_id, body.project_id);
 
-    let index = ah_recorder::link_resolver::WorkspaceIndex::build(std::path::Path::new(
+    let mut stage = ah_recorder::AnnotationStage::new(ah_recorder::StageConfig::for_workspace(
         &body.workspace_dir,
     ))
     .map_err(|e| {
@@ -1114,20 +1116,29 @@ async fn emit_link_spans(
             format!("failed to index workspace {}: {e}", body.workspace_dir),
         )
     })?;
-    let modified: std::collections::HashSet<String> = body.modified_paths.into_iter().collect();
-    let resolver = ah_recorder::link_resolver::LinkResolver::new(index, None, modified);
-    let spans = resolver.resolve_activity_text(&body.text);
+    for path in &body.modified_paths {
+        stage.mark_modified(path);
+    }
+    let thought = SessionEvent::thought(
+        body.text.clone(),
+        None,
+        chrono::Utc::now().timestamp_millis() as u64,
+    );
+    let batches = stage.annotate_event(&thought);
+    let spans: Vec<ah_rest_api_contract::LinkSpan> = batches
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::LinkSpans(batch) => Some(batch.spans.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let targets: Vec<String> =
         spans.iter().flat_map(|s| s.targets.iter().map(|t| t.path_str())).collect();
     let spans_emitted = spans.len();
     let spans_json = serde_json::to_value(&spans).unwrap_or(serde_json::Value::Null);
 
     if spans_emitted > 0 {
-        let event = SessionEvent::LinkSpans(SessionLinkSpansEvent {
-            source: SPAN_ACTIVITY,
-            spans,
-            timestamp: chrono::Utc::now().timestamp_millis() as u64,
-        });
         let Some(mut tenant) = state.get_tenant_mut(&key) else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -1140,7 +1151,9 @@ async fn emit_link_spans(
             let (tx, _rx) = broadcast::channel(64);
             tenant.add_broadcaster(body.session_id.clone(), tx);
         }
-        tenant.push_event(&body.session_id, event);
+        for event in batches {
+            tenant.push_event(&body.session_id, event);
+        }
     }
 
     info!(
@@ -1720,8 +1733,8 @@ mod tests {
     }
 
     /// Click-to-open M6: the `/__mock__/emit-link-spans` endpoint runs the REAL
-    /// executor-side path resolver over the activity text and stores a genuine
-    /// `SessionEvent::LinkSpans` on the session's event stream (server-produced,
+    /// annotation stage over the activity text and stores a genuine
+    /// `SessionEvent::LinkSpans` on the session's event stream (stage-produced,
     /// not hand-authored). This guards the WebUI E2E's real-emission requirement.
     #[tokio::test]
     #[serial_test::parallel(env)]

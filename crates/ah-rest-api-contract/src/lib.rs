@@ -74,8 +74,9 @@ pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
 pub use link_map::{
-    LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
-    SPAN_TERMINAL, SessionLinkSpansEvent,
+    IdentifierSpan, IdentifierTarget, LinkResolution, LinkSpan, LinkTarget, NO_EVENT_TIMESTAMP,
+    ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY, SPAN_TERMINAL,
+    SessionIdentifierSpansEvent, SessionLinkSpansEvent, UNKNOWN_ANCHOR_BYTE,
 };
 pub use llm_proxy::*;
 pub use login_mailboxes::{

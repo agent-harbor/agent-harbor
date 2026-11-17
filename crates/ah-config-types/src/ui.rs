@@ -49,13 +49,13 @@ pub struct UiRoot {
     /// Default split mode for TUI task launches
     pub default_split_mode: Option<SplitMode>,
     /// Editor command template with `{file}`/`{line}`/`{col}` placeholders
-    /// (`editor.open-command`; Click-To-Open-File M5).
+    /// (`editor.open-command`; Session-Viewer-UI-Extensions M5).
     pub editor_open_command: Option<String>,
     /// Where the editor opens under an external multiplexer
     /// (`editor.placement`): `existing`/`new-pane`/`new-window`/
     /// `split-horizontal`/`split-vertical`.
     pub editor_placement: Option<String>,
-    /// `[session-viewer]` configuration section (Click-To-Open-File M5).
+    /// `[session-viewer]` configuration section (Session-Viewer-UI-Extensions M5).
     pub session_viewer: Option<SessionViewer>,
     /// M13 — the OS account agent sessions are spawned as
     /// (`agent-session-user`).
@@ -83,8 +83,8 @@ pub struct UiRoot {
     pub user_config_location: Option<String>,
 }
 
-/// `[session-viewer]` configuration (Click-To-Open-File M5 / Session-Viewer-UI
-/// Extensions). See `specs/Click-To-Open-File.md` §Configuration.
+/// `[session-viewer]` configuration (Session-Viewer-UI-Extensions
+/// M5). See `specs/Clickable-Identifiers.md` § "Configuration".
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct SessionViewer {

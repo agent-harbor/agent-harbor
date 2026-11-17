@@ -487,9 +487,9 @@ export class TestContext {
   }
 
   /**
-   * Emit a real, resolver-produced click-to-open source map for a session
-   * (Click-to-Open-File M6). The Rust mock runs the same executor-side path
-   * resolver the production recorder installs over `text` against the workspace
+   * Emit a real, stage-produced click-to-open source map for a session
+   * (Session-Viewer-UI-Extensions M6). The Rust mock runs the same annotation
+   * stage the production recorder installs over `text` against the workspace
    * at `workspaceDir`, then pushes the resulting `SessionEvent::LinkSpans` onto
    * the session's `/events` stream. The WebUI then linkifies a server-produced
    * source map — no hand-authored spans.

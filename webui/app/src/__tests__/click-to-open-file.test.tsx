@@ -9,7 +9,7 @@
  * `OpenedFileReadonly` + `FileDiff`) the Task Details route wires up. Nothing
  * here is a test-only reimplementation.
  *
- * See specs/Click-To-Open-File.md and
+ * See specs/Clickable-Identifiers.md and
  * milestones/Session-Viewer-UI-Extensions.milestones.org (M6).
  */
 

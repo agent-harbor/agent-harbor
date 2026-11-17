@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clickable identifiers: a file path an agent prints (specs/Clickable-Identifiers.md,
+# CLK-AREQ1). The agent answers with a sentence that names a workspace file, so
+# the path is in the session's event text (the assistant message, which the
+# recorder records as a thought) and on the agent's own terminal. The workspace
+# the test prepares holds `src/foo.rs`; the answer also names `src/missing.rs`,
+# which is no workspace file and must stay unmarked.
+#
+# Driven by tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs.
+name: clickable-identifiers-file-path
+description: An agent cites an existing workspace file and a path that names no file
+tags: [clickable-identifiers, file-path]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Where is the parser defined?'
+        expectedResponse:
+          sessionId: 'clickable-identifiers-file-path'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'clickable-identifiers-file-path'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'The parser is defined in src/foo.rs, not in src/missing.rs.'
+
+expect:
+  stopReason: end_turn

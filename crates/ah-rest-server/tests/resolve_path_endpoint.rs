@@ -4,7 +4,7 @@
 //! M4 e2e test for the on-demand fallback endpoint
 //! `POST /api/v1/sessions/{id}/resolve-path`: a real REST server resolves
 //! representative tokens against a real workspace and returns
-//! `none | unique | ambiguous` outcomes (`specs/Click-To-Open-File.md`).
+//! `none | unique | ambiguous` outcomes (`specs/Clickable-Identifiers.md`).
 
 #![cfg(unix)]
 

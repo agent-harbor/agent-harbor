@@ -3,7 +3,7 @@
 
 //! M4 hit-test tests: the shared span-under-cursor logic (across scroll) and the
 //! cross-language Rust/TypeScript conformance suite
-//! (`specs/Click-To-Open-File.md`).
+//! (`specs/Clickable-Identifiers.md`).
 
 use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::link_map::{

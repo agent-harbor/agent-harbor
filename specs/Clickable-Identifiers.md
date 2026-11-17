@@ -143,9 +143,10 @@ no viewer contains its own identifier detection.
 
 Implementation: `crates/ah-identifiers/` (the registry, the kinds, the candidate-token scanner and
 the annotation routine; `src/registry.rs`, `src/hex_prefix.rs`, `src/exact.rs`, `src/token.rs`,
-`src/annotate.rs`; later the sources and `marking-styles.json`),
-`crates/ah-recorder/src/link_resolver.rs`, `passthrough_recorder.rs` and `format.rs` (the annotation
-stage and the recorded spans), `crates/ah-rest-api-contract/src/link_map.rs` and
+`src/annotate.rs`,
+`src/miss.rs`, `src/sources/`; `marking-styles.json` later),
+`crates/ah-recorder/src/annotation_stage.rs`, `pty.rs`, `passthrough_recorder.rs` and `format.rs` (the
+annotation stage and the recorded spans), `crates/ah-rest-api-contract/src/link_map.rs` and
 `webui/shared/src/lib/hit-test.ts` (the two hit-test implementations),
 `crates/ah-tui/src/click_to_open.rs`, `switchable.rs` and `compositor.rs` (open decision, marks, hit
 zones, built-in views), `crates/ah-mux-ah/src/` (the side-split layout planner and the built-in
@@ -159,7 +160,7 @@ Benchmarks and measurements: `crates/ah-identifiers/benches/registry_lookup.rs`,
 Integration tests: `crates/ah-tui/tests/click_to_open.rs`, `e2e_click_to_open.rs`,
 `e2e_marks_follow_screen.rs`, `crates/ah-rest-api-contract/tests/hit_test.rs` (cross-language
 conformance), `crates/ah-recorder/tests/annotation_stage.rs`, `link_spans_persist.rs`,
-`crates/ah-identifiers/tests/`, `crates/ah-cli/tests/split_routine_tmux.rs`,
+`single_recognition_point.rs`, `crates/ah-identifiers/tests/`, `crates/ah-cli/tests/split_routine_tmux.rs`,
 `crates/ah-cli/tests/spec_areq_coverage.rs` (every design section below serves a requirement, every
 requirement is served), `tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs`
 and the Playwright tests under `webui/e2e-tests/`.
@@ -228,10 +229,12 @@ _Serves: CLK-AREQ5, CLK-AREQ9._
 
 The filter is the recorder's annotation stage, at the point where the recorder writes the AHR: after
 its vt100 model (`TerminalState::process_data`) has taken a PTY chunk, and where it writes each
-`RecAgentEvent` (thoughts, messages, tool results). Nothing else recognizes identifiers: the
-second resolver at the `ah serve` forwarding seam and the byte-stream scanner
-(`TerminalLinkScanner`, which models only `\r` and `\n` and so misplaces marks under cursor-addressed
-redraws) are replaced by the stage, and the WebUI terminal's own matchers by its spans. The reasons:
+`RecAgentEvent` (thoughts, messages, tool results). Nothing else recognizes identifiers: `ah serve`
+relays the stage's batches and recognizes nothing at its forwarding seam, the viewers render the
+spans they receive, and the WebUI terminal takes its links from the stage's spans. The stage reads
+the grid rather than scanning the raw PTY byte stream, because a byte-stream scanner sees only `\r`
+and `\n` and so misplaces marks when a TUI redraws by cursor addressing. The filter sits in the
+recorder for these reasons:
 
 - The recorder is the only process that holds all three inputs: the grid as displayed, the event
   text, and the workspace the registry is built from. A broker or a client would need a copy of
@@ -295,8 +298,8 @@ _Serves: CLK-AREQ2._
 
 - **Milestone** ids are unique within one milestone file only
   ([Milestones-Files.md](../ah-lib/specs/Milestones-Files.md)), so a bare `M6` names every
-  milestone file of the workspace that defines it, and the mark carries all of them (ranked by
-  CLK5: the session's repository first, then the plan the session works on).
+  milestone file of the workspace that defines it, and the mark carries all of them, ranked the
+  session's repository first, then the plan the session works on.
 - **Issue** ids are the issue file's stem (`2026-09-26-review-run-hangs-…`), unique within a
   repository's `issues/` folder; several repositories of a workspace can each have one.
 - **Requirement** ids `<NS>-AREQ<n>` are unique within a repository
@@ -327,14 +330,14 @@ _Serves: CLK-AREQ2, CLK-AREQ5, CLK-AREQ6._
 Every source runs on the executor beside the stage, adds and removes entries, and bumps the
 registry's **generation** on each change.
 
-| Source          | Entries                                                    | Initial load                                                                                         | Kept current by                                                                                                                                                                                                              |
-| --------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| file index      | workspace files at the viewed snapshot                     | a walk of the workspace honoring VCS and Agent Harbor ignore rules, cached per `(session, snapshot)` | the recorder's filesystem change events for the workspace; a full-path citation (absolute, `./`, `../`, `~/`) that misses is checked with one `stat` before it is declared inert, so a file the agent just created is marked |
-| milestone files | `** <ID>:` headings of `*.milestones.org` and `*.plan.org` | a scan of the workspace's milestone files                                                            | re-parsing a milestone file when the file index reports it changed                                                                                                                                                           |
-| issue folders   | the stems of `issues/*.org` / `*.md`                       | the file index's `issues/` entries                                                                   | the file index (an added or deleted issue file is an added or removed issue)                                                                                                                                                 |
-| spec headings   | `### <NS>-AREQ<n>:` headings of Markdown specs             | a scan of the workspace's spec files                                                                 | re-parsing a spec when the file index reports it changed                                                                                                                                                                     |
-| commits         | object names of the session repository's commits           | `git rev-list --all` at session start                                                                | the repository's ref changes (a commit, fetch, rebase or branch deletion re-reads the reachable set; unreachable commits are removed)                                                                                        |
-| session store   | ids, names and handle spellings of the sessions in scope   | the broker's session list for the principal the session runs as                                      | the broker's session events: a session started, ended, renamed (SH-AREQ8) or its handle moved (SH-AREQ5)                                                                                                                     |
+| Source          | Entries                                                    | Initial load                                                                                         | Kept current by                                                                                                                                                                                                                                                                             |
+| --------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| file index      | workspace files at the viewed snapshot                     | a walk of the workspace honoring VCS and Agent Harbor ignore rules, cached per `(session, snapshot)` | the recorder's filesystem change events for the workspace (the file edits and diffs among the session events it records); a full-path citation (absolute, `./`, `../`, `~/`) that misses is checked with one `stat` before it is declared inert, so a file the agent just created is marked |
+| milestone files | `** <ID>:` headings of `*.milestones.org` and `*.plan.org` | a scan of the workspace's milestone files                                                            | re-parsing a milestone file when the file index reports it changed                                                                                                                                                                                                                          |
+| issue folders   | the stems of `issues/*.org` / `*.md`                       | the file index's `issues/` entries                                                                   | the file index (an added or deleted issue file is an added or removed issue)                                                                                                                                                                                                                |
+| spec headings   | `### <NS>-AREQ<n>:` headings of Markdown specs             | a scan of the workspace's spec files                                                                 | re-parsing a spec when the file index reports it changed                                                                                                                                                                                                                                    |
+| commits         | object names of the session repository's commits           | `git rev-list --all` at session start                                                                | the repository's ref changes (a commit, fetch, rebase or branch deletion re-reads the reachable set; unreachable commits are removed)                                                                                                                                                       |
+| session store   | ids, names and handle spellings of the sessions in scope   | the broker's session list for the principal the session runs as                                      | the broker's session events: a session started, ended, renamed (SH-AREQ8) or its handle moved (SH-AREQ5)                                                                                                                                                                                    |
 
 **A source changing while a session runs.** An added entry is marked in text already shown as well
 as in text shown later, because agents commonly name a file in a thought and then create it
@@ -361,7 +364,9 @@ as in text shown later, because agents commonly name a file in a thought and the
 
 A removed entry is **retracted**: the stage emits a retraction naming the removed targets, and
 every viewer drops the targets it names from the marks it shows, a mark left with no target
-included, in event text already displayed as well as on the terminal.
+included, in event text already displayed as well as on the terminal. A retraction is an
+`IdentifierSpans` batch with no spans, no line text and no event timestamp, which applies to the
+marks of both sources.
 
 ### The annotation stage
 
@@ -370,7 +375,9 @@ _Serves: CLK-AREQ5, CLK-AREQ6, CLK-AREQ9._
 The recorder already owns both inputs and writes both into the AHR that every viewer replays: the PTY
 stream with its vt100 `TerminalState` (the live screen) and the fused `RecAgentEvent` stream (thoughts,
 messages, tool results; [AHR-Event-Fusion.md](AHR-Event-Fusion.md)). The stage runs at that
-boundary. It annotates the **text of every outgoing session event** when the event is written, and
+boundary. A recording that keeps no terminal model for a viewer (the headless `PassthroughRecorder`)
+keeps one for the stage. The text the stage annotates is a thought's text, a message's or an
+error's, and a tool result's output. It annotates the **text of every outgoing session event** when the event is written, and
 the **logical lines of the vt100 grid that changed**: after a PTY chunk, it reads the visible rows,
 finds the rows whose text differs from the last run, joins each changed row with the rows it
 soft-wraps into (vt100 `row_wrapped`) into its logical line, and annotates each changed logical line
@@ -388,7 +395,15 @@ later addition to the registry reaches them.
 - **Line cache.** A logical line whose exact text was already annotated in the current registry
   generation is not annotated again: its marks are known and keyed by its text. Scrolling moves
   lines without changing their text, and TUIs redraw the same status rows, so the cache cuts the
-  per-chunk annotation cost by an order of magnitude (152 µs to 13 µs on scrolling output).
+  per-chunk annotation cost by an order of magnitude (152 µs to 13 µs on scrolling output). The
+  cache is bounded to 4 MiB of line text and marks, the oldest lines dropped first, because it only
+  saves work and a long session would otherwise grow it with every distinct line it ever showed: a
+  dropped line that is shown again is annotated again and its span set emitted again. 4 MiB holds
+  more than three hundred full 200x60 screens of text, many times the lines a TUI redraws or a viewer
+  scrolls back to while they are still on screen or in its scrollback.
+- **Per row.** The stage remembers, for each visible row, the text of the line it last emitted there
+  and the registry generation, and annotates and emits a line only when one of them differs, so a
+  line that scrolled up within the grid's absolute rows is not emitted again.
 
 The grid is known at all times (inherent to how Agent Harbor works, like a multiplexer), so the
 stage is correct under scrolling, redrawing, clearing, resizing and screen switches by construction:
@@ -408,9 +423,9 @@ looked up by its full relative path, as is a `./` or `../` path joined to the ag
 relative or bare token is looked up in the component-suffix table, which yields exactly the files
 ending in the cited components; a token with an `a/` or `b/` diff-header prefix that names nothing
 is looked up again without it. The candidates are then ranked: files under the agent's cwd first,
-then session-modified, then shortest path, then most recently modified. Zero candidates is no span,
-one a direct link, many a link whose entry lists all candidates. Resolution is deterministic for a
-given snapshot and token, independent of index build order.
+then session-modified, then shortest path, then most recently modified, then by path. Zero
+candidates is no span, one a direct link, many a link whose entry lists all candidates. Resolution
+is deterministic for a given snapshot and token, independent of index build order.
 
 ### Source-map format
 
@@ -425,7 +440,9 @@ A map entry is a `(kind, span, targets)` triple:
 - **targets**: one or more kind-specific targets (for a file `{ path, exists, is_dir,
 modified_in_session, line?, col? }`; for a commit its hash and repository; for a session its id,
   display handle and short id), each with a **target key** (`<kind>:<id>`, the id being the path,
-  the commit's object name, the session id or the document identifier) that a retraction names.
+  the commit's object name, the session id, or for a milestone, issue or requirement the file that
+  defines it and its identifier, `<file>#<identifier>`, since one identifier can be defined in
+  several files) that a retraction names.
 
 **On the wire** the map extends the file kind's contract (`crates/ah-rest-api-contract/src/link_map.rs`,
 `SessionEvent::LinkSpans`). `SessionEvent` crosses process boundaries as an SSZ union whose shipped
@@ -451,6 +468,17 @@ drops the `LinkSpans` batch with the same `timestamp`; a broker or viewer of an 
 variant it cannot decode and keeps its file links (rule 3 of the same section). In the AHR,
 `IdentifierSpans` records carry their own event-kind tag, because readers of the `EVENT_TAG_LINK_SPANS`
 tag decode its payload as `LinkSpans`.
+
+Three cases are written as `IdentifierSpans` only, because a `LinkSpans` reader would place them
+on the wrong text: a batch for the text of an event other than a thought (a `LinkSpans` reader
+attaches an activity batch to the latest thought or command card before it, which is another
+event's card); a batch the miss table yields for a line that left the screen (its row may since
+have been rewritten); and a batch for an event that gains marks after it was written (a `LinkSpans`
+reader would attach it to the latest card). In a grid `LinkSpans` batch, a mark whose line wraps
+is one span per row it covers, and a line the recorder did not see start right after a newline (a
+row a TUI addressed by cursor, the second row of a wrapped line) has the `anchor_byte`
+`UNKNOWN_ANCHOR_BYTE` (`u64::MAX`), which maps to no PTY byte, so a viewer places it by its
+`line`.
 
 **Recorded spans without line text.** A `LinkSpans` batch with no `IdentifierSpans` batch of the
 same `timestamp` (a recording made before the stage, or a stream from an earlier pin's executor) is
@@ -478,7 +506,9 @@ correct because marks depend only on the text and the registry. A viewer keeps t
 lines it displays and of its scrollback, and drops the rest.
 
 A span set is emitted for a logical line when its marks differ from the last set emitted for the same
-text in the session, including an empty set when a text's marks went away.
+text in the session, including an empty set when a text's marks went away, and, while it has marks,
+when the line appears on a row of the grid where it was not emitted, so the `LinkSpans` batch
+beside it places its file marks on that row.
 
 ### Transport
 
@@ -490,8 +520,8 @@ records and delivered over the existing session-event stream (`GET /api/v1/sessi
 paginated and live, with `reconstruct_session_events` read-back), and so are retractions. No new PTY
 frame kind is added and no separate link file is written. Replaying a recording reproduces both the
 native TUI and its marks. The Unix timestamp of either batch is a decimal JSON string (it can
-carry nanoseconds beyond JavaScript's exact integer range); readers of `LinkSpans` accept the
-historical JSON-number form.
+carry nanoseconds beyond JavaScript's exact integer range); readers of `LinkSpans` also accept it
+as a JSON number, so a recording that stores the number stays readable.
 
 The registry's session source holds the sessions visible to the principal the session runs as, and
 another viewer of the session may be allowed to see fewer. Before delivering a span set to a viewer,
@@ -540,7 +570,7 @@ TLINK-AREQ3 to TLINK-AREQ9 and takes the links from the stage's spans instead of
 
 The matcher cases of the panel's own recognition, which the stage's spans replace (`terminal-link-tokens`,
 the recognition of `terminal-buffer-text`, `session-link-directory`), become cases of the registry's and the stage's tests
-with the same inputs and expected results (CLK7).
+with the same inputs and expected results.
 
 ### Marking style
 

@@ -21,12 +21,17 @@ fixtures = []
 # token cannot be crafted to collide (unlike FxHash), and faster than std's
 # SipHash on short keys (https://github.com/tkaitchuck/aHash#comparison-with-other-hashers).
 ahash = { workspace = true }
+# The file-index source's workspace walk honors `.gitignore`, `.ignore` and the
+# git excludes the same way ripgrep does (src/sources/files.rs).
+ignore = "0.4.25"
 
 [dev-dependencies]
 # Enables `fixtures` for this crate's own benches and tests, so a plain
 # `cargo nextest run -p ah-identifiers` builds and runs them (a
 # `required-features` gate would silently skip them instead).
 ah-identifiers = { path = ".", features = ["fixtures"] }
+# Real directories for the file-index source's walk tests.
+tempfile = { workspace = true }
 
 # The benchmarks are libtest targets whose `#[test]` functions measure and
 # ASSERT, so they fail on growth or a budget violation instead of only

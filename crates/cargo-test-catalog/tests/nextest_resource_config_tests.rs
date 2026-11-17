@@ -866,6 +866,15 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // Clickable identifiers (CLK2): a REAL Codex native TUI under the
+        // recorder (`NativeTuiHarnessBuilder`) and the real session viewer in
+        // a PTY (`TestedTerminalProgram`), on its own serialized override.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario) & binary(clickable_identifiers_matrix)",
+        ],
+    },
+    CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",

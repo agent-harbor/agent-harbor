@@ -13981,6 +13981,180 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "IdentifierSpan": {
+        "type": "object",
+        "description": "One mark of an `IdentifierSpans` batch.",
+        "required": [
+          "kind",
+          "start",
+          "end",
+          "id_kind",
+          "targets"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "One past its last character.",
+            "minimum": 0
+          },
+          "id_kind": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The identifier kind: `file`, `milestone`, `issue`, `requirement`,\n`commit`, `session` or `url`."
+          },
+          "kind": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The batch's source ([`SPAN_ACTIVITY`] or [`SPAN_TERMINAL`]).",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "First character (Unicode scalar value) of the mark: in the event's\ntext, or in the batch's `line_text`.",
+            "minimum": 0
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdentifierTarget"
+            },
+            "description": "What the mark names, ranked: one is a direct link, several a choice."
+          }
+        }
+      },
+      "IdentifierTarget": {
+        "type": "object",
+        "description": "One target of an [`IdentifierSpan`]: what a mark names\n(`specs/Clickable-Identifiers.md` § \"Source-map format\").\n\nIt keeps every field of [`LinkTarget`] with the same name and meaning and\nadds the fields of the other kinds. A field a kind does not use is empty\n(text), `false` or [`NO_POS`].",
+        "required": [
+          "key",
+          "path",
+          "exists",
+          "is_dir",
+          "modified_in_session",
+          "line",
+          "col",
+          "id",
+          "commit",
+          "repo",
+          "session_id",
+          "handle",
+          "short_id",
+          "url"
+        ],
+        "properties": {
+          "col": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based cited column (`NO_POS` when absent; JSON `null`).",
+            "minimum": 0
+          },
+          "commit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A commit's full object name (lowercase hex)."
+          },
+          "exists": {
+            "type": "boolean",
+            "description": "Whether the file existed at the viewed snapshot."
+          },
+          "handle": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A session's display handle."
+          },
+          "id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A milestone, issue or requirement identifier."
+          },
+          "is_dir": {
+            "type": "boolean",
+            "description": "Whether the file is a directory."
+          },
+          "key": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target key, `<kind>:<id>`: what a retraction names."
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based line: the cited `:line`, or the line of a definition\n(`NO_POS` when absent; JSON `null`).",
+            "minimum": 0
+          },
+          "modified_in_session": {
+            "type": "boolean",
+            "description": "Whether the file was modified during this session."
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Workspace-relative path: the file, or the file holding a milestone,\nissue or requirement definition."
+          },
+          "repo": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The repository a commit belongs to (its workspace-relative path; empty\nfor the session's own repository at the workspace root)."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A session's canonical id."
+          },
+          "short_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A session's short id."
+          },
+          "url": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A URL's text."
+          }
+        }
+      },
       "InboxBoost": {
         "type": "object",
         "description": "An item's boost: every reason that applies and when the boost ends.",
@@ -18933,7 +19107,7 @@
       },
       "ResolvePathRequest": {
         "type": "object",
-        "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Click-To-Open-File.md` §Transport).",
+        "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor looks the token up in the registry its annotation stage uses\n(`specs/Clickable-Identifiers.md` § \"Transport\").",
         "required": [
           "token"
         ],
@@ -22836,7 +23010,7 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionLinkSpansEvent",
-                "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+                "description": "Click-to-open-file source map: a batch of the file marks the\nexecutor's annotation stage made (see\n`specs/Clickable-Identifiers.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
               },
               {
                 "type": "object",
@@ -22853,7 +23027,7 @@
                 }
               }
             ],
-            "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+            "description": "Click-to-open-file source map: a batch of the file marks the\nexecutor's annotation stage made (see\n`specs/Clickable-Identifiers.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
           },
           {
             "allOf": [
@@ -23406,6 +23580,29 @@
               }
             ],
             "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionIdentifierSpansEvent",
+                "description": "Clickable identifiers: the annotation stage's marks of one terminal\nline or one event's text, with their kinds and targets, and the\ntargets it retracts (`specs/Clickable-Identifiers.md` § \"Source-map\nformat\"). A batch with file marks follows a `LinkSpans` batch of its\nfile marks with the same `timestamp`, which a reader that knows this\nvariant drops. Persisted as an AHR `RecAgentEvent` under its own\nevent-kind tag. Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it and keeps the\n`LinkSpans` batch."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "identifier_spans"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Clickable identifiers: the annotation stage's marks of one terminal\nline or one event's text, with their kinds and targets, and the\ntargets it retracts (`specs/Clickable-Identifiers.md` § \"Source-map\nformat\"). A batch with file marks follows a `LinkSpans` batch of its\nfile marks with the same `timestamp`, which a reader that knows this\nvariant drops. Persisted as an AHR `RecAgentEvent` under its own\nevent-kind tag. Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it and keeps the\n`LinkSpans` batch."
           }
         ]
       },
@@ -24254,6 +24451,59 @@
           "superseded": {
             "type": "boolean",
             "description": "`true` when the session no longer holds this handle: it moved to\nanother session (`--replace`) or was claimed after the session ended,\nand the session keeps it in its record marked superseded (SH-AREQ5).\nOmitted while the session holds it."
+          }
+        }
+      },
+      "SessionIdentifierSpansEvent": {
+        "type": "object",
+        "description": "The identifier-spans session event payload: the annotation stage's marks\nof one terminal line or one event's text, and the targets it retracts\n(`specs/Clickable-Identifiers.md` § \"Source-map format\").\n\nIt keeps every field of [`SessionLinkSpansEvent`] with the same name and\nmeaning. A grid batch's spans count characters of `line_text`, and a\nviewer places them on every displayed logical line whose text equals it;\nan event-text batch adds its spans to the event whose `timestamp` is\n`event_timestamp`. A batch that only retracts carries no spans, no line\ntext and no event timestamp, and applies to the marks of both sources.\nPersisted as an AHR `RecAgentEvent` under its own event-kind tag.",
+        "required": [
+          "source",
+          "spans",
+          "timestamp",
+          "line_text",
+          "retracted"
+        ],
+        "properties": {
+          "event_timestamp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Event text: the `timestamp` of the event the spans annotate, as that\nevent carries it ([`NO_EVENT_TIMESTAMP`], JSON `null`, otherwise)."
+          },
+          "line_text": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Grid: the logical line's text, which every span of the batch is on."
+          },
+          "retracted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target keys the batch retracts: every viewer drops these targets from\nthe marks it shows, and a mark left with no target."
+          },
+          "source": {
+            "type": "integer",
+            "format": "int32",
+            "description": "[`SPAN_ACTIVITY`] (event text) or [`SPAN_TERMINAL`] (grid).",
+            "minimum": 0
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdentifierSpan"
+            },
+            "description": "The marks."
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "Unix timestamp (ns), serialized as decimal text; the `LinkSpans`\nbatch written beside this one carries the same value."
           }
         }
       },

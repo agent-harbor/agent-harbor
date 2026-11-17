@@ -723,6 +723,38 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1017,
             }),
         ),
+        (
+            "IdentifierSpans",
+            SessionEvent::IdentifierSpans(crate::link_map::SessionIdentifierSpansEvent {
+                source: 166,
+                spans: vec![crate::link_map::IdentifierSpan {
+                    kind: 1,
+                    start: 1019,
+                    end: 1020,
+                    id_kind: b"commit".to_vec(),
+                    targets: vec![crate::link_map::IdentifierTarget {
+                        key: b"commit:key".to_vec(),
+                        path: b"path".to_vec(),
+                        exists: true,
+                        is_dir: true,
+                        modified_in_session: true,
+                        line: 1021,
+                        col: 1022,
+                        id: b"id".to_vec(),
+                        commit: b"commit".to_vec(),
+                        repo: b"repo".to_vec(),
+                        session_id: b"session".to_vec(),
+                        handle: b"handle".to_vec(),
+                        short_id: b"short".to_vec(),
+                        url: b"url".to_vec(),
+                    }],
+                }],
+                timestamp: 1023,
+                line_text: b"line".to_vec(),
+                event_timestamp: 1024,
+                retracted: vec![b"file:retracted".to_vec()],
+            }),
+        ),
     ]
 }
 
