@@ -2631,6 +2631,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SpendWarning(_) => {
                             "SpendWarning".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::BudgetCircuitBreakerTripped(
+                            _,
+                        ) => "BudgetCircuitBreakerTripped".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::BudgetOverrideApproved(_) => {
+                            "BudgetOverrideApproved".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -3943,6 +3949,42 @@ fn agent_exit_task_state(code: u32, stop_requested: bool) -> (TaskState, LogLeve
     }
 }
 
+/// The log line of a [`BudgetCircuitBreakerTripped`] event, shared by the local
+/// and REST task managers (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause").
+///
+/// [`BudgetCircuitBreakerTripped`]: ah_rest_api_contract::SessionEvent::BudgetCircuitBreakerTripped
+pub(crate) fn budget_tripped_message(
+    event: &ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent,
+) -> String {
+    format!(
+        "paused by budget: {} {} {} limit {} reached (spent {}); suggested top-up {}",
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+        event.limit,
+        event.spent,
+        event.suggested_top_up
+    )
+}
+
+/// The log line of a [`BudgetOverrideApproved`] event, shared by the local and
+/// REST task managers.
+///
+/// [`BudgetOverrideApproved`]: ah_rest_api_contract::SessionEvent::BudgetOverrideApproved
+pub(crate) fn budget_approved_message(
+    event: &ah_rest_api_contract::SessionBudgetOverrideApprovedEvent,
+) -> String {
+    format!(
+        "budget approved by {}: {} {} {} +{} (new limit {})",
+        String::from_utf8_lossy(&event.approved_by),
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+        event.delta,
+        event.new_limit
+    )
+}
+
 /// Convert a SessionEvent from the REST API contract to a core SessionEvent
 fn convert_api_session_event(
     api_event: ah_rest_api_contract::types::SessionEvent,
@@ -3984,6 +4026,18 @@ fn convert_api_session_event(
                 event.limit,
                 event.spent
             ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetCircuitBreakerTripped(event) => Some(SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: budget_tripped_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetOverrideApproved(event) => Some(SessionEvent::Log {
+            level: LogLevel::Info,
+            message: budget_approved_message(&event),
             tool_execution_id: None,
             ts: datetime_ts,
         }),

@@ -923,6 +923,31 @@ fn recording_notification_socket(session_id: &str) -> String {
     })
 }
 
+/// The environment variable that carries the union of a launch's connectors'
+/// department `shield_patterns` (`\x1f`-separated registry names) from the
+/// Extras resolution to [`secret_shielding_launch_args`] (Department SaaS
+/// Connectors M7f).
+pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
+
+/// TPWI M16 deliverable 2. One spelling of the marker, shared with
+/// `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
+/// cannot disagree about which sessions are third-party. The classifier errs
+/// toward `Present`, so a marker value nobody anticipated yields the *strict*
+/// class rather than the permissive one. Nothing is emitted without a grant:
+/// the child then resolves `trusted-local` from its own (equally marker-free)
+/// environment. See [`secret_shielding_launch_args`] for why the trusted
+/// spelling is never emitted.
+fn push_third_party_trust_class_flag(args: &mut Vec<String>) {
+    if ah_config_types::session_trust::third_party_grant_presence_from_env()
+        == ah_config_types::session_trust::ThirdPartyGrantPresence::Present
+    {
+        args.push("--session-trust-class".to_string());
+        args.push(
+            ah_config_types::session_trust::SessionTrustClass::THIRD_PARTY_NO_STORE_ID.to_string(),
+        );
+    }
+}
+
 /// The shield's value lists. Their variables hold the raw values to mask from the
 /// agent, so `ah` takes them out of its environment before anything of the agent
 /// starts ([`withhold_shield_values_from_the_environment`]) and keeps them here.
@@ -1099,43 +1124,62 @@ pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<Sh
 ///   explicit declaration on top of that, so the launch record says which class
 ///   was intended rather than leaving it to be inferred from the environment.
 ///
+/// # Department patterns (Department SaaS Connectors M7f)
+///
+/// [`SHIELD_DEPARTMENT_PATTERNS_ENV`] carries the union of the session's
+/// connectors' `shield_patterns`, set by the launch that resolved them
+/// ([`crate::agent::extras_launch::export_department_shield_patterns`]). Each
+/// becomes one `--shield-department-pattern <name>`, whatever the
+/// `[secret-shielding]` mode: the proxy runs those patterns (and is `strict`)
+/// even when the mode is `off`, so connector data is never forwarded
+/// unscanned because shielding of local secrets was not configured.
+///
 /// # The values to mask
 ///
 /// The values of `AH_SHIELD_SECRET` go in a secrets file
 /// ([`write_shield_secrets_file`]), never on the proxy's command line, where any
 /// process of this user could read them. The returned guard is that file: the
 /// caller keeps it until the proxy has taken it (see [`ShieldSecretsFile`]).
-fn secret_shielding_launch_args() -> (Vec<String>, Option<ShieldSecretsFile>) {
+pub(crate) fn secret_shielding_launch_args() -> (Vec<String>, Option<ShieldSecretsFile>) {
     let mode = std::env::var("AH_SECRET_SHIELD_MODE")
         .ok()
         .map(|m| m.trim().to_ascii_lowercase())
         .filter(|m| !m.is_empty());
     let mode = match mode.as_deref() {
-        Some("on") => "on",
-        Some("strict") => "strict",
-        // off / unset / unrecognized → shielding inactive.
-        _ => return (Vec::new(), None),
+        Some("on") => Some("on"),
+        Some("strict") => Some("strict"),
+        // off / unset / unrecognized → shielding of local secrets inactive.
+        _ => None,
+    };
+    let department: Vec<String> = std::env::var(SHIELD_DEPARTMENT_PATTERNS_ENV)
+        .map(|raw| {
+            raw.split('\u{1f}')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(mode) = mode else {
+        if department.is_empty() {
+            return (Vec::new(), None);
+        }
+        // Only the department patterns: the proxy activates (strict) for them.
+        let mut args = Vec::new();
+        push_third_party_trust_class_flag(&mut args);
+        for name in department {
+            args.push("--shield-department-pattern".to_string());
+            args.push(name);
+        }
+        return (args, None);
     };
 
     let mut args = vec!["--secret-shield-mode".to_string(), mode.to_string()];
-    // TPWI M16 deliverable 2. One spelling of the marker, shared with
-    // `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
-    // cannot disagree about which sessions are third-party. The classifier errs
-    // toward `Present`, so a marker value nobody anticipated yields the *strict*
-    // class rather than the permissive one.
-    match ah_config_types::session_trust::third_party_grant_presence_from_env() {
-        ah_config_types::session_trust::ThirdPartyGrantPresence::Present => {
-            args.push("--session-trust-class".to_string());
-            args.push(
-                ah_config_types::session_trust::SessionTrustClass::THIRD_PARTY_NO_STORE_ID
-                    .to_string(),
-            );
-        }
-        // Nothing emitted: the child then resolves `trusted-local` from its own
-        // (equally marker-free) environment. See this function's docs for why the
-        // trusted spelling is never emitted.
-        ah_config_types::session_trust::ThirdPartyGrantPresence::Absent => {}
+    for name in department {
+        args.push("--shield-department-pattern".to_string());
+        args.push(name);
     }
+    push_third_party_trust_class_flag(&mut args);
     // The values to mask go in a file the proxy reads and removes, never on its
     // command line, where any process of this user could read them.
     let mut secrets_file = None;

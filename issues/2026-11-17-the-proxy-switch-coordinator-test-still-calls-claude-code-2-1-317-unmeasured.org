@@ -1,0 +1,45 @@
+#+TITLE: The proxy's switch-coordinator test still calls Claude Code 2.1.317 unmeasured
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= =f9ad72b2e4= (a clean detached worktree, no local change) on nixos-ci-bare-002; first seen in the full =llm-api-proxy= run of the EWS6 rerun review
+  :area: =crates/llm-api-proxy/src/remote/switch_coordinator.rs=, test =unmeasured_claude_code_and_grok_versions_get_no_401=
+  :END:
+
+* Expected
+
+  The test checks that a Claude Code or grok version outside the measured
+  ranges of the embedded strategy table
+  (=ah_credentials::switch_strategy::StrategyTable::measured=) is substituted
+  without an order: no =401= and nothing written. Its versions must therefore
+  be outside the table's ranges.
+
+* Observed
+
+  #+begin_example
+  FAIL remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401
+    assertion `left == right` failed: Claude 2.1.317
+      left: CredentialError(RetryableAnswer { status: 401, ... })
+     right: Substitute(Strategy)
+  #+end_example
+
+  It fails alone on the clean tree above
+  (=just test-rust-package-focused llm-api-proxy -E
+  'test(unmeasured_claude_code_and_grok_versions_get_no_401)'=, exit 100).
+
+* Cause
+
+  =cffd334524= (=chore(nix): pin the dev shell's Claude Code to 2.1.322=)
+  widened the measured Claude range so that it now includes 2.1.317. It updated
+  the "unmeasured" case of the =ah-credentials= table tests (2.1.317 became
+  2.1.323) but not this test in =llm-api-proxy=, which still passes 2.1.317 as
+  an unmeasured version. 2.1.317 is now measured, so the coordinator answers
+  with the measured =401=.
+
+* Fix
+
+  Move the test's unmeasured Claude version above the measured range (as the
+  =ah-credentials= test did, 2.1.323), and keep it outside the range when the
+  pin moves again.

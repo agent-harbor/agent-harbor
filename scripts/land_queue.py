@@ -56,6 +56,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
@@ -219,6 +220,41 @@ class Registration:
             return cls(**{k: v for k, v in data.items() if k in known})
         except TypeError as error:
             raise LandQueueError(f"malformed registration: {error}") from error
+
+
+#: The hold refs (§3.9): ``<prefix><instance>/<started>-<expires>``, Unix seconds.
+HOLD_PREFIX = "refs/landing/hold/"
+#: A hold push must finish well inside the hold's 3-minute lifetime.
+HOLD_PUSH_TIMEOUT_SECONDS = 30
+
+
+@dataclass
+class GateTime:
+    """How long a landed batch took to gate (§5's landing notice)."""
+
+    last: float  # the gate run of the push that landed
+    total: float  # every gate run of the batch, lost races included
+    lost: int  # pushes lost to a moved agents before it landed
+
+
+def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
+    """The notice a session gets when its snapshot lands (§5)."""
+
+    merge = m.merge[:12]
+    where = f"Its merge: {merge}" + ("." if m.merge == tip else f", below the batch tip {tip[:12]}.")
+    if gate is None:
+        timing = "Gate: not measured (the landing was recorded after a restart)."
+    elif gate.lost:
+        races = "race" if gate.lost == 1 else "races"
+        timing = f"Gate: {gate.last:.0f} s for the landing push, {gate.total:.0f} s in all after {gate.lost} lost {races}."
+    else:
+        timing = f"Gate: {gate.last:.0f} s for the landing push."
+    return "\n".join((
+        f"landing queue: {m.candidate.branch} @ {m.candidate.sha[:12]} landed on {TARGET} in {tip[:12]}.",
+        where,
+        timing,
+        f"Before your next push, merge origin/{TARGET} into your branch: the next snapshot must contain {merge} (R2).",
+    ))
 
 
 @dataclass
@@ -393,6 +429,37 @@ def _default_app_key() -> Path | None:
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
     key = Path(directory) / "github-app.pem" if directory else None
     return key if key and key.is_file() else None
+
+
+def _is_counter(metric: str) -> bool:
+    """A cumulative metric (``*_total``, with or without labels), kept across restarts."""
+
+    return metric.split("{", 1)[0].endswith("_total")
+
+
+def _died_on_this_host(holder: str | None) -> bool:
+    """Whether a lease holder named ``<host>:<pid>`` ran on this host and is no longer running.
+
+    A restarted queue need not wait out its predecessor's heartbeat (§4). The
+    pid must be gone, or belong to a process that is not a landing queue (a
+    reused pid). A holder on another host, or one that cannot be read, is
+    left to the heartbeat.
+    """
+
+    host, _, pid = (holder or "").rpartition(":")
+    if host != socket.gethostname() or not pid.isascii() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OverflowError, ValueError):
+        return False
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    try:
+        return b"land_queue" not in cmdline.read_bytes()
+    except OSError:
+        return False  # no /proc (macOS): a live pid counts as the holder
 
 
 def find_store(start: Path) -> Path | None:
@@ -605,6 +672,16 @@ class Config:
     #: How long a suspected gate pauses landing before the next attempt.
     suspect_pause_seconds: float = 10 * 60
     clock: Callable[[], float] = _now
+    #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
+    #: pre-push hook fail direct pushes to the target fast instead of racing.
+    hold: bool = True
+    #: A hold lapses this long after its last renewal (a dead queue blocks no one).
+    hold_ttl_seconds: float = 3 * 60
+    hold_renew_seconds: float = 60
+    #: A hold counts for at most this long; the hook enforces the same cap.
+    hold_cap_seconds: float = 30 * 60
+    #: After a hold reaches its cap, no new hold for this long: direct pushers' window.
+    hold_gap_seconds: float = 10 * 60
     #: Environment for the gate's push and the lock command (default: inherited).
     env: dict[str, str] | None = None
     #: The GitHub App's private key (§6). With it, and a ``[github_app]``
@@ -662,7 +739,22 @@ class Queue:
             "landing_notify_failures_total": 0,
             "landing_interval_raises_total": 0,
             "landing_interval_relaxes_total": 0,
+            "landing_hold_active": 0,
+            "landing_holds_total": 0,
+            "landing_hold_capped_total": 0,
         }
+        # Counters are cumulative across restarts (§4): the state file keeps them.
+        for key, value in self.state.get("counters", {}).items():
+            if _is_counter(key) and isinstance(value, (int, float)):
+                self.metrics[key] = value
+        self.hold_ref: str | None = None
+        self.hold_base = ""
+        #: The start of the current streak of holds (§3.9): holds less than a
+        #: gap apart count as one, so the cap bounds back-to-back gates too.
+        self.hold_started = 0.0
+        self.hold_released_at: float | None = None
+        self.hold_capped_at: float | None = None
+        self.leftover_holds_checked = False
         self.deferred = 0
         self.last_landed_at: float | None = None
         self.last_gate_seconds: float | None = None
@@ -692,6 +784,8 @@ class Queue:
         return state
 
     def _save_state(self) -> None:
+        if hasattr(self, "metrics"):
+            self.state["counters"] = {k: v for k, v in self.metrics.items() if _is_counter(k)}
         fd, tmp = tempfile.mkstemp(dir=self.c.state_dir, prefix=".state-")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(self.state, handle, indent=1, sort_keys=True)
@@ -742,12 +836,33 @@ class Queue:
     def _lease_ref(self) -> str:
         return f"refs/landing/{self.c.repo}/lease"
 
+    def release_lease(self) -> None:
+        """Deletes the lease when this instance stops cleanly, so a successor takes over at once (§4).
+
+        Compare-and-swap on the lease this instance last wrote: a lease another
+        instance has taken meanwhile is left alone.
+        """
+
+        if not self.c.use_lease or not self.lease_sha:
+            return
+        lease = f"--force-with-lease={self._lease_ref}:{self.lease_sha}"
+        try:
+            pushed = git(self.c.store, "push", "-q", "--no-verify", lease, "origin", f":{self._lease_ref}",
+                         check=False, timeout=self.c.git_timeout)
+        except LandQueueError as error:
+            self.log(f"could not release the lease: {error}")
+            return
+        if pushed.returncode == 0:
+            self.log("released the lease")
+        self.lease_sha = None
+
     def acquire_lease(self) -> bool:
         """Takes or renews the queue lease by compare-and-swap; False when another live instance holds it.
 
         The lease only avoids duplicated work: safety rests on the
         non-forced push to the target (§3.4). A holder is taken over only on
-        positive proof it is gone, an expired heartbeat.
+        positive proof it is gone: an expired heartbeat, or, for a holder on
+        this host, its process no longer running (a restart).
         """
 
         if not self.c.use_lease:
@@ -763,11 +878,13 @@ class Queue:
             fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
             holder, beat = fields.get("holder"), float(fields.get("heartbeat", "0") or 0)
             alive = self.c.clock() - beat < self.c.lease_stale_seconds
-            if holder != self.c.instance and alive:
+            gone_here = holder != self.c.instance and _died_on_this_host(holder)
+            if holder != self.c.instance and alive and not gone_here:
                 return False
             if holder != self.c.instance:
                 self.metrics["landing_lease_reclaims_total"] += 1
-                self.log(f"taking over the lease from {holder} (no heartbeat for {self.c.clock() - beat:.0f} s)")
+                why = "its process on this host is gone" if gone_here else f"no heartbeat for {self.c.clock() - beat:.0f} s"
+                self.log(f"taking over the lease from {holder} ({why})")
         # The lease is a commit of the empty tree whose message carries the holder.
         tree = git(store, "mktree", input_text="").stdout.strip()
         message = f"landing queue lease\n\nholder={self.c.instance}\nheartbeat={self.c.clock():.0f}\n"
@@ -969,31 +1086,14 @@ class Queue:
         self.metrics["landing_gate_runs_total"] += 1
         log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}.log"
         started = time.monotonic()
-        with open(log, "w", encoding="utf-8") as handle:
-            process = subprocess.Popen(
-                ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"],
-                cwd=self.c.checkout,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=self.push_env(),
-                start_new_session=True,
-            )
-            timed_out = False
-            next_renew = time.monotonic() + self.c.lease_renew_seconds
-            while process.poll() is None:
-                if time.monotonic() - started > self.c.gate_timeout:
-                    timed_out = True
-                    _kill_group(process)
-                    break
-                if time.monotonic() >= next_renew:
-                    next_renew = time.monotonic() + self.c.lease_renew_seconds
-                    try:
-                        self.acquire_lease()
-                    except LandQueueError as error:
-                        self.log(f"lease renewal failed: {error}")
-                _watchdog_ping()
-                time.sleep(0.2)
+        env = self.push_env()
+        # The hook lets the holder's own push through its hold (§3.9).
+        env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
+        self.take_hold(base)
+        try:
+            process, timed_out = self._run_gate(tip, log, env, started)
+        finally:
+            self.release_hold()
         self.last_gate_seconds = time.monotonic() - started
         output = log.read_text(encoding="utf-8", errors="replace")
         if process.returncode == 0 and not timed_out:
@@ -1005,6 +1105,167 @@ class Queue:
             self.metrics["landing_lost_races_total"] += 1
             return GateResult("lost", output, log)
         return GateResult("timeout" if timed_out else "red", output, log)
+
+    def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
+        """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
+
+        with open(log, "w", encoding="utf-8") as handle:
+            process = subprocess.Popen(
+                ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"],
+                cwd=self.c.checkout,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            timed_out = False
+            next_renew = time.monotonic() + self.c.lease_renew_seconds
+            next_hold = time.monotonic() + self.c.hold_renew_seconds
+            while process.poll() is None:
+                if time.monotonic() - started > self.c.gate_timeout:
+                    timed_out = True
+                    _kill_group(process)
+                    break
+                if time.monotonic() >= next_renew:
+                    next_renew = time.monotonic() + self.c.lease_renew_seconds
+                    try:
+                        self.acquire_lease()
+                    except LandQueueError as error:
+                        self.log(f"lease renewal failed: {error}")
+                if time.monotonic() >= next_hold:
+                    next_hold = time.monotonic() + self.c.hold_renew_seconds
+                    self.renew_hold()
+                _watchdog_ping()
+                time.sleep(0.2)
+        return process, timed_out
+
+    # -- the hold (§3.9) ---------------------------------------------------------
+
+    @property
+    def hold_instance(self) -> str:
+        """This queue's name in its hold refs: the instance's host part, as a valid ref component.
+
+        The default instance is ``<host>:<pid>``; the pid is left out so that a
+        restarted queue recognises the holds of the run before it.
+        """
+
+        return re.sub(r"[^A-Za-z0-9._-]", "-", self.c.instance.split(":")[0]) or "queue"
+
+    def _hold_ref(self, started: float, expires: float) -> str:
+        return f"{HOLD_PREFIX}{self.hold_instance}/{int(started)}-{int(expires)}"
+
+    def _push_hold_refs(self, *refspecs: str) -> bool:
+        """Creates or deletes hold refs in one atomic push, without hooks: they are not branches."""
+
+        try:
+            env = self.push_env()
+            pushed = subprocess.run(
+                ["git", "push", "--no-verify", "--atomic", "--porcelain", self.c.remote, *refspecs],
+                cwd=self.c.checkout, env=env, capture_output=True, text=True, timeout=HOLD_PUSH_TIMEOUT_SECONDS, check=False,
+            )
+        except (LandQueueError, OSError, subprocess.TimeoutExpired) as error:
+            # Best effort: the gate goes on without a hold, as before §3.9.
+            self.log(f"hold: push of {' '.join(refspecs)} failed: {error}")
+            return False
+        if pushed.returncode != 0:
+            self.log(f"hold: push of {' '.join(refspecs)} failed: {pushed.stderr.strip()[-300:]}")
+        return pushed.returncode == 0
+
+    def take_hold(self, base: str) -> None:
+        """Holds the target while a gate runs (§3.9); a failed hold only means racing as before."""
+
+        if not self.c.hold:
+            return
+        now = self.c.clock()
+        if self.hold_capped_at is not None and now < self.hold_capped_at + self.c.hold_gap_seconds:
+            self.log("hold: inside the gap after a capped hold; gating without one")
+            return
+        # A hold taken within a gap of the last one continues its streak.
+        streak = self.hold_released_at is not None and now < self.hold_released_at + self.c.hold_gap_seconds
+        started = self.hold_started if streak else now
+        if now >= started + self.c.hold_cap_seconds:
+            self._capped(now)
+            return
+        ref = self._hold_ref(started, min(now + self.c.hold_ttl_seconds, started + self.c.hold_cap_seconds))
+        if self._push_hold_refs(f"{base}:{ref}"):
+            self.hold_ref, self.hold_started, self.hold_base = ref, started, base
+            self.metrics["landing_holds_total"] += 1
+            self.metrics["landing_hold_active"] = 1
+
+    def _capped(self, now: float) -> None:
+        self.log(f"hold: its streak reached the cap of {self.c.hold_cap_seconds / 60:.0f} min; "
+                 f"no hold for {self.c.hold_gap_seconds / 60:.0f} min")
+        self.release_hold()
+        self.hold_capped_at, self.hold_released_at = now, None
+        self.metrics["landing_hold_capped_total"] += 1
+
+    def renew_hold(self) -> None:
+        """Moves the hold's expiry forward, or releases it at its cap."""
+
+        if self.hold_ref is None:
+            return
+        now = self.c.clock()
+        if now >= self.hold_started + self.c.hold_cap_seconds:
+            self._capped(now)
+            return
+        expires = min(now + self.c.hold_ttl_seconds, self.hold_started + self.c.hold_cap_seconds)
+        renewed = self._hold_ref(self.hold_started, expires)
+        if renewed == self.hold_ref:
+            return
+        if self._push_hold_refs(f"{self.hold_base}:{renewed}", f":{self.hold_ref}"):
+            self.hold_ref = renewed
+            return
+        # The push may have reached the remote before it failed here: start
+        # over from what the remote has, so later renewals do not keep failing
+        # on a ref that is gone.
+        present = self._own_holds()
+        if present is not None and self._push_hold_refs(f"{self.hold_base}:{renewed}", *(f":{r}" for r in present if r != renewed)):
+            self.hold_ref = renewed
+
+    def release_hold(self) -> None:
+        """Deletes this queue's hold; if that fails, deletes whatever holds of its name the remote has."""
+
+        if self.hold_ref is None:
+            return
+        ref, self.hold_ref = self.hold_ref, None
+        self.metrics["landing_hold_active"] = 0
+        self.hold_released_at = self.c.clock()
+        if not self._push_hold_refs(f":{ref}"):
+            present = self._own_holds()
+            if present:
+                self._push_hold_refs(*(f":{r}" for r in present))  # else it lapses at its expiry
+
+    def _own_holds(self) -> list[str] | None:
+        """The hold refs of this queue's name on the remote, or None if they cannot be listed."""
+
+        try:
+            listed = self._git("ls-remote", self.c.remote, f"{HOLD_PREFIX}{self.hold_instance}/*", check=False,
+                               timeout=HOLD_PUSH_TIMEOUT_SECONDS)
+        except LandQueueError as error:
+            self.log(f"hold: cannot list the holds: {error}")
+            return None
+        if listed.returncode != 0:
+            return None
+        refs = [line.split("\t", 1)[1] for line in listed.stdout.splitlines() if "\t" in line]
+        return [r for r in refs if r.startswith(f"{HOLD_PREFIX}{self.hold_instance}/")]
+
+    def release_leftover_holds(self) -> bool:
+        """Deletes the holds a previous run of this queue left on the remote (§3.9).
+
+        False when the remote could not be listed, so the next round tries again;
+        a leftover lapses within ``hold_ttl_seconds`` meanwhile.
+        """
+
+        if not self.c.hold:
+            return True
+        mine = self._own_holds()
+        if mine is None:
+            return False  # tried again next round
+        if mine:
+            self.log(f"hold: deleting {len(mine)} hold(s) left by a previous run")
+            self._push_hold_refs(*(f":{r}" for r in mine))
+        return True
 
     def attribute(self, base: str, merged: Sequence[Merged], output: str) -> Merged | None:
         """The one candidate owning every diagnostic location, if there is exactly one (§3.5)."""
@@ -1024,7 +1285,13 @@ class Queue:
 
     # -- records after a landing (§3.4, §3.6) ----------------------------------
 
-    def record_landed(self, merged: Sequence[Merged], tip: str) -> None:
+    def record_landed(self, merged: Sequence[Merged], tip: str, gate: GateTime | None = None) -> None:
+        """Records a landed batch in the registry, then tells each session (§5).
+
+        ``gate`` is None for a batch a previous run landed and this one
+        recovers (§4): its gate time was not kept.
+        """
+
         now_iso = _iso(self.c.clock())
 
         def apply() -> list[Path]:
@@ -1046,6 +1313,8 @@ class Queue:
         self.metrics["landing_landed_total"] += len(merged)
         self.last_landed_at = self.c.clock()
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
+        for m in merged:
+            self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}")
 
     def workspace_root(self) -> Path:
         """The reprobuild workspace that holds the queue's checkout and record store.
@@ -1122,15 +1391,17 @@ class Queue:
             key = f'landing_bounces_total{{reason="{b.reason}"}}'
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
-            self._notify(b)
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}")
         self._save_state()
 
-    def _notify(self, bounce: Bounce) -> None:
-        if not self.c.notify or not bounce.session:
+    def _send(self, session: str, message: str, what: str) -> None:
+        """Sends ``message`` to a registration's bounce address, through ``notify`` (§5)."""
+
+        if not self.c.notify or not session:
             return
-        address = bounce.session.split()[0]
+        address = session.split()[0]
         host, _, window = address.partition(":")
-        argv = [part.format(host=host, window=window, session=address, message=bounce.message()) for part in self.c.notify]
+        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
         try:
             sent = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
             ok = sent.returncode == 0
@@ -1138,7 +1409,7 @@ class Queue:
             ok = False
         if not ok:
             self.metrics["landing_notify_failures_total"] += 1
-            self.log(f"could not notify {address} of the bounce of {bounce.branch}@{bounce.snapshot[:12]}")
+            self.log(f"could not notify {address} of the {what}")
 
     # -- the loop ---------------------------------------------------------------
 
@@ -1161,6 +1432,7 @@ class Queue:
     def land(self, candidates: Sequence[Candidate], retries: int = 3) -> None:
         """Merges, gates and lands ``candidates``; bounces or splits on red (§3.2–§3.5)."""
 
+        gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
         for _ in range(retries):
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
@@ -1176,20 +1448,44 @@ class Queue:
             self._save_state()
             self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
             result = self.gate_push(base, tip)
+            gated += self.last_gate_seconds or 0.0
             self.state["in_flight"] = None
             self._save_state()
             if result.status == "landed":
                 self.log(f"landed {tip[:12]} on {self.c.target}")
                 self.suspect = 0
-                self.record_landed(merged, tip)
+                self.record_landed(merged, tip, GateTime(self.last_gate_seconds or 0.0, gated, lost))
                 return
             if result.status == "lost":
+                lost += 1
                 self.log(f"{self.c.target} moved during the gate; merging again onto the new tip")
-                candidates = [m.candidate for m in merged]
+                candidates = self._retry_candidates([m.candidate for m in merged])
                 continue
             self._on_red(base, merged, result)
             return
         self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def _retry_candidates(self, batch: Sequence[Candidate]) -> list[Candidate]:
+        """The batch to merge again after a lost race: this one, plus what arrived meanwhile.
+
+        A retry collects again (§3.1) on the new tip, so a branch pushed during
+        the gate joins it rather than waiting behind a batch that keeps losing
+        (fm-mgr, 2026-11-16). The batch keeps its candidates first; a branch
+        with a newer tip takes the newer snapshot; new branches follow in
+        arrival order, up to ``batch_max``. Snapshots the new collection
+        bounces are published, and dropped from the batch.
+        """
+
+        fresh, bounces = self.collect(self._fetch_target())
+        self.publish_bounces(bounces)
+        bounced = {b.branch for b in bounces}
+        newest = {c.branch: c for c in fresh}
+        kept = [newest.get(c.branch, c) for c in batch if c.branch not in bounced]
+        joined = [c for c in fresh if c.branch not in {k.branch for k in kept}]
+        retry = (kept + joined)[: max(self.c.batch_max, len(kept))]
+        if joined and len(retry) > len(kept):
+            self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
+        return retry
 
     def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
         if len(merged) == 1:
@@ -1236,6 +1532,10 @@ class Queue:
         if not self.acquire_lease():
             self.log("another queue instance holds the lease; standing by")
             return False
+        if not self.leftover_holds_checked:
+            # Only the lease holder may delete holds of this host's name (§3.9):
+            # another instance on the host could be gating under one.
+            self.leftover_holds_checked = self.release_leftover_holds()
         base = self._fetch_target()
         candidates, bounces = self.collect(base)
         self.publish_bounces(bounces)
@@ -1255,21 +1555,28 @@ class Queue:
         def _stop(*_: object) -> None:
             stop["now"] = True
 
-        signal.signal(signal.SIGTERM, _stop)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _stop)
         _sd_notify("READY=1")
-        while not stop["now"]:
-            try:
-                busy = self.step()
-            except LandQueueError as error:
-                self.log(f"step failed: {error}")
-                busy = False
-            if once:
-                return
-            if not busy:
-                deadline = time.monotonic() + self.c.poll_seconds
-                while time.monotonic() < deadline and not stop["now"]:
-                    _watchdog_ping()
-                    time.sleep(1)
+        try:
+            while not stop["now"]:
+                try:
+                    busy = self.step()
+                except LandQueueError as error:
+                    self.log(f"step failed: {error}")
+                    busy = False
+                if once:
+                    return
+                if not busy:
+                    deadline = time.monotonic() + self.c.poll_seconds
+                    while time.monotonic() < deadline and not stop["now"]:
+                        _watchdog_ping()
+                        time.sleep(1)
+        finally:
+            # A clean stop (SIGTERM, or one round with --once) hands over at once.
+            self.release_hold()
+            self.release_lease()
+            self._save_state()
 
     # -- metrics (§4) -----------------------------------------------------------
 
@@ -1279,6 +1586,7 @@ class Queue:
         Format: https://prometheus.io/docs/instrumenting/exposition_formats/
         """
 
+        self._save_state()  # the counters, so a restart continues them
         if not self.c.metrics_path:
             return
         now = self.c.clock()

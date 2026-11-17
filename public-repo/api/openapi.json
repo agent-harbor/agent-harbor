@@ -3035,6 +3035,67 @@
           "lease"
         ]
       },
+      "AcquisitionRecommendation": {
+        "type": "object",
+        "description": "What an acquisition review recommends (the part of its written output that\nis a purchase).",
+        "required": [
+          "reviewId",
+          "kind",
+          "vendor",
+          "currency",
+          "lines"
+        ],
+        "properties": {
+          "checkoutUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page the payment is made on, when the agent prepared one (the\nsurface the person completes the order on, APR-AREQ3)."
+          },
+          "confirmationUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vendor's order confirmation page, when Agent Harbor can verify the\norder by the prepared surface reaching it (Compute-Remedies.md § 7,\nAQ4's `page_url_starts_with`). Needs `checkout_url`. Only an order that\nneeds `spend.approve` alone may name one: reaching a page is no\nperson's `legal.approve`, so a contract or a lease is completed by a\nperson's confirmation."
+          },
+          "contract": {
+            "type": "boolean",
+            "description": "Whether the order is made under a contract even when it is a purchase\n(a framework agreement, terms the vendor asks to be signed)."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency of every price (ISO 4217)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AcquisitionKind",
+            "description": "Buy, colocate or lease."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecommendedLine"
+            },
+            "description": "What is ordered."
+          },
+          "paymentMethod": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault payment method a session holding the payment capability pays\nwith (APR-AREQ5): its id only."
+          },
+          "reviewId": {
+            "type": "string",
+            "description": "The review that made it."
+          },
+          "vendor": {
+            "$ref": "#/components/schemas/Vendor",
+            "description": "From whom."
+          }
+        }
+      },
       "ActiveProxyAvailability": {
         "type": "string",
         "description": "No enabled/approved variant exists while the host/approval runtime is absent.",
@@ -4771,12 +4832,19 @@
           "step"
         ],
         "properties": {
+          "alsoCoveredBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that covered the categories of `also_requires`, once the\nstep completed on grants (`covered_by` is the grant of `category`)."
+          },
           "alsoRequires": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a request with any is never covered by a capability\ngrant, since a grant is for one category."
+            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a session covers the request alone only when it holds a\ngrant for each required category (`pay` and `sign` for a lease), each\nwithin its limits."
           },
           "audit": {
             "type": "array",
@@ -4941,6 +5009,13 @@
           "links"
         ],
         "properties": {
+          "alsoCoveredBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that covered the further categories it required (the\nsigning grant of a lease), when no person had to."
+          },
           "audit": {
             "type": "array",
             "items": {
@@ -5973,6 +6048,57 @@
           }
         }
       },
+      "BudgetPauseState": {
+        "type": "object",
+        "description": "The structured pause metadata of a session in\n[`SessionStatus::PausedByBudget`] (`specs/Spend-Circuit-Breakers.md`\n§ \"`SessionStatus::PausedByBudget`\"): which cap tripped, by how much, and\nthe top-up the approval surfaces offer first.\n\nAmounts are the unit's integer, as in the ledger: microdollars for `usd`,\ntokens for `tokens`, basis points of the window for\n`subscription_window_percent`.",
+        "required": [
+          "trippedAtMs",
+          "scope",
+          "window",
+          "unit",
+          "limitValue",
+          "spentValue",
+          "suggestedTopUp"
+        ],
+        "properties": {
+          "limitValue": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The cap in force when it tripped, approved top-ups in the window\nincluded.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "string",
+            "description": "`branch`, `campaign`, `role:<id>`, `department:<id>` or `org`."
+          },
+          "spentValue": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The spend in the window that tripped it.",
+            "minimum": 0
+          },
+          "suggestedTopUp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up offered first ([`BudgetPauseState::suggested_top_up_for`]).",
+            "minimum": 0
+          },
+          "trippedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the cap tripped (ms since the Unix epoch).",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "string",
+            "description": "`usd`, `tokens` or `subscription_window_percent`."
+          },
+          "window": {
+            "type": "string",
+            "description": "`per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`."
+          }
+        }
+      },
       "BudgetUnit": {
         "type": "string",
         "description": "What a spend ceiling is counted in — `Task-Orchestration-SDK.md`\n§\"Spend budget\".\n\n`usd` is enforced from the versioned per-model price table (EP14,\n`crates/ah-llm-cost/data/price-table.toml`): spend is priced per request at\nthat table's rates, and work on a model the table does not price is refused\nadmission under a `usd` ceiling rather than priced at an invented rate.",
@@ -6952,6 +7078,24 @@
           "revision": {
             "type": "string",
             "description": "The requested revision."
+          }
+        }
+      },
+      "ComputeOrder": {
+        "type": "object",
+        "description": "A prepared order with the approval request that carries it.",
+        "required": [
+          "request",
+          "order"
+        ],
+        "properties": {
+          "order": {
+            "$ref": "#/components/schemas/PreparedOrder",
+            "description": "The order."
+          },
+          "request": {
+            "$ref": "#/components/schemas/ApprovalRequest",
+            "description": "The approval request (`/approval-requests/{id}` decides and withdraws\nit)."
           }
         }
       },
@@ -8658,6 +8802,38 @@
           "sessionId": {
             "type": "string",
             "description": "The session."
+          }
+        }
+      },
+      "CreateComputeOrder": {
+        "type": "object",
+        "description": "`POST /api/v1/compute-orders`: raise a prepared order for a recommendation.",
+        "required": [
+          "recommendation",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the order lapses (ISO 8601, in the future)."
+          },
+          "recommendation": {
+            "$ref": "#/components/schemas/AcquisitionRecommendation",
+            "description": "The recommendation to prepare."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session parked on the request."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task, for a caller whose credential does not name one."
           }
         }
       },
@@ -13967,6 +14143,43 @@
           "recent"
         ]
       },
+      "InboxBudgetApproval": {
+        "type": "object",
+        "description": "The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits\non (`specs/Spend-Circuit-Breakers.md` § \"Smart Inbox Escalation &\nNotification Routing\"). One item stands for every session paused on the\nsame tripped cap: a campaign's (or a higher scope's) pause is approved\nonce, not once per sub-session.",
+        "required": [
+          "pause",
+          "pausedSessions"
+        ],
+        "properties": {
+          "cacheExpiresInSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds left, at the response's `generatedAt`, before the item\nsession's prompt cache is expected to expire; absent when no warm\ncache is known. Resuming before then avoids re-writing the cache.",
+            "minimum": 0
+          },
+          "campaignId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The campaign (task) the paused sessions belong to, when the item is\none campaign's."
+          },
+          "pause": {
+            "$ref": "#/components/schemas/BudgetPauseState",
+            "description": "The tripped cap, as the earliest paused session recorded it."
+          },
+          "pausedSessions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every session paused on this cap, earliest first; the item's\n`session` is the first."
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -14007,6 +14220,17 @@
               {
                 "$ref": "#/components/schemas/InboxBoost",
                 "description": "Present while the item is boosted."
+              }
+            ]
+          },
+          "budget": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBudgetApproval",
+                "description": "The budget approval, for a `budget_approval_required` item."
               }
             ]
           },
@@ -14079,7 +14303,8 @@
           "permission_gate",
           "login_request",
           "approval_request",
-          "async_feedback"
+          "async_feedback",
+          "budget_approval_required"
         ]
       },
       "InboxResponse": {
@@ -17165,6 +17390,13 @@
           "runsAt"
         ],
         "properties": {
+          "alsoGrantIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that cover the further categories the request requires\n(the signing grant of a lease); their uses are given back with the\nmain grant's when the step is cancelled."
+          },
           "capability": {
             "$ref": "#/components/schemas/Capability",
             "description": "The capability it is taken under."
@@ -18147,6 +18379,54 @@
           "reason": {
             "type": "string",
             "description": "Machine-readable reason (`activeSnapshot`, `liveBranchPoint`,\nor `notFound`)."
+          }
+        }
+      },
+      "RecommendedLine": {
+        "type": "object",
+        "description": "One line of the review's recommendation.",
+        "required": [
+          "description",
+          "quantity",
+          "unitPriceMinor",
+          "priceSource",
+          "priceAsOf"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What is ordered, in the vendor's words."
+          },
+          "expect": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutorExpectation",
+                "description": "The machine this line adds, when it adds one: what an enrolling\nexecutor must match. A line without it (rack rails, a warranty) adds no\nexecutor."
+              }
+            ]
+          },
+          "priceAsOf": {
+            "type": "string",
+            "description": "The date the price was read (`YYYY-MM-DD`)."
+          },
+          "priceSource": {
+            "type": "string",
+            "description": "Where the price came from (a listing, a quote, a price book)."
+          },
+          "quantity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "unitPriceMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The price of one, in minor units of the recommendation's currency.",
+            "minimum": 0
           }
         }
       },
@@ -21077,6 +21357,175 @@
           }
         }
       },
+      "SessionBudgetCircuitBreakerTrippedEvent": {
+        "type": "object",
+        "description": "Spend circuit-breaker: a hard cap of the session's hierarchy tripped and the\nsession is paused (`specs/Spend-Circuit-Breakers.md` § \"Boundary 1\" and\n§ \"Graceful Pause, Smart Inbox Escalation, and Resumption Flow\").\n\nThe session's recorder writes it from the proxy's breaker signal: when a\nsettled turn takes a limit to its hard threshold, and when the turn gate\nrefuses a turn because a limit already stands there (the sibling of a\ncampaign whose cap another session tripped). The server answers it by\nmoving the session to [`SessionStatus::PausedByBudget`]. Its fields are the\nsession's [`BudgetPauseState`] ([`Self::budget_pause`]).",
+        "required": [
+          "scope",
+          "window",
+          "unit",
+          "limit",
+          "spent",
+          "hard_limit_percent",
+          "suggested_top_up",
+          "tripped_at_ms",
+          "timestamp"
+        ],
+        "properties": {
+          "hard_limit_percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The limit's hard threshold, 0-100.",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The cap: microdollars for `usd`, tokens for `tokens`.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,\n`department:<id>` or `org`. UTF-8."
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The spend in the window, in the same unit.",
+            "minimum": 0
+          },
+          "suggested_top_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "[`BudgetPauseState::suggested_top_up`].",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          },
+          "tripped_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the cap tripped (ms since the Unix epoch).",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The unit that tripped: `usd`, `tokens` or\n`subscription_window_percent`. UTF-8."
+          },
+          "window": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The window: `per_branch`, `per_campaign`, `daily`, `weekly` or\n`monthly`. UTF-8."
+          }
+        }
+      },
+      "SessionBudgetOverrideApprovedEvent": {
+        "type": "object",
+        "description": "Spend circuit-breaker: a person with `spend.approve` authority raised the\ntripped ceiling, and the session is resumed\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit Trail\").\nThe audit row is the `spend_budget_overrides` row named by\n`override_id`.",
+        "required": [
+          "override_id",
+          "scope",
+          "window",
+          "unit",
+          "delta",
+          "new_limit",
+          "approved_by",
+          "reason",
+          "timestamp"
+        ],
+        "properties": {
+          "approved_by": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The approving person (`[[org.people]]` id), or the approving account\nwhen the workspace has no organization context. UTF-8."
+          },
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, in the unit's integer.",
+            "minimum": 0
+          },
+          "new_limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The effective ceiling after the top-up, in the unit's integer.",
+            "minimum": 0
+          },
+          "override_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `spend_budget_overrides` row. UTF-8."
+          },
+          "reason": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The approver's note, empty when none was given. UTF-8."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The scope whose ceiling was raised, spelled as in\n[`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The unit of the top-up. UTF-8."
+          },
+          "window": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The window of the raised ceiling. UTF-8."
+          }
+        }
+      },
       "SessionCacheWarmth": {
         "type": "object",
         "description": "A session's prompt-cache warmth estimate as clients see it\n(`specs/Inbox-Prioritization.md` § \"What is estimated\").\n\nThe estimate's stake (what expiry adds to the next turn) is an internal\nranking weight and is deliberately not part of this shape: the UI never\nshows money or anything a price could be derived from.",
@@ -23091,6 +23540,52 @@
               }
             ],
             "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionBudgetCircuitBreakerTrippedEvent",
+                "description": "Spend circuit-breaker: a hard cap tripped and the session is paused\n(`specs/Spend-Circuit-Breakers.md` § \"Graceful Pause\"). Appended last\nso every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "budget_circuit_breaker_tripped"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a hard cap tripped and the session is paused\n(`specs/Spend-Circuit-Breakers.md` § \"Graceful Pause\"). Appended last\nso every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionBudgetOverrideApprovedEvent",
+                "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "budget_override_approved"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
           }
         ]
       },
@@ -26098,7 +26593,8 @@
           "cancelled",
           "finished",
           "reclaimed",
-          "interrupted"
+          "interrupted",
+          "paused_by_budget"
         ]
       },
       "SessionStatusEvent": {

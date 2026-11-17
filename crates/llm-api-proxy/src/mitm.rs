@@ -3295,6 +3295,9 @@ where
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let model = mitm_request_model(&request_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+            if let Some(tx) = context.event_tx.as_ref() {
+                crate::spend_gate::send_signals(tx, &refusal.signals);
+            }
             crate::spend_gate::write_http11_refusal(stream, &refusal).await?;
             return Ok(());
         }
@@ -3762,6 +3765,9 @@ async fn handle_h2_request(
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let model = mitm_request_model(&request_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+            if let Some(tx) = context.event_tx.as_ref() {
+                crate::spend_gate::send_signals(tx, &refusal.signals);
+            }
             send_h2_spend_refusal(respond, &refusal).await?;
             return Ok(());
         }
@@ -4234,6 +4240,9 @@ where
                     if websocket_response_create(&message) {
                         let model = mitm_request_model(&websocket_payload_bytes(&message));
                         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+                            if let Some(tx) = context.event_tx.as_ref() {
+                                crate::spend_gate::send_signals(tx, &refusal.signals);
+                            }
                             let error = refusal
                                 .body
                                 .get("error")
@@ -8100,6 +8109,7 @@ fn emit_shield_decision(
             bytes,
             known,
             backstop,
+            department,
             degraded,
         } => {
             if !known.is_empty() {
@@ -8124,6 +8134,27 @@ fn emit_shield_decision(
                     }
                 }
             }
+            // Department patterns (M7f): one `SecretShielded` event per
+            // pattern, named by its static, value-free `pattern:<name>` id
+            // (`specs/Outbound-Secret-Shielding.md` § Security and audit), never
+            // by the token or the value.
+            for (pattern, occurrences) in department.by_pattern() {
+                let event = SecretShieldedEvent {
+                    session_id: session_id.to_string(),
+                    secret_name: pattern.event_id().to_string(),
+                    occurrences,
+                    direction: ShieldDirection::Request,
+                };
+                if let Some(tx) = context.event_tx.as_ref() {
+                    let _ = crate::notification_socket::send_shielding_event(
+                        tx,
+                        event.to_notification(),
+                    );
+                }
+                if let Some(tx) = context.shield_event_tx.as_ref() {
+                    let _ = tx.send(event);
+                }
+            }
             if degraded {
                 // `on` mode forwarded a body it could not fully scan. Surface a
                 // `SecretShieldDegraded` event so the recorder marks the session
@@ -8143,6 +8174,7 @@ fn emit_shield_decision(
                 known_occurrences = known.total_occurrences(),
                 backstop_hits = backstop.hits.len(),
                 backstop_occurrences = backstop.total_occurrences(),
+                department_occurrences = department.total(),
                 degraded,
                 "secret-shielding: scanned outbound inference request"
             );

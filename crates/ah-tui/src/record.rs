@@ -3239,29 +3239,40 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
-/// The AHR spend event of one soft-threshold spend signal
-/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning`.
-///
-/// The breaker-armed signal (`kind == 1`) has no AHR session event in M3; its
-/// `BudgetCircuitBreakerTripped` event belongs to M5 and is not in the
-/// contract yet, so this returns `None` for it.
+/// The AHR spend event of one spend signal
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning` for a
+/// soft threshold (`kind == 0`) and `BudgetCircuitBreakerTripped` for a hard
+/// one (`kind == 1`), which the server answers by pausing the session
+/// (§"Graceful Pause"). An unknown kind, from a newer proxy, writes nothing.
 fn session_event_from_spend_signal(
     data: &ah_core::expected_events_client::SpendSignalData,
 ) -> Option<SessionEvent> {
-    if data.kind != 0 {
-        return None;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match data.kind {
+        0 => Some(SessionEvent::SpendWarning(
+            ah_rest_api_contract::SessionSpendWarningEvent {
+                scope: data.scope.clone(),
+                window: data.window.clone(),
+                unit: data.unit.clone(),
+                limit: data.limit,
+                spent: data.spent,
+                soft_warn_percent: data.soft_warn_percent,
+                timestamp: data.recorded_at_ms / 1_000,
+            },
+        )),
+        1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
+            ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                &text(&data.scope),
+                &text(&data.window),
+                &text(&data.unit),
+                data.limit,
+                data.spent,
+                data.hard_limit_percent,
+                data.recorded_at_ms,
+            ),
+        )),
+        _ => None,
     }
-    Some(SessionEvent::SpendWarning(
-        ah_rest_api_contract::SessionSpendWarningEvent {
-            scope: data.scope.clone(),
-            window: data.window.clone(),
-            unit: data.unit.clone(),
-            limit: data.limit,
-            spent: data.spent,
-            soft_warn_percent: data.soft_warn_percent,
-            timestamp: data.recorded_at_ms / 1_000,
-        },
-    ))
 }
 
 /// The Class 1 publisher a session-silence incident is delivered through,
@@ -13530,14 +13541,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                     Event::Paste(text) => {
-                                        // The command palette's search takes a paste, and
-                                        // one after the leader is discarded
+                                        // An open status-row popup drops a paste
+                                        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ11),
+                                        // the command palette's search takes one, and one
+                                        // after the leader is discarded
                                         // (`specs/ah-agent-record.md` §6.0.5).
                                         let taken_by_leader = switchable.handle_live_paste(&text);
                                         let activity_shown = switchable.active().is_activity();
                                         let view_model = switchable.native_mut();
                                         if taken_by_leader {
-                                            debug!("Paste taken by the command palette or leader mode");
+                                            debug!("Paste taken by a status-row popup, the command palette or leader mode");
                                         } else if activity_shown {
                                             // The Agent Activity view has no composer and
                                             // keys there never reach the agent.
@@ -22238,7 +22251,7 @@ mod deep_research_event_tests {
 /// The recorder's mapping of spend signals to session events (Spend
 /// Circuit-Breakers M3, Deliverable 3): a soft-threshold signal becomes
 /// `SessionEvent::SpendWarning` with the signal's fields, and the breaker-armed
-/// signal writes no session event until M5 adds its event.
+/// signal becomes `SessionEvent::BudgetCircuitBreakerTripped` (M5).
 #[cfg(test)]
 mod spend_signal_tests {
     use super::*;
@@ -22276,7 +22289,29 @@ mod spend_signal_tests {
     }
 
     #[test]
-    fn the_breaker_armed_signal_writes_no_session_event_before_m5() {
-        assert!(session_event_from_spend_signal(&signal(1)).is_none());
+    fn the_breaker_armed_signal_maps_to_budget_circuit_breaker_tripped() {
+        let mut tripped = signal(1);
+        tripped.spent = 300_400;
+        match session_event_from_spend_signal(&tripped) {
+            Some(SessionEvent::BudgetCircuitBreakerTripped(event)) => {
+                let pause = event.budget_pause();
+                assert_eq!(pause.scope, "role:implementer");
+                assert_eq!(pause.window, "per_branch");
+                assert_eq!(pause.unit, "usd");
+                assert_eq!(pause.limit_value, 300_000);
+                assert_eq!(pause.spent_value, 300_400);
+                assert_eq!(pause.tripped_at_ms, 1_800_000_000_999);
+                // A quarter of the cap above what was spent.
+                assert_eq!(pause.suggested_top_up, 400 + 75_000);
+                assert_eq!(event.hard_limit_percent, 100);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_spend_signal_kind_writes_no_session_event() {
+        assert!(session_event_from_spend_signal(&signal(7)).is_none());
     }
 }

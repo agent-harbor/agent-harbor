@@ -677,7 +677,7 @@ impl RemoteStatus {
             },
             ingest: accounts.book.ingest_snapshot(),
             verifier: sources.verifier.clone(),
-            cold_cache_loss: ColdCacheLossSnapshot::default(),
+            cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
         }
     }

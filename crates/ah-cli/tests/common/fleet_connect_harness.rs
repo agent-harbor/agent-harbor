@@ -317,6 +317,10 @@ pub async fn start_platform_authenticated(root: &Path, log: &mut TestLog) -> Res
 pub struct BootstrapHub<'a> {
     pub state_dir: &'a Path,
     pub runtime_dir: &'a Path,
+    /// Further environment of the hub process, as the appliance unit's
+    /// `environment` would set it (the single-owner PostgreSQL selector, for
+    /// one). Empty for the ordinary SQLite hub.
+    pub extra_env: &'a [(&'a str, &'a str)],
 }
 
 /// Start the platform as the appliance's `ah-fleet-hub` unit does: no API key
@@ -494,6 +498,7 @@ async fn start_platform_bound_forced(
             .env_remove("AH_JWT_SECRET")
             .env("AH_HUB_STATE_DIR", hub.state_dir)
             .env("AH_BOOTSTRAP_RUNTIME_DIR", hub.runtime_dir)
+            .envs(hub.extra_env.iter().copied())
             .arg("--server-ca-cert")
             .arg(identity.join("ca.crt"))
             .arg("--server-ca-key")

@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Cold Cache Loss (LSM4): LOSS-T-9 .. LOSS-T-12 of `specs/Loss-Metrics.md`.
+//! Cold Cache Loss (LSM4): LOSS-T-9 .. LOSS-T-12, LOSS-T-15 and the CCL half of
+//! LOSS-T-6 of `specs/Loss-Metrics.md`.
 //!
 //! Mocks: none. Every turn goes through the real [`AccountCacheLedger`]
 //! (`record_at`: the same recording path as `record`, with the completion time
@@ -29,8 +30,9 @@ use llm_api_proxy::{
     },
     admin::PrometheusText,
     cold_cache_loss::{
-        CacheLifetimeTable, CacheTier, ColdCacheLossSnapshot, ColdCacheLossTracker, ColdCause,
-        NotLossReason, TurnClass, read_ledger_file,
+        CacheLifetimeTable, CacheTier, ColdCacheFeed, ColdCacheLossSnapshot, ColdCacheLossTracker,
+        ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES, NotLossReason, OTHER, TurnClass,
+        read_ledger_file,
     },
     remote::observability::render_cold_cache_loss,
 };
@@ -696,9 +698,10 @@ fn test_an_entry_observed_twice_or_out_of_order_is_refused() {
 
 #[test]
 fn test_the_label_sets_and_the_series_count_are_bounded() {
-    // LOSS-INV3: about 35 accounts x 3 causes stays under 300 series, and no
-    // label carries a model, session, prompt or path. Every account gets all
-    // three causes, the worst case.
+    // LOSS-INV3 / LOSS-T-6 (CCL): 35 accounts x 3 causes stays within 300
+    // series across the three families together, and no label carries a
+    // model, session, prompt or path. Every account gets all three causes,
+    // the worst case.
     const ACCOUNTS: usize = 35;
     let account = |index: usize| format!("acct-{index:02}");
     let mut turns: Vec<Turn<'static>> = Vec::new();
@@ -731,20 +734,22 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
             request(2, "q2"),
             response(0, 10_000, 0),
         ));
-        turns.push(
-            Turn::ok(unknown, acct, 0, request(2, "q1"), response(0, 10_000, 0))
-                .on_path(UNRECOGNISED),
-        );
-        turns.push(
-            Turn::ok(
-                unknown,
-                acct,
-                6 * MIN,
-                request(2, "q2"),
-                response(0, 10_000, 0),
-            )
-            .on_path(UNRECOGNISED),
-        );
+        // Inside the 1-hour lifetime and still cold: `unknown`, on the same
+        // agent as the others, so one account is one (agent, account) pair.
+        turns.push(Turn::ok(
+            unknown,
+            acct,
+            0,
+            request(2, "q1"),
+            response(0, 0, 10_000),
+        ));
+        turns.push(Turn::ok(
+            unknown,
+            acct,
+            30 * MIN,
+            request(2, "q2"),
+            response(0, 0, 10_000),
+        ));
         // The switch is paid by the NEXT account, which runs it.
         turns.push(Turn::ok(
             switch,
@@ -762,28 +767,105 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
         ));
     }
     let mut tracker = ColdCacheLossTracker::new();
-    run(&turns, &mut tracker);
+    let (_, classes) = run(&turns, &mut tracker);
     let snapshot = tracker.snapshot();
-    // Every account has every cause: 35 x 3 = 105 series per family.
-    assert_eq!(snapshot.series.len(), ACCOUNTS * 3);
+    // Every account paid every cause (35 x 3 = 105 label sets unbounded), but
+    // only MAX_NAMED_ACCOUNTS are named: the rest are folded into `other`.
+    let named: BTreeSet<&str> = snapshot
+        .series
+        .iter()
+        .map(|series| series.account.as_str())
+        .filter(|account| *account != OTHER)
+        .collect();
+    assert_eq!(named.len(), MAX_NAMED_ACCOUNTS);
+    assert!(
+        snapshot
+            .series
+            .iter()
+            .any(|series| series.account == OTHER && series.agent == OTHER),
+        "the accounts beyond the bound are folded into other"
+    );
+    assert!(snapshot.series.len() <= (MAX_NAMED_ACCOUNTS + 1) * 3);
+    // Admission follows the order in which pairs first paid a loss: account i
+    // pays its gap loss, then its unknown loss, then (as the NEXT account) the
+    // switch of session i-1, so acct-00..acct-31 are named and acct-32..34 are
+    // folded. A named pair keeps its own series for every cause, including a
+    // loss it pays after the folding began (acct-00 pays the switch of the
+    // last session, the very last turn of the fixture), and the folded pair
+    // holds exactly what the three folded accounts paid: 3 causes x 3
+    // accounts = 9 turns, with 96 turns on the 32 named pairs.
+    let turns_of = |wanted: &str, cause: ColdCause| -> u64 {
+        snapshot
+            .series
+            .iter()
+            .filter(|series| series.account == wanted && series.cause == cause)
+            .map(|series| series.turns)
+            .sum()
+    };
+    for index in 0..MAX_NAMED_ACCOUNTS {
+        for cause in [ColdCause::Gap, ColdCause::Unknown, ColdCause::AccountSwitch] {
+            assert_eq!(
+                turns_of(&account(index), cause),
+                1,
+                "{} {cause:?}",
+                account(index)
+            );
+        }
+    }
+    for index in MAX_NAMED_ACCOUNTS..ACCOUNTS {
+        assert_eq!(
+            turns_of(&account(index), ColdCause::Gap),
+            0,
+            "{} is folded, not named",
+            account(index)
+        );
+    }
+    for cause in [ColdCause::Gap, ColdCause::Unknown, ColdCause::AccountSwitch] {
+        assert_eq!(turns_of(OTHER, cause), 3, "other {cause:?}");
+    }
 
     let mut text = PrometheusText::new();
     render_cold_cache_loss(&mut text, &snapshot);
     let text = text.finish();
     let sample_lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
-    assert_eq!(
-        sample_lines.len(),
-        ACCOUNTS * 3 * 3,
-        "three families of 105"
+    // LOSS-INV3: at most 300 series for CCL AS A WHOLE, the three families
+    // together, at the worst case of the fleet (35 accounts x 3 causes).
+    assert_eq!(sample_lines.len(), snapshot.series.len() * 3);
+    assert!(
+        sample_lines.len() <= MAX_SERIES,
+        "{} series across the three families",
+        sample_lines.len()
     );
     for family in [
         "ah_llm_proxy_cold_cache_turns_total",
         "ah_llm_proxy_cold_cache_write_tokens_total",
         "ah_llm_proxy_cold_cache_loss_input_token_equivalents_total",
     ] {
-        let count = sample_lines.iter().filter(|line| line.starts_with(family)).count();
-        assert!(count < 300, "{family} has {count} series");
+        assert!(sample_lines.iter().any(|line| line.starts_with(family)));
     }
+    // The fold drops nothing: the totals across series are exactly the sum of
+    // the losses of the cold turns, which the classifier reported turn by turn.
+    let cold_turns: Vec<_> = classes.iter().filter_map(cold).collect();
+    assert_eq!(cold_turns.len(), ACCOUNTS * 3);
+    assert_eq!(
+        snapshot.series.iter().map(|series| series.turns).sum::<u64>(),
+        cold_turns.len() as u64
+    );
+    assert_eq!(
+        snapshot.series.iter().map(|series| series.write_tokens).sum::<u64>(),
+        cold_turns.iter().map(|turn| turn.1).sum::<u64>()
+    );
+    // 70 turns of 10,000 5-minute tokens (10,000 * 1.25 - 10,000 * 0.1 =
+    // 11,500 each) and 35 of 10,000 1-hour tokens (10,000 * 2.0 - 10,000 *
+    // 0.1 = 19,000 each).
+    assert_eq!(
+        snapshot
+            .series
+            .iter()
+            .map(|series| series.loss_input_token_equivalents)
+            .sum::<f64>(),
+        70.0 * 11_500.0 + 35.0 * 19_000.0
+    );
     for line in &sample_lines {
         let labels = line
             .split_once('{')
@@ -816,4 +898,322 @@ fn test_an_empty_snapshot_renders_nothing_so_existing_expositions_are_unchanged(
     let mut text = PrometheusText::new();
     render_cold_cache_loss(&mut text, &ColdCacheLossSnapshot::default());
     assert_eq!(text.finish(), "");
+}
+
+// ---------------------------------------------------------------------------
+// LOSS-T-15: a real follow-up turn continues its predecessor
+// ---------------------------------------------------------------------------
+
+/// A conversation as the agent resends it: the system block, then
+/// `exchanges` finished user/assistant exchanges, then one new user message.
+/// Turn N+1 is turn N plus the assistant's answer and a new user message, so
+/// the cacheable prefix of N is the start of N+1 but N+1's second-to-last
+/// block is a different block (the case an equal-fingerprint rule misses).
+/// `edit_first` rewrites the first user message, as an agent that edits
+/// earlier context does.
+fn conversation(exchanges: usize, edit_first: bool) -> Vec<u8> {
+    let mut messages = Vec::new();
+    for index in 0..exchanges {
+        let first = if index == 0 && edit_first {
+            " (edited)"
+        } else {
+            ""
+        };
+        messages.push(json!({"role": "user", "content": [
+            {"type": "text", "text": format!("question number {index}{first}")}
+        ]}));
+        messages.push(json!({"role": "assistant", "content": [
+            {"type": "text", "text": format!("answer number {index}")}
+        ]}));
+    }
+    messages.push(json!({"role": "user", "content": [
+        {"type": "text", "text": format!("question number {exchanges}")}
+    ]}));
+    serde_json::to_vec(&json!({
+        "model": "claude-opus-4-7",
+        "system": [{"type": "text", "text": "You are a careful coding agent."}],
+        "messages": messages,
+    }))
+    .expect("conversation json")
+}
+
+#[test]
+fn test_a_real_follow_up_turn_is_a_continuation() {
+    let turns = vec![
+        // 0: the first turn of the conversation.
+        Turn::ok(
+            "s-follow",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+        // 1: a follow-up 6 minutes later (> 5) rewrites the whole cache: a gap
+        // loss of 10,000 * 1.25 - 10,000 * 0.1 = 11,500.
+        Turn::ok(
+            "s-follow",
+            "acct-a",
+            6 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+        // 2: a follow-up a minute later reads the cache: inside the lifetime, no loss.
+        Turn::ok(
+            "s-follow",
+            "acct-a",
+            7 * MIN,
+            conversation(2, false),
+            response(10_000, 500, 0),
+        ),
+        // 3: another follow-up after 13 idle minutes rewrites 4,000 tokens: a gap loss
+        // of 4,000 * 1.15 = 4,600 (the previous turn left a 5-minute write).
+        Turn::ok(
+            "s-follow",
+            "acct-a",
+            20 * MIN,
+            conversation(3, false),
+            response(0, 4_000, 0),
+        ),
+        // 4: the follow-up edits the first message (earlier content): a new
+        // prefix, the old cache could not have been read.
+        Turn::ok(
+            "s-follow",
+            "acct-a",
+            40 * MIN,
+            conversation(4, true),
+            response(0, 12_000, 0),
+        ),
+        // 5/6: the session moves to another account with the history intact:
+        // the account change explains the miss inside the lifetime.
+        Turn::ok(
+            "s-switch",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 8_000, 0),
+        ),
+        Turn::ok(
+            "s-switch",
+            "acct-b",
+            MIN,
+            conversation(1, false),
+            response(0, 8_000, 0),
+        ),
+    ];
+    let mut tracker = ColdCacheLossTracker::new();
+    let (entries, classes) = run(&turns, &mut tracker);
+
+    assert_eq!(not_loss(&classes[0]), Some(NotLossReason::FirstTurn));
+    assert_eq!(
+        cold(&classes[1]),
+        Some((ColdCause::Gap, 10_000, 11_500_000))
+    );
+    assert_eq!(not_loss(&classes[2]), Some(NotLossReason::CacheRead));
+    assert_eq!(cold(&classes[3]), Some((ColdCause::Gap, 4_000, 4_600_000)));
+    assert_eq!(not_loss(&classes[4]), Some(NotLossReason::NewPrefix));
+    assert_eq!(not_loss(&classes[5]), Some(NotLossReason::FirstTurn));
+    assert_eq!(
+        cold(&classes[6]),
+        Some((ColdCause::AccountSwitch, 8_000, 9_200_000))
+    );
+
+    // The reason the equal-fingerprint rule cannot see these: the ledger's
+    // `prefix_fingerprint` of a follow-up never equals its predecessor's.
+    assert_ne!(entries[0].prefix_fingerprint, entries[1].prefix_fingerprint);
+    assert_ne!(entries[1].prefix_fingerprint, entries[2].prefix_fingerprint);
+    // ... while the recorded chain tail of the follow-up holds it.
+    assert!(
+        entries[1]
+            .prefix_chain_tail
+            .contains(entries[0].prefix_chain_tail.last().expect("tip"))
+    );
+}
+
+#[test]
+fn test_a_ledger_without_the_fingerprint_chain_classifies_by_equal_fingerprints() {
+    // A ledger written before the chain tail existed: the field is absent
+    // from its JSON and reads as empty. A follow-up cannot then be matched,
+    // and is a new prefix, never an invented loss (LOSS-INV1); a resend of the
+    // same history still matches by equal fingerprints.
+    let ledger = AccountCacheLedger::in_memory();
+    let strip = |entry: AccountCacheLedgerEntry| {
+        let mut value = serde_json::to_value(&entry).expect("entry json");
+        value.as_object_mut().expect("object").remove("prefix_chain_tail");
+        serde_json::from_value::<AccountCacheLedgerEntry>(value).expect("old-format entry")
+    };
+    let first = strip(record(
+        &ledger,
+        &Turn::ok(
+            "s-old",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+    ));
+    assert!(first.prefix_chain_tail.is_empty());
+    let follow_up = strip(record(
+        &ledger,
+        &Turn::ok(
+            "s-old",
+            "acct-a",
+            6 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+    ));
+    let mut tracker = ColdCacheLossTracker::new();
+    tracker.observe(&first).expect("first");
+    let class = tracker.observe(&follow_up).expect("follow-up");
+    assert_eq!(not_loss(&class), Some(NotLossReason::NewPrefix));
+
+    let resend = strip(record(
+        &ledger,
+        &Turn::ok(
+            "s-old",
+            "acct-a",
+            12 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+    ));
+    let class = tracker.observe(&resend).expect("resend");
+    assert_eq!(cold(&class).map(|turn| turn.0), Some(ColdCause::Gap));
+}
+
+// ---------------------------------------------------------------------------
+// The live feed over a persisted ledger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_the_feed_rebuilds_its_counters_from_the_persisted_ledger() {
+    // LOSS-INV2 for CCL: a process that restarts replays its ledger file, so
+    // its counters carry on from what the earlier process reported, and the
+    // account tracker it rebuilt still sees a session's account change.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cold-cache-ledger.jsonl");
+    let send = |feed: &ColdCacheFeed, turn: &Turn<'_>| {
+        let credential = ResolvedCredential::resolve(None, Some(turn.account), &[]);
+        feed.record_at(
+            ObservedExchange {
+                session_id: turn.session,
+                credential: &credential,
+                origin_host: "api.anthropic.com",
+                method: "POST",
+                path: turn.path,
+                status: turn.status,
+                request_body: &turn.request,
+                response_body: &turn.response,
+                retry_after: None,
+                latency_ms: 0,
+            },
+            t0() + Duration::seconds(turn.at_secs),
+        )
+        .expect("record")
+    };
+    let first = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open");
+    assert!(first.snapshot().is_empty(), "nothing before any turn");
+    send(
+        &first,
+        &Turn::ok(
+            "s",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+    );
+    let class = send(
+        &first,
+        &Turn::ok(
+            "s",
+            "acct-a",
+            6 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+    );
+    assert_eq!(cold(&class).map(|turn| turn.0), Some(ColdCause::Gap));
+    let before = first.snapshot();
+    assert_eq!(before.series.len(), 1);
+    drop(first);
+
+    // Restart: the counters are rebuilt from the file before any new turn.
+    let second = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("reopen");
+    assert_eq!(second.snapshot(), before);
+    // The sequence continues and the session's account is remembered: the
+    // first turn after the restart, on another account, is a switch.
+    let class = send(
+        &second,
+        &Turn::ok(
+            "s",
+            "acct-b",
+            7 * MIN,
+            conversation(2, false),
+            response(0, 6_000, 0),
+        ),
+    );
+    assert_eq!(
+        cold(&class).map(|turn| turn.0),
+        Some(ColdCause::AccountSwitch)
+    );
+    let after = second.snapshot();
+    assert_eq!(after.series.len(), 2);
+    let lines = std::fs::read_to_string(&path).expect("ledger").lines().count();
+    assert_eq!(lines, 3, "the ledger appends, never truncates");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the ledger is owner-only");
+    }
+}
+
+#[test]
+fn test_a_torn_last_ledger_line_is_ignored_and_a_damaged_ledger_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.jsonl");
+    let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open");
+    let credential = ResolvedCredential::resolve(None, Some("acct-a"), &[]);
+    let (req, resp) = (conversation(0, false), response(0, 10_000, 0));
+    feed.record_at(
+        ObservedExchange {
+            session_id: "s",
+            credential: &credential,
+            origin_host: "api.anthropic.com",
+            method: "POST",
+            path: MESSAGES,
+            status: 200,
+            request_body: &req,
+            response_body: &resp,
+            retry_after: None,
+            latency_ms: 0,
+        },
+        t0(),
+    )
+    .expect("record");
+    drop(feed);
+    let good = std::fs::read_to_string(&path).expect("ledger");
+
+    // An unfinished write at the end (a crash) is ignored, and the next entry
+    // starts on its own line.
+    std::fs::write(&path, format!("{good}{{\"seq\":2,\"recorded_a")).expect("torn");
+    let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("torn tail ok");
+    drop(feed);
+    assert_eq!(read_ledger_file(&path).expect("readable again").len(), 1);
+
+    // A complete entry that only lacks its newline is an entry the counters
+    // already include: it is kept and terminated, not cut.
+    std::fs::write(&path, good.trim_end_matches('\n')).expect("unterminated");
+    let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open");
+    drop(feed);
+    assert_eq!(read_ledger_file(&path).expect("readable").len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).expect("ledger"), good);
+
+    // A damaged line in the middle is an error, and the file is untouched.
+    let damaged = format!("{good}not json\n{good}");
+    std::fs::write(&path, &damaged).expect("damaged");
+    let error = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect_err("refused");
+    assert!(error.to_string().contains("ledger line 2"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).expect("ledger"), damaged);
 }

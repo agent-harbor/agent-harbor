@@ -101,8 +101,8 @@ pub use services::{
 pub use shared::HostStateStore;
 pub use slot::{
     PlacedSlot, SLOT_UPDATES_PER_SECOND, STATUS_BAR_SLOT_LOCATION, SlotLocation, SlotUpdateCap,
-    StatusBarWidget, StatusWidgetAction, ThemeRole, clamp_frame_text, declared_status_bar_widgets,
-    place_slot, status_bar_widget_name,
+    StatusBarWidget, StatusWidgetAction, ThemeRole, clamp_frame_text, declared_panel_titles,
+    declared_status_bar_widgets, place_slot, status_bar_widget_name,
 };
 pub use timeseries::{QueriedPoint, StoredPoint, TimeseriesResult, TimeseriesStore};
 pub use webhook::{WEBHOOK_SIGNATURE_HEADER, WebhookError, verify_webhook};

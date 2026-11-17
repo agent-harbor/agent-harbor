@@ -57,7 +57,8 @@ ah milestone check [FILE] [OPTIONS]
 DESCRIPTION
   Verify milestone file integrity and completion gates. Runs four automated
   checks in sequence:
-  1. Structural lint (delegates to `ah lint`)
+  1. Structural lint (delegates to `ah lint`; its `spec-changes.record`
+     warnings are not printed, because gate 4 judges those records)
   2. Completed milestones have all deliverable checkboxes checked
   3. Verification criteria for completed milestones are met
   4. Completed milestones satisfy the per-entry specification approval policy

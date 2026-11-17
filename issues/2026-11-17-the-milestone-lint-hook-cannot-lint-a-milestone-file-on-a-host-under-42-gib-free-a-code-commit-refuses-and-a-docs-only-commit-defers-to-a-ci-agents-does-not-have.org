@@ -1,0 +1,77 @@
+#+TITLE: The milestone-lint hook cannot lint a milestone file on a macOS host under 42 GiB free: a commit with code refuses, and a docs-only commit defers to a CI that =agents= does not have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ f9ad72b2e4, landing the Q16 and VMP-M8 changes from a fresh landing workspace (=~/ah/vmp-q16=) on m4 (macOS), 2026-11-16, prek from the voice-campaign dev shell, =repro= 0.2.24
+  :area: =.pre-commit-config.yaml= (=milestone-lint=, =milestone-status-gate=), =scripts/hooks/ah_lint_gate.py= (=main=, =is_docs_only=, =binary_is_fresh=), =scripts/hooks/cargo_disk_guard.py= (=default_floor_gib=)
+  :END:
+
+* Observed
+
+  Two landings each staged code together with
+  =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=. =prek run
+  --files <staged>= ran the =milestone-lint= hook, which (code staged, so not
+  docs-only) calls =cargo_disk_guard.check= before =cargo build --locked -p
+  ah-cli --bin ah= and stopped:
+
+  #+begin_example
+  Lint milestone and plan files...............................................Failed
+  - exit code: 78
+    cargo disk guard: refusing to start a cargo build: 15 GiB free, at least 42 GiB required
+  #+end_example
+
+  (The second landing: "21 GiB free, at least 42 GiB required".) On macOS the
+  floor is Nix's =min-free= (32 GiB) plus =BUILD_HEADROOM_GIB= (10).
+
+  The only way such a change can be committed on that host is to split it: a
+  code commit without the milestone file (the hook is not selected at all),
+  then a docs-only commit with it. For the docs-only commit =main= builds
+  nothing and lints only with an =ah= in the target directory newer than every
+  tracked non-docs file; a landing workspace's target directory has never been
+  built, so =binary_is_fresh= is false and the hook prints "ah lint deferred:
+  ... CI lints every milestone file" and exits 0. =agents= has no CI (shared
+  instructions, "Product repos with an =agents= branch": "=agents=, which has
+  no CI, so run the gates locally"), so the milestone file reaches =agents=
+  linted by no binary built from the current rules. The reviewer linted it by
+  hand with the installed =ah= 0.6.17, which can predate the rules (the
+  staleness =ah_lint_gate.py= exists to prevent).
+
+  m4 is the fleet managers' host and is routinely under 42 GiB free (11-25 GiB
+  on 2026-11-16), so on it every milestone change either cannot be committed
+  with its code or lands unlinted.
+
+* Expected
+
+  Not specified as such. The hook's own comment states the intent: lint every
+  milestone file with an =ah= that cannot predate the rules it enforces, and
+  never start a build that endangers the host. The shared instructions require
+  local gates on =agents=, so "deferred to CI" is not a gate there.
+  Proposed: a milestone change on a host with too little disk for a cold
+  =ah-cli= build still gets linted by a current linter, or the commit is
+  refused with a remedy that does not require splitting the change.
+
+* Evidence
+
+  - Reviewer's prek logs (m4 session scratchpad, 2026-11-16 22:51 and
+    23:11-23:13): =q16-land/prek2.log=, =m8-prek.log=, =m8-prek2.log=, each
+    with the refusal above.
+  - Resulting commits on =agents=: a56862d70f (docs) + b84cf04206 (code),
+    96bc964396 (code) + 4437113166 (docs).
+  - =scripts/hooks/ah_lint_gate.py= =main=: the docs-only branch returns 0
+    after "ah lint deferred" when =binary_is_fresh= is false.
+
+* Suggested direction
+
+  Options, each with a cost: lint with a prebuilt =ah= from the binary cache
+  pinned to the commit's linter sources (needs a cache entry per linter
+  change); build only the linter crate rather than the whole =ah-cli= graph
+  (smaller, but still a build); or refuse the docs-only deferral on a branch
+  without CI (safe, but blocks the commit on small hosts).
+
+* Related
+
+  - issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-commit-and-no-hook-checks-free-disk-before-cargo.org (fixed: introduced the docs-only deferral and the disk floor this issue is about)
+  - issues/2026-11-06-pre-commit-clippy-and-milestone-lint-thrash-one-cargo-target-dir-so-a-commit-touching-rust-and-a-milestone-file-rebuilds-both-cold.org
+  - The prek hooks were also not installed in that landing workspace: issues/2026-11-17-prek-hooks-are-not-installed-in-a-repro-created-landing-workspace-so-git-commit-runs-none-of-agent-harbors-pre-commit-hooks.org

@@ -1020,8 +1020,12 @@ human yet: the design below is the agent's and is built as specified, so the
 operator can change it; the questions it raises for the operator are in
 `notes/manager-acp-host-questions.md`.
 
-**What the server owns.** The host (☐ planned:
-`crates/ah-rest-server/src/manager_acp_host.rs`) starts the agent process,
+**What the server owns.** The host
+(`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
+lifecycle is built and tested against doubles of the agent, the session
+recorder, the proxy's registry and the answer ledger; ☐ their production
+implementations and the install wiring for `manager.agent = "acp"` are
+planned) starts the agent process,
 watches it, restarts it, and shuts it down, and records the Manager session
 and its forks from the ACP stream it is the client of (below, "The Manager
 session and its forks are sessions"). It talks ACP over the process's stdio
@@ -1072,13 +1076,25 @@ already drive against both agents' mocks.
   a turn in flight, so its feeds and forks are serialized as the proxy-fed
   baseline host's are.
 - **Health and restart.** A process that exits, or a request that times out
-  (the feed limit, five minutes, and the fork turn's own limit), ends the
-  process and its baselines. The next spawn starts a new process and rebuilds
-  the baseline from the journal: the seed it is handed is the whole prefix, so
-  nothing else needs saving. A crash while forks are in flight fails those
-  spawns, as any failed spawn fails.
-- **Shutdown.** The server ends the process when it stops and when the Manager
-  is reinstalled; a process left by a previous run is found by its pid file in
+  (the feed limit, five minutes, and the fork turn's own limit, thirty
+  minutes), ends the process and its baseline: a feed or fork request at once,
+  failing its spawn; a fork turn's timeout at the next spawn, failing that
+  fork, so the other forks still running on the process are not cut off. A
+  fork turn that fails ends only its fork's session, as failed. The next spawn
+  starts a new process and rebuilds the baseline from the journal: the seed it
+  is handed is the whole prefix, so nothing else needs saving. A crash while
+  forks are in flight fails those spawns, as any failed spawn fails.
+- **Retirement waits for the forks.** A process retired for any reason (a
+  timeout, a failed feed, a seed that no longer extends its baseline) is
+  stopped, and its Manager session ended, when the last of its forks ends,
+  counting a fork still being opened; a process with no forks is stopped at
+  once. Every request other than a fork's
+  turn (starting the process, registering, closing a fork, stopping it) is
+  bounded by the feed limit, so a hung agent cannot hold up the spawns or the
+  shutdown.
+- **Shutdown.** The server ends the forks and every process when it stops and
+  when the Manager is reinstalled, and no spawn starts a process after it; a
+  process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 
 **The proxy's side** (agent-upgrades, 2026-11-16, Q3). Two proxy pieces are
@@ -1093,9 +1109,39 @@ needed and are built by a separate session (proxy-acp-feed), in
    one long-lived process's baseline and forks share one wrapper.
 
 The host is built against the mocks and the test-only stage meanwhile. The
-interface between the two (how the host names the baseline session to the
-wrapper, and how it learns that a feed turn was answered) is agreed through
-agent-upgrades, and recorded here when it is.
+interface between the two (agreed by proxy-acp-feed and the host's builder
+through agent-upgrades, 2026-11-16):
+
+- **The wrapper's role.** For claude-code-acp the wrapper is launched with
+  `--manager-feed '{"role":"host","state_dir":"<abs>"}'`: a role `host` with
+  no conversation, one state directory per process. agy's wrapper takes
+  `--prefix-normalization` with rules `agy_conversation_id` and
+  `agy_fork_notice` instead, and registers nothing.
+- **Registration, not first-seen.** After `session/new` and before the
+  baseline's first `session/prompt`, the host registers it with
+  `ah_domain_types::manager_feed::register_host_session` (the state
+  directory and `HostSession::Baseline { conversation }`), which writes
+  `<state_dir>/sessions/<uuid>.json` atomically, mode 0600; the host never
+  writes the file itself. The stage answers "Noted." only a top-level
+  `POST /v1/messages` (no `X-Claude-Code-Agent-Id`) whose
+  `X-Claude-Code-Session-Id` names a registered baseline, and forwards every
+  other request, including one sent before registration; a baseline that
+  cannot be registered therefore ends the process before it is fed. After
+  `session/fork` and before the fork's prompt the host registers
+  `HostSession::Fork { conversation, baseline }`, so the stage knows which
+  baseline's cache the fork read (`Active-Proxy.md` § Journal-feed turns,
+  "Cache warming"); a fork that cannot be registered still runs, as it is
+  forwarded all the same and only an earlier warm call is lost.
+  claude-code-acp gives each fork its own session id, which its requests
+  name (`e2e_claude_code_acp_fork_sessions_name_their_own_session`).
+- **The answer.** The host reads the wrapper's ledger,
+  `<wrapper out-dir>/synthesized-turns.jsonl`, for a `manager_feed_turn`
+  record whose `conversation` is the baseline's ACP session id, at or after
+  the feed's start; the ledger is the Manager session's, as the wrapper is
+  its launch's. Records of other kinds (`prefix_normalization`) are skipped.
+- ☐ Fleet mode: the registration is a file on the device, and the fleet
+  proxy's capture session refuses role `host`; the host runs claude-code-acp
+  through a local wrapper only.
 
 The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
 (mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
@@ -1126,7 +1172,13 @@ which we should have suitable UI."
   session; it has no native terminal recording, which the viewers already
   show for a session that lacks one. A feed turn is one of its turns. A new
   baseline (a seed that no longer extends it, or a restarted process) is a new
-  Manager session, as the journal it holds starts over.
+  Manager session, as the journal it holds starts over. One process holds one
+  baseline (agent-upgrades, 2026-11-16): a seed that no longer extends the
+  baseline ends the process and starts another, so the process, its baseline
+  and the Manager session (the session its `ah agent start` launch registers)
+  always coincide, and its capture directory, account and session row are
+  never split between baselines. The cost is one agent start-up per rolling
+  restart.
 - **Each fork is a forked sub-agent of it**, through the model every session's
   sub-agents use, not a Manager special case: a session of its own whose
   parent is the Manager session (`parentSessionId`, and `parent_session_ids`

@@ -12,7 +12,9 @@
 //!
 //! - [`field`]: which form controls are payment, identity or address fields;
 //! - [`driver`] and [`cdp`]: the page, and a driver for a real Chromium over
-//!   the DevTools Protocol;
+//!   the DevTools Protocol on the browser's debugging pipe;
+//! - [`browser`]: the surface browser's command line and its debugging pipe,
+//!   never a debugging port (APR-AREQ6);
 //! - [`guard`]: [`guard::GuardedSurface`], the only way an agent's action
 //!   reaches the page. It never types into a sensitive field, and, given a
 //!   [`guard::PaymentAuthority`] (built after the session's payment grant was
@@ -25,9 +27,12 @@
 //! `ah-rest-server`; the window identity that keeps the surface out of every
 //! recording is in `ah-screen-activity`.
 
-#![forbid(unsafe_code)]
+// Unsafe code is refused everywhere but the two functions of [`browser`] that
+// place the debugging pipe on a child's file descriptors.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod browser;
 pub mod cdp;
 pub mod completion;
 pub mod driver;
@@ -37,7 +42,8 @@ pub mod payment;
 #[cfg(feature = "test-support")]
 pub mod testkit;
 
-pub use cdp::CdpPageDriver;
+pub use browser::{BrowserError, SurfaceBrowser, SurfaceBrowserLaunch};
+pub use cdp::{CdpConnection, CdpPageDriver};
 pub use driver::{ClickTarget, DriverError, PageDriver};
 pub use field::{FieldClass, FieldDescriptor, PaymentField, classify};
 pub use guard::{

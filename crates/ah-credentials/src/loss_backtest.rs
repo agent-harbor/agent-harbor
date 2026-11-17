@@ -135,6 +135,25 @@ impl BacktestReport {
             .sum()
     }
 
+    /// The unspent shares of the windows that were never limited and left
+    /// more than `threshold` unspent, largest first (LD-1 fixes the spec's
+    /// threshold at [`LOSS_THRESHOLD`]; 0.0 asks for any unspent share, which
+    /// is what the EWS2 baseline's "ended below 100% and never limited"
+    /// counts, LD-7). It reads the shares the detector reported for `Loss`
+    /// and `Spent` windows, so it recomputes no outcome; a `Spent` window
+    /// ended by a claim is included, and the recording has none.
+    pub fn never_limited_unspent_above(&self, threshold: f64) -> Vec<f64> {
+        let mut shares: Vec<f64> = self
+            .windows
+            .iter()
+            .filter(|w| matches!(w.ended.outcome, Outcome::Loss | Outcome::Spent))
+            .filter_map(|w| w.ended.unspent)
+            .filter(|share| *share > threshold + 1e-9)
+            .collect();
+        shares.sort_by(|a, b| b.total_cmp(a));
+        shares
+    }
+
     /// The reachable share of the baseline: this report's windows without the
     /// unreachable ones (LOSS-X1, "how much of the loss was reachable").
     pub fn without_unreachable(&self) -> BacktestCounts {
@@ -402,11 +421,11 @@ mod tests {
     //! against the raw fixture by an independent script (see the research
     //! report `docs/research/2026-11-16-ULL-Backtest-EWS2.md`).
     //!
-    //! DIFFERENCE FROM THE SPEC: LOSS-AREQ1 and LOSS-T-13 say 7 loss windows
-    //! at the 5% threshold. The recording has 7 windows that ended below 100%
-    //! and were never limited, but three of them left only 4%, 3% and 1%
-    //! unspent, so 4 are loss windows at 5%. The numbers below are 4, not 7,
-    //! on purpose; the spec decision is open (milestone LSM5, Notes).
+    //! The recording has 7 windows that ended below 100% and were never
+    //! limited, but three of them left only 4%, 3% and 1% unspent, so 4 are
+    //! loss windows at the 5% threshold (LD-1). The spec says 4 of 47 since
+    //! the manager's amendment LD-7 (2026-11-16); the 7 is the count at any
+    //! unspent share.
 
     use super::*;
     use crate::replay::recorded_fixture_path;

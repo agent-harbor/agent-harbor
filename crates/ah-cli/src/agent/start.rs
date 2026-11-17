@@ -5052,6 +5052,32 @@ impl AgentStartArgs {
         }
     }
 
+    /// Whether this launch's LLM traffic passes through the session's
+    /// shielding proxy, the transparent-capture wrapper (Department SaaS
+    /// Connectors M7f): not behind the remote LLM proxy's device relay, which
+    /// does not shield, and not when capture is off for the launch.
+    fn llm_traffic_route(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> crate::agent::extras_launch::LlmTrafficRoute {
+        use crate::agent::extras_launch::LlmTrafficRoute;
+        if self.remote_llm_proxy.is_some() {
+            return LlmTrafficRoute::Unshielded {
+                why: "the agent's LLM traffic goes through the remote LLM proxy's device relay, \
+                      which applies no shield patterns"
+                    .to_string(),
+            };
+        }
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            return LlmTrafficRoute::Unshielded {
+                why: "transparent request capture is off for this launch, so the agent is not \
+                      wrapped in the session's llm-api-proxy"
+                    .to_string(),
+            };
+        }
+        LlmTrafficRoute::ShieldingProxy
+    }
+
     /// Whether this launch wraps the agent with transparent request capture.
     ///
     /// Capture is on by default; the decision, its opt-outs and the launches
@@ -5548,7 +5574,28 @@ impl AgentStartArgs {
         // relay instead, whatever `--no-monitoring` says. The relay is a
         // wrapper with an `--out-dir` like the capture wrapper, which the
         // sandbox arms make visible to it.
+        // Department SaaS Connectors M7f: patterns this launch's connectors
+        // declared (exported by `apply_launch_extras`) must reach a shielding
+        // proxy. Every route below that does not build the capture wrapper
+        // with them refuses the launch instead of running it unshielded.
+        let department_shield_patterns =
+            crate::agent::extras_launch::exported_department_shield_patterns();
+        let refuse_unshielded = |why: &str| -> anyhow::Error {
+            anyhow::anyhow!(
+                "refusing to launch: this launch's connectors declare shield_patterns {:?}, \
+                 which run in the session's LLM proxy, but {why}; the connectors' data would \
+                 reach the provider untokenized",
+                department_shield_patterns
+            )
+        };
         if let Some(remote) = &self.remote_llm_proxy {
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "the agent runs behind the remote LLM proxy's device relay, which applies \
+                     no shield patterns",
+                ));
+            }
             // Boxed: this future is inlined into every caller of this function
             // and from there into `ah`'s entry future, whose debug-build frame
             // sits within a few kilobytes of the entrypoint stack
@@ -5667,6 +5714,13 @@ impl AgentStartArgs {
         // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
         ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "transparent request capture is off for this launch, so no llm-api-proxy \
+                     wraps the agent",
+                ));
+            }
             return Ok((prepared, false, None));
         }
         if codex_placeholder_capture {
@@ -5737,6 +5791,14 @@ impl AgentStartArgs {
             shield_secrets_file,
         }) = wrapped
         else {
+            // M7f: not with connector data to shield, though.
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "no transparent capture wrapper (the session's llm-api-proxy) could be built \
+                     on this host for this agent",
+                ));
+            }
             if let Some(flag) = self.required_proxy_stage_flag() {
                 Self::release_host_home_projections_of_this_process().await;
                 anyhow::bail!(
@@ -5756,6 +5818,23 @@ impl AgentStartArgs {
             );
             return Ok((prepared, false, None));
         };
+        // M7f: the wrapper's command line must carry every pattern; a wrapper
+        // built without them would run the session unshielded.
+        // Only the wrapper's own options count, not the agent's arguments
+        // after `--`.
+        let wrapper_options: Vec<&String> =
+            proxy_args.iter().take_while(|arg| arg.as_str() != "--").collect();
+        let carried: Vec<&str> = wrapper_options
+            .windows(2)
+            .filter(|pair| pair[0] == "--shield-department-pattern")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        if department_shield_patterns.iter().any(|name| !carried.contains(&name.as_str())) {
+            Self::release_host_home_projections_of_this_process().await;
+            return Err(refuse_unshielded(
+                "the capture wrapper's command line does not carry them",
+            ));
+        }
         // RLP-AREQ2 and decision Q108: the device CA read above, its key
         // handed to the wrapper on a pipe in the wrapper's output directory.
         let proxy_args = match &device_ca {
@@ -13023,6 +13102,9 @@ impl AgentStartArgs {
         };
 
         let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+        // M7f: no department patterns unless this launch's connectors declare
+        // them below; a previous launch in this process leaves none behind.
+        extras_launch::export_department_shield_patterns(&[]);
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
         // effective Extra set INSIDE the executor where the agent runs (see
@@ -13062,6 +13144,16 @@ impl AgentStartArgs {
             tracing::info!(target: "ah::agent::extras", "{note}");
         }
 
+        // Department SaaS Connectors M7f (decision E): the connectors'
+        // `shield_patterns` run in the session's LLM proxy. Resolved here,
+        // before anything is materialized or injected: an unknown pattern name
+        // refuses the launch, and so does a launch whose LLM traffic does not
+        // pass through the shielding proxy while a connector declares one.
+        let department_shield_patterns = extras_launch::department_shield_for_launch(
+            &resolved,
+            &self.llm_traffic_route(agent_software),
+        )?;
+
         let caps = agent_software.extra_translation_capability();
         let version = caps.verified_version;
         let root = config.working_dir.clone();
@@ -13093,6 +13185,25 @@ impl AgentStartArgs {
 
         for diagnostic in &materialized.unsupported {
             tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+        }
+        // The capture wrapper's command line carries them to the proxy
+        // (`secret_shielding_launch_args`), and the wrapper step refuses the
+        // launch if it cannot build a wrapper that does
+        // (`prepare_agent_command_with_optional_request_capture`).
+        debug_assert_eq!(
+            materialized.department_shield_patterns,
+            department_shield_patterns
+        );
+        extras_launch::export_department_shield_patterns(&department_shield_patterns);
+        if !department_shield_patterns.is_empty() {
+            tracing::info!(
+                target: "ah::agent::extras",
+                patterns = ?department_shield_patterns
+                    .iter()
+                    .map(|pattern| pattern.name())
+                    .collect::<Vec<_>>(),
+                "Connector shield patterns passed to the session's LLM proxy"
+            );
         }
 
         // Effective-set provenance for audit (names, versions, credential
