@@ -1656,12 +1656,12 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: The connector server (`ah-mcp-connector`) (status; new item "Where it is found"); The interceptor; Implementation; Key Integration Tests
       summary: Decision S (approved 2026-11-15; this text is not approved). `ah-mcp-connector` ships in the directory of the `ah` executable in every distribution (Nix, native Linux packages in the versioned payload directory with no `/usr/bin` launcher, portable tarballs, Homebrew `libexec/`, the `cli/` directory of the app bundles and installers). For a built-in connector (one the shipped `ah-lib` provides and no installed Extension shadows) the Connector Tool Gateway resolves the bare `ah-mcp-connector` only in the directory of its own `ah` executable's canonical path (beside the real binary; the directory of a link to it is a `PATH` directory such as Homebrew's shared `bin/` and is not consulted, a review amendment of 2026-11-17), never on `PATH`, with no environment override; a missing file refuses the connector with an error naming it and the paths looked at, before the daemon is reached. An installed (third-party) Extension's command, even the bare name, keeps the ordinary `PATH` resolution. The launch still passes the declared command unchanged; the gateway decides the program from its own store lookup. Packaged builds have no `test-hooks`, and `scripts/verify-package-completeness.sh` fails a binary that serves the `fixture` connector.
-      commits: uncommitted (the committing reviewer fills in the SHA)
+      commits: d019841cbf
       approval: pending
     - spec: specs/Packaging.md
       sections: Package Components (row and paragraph); Packaged Component Upgrade Stance (row); Portable Tarballs; the macOS app layout; the Nix-built macOS app (`Contents/Resources/cli/`); the Windows installer layout and activation store
       summary: Decision S (approved 2026-11-15; this text is not approved). Adds `ah-mcp-connector` to the package components: every package installs it beside `ah` as it installs `oq` (the Nix `ah` derivations build it with `ah` and their postInstall fails without it; `ah-mcp-connector-portable`, static musl with no build channel, serves the native Linux packages, portable tarballs and Electron Linux payload of both channels; the cargo-built payloads build it in the `build-cli-*` recipes), with no `/usr/bin` launcher or Homebrew `bin/` link; packaged builds have no `test-hooks`, checked by `verify-package-completeness.sh` and, in the release, `just verify-portable-ah-mcp-connector`. A stance row: session-scoped, started per connector by the gateway from beside the `ah` running it, a running server keeps its version until its session restarts it. The layout trees list the file.
-      commits: uncommitted (the committing reviewer fills in the SHA)
+      commits: d019841cbf
       approval: pending
 
 *** Verification
