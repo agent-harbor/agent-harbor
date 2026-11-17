@@ -32,7 +32,10 @@ esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 destination="$root/target/x86_64-unknown-linux-gnu/release"
-binaries=(ah ah-fs-snapshots-daemon llm-api-proxy)
+# oq, the bundled Org query/schema CLI (`ah` names it in AH_OQ_BIN), links no
+# Agent Harbor crate and so has no build channel: both channels ship
+# `oq-portable`.
+binaries=(ah ah-fs-snapshots-daemon llm-api-proxy oq)
 outputs=()
 if [[ "$mode" == stage ]]; then
   # The builds take hours between them and each may trigger an automatic garbage
@@ -44,6 +47,7 @@ fi
 
 for binary in "${binaries[@]}"; do
   attribute="${binary}-portable${suffix}"
+  [[ "$binary" == oq ]] && attribute=oq-portable
   if [[ "$mode" == inspect ]]; then
     derivation="$(nix eval --raw ".#${attribute}.drvPath")"
     printf '%s\t%s\n' "$attribute" "$derivation"
