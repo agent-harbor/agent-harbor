@@ -1106,6 +1106,7 @@ fn gui_entry(software: AgentSoftware, source: &str) -> RecoveryCapability {
 fn build_entries() -> Vec<RecoveryCapability> {
     vec![
         claude_native(),
+        claude_native_2_1_322(),
         acp_entry(AgentSoftware::Claude, "claude-code-acp"),
         codex_native(),
         codex_native_0_154_0(),
@@ -1266,6 +1267,64 @@ fn claude_native() -> RecoveryCapability {
     ];
     entry.revision += 1;
     entry.disposition = supported_by_native_resume_history_matrix();
+    entry
+}
+
+/// Claude Code 2.1.322, the dev shell's since cffd334524: the 2.1.312
+/// entry's identity, recipe and code-stated declarations. On 2.1.322,
+/// `claude --help` states the same options the recipe renders (`--resume`,
+/// `--session-id`, `--model`, `--permission-mode`,
+/// `--dangerously-skip-permissions`); a `--session-id` launch against the
+/// mocked LLM wrote its transcript at the store the entry names; and the
+/// native resume history matrix proves the resume of an imported session,
+/// whose dangling call the production writer drops as the entry declares. A
+/// Stop hook fired at the end of a mocked-LLM turn. The live-upgrade fields
+/// and the wake evidence the lab measured on 2.1.312 are not measured on
+/// 2.1.322.
+///
+/// The dangling-call behavior stays the agent's `DropDanglingCall`, which
+/// the domain function and the writer follow, but its evidence is
+/// undeclared: resumed with an unanswered `tool_use` in its own transcript,
+/// 2.1.322 (and 2.1.312) closed the call itself with an error `tool_result`
+/// instead of dropping it (issues/2026-11-16-the-registry-dangling-tool-call-
+/// declarations-predate-the-tested-agent-versions.org).
+fn claude_native_2_1_322() -> RecoveryCapability {
+    let mut entry = version_entry(
+        claude_native(),
+        "2.1.322",
+        supported_by_native_resume_history_matrix(),
+    );
+    // The 2.1.312 entry already names the matrix as a source.
+    entry.sources.pop();
+    entry.sources.push(s(
+        "claude 2.1.322 --help (2026-11-17): the options the recipe and the identity use \
+         (-r/--resume, --session-id, --model, --permission-mode, \
+         --dangerously-skip-permissions) read as on 2.1.312; a `claude -p --session-id <uuid>` \
+         turn against the mocked LLM wrote $CLAUDE_CONFIG_DIR/projects/<slug>/<uuid>.jsonl",
+    ));
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 2.1.312 only; unmeasured on 2.1.322");
+    entry.completion.turn_end_signal =
+        declared("the Stop hook (verified, 2.1.322: it fired at the end of a mocked-LLM turn)");
+    entry.dangling_tool_calls.evidence = Declared::undeclared(
+        "measured on 2.1.322 (mock LLM, 2026-11-17): resumed with an unanswered tool_use in its \
+         transcript, claude closed the call itself with an is_error tool_result \
+         (`[Tool call interrupted: the session ended before this call's result was recorded, \
+         ...]`) rather than dropping it; the declared behavior awaits the registry's dangling \
+         re-measurement",
+    );
+    let declaration = &mut entry.live_upgrade;
+    declaration.idle_prompt = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.turn_end_report = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.sub_agent_report = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.background_store = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.watcher_classes = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.quirks = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "2.1.322 (native resume by test_session_supervision_native_resume_history_matrix)",
+    );
     entry
 }
 
