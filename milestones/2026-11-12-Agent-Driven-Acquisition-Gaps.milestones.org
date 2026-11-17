@@ -378,6 +378,57 @@ Serves APR-AREQ3 and APR-AREQ5.
   file: crates/ah-rest-server/tests/approval_surfaces.rs
   status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
+*** Notes
+- The real-Chromium tests failing on home-pc (8 in =guard_real_chromium=, 4
+  in =binary(approval_surfaces)=, on clean =051abf41f= too) were caused by the
+  desktop keyring, not by Agent Harbor code. Re-verified 2026-11-17.
+  - The host's GNOME login keyring is locked. A Chromium started without
+    =--password-store=basic= asks the Secret Service to unlock it before it
+    opens its cookie store. =dbus-monitor= shows =ReadAlias=, =Unlock= on
+    =collection/login=, then =Prompt=, and no =Completed=. Every request
+    waits for the cookie store. The net-log shows the main-frame request stop
+    after =COMPUTED_PRIVACY_MODE=, with its TCP connection made: a raw
+    loopback server logs the accept and 0 bytes. That is the "connects but
+    sends no request" of the original report.
+  - The issue's hand reproduction (=--dump-dom= against a loopback server)
+    still hangs today with the test's old flags. That holds also outside
+    =ah-command-relay=, with =systemd-run --user= and no =LD_PRELOAD=, so
+    the relay was not the cause. Adding =--password-store=basic= alone makes
+    it load at once.
+  - The flag entered with AQ9's pipe-driven launch: =surface_browser_args=
+    in =crates/ah-approval-surface/src/browser.rs=, added in =1c07c98af0= and
+    landed in =6855db174d=. The old =testkit::Browser= did not pass it, and
+    the debugging pipe and the attach timeout played no part. AQ4 passing on
+    2026-11-13 fits a keyring that was unlocked then.
+  - Mutation shown: with that flag removed, all 8 page tests of
+    =guard_real_chromium= fail with "the start page did not load … the fixture
+    shop received no request at all". The new unit test
+    =the_command_line_keeps_the_browser_off_the_desktop_keyring= fails too.
+    Restored, they pass.
+- A second, unrelated flake turned up during the re-verification. The test
+  runner gives each run a fresh =XDG_CACHE_HOME=, so the first Chromium of a
+  run builds the fontconfig cache before it answers. That took 15 to 30 s on
+  the loaded host, measured at 29.9 s cold and 0.8 s warm. Against the
+  testkit's 30 s attach wait, it failed the first test of a run, once in each
+  crate: =a_field_that_changed_after_it_was_classified_receives_nothing= and
+  =a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met=, with
+  "did not answer in time". =testkit::TEST_ATTACH_WAIT= is now 120 s.
+- The testkit's =wait_for_start_page= replaces the three silent wait loops.
+  A page that never loads now fails with what the page shows and how many
+  requests the shop received, not a later =NoSuchElement= or
+  =InsecureOrigin=. =a_start_page_that_never_loads_is_reported_as_such=
+  covers it.
+- Runs on =origin/agents= =72c11a36f5=, before the change:
+  - =just test-rust-package ah-approval-surface=: 32 of 32 passed in the
+    first run, and 31 of 32 in the second (the fontconfig flake).
+  - =binary(approval_surfaces)=: 6 of 7 passed in the first run (the
+    fontconfig flake), and 7 of 7 in the second, the first test at 32.3 s.
+- Runs with the change:
+  - =ah-approval-surface=: 34 of 34 passed, twice. The first test took 11.7 s and
+    17.7 s, under the new wait.
+  - =binary(approval_surfaces)=: 7 of 7 passed, twice. The first test took
+    17.2 s and 16.0 s.
+
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
 :status: completed
@@ -1012,8 +1063,8 @@ Also run and passing 2026-11-15 (not named above):
 - Not passing here, and not caused by this change (reproduced on clean
   =origin/agents= =051abf41f=, 2026-11-15): =just test-rust-package
   ah-approval-surface= 27 run, 19 passed, 8 failed, all in
-  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail:
-  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail. The cause,
+  a locked desktop keyring, is in AQ4's Notes; that issue was closed on 2026-11-17.
 - =nix develop -c prek run --files <every changed and new file>=,
   2026-11-15: clippy (touched packages and their dependents), cspell, the
   milestone and Markdown linters, prettier and the SPDX check passed;
@@ -1151,8 +1202,9 @@ Also run and passing 2026-11-15 (not named above):
   vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
   =origin/agents= tree too (reproduced 2026-11-15:
   =ah-approval-surface= 8 of 27 and =binary(approval_surfaces)= 4 of 4 fail
-  there as here), so AQ4's verification of them is not re-confirmed by AQ8:
-  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+  there as here), so AQ4's verification of them is not re-confirmed by AQ8.
+  The cause was the host's locked desktop keyring. The issue was closed on
+  2026-11-17, and the tests pass again (AQ4 Notes).
 
 ** AQ9: Only the person decides a request or drives its surface
 :PROPERTIES:
