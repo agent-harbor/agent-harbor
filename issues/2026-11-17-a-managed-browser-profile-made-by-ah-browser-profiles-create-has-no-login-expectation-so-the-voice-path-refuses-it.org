@@ -1,0 +1,65 @@
+#+TITLE: A managed browser profile made by =ah browser-profiles create= and signed in by hand has no login expectation, so the voice path refuses it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: VMP-M7 option O1 on m1-mini (macOS, arm64), 2026-11-17: the managed profile =gemini=, created with =ah browser-profiles create gemini= and signed in to gemini.google.com in the installed Google Chrome 157.0.8103.79 on =<base>/gemini/browsers/chromium=; code read at agent-harbor =agents= @ b357ec2cae
+  :area: crates/ah-cli/src/browser_profiles/commands.rs (=cmd_create=, =cmd_login=, =sync_profile_metadata_from_cookies=), electron-app/src/main/browser-automation/voice/managed-profile.ts (=resolveManagedProfile=), specs/Agent-Browsers/Agent-Browser-Profiles.md, specs/Voice-Backend-System.md "Profile and login"
+  :END:
+
+* Observed
+
+  - =cmd_create= writes =metadata.json= with an empty
+    =login_expectations= list and no =authenticated_origins=.
+  - The only code that adds a login expectation or an authenticated origin
+    is =sync_profile_metadata_from_cookies=, and its only caller is the
+    cookie import (=import-cookies=). =cmd_login= (=ah browser-profiles
+    login=), as read, does not update =metadata.json=.
+  - The voice path's =resolveManagedProfile= counts a service as available
+    only when =metadata.json= lists its origin, and otherwise throws
+    =ManagedProfileNotAuthenticated= ("metadata.json has no login expectation
+    or authenticated origin for …"). The O1 profile was made by
+    =ah browser-profiles create= and signed in by hand, so its
+    =metadata.json= has no such entry, and the voice path refuses it for
+    Gemini, although its =Default/Cookies= held a Google session (50 rows,
+    39 of them Google's).
+  - So a profile made by the supported command and then signed in by hand,
+    in the browser on its own directory, cannot be used by the voice path.
+    The O1 probe went round the refusal by copying the profile with
+    =copyManagedSessionStore= directly, and on that copy gemini.google.com
+    read as signed in.
+
+* Expected
+
+  - specs/Agent-Browsers/Agent-Browser-Profiles.md describes
+    =loginExpectations= as per-site discovery hints, and "Login Acquisition
+    Workflow", step 6, persists the confirmed session into the managed
+    profile. A profile whose session was confirmed should then be
+    discoverable for that service.
+  - specs/Voice-Backend-System.md, "Profile and login": the service counts
+    as available when the profile's metadata has a login expectation or
+    authenticated origin for it. That rule holds only if every supported
+    way of signing a profile in records one.
+
+  Proposed, for a human to decide: =ah browser-profiles login= (and any
+  later macOS sign-in flow, see the related issue) records the login
+  expectation and authenticated origin once the adapter's =verifyLogin=
+  confirms the session, as the import already does from its cookie check;
+  and the voice path's refusal says which command records it.
+
+* Evidence
+
+  - =git show agents:crates/ah-cli/src/browser_profiles/commands.rs=:
+    =cmd_create= (=login_expectations: Vec::new()=), =cmd_login=, and the one
+    call of =sync_profile_metadata_from_cookies= in the import path.
+  - =electron-app/src/main/browser-automation/voice/managed-profile.ts=
+    =resolveManagedProfile=: the =loginExpectations= and
+    =authenticatedOrigins= read, and the refusal.
+  - m1-mini =~/.local/state/vmp-m7-o1-probe.sh= and the plan's VMP-M7
+    Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)".
+
+* Related
+
+  - issues/2026-11-17-macos-has-no-supported-flow-to-sign-a-managed-browser-profile-in-to-google-so-the-voice-browser-can-use-the-session.org
+  - issues/2026-10-21-browser-profiles-discover-reports-a-session-for-any-cookie-on-a-provider-domain.org
