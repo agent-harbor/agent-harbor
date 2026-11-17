@@ -211,7 +211,8 @@
 
 ** M4a: The command supervisor's re-exec is not interposed on (interim, PM-6)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :landed: b8e52efaffb (agents, fix(command-trace): do not interpose on the command supervisor re-exec)
    :depends_on: M2
    :END:
 
