@@ -1740,6 +1740,31 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+☐ Proposed (operator, 2026-11-18). How long a Manager event fork lives
+([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # 0: each event gets a fresh fork (the 2026-11-13 design)
+max-tokens-in-fork = 100000     # a fork whose context reaches this takes no further event
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`), counted from
+  the fork's creation (☐ Open: or from its last event). `0s` is the default and
+  reproduces exactly one fresh fork per event. Above zero, an idle fork younger
+  than the TTL takes the Manager's next event; a busy one does not (☐ Proposed).
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count of the fork's context;
+  read only when the TTL is above zero. Default `100000` (☐ Proposed).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 

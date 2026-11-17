@@ -23,8 +23,9 @@ initiatives, keeps the fleet supplied and healthy, and watches every campaign fo
 duplicated or conflicting work; and a **campaign manager**, which drives one
 milestones campaign to completion across the fleet's executors. Their durable state
 stays external. Under the operator decision of 2026-11-13 neither runs as a long-lived
-session: each event spawns a Manager session seeded from the journal (FM-AREQ25),
-which the operator can see on the dashboard and talk to directly. _Superseded: "Both
+session: each event is processed by an event fork seeded from the journal (FM-AREQ25;
+how long a fork may go on taking events is a knob, and at its default `0` each event
+gets a fresh fork, operator decision of 2026-11-18), which the operator can see on the dashboard and talk to directly. _Superseded: "Both
 run as long-lived, aliased sessions … either session can be compacted or rebuilt at
 any time"; a Manager session is never compacted (FM-AREQ24)._
 
@@ -244,34 +245,83 @@ reset and recovers on the next spawn
 _Superseded: until 2026-11-13 this restarted the long-lived canonical Manager session
 when its context reached its token budget._
 
-### FM-AREQ25: Each event spawns a Manager session from the journal (`--loop smart`)
+<a id="fm-areq25"></a>
+<a id="fm-areq25-each-event-spawns-a-manager-session-from-the-journal---loop-smart"></a>
 
-There is **no long-lived Manager session** (operator decision, 2026-11-13). Every
-event spawns a fresh Manager session seeded from the Manager context (FM-AREQ22):
+### FM-AREQ25: Events are processed by event forks seeded from the journal; how long a fork lives is a knob (`--loop smart`)
+
+There is **no long-lived Manager session that accumulates events** (operator
+decision, 2026-11-13). Every event is processed by an **event fork**: a
+Manager session made from the Manager context (FM-AREQ22) by the agent's
+mechanism (§ How a Manager Session Is Made), with the event's prompt after
+the seed. The events are:
 
 - an inbox item coming due for evaluation;
-- an operator message (FM-AREQ27 keeps a back-and-forth in one session);
+- an operator message in a Manager conversation (FM-AREQ27 and
+  § Manager Conversations decide which fork continues a conversation);
 - a proactive wake, such as examining a stalled task, deciding whether a raised
   question can be resolved without involving the developer, or adjudicating a step
   transition;
 - a distillation step (FM-AREQ28).
 
-In `--loop=smart`, the deterministic loop driver owns the phase sequence and spawns a
-Manager session at each decision point. A spawned session does its investigation, its
-tool calls and its reading in its own history, which no later session inherits, and
-concludes by writing at most one or a few short entries to the Manager Journal. It
-ends when its work is done.
+That every event needs a fresh fork is **not proven** (operator, 2026-11-18).
+Two knobs describe how long a fork lives, so the design can be compared by
+experiment ([Configuration.md → `[manager]`](Configuration.md#manager-section)):
 
-The operator's reasoning: "I'm not even sure we need the long running session. An
-event comes in, we spawn a new manager session from the journal. It may choose to
-write entries in the journal, so the next spawned session will be spawned with the
-new entries. Our goal is just to ensure that when we spawn sessions, they get a
-cached prefix. We can confirm this empirically with controlled tests with scenario
-files and live metrics from the production fleet."
+- **`manager-event-forking-ttl`** (a duration; default `0s`): how long an
+  event fork may go on taking further events after it was made.
+- **`manager-max-tokens-in-fork`** (a token count; default `100000`): a fork
+  whose context has reached this size takes no further events.
+
+With `manager-event-forking-ttl = 0` **each event gets a fresh fork**, exactly
+the design of 2026-11-13: a fork processes its one event and ends. With a TTL
+above 0, a fork that has finished an event stays alive and the next event of
+the same Manager is delivered to it as a new turn, until the TTL expires or the
+fork reaches `manager-max-tokens-in-fork`; the event after that gets a fresh
+fork seeded from the latest journal. The default is `0` because every cache
+measurement and every decided mechanism (FM-AREQ35..FM-AREQ37) was taken on
+fresh forks; a TTL above 0 is the experiment, compared on cost per event,
+cache-read share and decision quality before any default changes.
+
+Whatever its lifetime, a fork's history is not the Manager's memory; the
+journal is (FM-AREQ22). Every event's prompt, the first and each later one a
+long-lived fork receives, tells the fork to record its outcome in at most one or
+a few short journal entries before it ends its turn, so a fork that is dropped
+at any point loses nothing the next fork needs. Seeding from the journal stays
+frequent: a fork never outlives its TTL, every fresh fork is seeded from the
+latest journal, and an event delivered to a live fork carries the journal
+entries appended since that fork's seed or its previous event
+([Event forks and their lifetime](#event-forks-and-their-lifetime)).
+
+In `--loop=smart`, the deterministic loop driver owns the phase sequence and
+raises an event at each decision point. An event fork does its investigation,
+its tool calls and its reading in its own history, which no fresh fork
+inherits.
+
+The operator's reasoning (2026-11-13): "I'm not even sure we need the long
+running session. An event comes in, we spawn a new manager session from the
+journal. It may choose to write entries in the journal, so the next spawned
+session will be spawned with the new entries. Our goal is just to ensure that
+when we spawn sessions, they get a cached prefix. We can confirm this
+empirically with controlled tests with scenario files and live metrics from the
+production fleet."
+
+The operator's generalization (2026-11-18, verbatim): "the idea that we spawn a
+fresh manager fork on each event is not proven yet. I guess we can generalize
+this idea by allowing short-lived forks to exist for the purposes of processing
+events. We can describe it with two parameters (manager-event-forking-ttl and
+manager-max-tokens-in-fork). The prompts of such a longer-lived manager will
+still tell it to update the journal and we'll still aim to seed the manager from
+the jornal frequently, but the design will allow for some experimentation.
+Setting manager-event-forking-ttl to 0 produces the design where each event gets
+a fresh fork."
 
 _Superseded: until 2026-11-13 each of these forked the latest state of the canonical
 Manager session that received `ah agent monitor` updates (operator decision of
-2026-11-11, "one long-lived canonical session")._
+2026-11-11, "one long-lived canonical session"). Until 2026-11-18 this
+requirement read "Each event spawns a Manager session from the journal" and
+stated a fresh session per event as the design; it is now the
+`manager-event-forking-ttl = 0` case._
 
 ### FM-AREQ26: Mandatory spec/log reading before deciding and pointer-rich Manager Journal entries
 
@@ -1449,6 +1499,40 @@ _Superseded (operator decision, 2026-11-13): this section was "Fork-From-Main-Ma
 Execution". The canonical Manager session was a warm-cache receiver holding the three
 file groups and the `ah agent monitor` deltas, and each conversation, wake and
 investigation ran in an ephemeral fork of it._
+
+<a id="event-forks-and-their-lifetime"></a>
+
+#### Event forks and their lifetime (`FM-AREQ25`)
+
+☐ Proposed (operator, 2026-11-18). The items above describe one fork per event,
+which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
+
+- **Which fork takes an event.** The Manager has at most one **live fork**: the
+  most recent fork that has finished its event, is younger than
+  `manager-event-forking-ttl` (counted from its creation; ☐ Open: or from its
+  last event) and whose context is below `manager-max-tokens-in-fork`. The next
+  event goes to it as a new turn. Otherwise, or when the live fork is still busy
+  with an event, the event gets a fresh fork seeded from the latest journal,
+  which becomes the live fork (☐ Proposed: a busy fork never queues an event).
+  A conversation's messages follow FM-AREQ27 and § Manager Conversations: they
+  go to the conversation's own fork while it may take them.
+- **What an event delivered to a live fork carries.** Before the event's prompt,
+  the journal entries appended since the fork's seed or its previous event, in
+  journal order (☐ Proposed). The fork thus acts on current state; a fresh fork
+  gets the same entries in its seed.
+- **The journal duty is per event.** Each event's prompt repeats the duty to
+  record the event's outcome in the journal before ending the turn (FM-AREQ26),
+  so a fork retired after any event, or lost, leaves nothing only in its history.
+- **What the knobs trade.** A longer-lived fork pays no seed read per event and
+  keeps what it read for the previous event; it risks acting on its own memory
+  instead of the journal and grows its context. The comparison is measured as
+  the mechanisms were (§ How a Manager Session Is Made, § What is measured):
+  cost per event, cache-read share, and decisions checked against the same
+  scenario files at TTL 0 and at trial TTLs. The default stays `0` until the
+  operator changes it on those results.
+- **Visibility.** A live fork is a forked sub-agent of the Manager session like
+  any fork (operator decision, 2026-11-17), shown by the Manager visualizer for
+  as long as it lives, across its events.
 
 3. **Mandatory "Read Before Deciding" prompt discipline (`FM-AREQ26`)**:
    - Every time a Manager session is spawned to do actual work (such as examining a
@@ -2769,6 +2853,13 @@ conversation-stickiness-secs = 1800     # idle window before a chat message spaw
 manager-journal-window-tokens = 30000
 manager-journal-retain-tokens = 15000
 conversation-stickiness-secs = 1800
+
+# ☐ Proposed (operator, 2026-11-18): how long an event fork lives (FM-AREQ25).
+# Keys of the [manager] section of Configuration.md; the operator's names are the flags
+# --manager-event-forking-ttl and --manager-max-tokens-in-fork.
+[manager]
+event-forking-ttl = "0s"                # 0: each event gets a fresh fork
+max-tokens-in-fork = 100000             # a fork whose context reaches this takes no further event
 
 # ☐ Proposed: operator message distillation (FM-AREQ28, FM-AREQ29)
 [manager_agent.distillation]
