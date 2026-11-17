@@ -1371,26 +1371,51 @@ Manager decisions (fsa-mgr; reversible by the operator):
 
 ** SDS11: Background history backfill in the daemon
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once.
-- [ ] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint.
-- [ ] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed.
+- [-] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once. — *Scheduler decision core done + tested on Linux.* =crates/ah-local-db/src/chat_history/backfill_scheduler.rs=: =BackfillScheduler= drives the whole decision — a [[file:../crates/ah-local-db/src/chat_history/backfill_scheduler.rs][=SchedulerConfig=]] built from =[ask]= (=backfill-history=, =backfill-interval-secs=, =backfill-batch-limit=; the keys and their defaults already live in =crates/ah-config-types/src/ask.rs=), an injected clock (every entry point takes =now=, never the wall clock), and an injected per-profile =ProfileSnapshot= the daemon gathers. =poll= recomputes the due set per profile once each profile's interval has elapsed since its last sweep; while =enabled= is false it empties the pending set, so the product default (off) schedules nothing and a later disable cancels queued sweeps at once. The sweep itself is the caller's: =next_to_run= hands back the next runnable target and =record_result= feeds the outcome back — the daemon seam binds the real =chat_history_sync::run_sweep= as the runner. *Outstanding (daemon live seam, as SDS3/SDS4 deferred their cutovers):* spawning the scheduler on a =tokio= interval in the device daemon (the =daemon/account_limits_scheduler.rs= + =daemon/runtime.rs= pattern), building each tick's =ProfileSnapshot= from browser-profile discovery, and binding =run_sweep=.
+- [-] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint. — *Scheduler core done + tested on Linux; WebUI outstanding.* =next_to_run= never returns two profiles of the same account while a sweep of that account is in flight (the account lane); a throttled result (or an open =throttled_until= window in the snapshot, the store's §6.6 backoff) holds the profile until the window passes; and =record_result= yields the [[file:../crates/ah-local-db/src/chat_history/status.rs][=BackfillOutcomeRecord=]] the daemon writes through the existing =EncryptedChatHistoryStore::record_backfill_sweep_report=, so the outcome shows in =ah chat-history status= (=list_backfill_profile_statuses=) — proven in =test_daemon_backfill_skips_not_authenticated_profiles= against a real keyed =daemon.sqlite=. *Outstanding:* the WebUI status endpoint (=GET /api/v1/chat-history/status=, =crates/ah-rest-server/src/handlers/chat_history.rs=) still reads the older per-=default=-profile =get_backfill_cursor= columns; surfacing the per-(provider, profile) scheduler outcomes there needs the REST server and has no automated test runnable on this host, so it is left honestly outstanding.
+- [-] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed. — *Scheduler core done + tested on Linux.* =is_eligible= rejects a snapshot that is =blocked_by_lock= (SDS4: history locked and sealed spooling unavailable) or whose =auth= is =NotAuthenticated=/=Stale= (the SDS9 staleness probe's verdict), and holds a profile whose last recorded sweep ended =not-authenticated= until its credential fingerprint changes (a refreshed session), even if a later snapshot optimistically reports it authenticated. *Outstanding (daemon live seam):* the daemon computing =blocked_by_lock= from the SDS4 lock state and =auth=/=credential_fingerprint= from the staleness probe (=ah-cli= =chat_history_staleness=) when it builds each snapshot.
 
 *** Verification
 
 - test_name: test_daemon_backfill_schedules_only_when_enabled
-  description: With the setting off, no sweep runs over several intervals; turning it on schedules a sweep per profile; turning it off cancels pending sweeps.
-  status: pending
-  falsifying_mutation: Ignoring the setting makes the disabled case run a sweep.
+  file: crates/ah-local-db/tests/sds11_backfill_scheduler.rs
+  description: With =[ask] backfill-history= off, no sweep runs over several intervals (a fake runner that panics if consulted is never reached); turning it on schedules one sweep per profile and runs each once; within the interval neither is due again and after it both are; turning it off after a poll has queued both cancels the pending sweeps before any run. The scheduler decision core is real; only the clock and the provider sweep are injected, and outcomes are written to a real keyed =daemon.sqlite=.
+  status: passing 2026-11-17 (Linux, real EncryptedChatHistoryStore over a temp SQLite daemon.sqlite, no mocks beyond the injected clock and the provider/network sweep closure)
+  falsifying_mutation: 2026-11-17: commenting out =poll='s =if !self.config.enabled= early return (ignoring the setting) failed it — the disabled scheduler ran a sweep for =chatgpt/work= (the runner's panic fired). Reverted.
 - test_name: test_daemon_backfill_skips_not_authenticated_profiles
-  description: A profile whose last outcome was not-authenticated is not swept again until its credentials change.
-  status: pending
+  file: crates/ah-local-db/tests/sds11_backfill_scheduler.rs
+  description: A profile whose first sweep reports =not-authenticated= records that outcome (found via =list_backfill_profile_statuses='s =effective_outcome= == =not-authenticated=, the =ah chat-history status= surface) and is not swept again over several intervals while its credential fingerprint is unchanged; once the fingerprint changes (a refreshed session) it is eligible again and the next sweep runs and records =ok=. Real keyed store; the sweep outcome and the clock are injected.
+  status: passing 2026-11-17 (Linux, real EncryptedChatHistoryStore over a temp SQLite daemon.sqlite, no mocks beyond the injected clock and the provider/network sweep closure)
+  falsifying_mutation: 2026-11-17: commenting out the =last_was_not_authenticated= hold in =is_eligible= failed it — the not-authenticated profile was swept again with unchanged credentials (the runner's panic fired). Reverted.
+
+*** Implementation Details
+
+- SDS11 is implemented as library core + tests, like SDS3/SDS4/SDS12: the scheduler's decision logic is a pure, injectable component and the live-daemon seam (spawning it on a =tokio= interval, building each =ProfileSnapshot=, binding the real =run_sweep= engine, and surfacing the outcomes in the WebUI) is left Outstanding, matching SDS3/SDS4's deferral of their live cutovers.
+- The scheduler lives in =ah-local-db= beside the status and throttle code it reuses (=status::SweepReason=/=BackfillOutcomeRecord=/=record_backfill_sweep_report=/=list_backfill_profile_statuses=, =profile_throttle=), so it adds no dependency edge: the =[ask]= config is passed in as a plain =SchedulerConfig= and the real sweep engine (=chat_history_sync::run_sweep=, which lives in =ah-cli= and drives an Electron automation host) is bound at the daemon seam as the runner rather than called from the store crate. This keeps the decision core free of the browser/network boundary and so testable with a fake clock and a fake sweep.
+- "Same backfill engine": one =BackfillScheduler= tick is one iteration of =ah chat-history backfill='s per-(provider, profile) loop (=crates/ah-cli/src/chat_history_cmd.rs= =execute_backfill=), whose smallest reusable unit is =chat_history_sync::run_sweep=. The scheduler does not reimplement sweeping; it decides *when* a sweep runs and records its outcome, and the daemon seam supplies the engine as the =next_to_run= → run → =record_result= callback.
+- "Stale" is not a =SweepReason=: a stale or signed-out session surfaces as outcome =not-authenticated= (reason =SignedOut=) plus a =SessionStaleness= block (SDS9, =ah-cli= =chat_history_staleness=). The scheduler models this as =SessionAuth::{NotAuthenticated, Stale}= in the injected snapshot (the daemon's pre-sweep verdict) and, independently, as the =not-authenticated=-until-credentials-change hold on the last recorded outcome, so a session the pre-sweep probe misjudged is still caught by the recorded outcome.
+- Linux verification, 2026-11-17: the two SDS11 integration tests 2/2 and the three =backfill_scheduler::tests= unit tests (lock skip, throttle backoff, one-sweep-per-account) 3/3, via =just test-rust-package-focused ah-local-db -E 'binary(/sds11_backfill_scheduler/) | test(/backfill_scheduler::tests/)'= (5/5). =cargo clippy -p ah-local-db --all-targets= clean of any =backfill_scheduler= warning. The tests use their own temp =daemon.sqlite= under =tempfile::tempdir()= and never touch the real daemon database, key store, HOME, display or =XDG_RUNTIME_DIR=; no sweep sleeps on a real interval (the clock is injected). The disk gate (>60 GiB) and zero-snapshot checks held around every run. Invented fixtures only (invented providers/profiles and credential fingerprints =fp-1=/=fp-2=); no account names, tokens or secrets, and nothing prints key or secret bytes.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/chat_history/backfill_scheduler.rs - =BackfillScheduler=, =SchedulerConfig=, =ProfileSnapshot=/=SessionAuth=, =SweepResult=; =poll=/=next_to_run=/=record_result= and the three eligibility rules
+- crates/ah-local-db/src/chat_history/status.rs - the reused outcome store: =BackfillOutcomeRecord=, =SweepReason=, =record_backfill_sweep_report=, =list_backfill_profile_statuses= (=ah chat-history status=)
+- crates/ah-config-types/src/ask.rs - =[ask] backfill-history= and the interval/batch keys the daemon builds =SchedulerConfig= from (off by default; pre-existing)
+- crates/ah-local-db/tests/sds11_backfill_scheduler.rs - the two verification tests, with their negative controls
+
+*** Outstanding Tasks
+
+- [ ] Live daemon seam (the SDS3/SDS4-deferred cutover): spawn =BackfillScheduler= on a =tokio= interval in the device daemon following =crates/ah-cli/src/daemon/account_limits_scheduler.rs= + =crates/ah-cli/src/daemon/runtime.rs=, reconfigure it when =[ask] backfill-history= changes, and bind =chat_history_sync::run_sweep= as the runner (both =run_sweep= and =SweepSettings= are =pub(crate)= in =ah-cli= today and need a seam).
+- [ ] Build each tick's =ProfileSnapshot= in the daemon: the authenticated browser profiles and their accounts, =blocked_by_lock= from the SDS4 lock/spool state, =auth=/=credential_fingerprint= from the SDS9 staleness probe and the session cookies, and =throttled_until= from the store's §6.6 window.
+- [ ] WebUI: surface the per-(provider, profile) scheduler outcomes in =GET /api/v1/chat-history/status= (it reads the older per-=default= =get_backfill_cursor= columns today). No automated WebUI/REST test was runnable on this host; the =ah chat-history status= store side is done and tested.
+- [ ] macOS and Windows: build and run the SDS11 suites on the fleet; the code is platform-neutral but unproven there.
 
 ** SDS12: Coding sessions in the unified history
 :PROPERTIES:
