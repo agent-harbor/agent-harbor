@@ -1481,6 +1481,7 @@ dependencies = [
  "ah-server",
  "ah-session-supervision",
  "ah-snapshot-service",
+ "ah-spend-gate",
  "ah-ssh-bridge",
  "ah-starting-point",
  "ah-static-inject",

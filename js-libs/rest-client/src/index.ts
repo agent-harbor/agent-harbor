@@ -99,6 +99,11 @@ export type {
   // Session types
   SessionStatus,
   BudgetPauseState,
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  BudgetResumedSession,
+  SpendNextApprover,
+  SpendApprovalErrorBody,
   StartingPointBuildMetadata,
   StartingPointBuildStatus,
   StartingPointSelection,

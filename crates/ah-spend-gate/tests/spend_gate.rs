@@ -312,3 +312,127 @@ fn active_warning_reports_the_most_used_scope_in_its_soft_band_only() {
     };
     assert_eq!(active_warning(&limits, &[weekly]), None);
 }
+
+/// Spend Circuit-Breakers M5: an approved top-up raises the ceiling every
+/// decision of the gate weighs, and the approval transaction refuses, writing
+/// nothing, a top-up that leaves the window tripped, one over the approver's
+/// envelope, and a second approval of the same pause.
+#[tokio::test]
+async fn an_approved_top_up_raises_the_ceiling_and_the_transaction_guards_it() {
+    use ah_local_db::{BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (database, gate) = gate_in(dir.path(), role_branch_cap(700_000)).await;
+    // Two turns: $0.80 against a $0.70 cap, tripped.
+    settle(&gate, "req-1").await;
+    let tripped = settle(&gate, "req-2").await;
+    assert_eq!(
+        tripped.breakers.len(),
+        1,
+        "the second turn arms the breaker"
+    );
+    assert!(matches!(
+        gate.admit(&request(None), NOW_MS).await.expect("admission"),
+        TurnAdmission::Refused { .. }
+    ));
+
+    let store = SpendLedgerStore::new(database.pool());
+    let key = gate
+        .scopes()
+        .rollup_key(
+            SpendScopeKind::Role,
+            ROLE,
+            SpendWindowKind::PerBranch,
+            NOW_MS,
+        )
+        .expect("the branch window");
+    let approval = |delta: u64, envelope: Option<u64>, at: i64| BudgetApproval {
+        org_id: "org-gate".to_string(),
+        team_id: None,
+        key: key.clone(),
+        unit: SpendApprovalUnit::Usd,
+        delta,
+        limit: 700_000,
+        hard_limit_percent: 100,
+        tripped_at_ms: NOW_MS,
+        approved_by_user_id: Some("user-maria".to_string()),
+        approved_by_person_id: Some("maria".to_string()),
+        envelope_microdollars: envelope,
+        month_start_ms: SpendWindowKind::Monthly.window_start_ms(NOW_MS),
+        reason: None,
+        created_at_ms: at,
+    };
+
+    // +$0.10 leaves $0.80 spent at a $0.80 ceiling: still tripped.
+    assert_eq!(
+        store
+            .approve_budget(&approval(100_000, None, NOW_MS + 1))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::StillTripped {
+            spent: 800_000,
+            new_limit: 800_000
+        }
+    );
+    // +$0.50 against a $0.40 envelope.
+    assert!(matches!(
+        store
+            .approve_budget(&approval(500_000, Some(400_000), NOW_MS + 2))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::EnvelopeExceeded {
+            used_before: 0,
+            envelope: 400_000
+        }
+    ));
+    assert_eq!(
+        store.override_totals("org-gate", &key).await.expect("totals"),
+        (0, 0)
+    );
+    assert!(matches!(
+        gate.admit(&request(None), NOW_MS).await.expect("admission"),
+        TurnAdmission::Refused { .. }
+    ));
+
+    // +$0.50 within a $1.00 envelope: the ceiling is $1.20 and the next
+    // turn ($0.40 more) is admitted.
+    let approved = store
+        .approve_budget(&approval(500_000, Some(1_000_000), NOW_MS + 3))
+        .await
+        .expect("approval");
+    assert!(
+        matches!(
+            approved,
+            BudgetApprovalOutcome::Approved {
+                new_limit: 1_200_000,
+                spent: 800_000,
+                ..
+            }
+        ),
+        "{approved:?}"
+    );
+    assert_eq!(
+        store.override_totals("org-gate", &key).await.expect("totals"),
+        (500_000, 0)
+    );
+    assert_eq!(
+        gate.effective_limits(NOW_MS).await.expect("limits")[0].usd_microdollars,
+        Some(1_200_000)
+    );
+    assert!(matches!(
+        gate.admit(&request(None), NOW_MS).await.expect("admission"),
+        TurnAdmission::Admitted { .. }
+    ));
+    // A second approver of the same pause is refused.
+    assert_eq!(
+        store
+            .approve_budget(&approval(500_000, None, NOW_MS + 4))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::AlreadyApproved
+    );
+    // The breaker was disarmed: the next turn reaches the raised ceiling
+    // ($1.20 spent) and arms it, and signals, again.
+    let third = settle(&gate, "req-3").await;
+    assert_eq!(third.breakers.len(), 1, "the raised ceiling trips again");
+    assert_eq!(third.breakers[0].utilization.limit, 1_200_000);
+}

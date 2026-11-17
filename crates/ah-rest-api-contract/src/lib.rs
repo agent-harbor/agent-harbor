@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
+pub mod budget_approval;
 pub mod channels;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -59,6 +60,10 @@ pub use ah_domain_types::{
 };
 pub use approvals::*;
 pub use bindings::*;
+pub use budget_approval::{
+    ApproveBudgetRequest, ApproveBudgetResponse, BudgetDeltaError, BudgetResumedSession,
+    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover,
+};
 pub use channels::*;
 pub use compute_orders::*;
 pub use connector_catalog::*;
@@ -256,6 +261,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxItem,
             InboxBudgetApproval,
             BudgetPauseState,
+            ApproveBudgetRequest,
+            ApproveBudgetResponse,
+            BudgetResumedSession,
+            BudgetTopUpMode,
+            BudgetTopUpUnit,
+            SpendApprovalErrorBody,
+            SpendNextApprover,
             InboxResponse,
             InboxDegradedServer,
             CreateProposalRequest,
