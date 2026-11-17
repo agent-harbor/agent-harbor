@@ -618,17 +618,17 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Smart Inbox Escalation & Notification Routing" item 1 (M5 status paragraph, round C)
       summary: The spec listed the card's contents (cost breakdown by category, top sessions and models, cache countdown with savings, the four buttons) but not where the breakdown comes from or how the WebUI shows it. It now says: InboxBudgetApproval.spend carries the tripped window's tokens by category (cacheWrite sums the three cache lifetimes), its priced cost, its unpriced turns, and the top five sessions and models, ranked by the tripped unit, read from spend_ledger_entries for the pause's scope and window instance. The card is on the item's page (the session's task-details page) and, compact, beside the item in the bell's list. It follows WebUI-PRD WUI-AREQ1: no dollar value derived from API prices (percentage used, tokens, shares, time left; no "$ saved"), and the dollar figures of the spec's card example are recorded as awaiting the reconciliation WUI-AREQ1 requires (operator decision). A token ceiling offers its suggested top-up instead of +$10/+$50, which cannot raise it; a subscription-window ceiling offers none. Custom Top-Up takes the CLI grammar; Cancel Session is the WebUI's confirmed cancellation. A multi-session campaign item is approved on the task route, with the session route on spend_approval_ambiguous. Each refusal's UI is stated, including the solo spend_approval_forbidden answer showing the ah session resume command. A USD spend_top_up_invalid refusal is shown without the server's detail, which quotes the spend in dollars (added by the round C review).
-      commits: (set by reviewer)
+      commits: c99dca5cc60
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (M5 status paragraph, item 2 "The transaction", round C)
       summary: Round B derived the raised ceiling from the trip's recorded limit plus the delta, which contradicts step 3 ("Recomputes the effective ceiling (base_policy_ceiling + sum(active_overrides))"). The transaction now recomputes it after writing the row: the policy's cap of the window as the layers resolve it at the approval, plus every approved top-up of the window including this one, with the policy's hard threshold. When the policy no longer caps that window in the unit, the base is the ceiling the trip recorded plus this top-up. A set (absolute) ceiling is measured against the ceiling in force at the approval. The check formula reads spent * 100 < new_ceiling * hard_limit_percent. This brings the code into line with the spec; the fallback for an uncapped window is a new statement.
-      commits: (set by reviewer)
+      commits: c99dca5cc60
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "SessionStatus::PausedByBudget" (process retirement)
       summary: A proposal, not implemented. It replaces the open question of whether a paused session's agent process is retired, following the operator's direction of 2026-11-17 ("retire it after some time", relayed by fm-mgr). A paused_by_budget session's agent process is kept idle for a grace period, [spend] paused_process_retire_after_secs (default 3600; 0 retires at once), and then retired the way a parked rate-limit wait is: the session goes dormant with its pause intact, and an approval resumes it through the dormant continuation (--resume), as the § "Authority Check and Audit Trail" wake rule already does. The default matches the longest prompt-cache TTL the Smart Inbox countdown tracks (1 hour). The key is not added to the [spend] schema block, because strict schema validation refuses a key the resolver does not implement. Until the rule and default are approved the process is kept idle (the round A and B behaviour).
-      commits: (set by reviewer)
+      commits: c99dca5cc60
       approval: pending
 
 *** Outstanding Tasks
