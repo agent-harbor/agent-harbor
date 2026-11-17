@@ -447,6 +447,163 @@ async fn e2e_claude_code_acp_fork_sessions_name_their_own_session() -> Result<()
     }
 }
 
+/// `FM-AREQ37`, claude-code-acp's decided Manager mechanism, through the
+/// production feed stage in its long-lived-host form
+/// (`specs/Active-Proxy.md` § "Journal-feed turns", long-lived host): one
+/// claude-code-acp process under one capture wrapper
+/// (`llm-api-proxy raw-tls-mitm-launch --manager-feed '{"role":"host",…}'`),
+/// its sessions registered with `register_host_session` as the host makes
+/// them. It checks, from what reached the scenario mock and the wrapper's
+/// ledger and record:
+///
+/// - **answered**: the registered baseline's feeds are answered with the
+///   fixed reply, recorded under the baseline's ACP session id, and none
+///   reaches the mock;
+/// - **prefix**: the registered fork's question reaches the mock carrying
+///   every fed entry, each followed by the fixed reply, then the question;
+/// - **record**: the fork's first turn advanced its baseline's cache record.
+///
+/// Needs `claude-code-acp` and `claude` on `PATH` and a current
+/// `llm-api-proxy` (`just test-rust-package` builds it).
+///
+/// ## Mocks
+///
+/// Only the LLM: the scenario mock stands in for Anthropic behind the
+/// capture wrapper. claude-code-acp, the wrapper and the stage are real.
+///
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_claude_code_acp_host_feeds_its_baseline_and_forwards_its_fork() -> Result<()> {
+    use acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary;
+    use ah_domain_types::manager_feed::{
+        FEED_REPLY_TEXT, HostSession, ManagerFeedSpec, register_host_session,
+    };
+    const FED: usize = 3;
+    let run = ForkRun::start("mgr-acp-host", HarnessAgent::ClaudeCode).await?;
+    let result = async {
+        let acp = run.claude_code_acp()?;
+        let mitm = run.dir().join("mitm");
+        let state = run.dir().join("feed-state");
+        std::fs::create_dir_all(&mitm)?;
+        // No warm call: the record's cached count must come from the fork's
+        // first turn alone.
+        let spec =
+            serde_json::json!({"role": "host", "state_dir": state, "never_warm": true}).to_string();
+        // claude-code-acp's endpoint is the wrapper, which forwards to the
+        // mock; it trusts the wrapper's CA through NODE_EXTRA_CA_CERTS.
+        let mut env: Vec<(String, String)> =
+            acp.env.iter().filter(|(key, _)| key != "ANTHROPIC_BASE_URL").cloned().collect();
+        env.push((
+            "NODE_EXTRA_CA_CERTS".into(),
+            mitm.join("ca.pem").display().to_string(),
+        ));
+        let config = AcpHostConfig {
+            program: resolve_or_build_binary("llm-api-proxy")?,
+            args: vec![
+                "raw-tls-mitm-launch".into(),
+                "--out-dir".into(),
+                mitm.display().to_string(),
+                "--origin".into(),
+                "192.0.2.1:443".into(),
+                "--inherit-child-stdio".into(),
+                "--agent".into(),
+                "claude".into(),
+                "--route".into(),
+                format!("127.0.0.1={}", run.base_url()),
+                "--child-env-template".into(),
+                "ANTHROPIC_BASE_URL={mitm_url}".into(),
+                "--manager-feed".into(),
+                spec.clone(),
+                "--".into(),
+                acp.program.display().to_string(),
+            ],
+            env,
+            ..acp
+        };
+        let host = Arc::new(AcpForkHost::start(config).await?);
+        let baseline = host.new_session(&run.work).await?;
+        register_host_session(
+            &state,
+            &HostSession::Baseline {
+                conversation: baseline.clone(),
+            },
+        )?;
+        for n in 1..=FED {
+            let answer = host.prompt(&baseline, &journal_entry(n)).await?.text;
+            ensure!(answer == FEED_REPLY_TEXT, "feed {n}: {answer:?}");
+        }
+        let fork = host.fork_session(&baseline, &run.work).await?;
+        register_host_session(
+            &state,
+            &HostSession::Fork {
+                conversation: fork.clone(),
+                baseline: baseline.clone(),
+            },
+        )?;
+        let question = "FORK-QUESTION-ms1: which session is this?".to_string();
+        let answer = host.prompt(&fork, &question).await?.text;
+        ensure!(answer == "FORK-ANSWER-ms1", "fork: {answer:?}");
+        let _exit = host.shutdown(Duration::from_secs(10)).await?;
+
+        let captured = run.captured()?;
+        for n in 1..=FED {
+            ensure!(
+                !captured.iter().any(|request| request.asks(&entry_marker(n))),
+                "feed {n} reached the mock"
+            );
+        }
+        let fork_first = first_fork_request(&captured, &question)?;
+        ensure!(
+            fork_first.header(CLAUDE_SESSION_HEADER) == Some(fork.as_str()),
+            "the fork's question names the fork"
+        );
+        let carried = fed_conversation(&fork_first.body);
+        let expected = expected_fork_conversation(FED, &question);
+        ensure!(
+            carried == expected,
+            "the fork carries the fed prefix:\n{carried:#?}\nexpected:\n{expected:#?}"
+        );
+        let ledger: Vec<serde_json::Value> = std::fs::read_to_string(
+            mitm.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        )?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "manager_feed_turn")
+        .collect();
+        ensure!(
+            ledger.len() >= FED
+                && ledger.iter().all(|record| {
+                    record["conversation"] == baseline && record.get("warm_call").is_none()
+                }),
+            "every answered turn is the baseline's, none warmed: {ledger:#?}"
+        );
+        // The stage's record, read through a stage of the same spec.
+        let reader = llm_api_proxy::manager_feed::FeedStage::new(
+            ManagerFeedSpec::from_json(&spec).map_err(anyhow::Error::msg)?,
+            Some(Arc::new(
+                llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+                    &run.dir().join("reader-ledger.jsonl"),
+                )?,
+            )),
+        )?;
+        let record = reader.read_record_of(&baseline);
+        ensure!(
+            record.cached_blocks > 0 && record.cached_blocks <= record.fed_blocks,
+            "the fork's first turn advanced its baseline's record: {record:?}"
+        );
+        info!(%baseline, %fork, ?record, "claude-code-acp host through the feed stage");
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
+}
+
 /// The agy version the agy row below was measured on.
 const AGY_VERSION: &str = "1.5.5";
 
