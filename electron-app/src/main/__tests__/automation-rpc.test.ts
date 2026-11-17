@@ -185,12 +185,25 @@ interface AutomationRpcTestState {
   paintFrameQueue: MockPaintFrame[];
   executeJavaScriptCalls: string[];
   textProbeResults: boolean[];
+  /** What the page's isolated-world probes answer, in order. */
+  isolatedWorldResults: unknown[];
+  isolatedWorldCalls: string[];
+  /** The URLs of the page's frames (`mainFrame.framesInSubtree`). */
+  frameUrls: string[];
   launchPersistentContextCalls: unknown[][];
   // When set, the Playwright mock launches this fake browser (forwarding-setup tests).
   setupLaunch?: (...args: unknown[]) => Promise<unknown>;
   // The work areas the Electron `screen` mock reports (forwarding-setup tests).
   displays?: Array<{ x: number; y: number; width: number; height: number }>;
   consoleMessages: string[];
+  // The run-script sandbox windows (script-sandbox.ts), kept apart from the
+  // page windows above so the page assertions are unchanged.
+  sandboxWindows: Array<{ destroyed: boolean; loadedUrls: string[]; sources: string[] }>;
+  // When set, a source matching the pattern is answered with this value
+  // instead of being evaluated (tampered-channel tests).
+  sandboxOverride?: { pattern: RegExp; value: unknown; once?: boolean };
+  // The events the host subscribed to on the Electron `app` mock.
+  appEvents: string[];
 }
 
 declare global {
@@ -244,8 +257,13 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     paintFrameQueue: [],
     executeJavaScriptCalls: [],
     textProbeResults: [],
+    isolatedWorldResults: [],
+    isolatedWorldCalls: [],
+    frameUrls: [],
     launchPersistentContextCalls: [],
     consoleMessages: [],
+    sandboxWindows: [],
+    appEvents: [],
   };
 }
 
@@ -293,6 +311,8 @@ async function withAutomationRpcModule<T>(
   await writeFile(
     electronMockPath,
     `
+import vm from 'node:vm';
+
 const state = () => {
   if (!globalThis.__automationRpcTestState) {
     throw new Error('automation RPC test state is not installed');
@@ -303,6 +323,9 @@ const state = () => {
 export const app = {
   getPath: name => '/tmp/automation-rpc-test-user-data',
   quit: () => undefined,
+  on: event => {
+    state().appEvents.push(event);
+  },
 };
 
 const workAreas = () =>
@@ -314,9 +337,22 @@ export const screen = {
 };
 
 export const session = {
+  fromPartition: () => ({
+    isScriptSandbox: true,
+    webRequest: { onBeforeRequest: () => undefined },
+    setPermissionRequestHandler: () => undefined,
+    setPermissionCheckHandler: () => undefined,
+  }),
   fromPath: path => {
     const profileSession = {
       path,
+      proxyConfigs: [],
+      setProxy: async config => {
+        profileSession.proxyConfigs.push({
+          config,
+          windowsBefore: state().browserWindows.length,
+        });
+      },
       cookieSetCalls: [],
       cookieFlushCount: 0,
       cookies: {
@@ -341,8 +377,61 @@ export const session = {
   },
 };
 
+
+// The run-script sandbox renderer (script-sandbox.ts), simulated: the
+// sources the main process sends are evaluated in a fresh node:vm context
+// with web-like globals. Test-only; the real one is a sandboxed Chromium
+// renderer.
+class SandboxWindow {
+  constructor(options) {
+    this.options = options;
+    this.record = { destroyed: false, loadedUrls: [], sources: [] };
+    state().sandboxWindows.push(this.record);
+    const context = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      btoa,
+      atob,
+      URL,
+      setTimeout,
+      clearTimeout,
+    });
+    this.webContents = {
+      on: () => undefined,
+      setWindowOpenHandler: () => undefined,
+      isDestroyed: () => this.record.destroyed,
+      getOSProcessId: () => undefined,
+      executeJavaScript: async source => {
+        if (this.record.destroyed) throw new Error('the sandbox is destroyed');
+        this.record.sources.push(String(source));
+        const override = state().sandboxOverride;
+        if (override && override.pattern.test(String(source))) {
+          if (override.once) state().sandboxOverride = undefined;
+          return override.value;
+        }
+        return await vm.runInContext(String(source), context);
+      },
+    };
+  }
+
+  async loadURL(url) {
+    this.record.loadedUrls.push(url);
+  }
+
+  isDestroyed() {
+    return this.record.destroyed;
+  }
+
+  destroy() {
+    this.record.destroyed = true;
+  }
+}
+
 export class BrowserWindow {
   constructor(options) {
+    if (options.webPreferences?.session?.isScriptSandbox) {
+      return new SandboxWindow(options);
+    }
     this.options = options;
     this.loadedUrls = [];
     this.contentSizeCalls = [];
@@ -395,6 +484,16 @@ export class BrowserWindow {
         return undefined;
       },
       getURL: () => this.loadedUrls.at(-1) || 'about:blank',
+      isDestroyed: () => this.closed,
+      executeJavaScriptInIsolatedWorld: async (_worldId, scripts) => {
+        state().isolatedWorldCalls.push(scripts.map(script => String(script.code)).join('\\n'));
+        return state().isolatedWorldResults.shift();
+      },
+      mainFrame: {
+        get framesInSubtree() {
+          return state().frameUrls.map(url => ({ url }));
+        },
+      },
       stop: () => {
         this.stopCount += 1;
       },
@@ -2255,6 +2354,69 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  // A run of the daemon's browser host for an agent session runs outside the
+  // session's sandbox: a file path its script named would be read with the
+  // daemon's rights, so the host refuses file inputs for it
+  // (`specs/Browser-Automation/Browser-Command.md` § "From inside a sandbox").
+  test('sessionEvalScript refuses setInputFiles when fileInputs is refused', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('file-inputs-refused-profile');
+      const file = join(tmpdir(), `ah-file-input-${process.pid}.txt`);
+      fs.writeFileSync(file, 'outside the session sandbox');
+      try {
+        const openResponse = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            201,
+          ),
+          201,
+        );
+        const script = `
+          try { await browser.setInputFiles('#upload', ${JSON.stringify(file)}); return 'attached'; }
+          catch (e) { return { code: e.code, message: String(e.message) }; }`;
+        const refused = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script,
+              options: { timeoutMs: 5000, fileInputs: 'refused' },
+            },
+            202,
+          ),
+          202,
+        );
+        expect(refused.result).toMatchObject({
+          result: { code: 'FILE_INPUT_REFUSED' },
+        });
+        expect((refused.result as Record<string, unknown>).error ?? null).toBeNull();
+        const invalid = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script: 'return 1;',
+              options: { timeoutMs: 5000, fileInputs: 'sometimes' },
+            },
+            203,
+          ),
+          203,
+        );
+        expect(invalid.error).toMatchObject({ code: -32602 });
+      } finally {
+        fs.rmSync(file, { force: true });
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('sessionEvalScript captures offscreen screenshots from paint frames', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
@@ -2841,10 +3003,19 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      const fetchCalls = state.executeJavaScriptCalls.filter(source =>
-        source.includes('fetch({"url":"https://example.com/api"'),
+      // The page receives the URL and the validated init as JSON data it
+      // parses (`browser-automation/page-fetch.ts`), never as object-literal
+      // source.
+      const fetchCalls = state.executeJavaScriptCalls.filter(
+        source =>
+          source.includes('fetch(payload.url, payload.init)') &&
+          source.includes('https://example.com/api'),
       );
       expect(fetchCalls).toHaveLength(2);
+      for (const call of fetchCalls) {
+        expect(call).toContain('JSON.parse(');
+        expect(call).not.toContain('{"url":"https://example.com/api"');
+      }
       expect(fetchCalls[0]).not.toContain('await response.text()');
       expect(fetchCalls[1]).toContain('result.body = await response.text()');
     });
@@ -2912,6 +3083,378 @@ test.describe('modern browser automation path', () => {
       }
 
       expect(state.consoleMessages).toEqual(['repeat-run-marker', 'repeat-run-marker']);
+    });
+  });
+
+  /** Open a page and run `script` in the (simulated) script sandbox. */
+  async function runSandboxedScript(
+    server: Record<string, unknown>,
+    name: string,
+    script: string,
+    id: number,
+  ): Promise<{ result: unknown; error?: { code: string; message: string }; events?: unknown[] }> {
+    const profilePath = testProfilePath(name);
+    const openResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionOpen',
+        {
+          profile: profilePath,
+          options: { startUrl: 'about:blank', headless: true, timeout: 300000 },
+        },
+        id,
+      ),
+      id,
+    );
+    const evalResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionEvalScript',
+        {
+          instance_id: openResponse.result,
+          profile: { name, root: profilePath },
+          script,
+          options: { timeoutMs: 2000 },
+        },
+        id + 1,
+      ),
+      id + 1,
+    );
+    return evalResponse.result as {
+      result: unknown;
+      error?: { code: string; message: string };
+      events?: unknown[];
+    };
+  }
+
+  // A browser the daemon hosts for an agent session
+  // (`browser-automation/egress-proxy.ts`): its profile session goes through
+  // the egress proxy before any window exists, WebRTC is held to the proxy,
+  // and `browser.goto` to a local address the profile does not name rejects
+  // with NETWORK_REFUSED, recorded as a `network_refused` event, while a
+  // site the profile names explicitly loads.
+  test('a daemon-hosted host routes its profile sessions through the egress proxy', async () => {
+    const previous = {
+      hosted: process.env.AH_BROWSER_DAEMON_HOSTED,
+      network: process.env.AH_BROWSER_SESSION_NETWORK,
+    };
+    process.env.AH_BROWSER_DAEMON_HOSTED = '1';
+    process.env.AH_BROWSER_SESSION_NETWORK = 'public';
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const allowedProfile = testProfilePath('egress-allowed-profile');
+        await mkdir(allowedProfile, { recursive: true });
+        await writeFile(
+          join(allowedProfile, 'metadata.json'),
+          JSON.stringify({ siteModes: { sites: [{ site: '127.0.0.1', mode: 'agent' }] } }),
+        );
+        const server = new AutomationRpcServer();
+        try {
+          expect(state.appEvents).toContain('web-contents-created');
+          const goto = `try { await browser.goto('http://127.0.0.1:9/x'); return 'loaded'; } catch (e) { return e.code; }`;
+          const refused = await runSandboxedScript(server, 'egress-profile', goto, 1500);
+          expect(refused.result).toBe('NETWORK_REFUSED');
+          expect(refused.events).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ type: 'network_refused', url: 'http://127.0.0.1:9/x' }),
+            ]),
+          );
+          const proxied = state.sessions.at(-1) as {
+            proxyConfigs: Array<{ config: Record<string, unknown>; windowsBefore: number }>;
+          };
+          expect(proxied.proxyConfigs).toHaveLength(1);
+          expect(proxied.proxyConfigs[0]!.config).toMatchObject({
+            mode: 'fixed_servers',
+            proxyBypassRules: '<-loopback>',
+          });
+          expect(String(proxied.proxyConfigs[0]!.config.proxyRules)).toMatch(
+            /^http:\/\/127\.0\.0\.1:\d+$/,
+          );
+          // Installed before the session's first page window.
+          expect(proxied.proxyConfigs[0]!.windowsBefore).toBe(0);
+
+          const allowed = await runSandboxedScript(server, 'egress-allowed-profile', goto, 1600);
+          expect(allowed.result).toBe('loaded');
+        } finally {
+          await shutdownServer(server);
+        }
+      });
+    } finally {
+      if (previous.hosted === undefined) delete process.env.AH_BROWSER_DAEMON_HOSTED;
+      else process.env.AH_BROWSER_DAEMON_HOSTED = previous.hosted;
+      if (previous.network === undefined) delete process.env.AH_BROWSER_SESSION_NETWORK;
+      else process.env.AH_BROWSER_SESSION_NETWORK = previous.network;
+    }
+  });
+
+  test('sessionEvalScript runs the script outside the host realm, in a destroyed-after-use sandbox window', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-realm-profile',
+          `const probe = f => { try { const p = f(); return typeof p === 'object' && p !== null && typeof p.pid === 'number' ? 'REACHED' : 'isolated'; } catch { return 'isolated'; } };
+           console.log('in the sandbox');
+           return {
+             buffer: probe(() => Buffer.constructor('return process')()),
+             goto: probe(() => browser.goto.constructor('return process')()),
+             ah: probe(() => ah.requestHumanAttention.constructor('return process')()),
+             console: probe(() => console.log.constructor('return process')()),
+             network: probe(() => browser.network().constructor.constructor('return process')()),
+             hex: Buffer.from('hi').toString('hex'),
+           };`,
+          1400,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toEqual({
+          buffer: 'isolated',
+          goto: 'isolated',
+          ah: 'isolated',
+          console: 'isolated',
+          network: 'isolated',
+          hex: '6869',
+        });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'console', text: 'in the sandbox' }),
+          ]),
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+      // A page window and one sandbox window, which the run destroyed.
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.sandboxWindows).toHaveLength(1);
+      expect(state.sandboxWindows[0].destroyed).toBe(true);
+      expect(state.sandboxWindows[0].loadedUrls[0]).toMatch(/^data:text\/html/);
+    });
+  });
+
+  test('ah.solveCaptcha validates its options and, with no solver to ask, hands the page to the person', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      try {
+        // No `hostRequests`: the calling ah answers neither solveCaptcha nor
+        // requestHumanAttention, so the fallback handoff is unavailable.
+        const outcome = await runSandboxedScript(
+          server,
+          'solve-captcha-profile',
+          `const code = async f => { try { await f(); return 'resolved'; } catch (e) { return e.code ?? 'no code: ' + e.message; } };
+           return {
+             notObject: await code(() => ah.solveCaptcha('x')),
+             badType: await code(() => ah.solveCaptcha({ type: 'audio' })),
+             imageless: await code(() => ah.solveCaptcha({ type: 'image' })),
+             scriptImage: await code(() => ah.solveCaptcha({ type: 'image', image_selector: '#c', image_base64: 'AAAA' })),
+             keyless: await code(() => ah.solveCaptcha({ type: 'token' })),
+             shortKey: await code(() => ah.solveCaptcha({ site_key: 'k' })),
+             longKey: await code(() => ah.solveCaptcha({ site_key: 'k'.repeat(513) })),
+             noSolver: await code(() => ah.solveCaptcha({ type: 'token', site_key: 'key-on-the-page' })),
+           };`,
+          1750,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toEqual({
+          notObject: 'INVALID_ARGUMENT',
+          badType: 'INVALID_ARGUMENT',
+          imageless: 'INVALID_ARGUMENT',
+          scriptImage: 'INVALID_ARGUMENT',
+          keyless: 'INVALID_ARGUMENT',
+          shortKey: 'INVALID_ARGUMENT',
+          longKey: 'INVALID_ARGUMENT',
+          noSolver: 'HANDOFF_UNAVAILABLE',
+        });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'solver_unavailable' }),
+          ]),
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // Issue 2026-11-16 (a captcha solve checked against the page's site but
+  // with a widget the script names): what reaches the solver is bound to
+  // the page. A site key the page does not carry, or an image the host
+  // cannot read from the page, goes to the person without asking the
+  // solver; the image sent is the one the host read; and a solution for a
+  // page that left its site meanwhile is not handed back.
+  test('ah.solveCaptcha sends the solver only what is on the page, and only for the page asked', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer() as unknown as Record<string, unknown>;
+      const asked: Array<Record<string, unknown>> = [];
+      let onAsk: () => void = () => undefined;
+      server.sendHostRequest = async (_id: string, method: string, params: unknown) => {
+        expect(method).toBe('solveCaptcha');
+        asked.push(params as Record<string, unknown>);
+        onAsk();
+        return { solved: true, solution: 'the-solution' };
+      };
+      try {
+        const profilePath = testProfilePath('solve-captcha-bound');
+        const open = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            {
+              profile: profilePath,
+              options: { startUrl: 'about:blank', headless: true, timeout: 300000 },
+            },
+            1900,
+          ),
+          1900,
+        );
+        const page = state.browserWindows[0];
+        page.loadedUrls.push('https://shop.example.invalid/item');
+        state.frameUrls = ['https://widget.example.invalid/anchor?k=frame-site-key-1&co=x'];
+        const run = async (id: number, script: string) => {
+          const response = rpcResponse(
+            await invokeRpc(
+              server,
+              'sessionEvalScript',
+              {
+                instance_id: open.result,
+                profile: { name: 'solve-captcha-bound', root: profilePath },
+                script,
+                options: { timeoutMs: 2000, hostRequests: ['solveCaptcha'] },
+              },
+              id,
+            ),
+            id,
+          );
+          return response.result as { result: unknown; error?: unknown; events?: unknown[] };
+        };
+        const attempt = (opts: string) =>
+          `try { return await ah.solveCaptcha(${opts}); } catch (e) { return { code: e.code ?? String(e.message ?? e) }; }`;
+
+        // A key in a widget frame's URL, and one in the page's DOM, go to the
+        // solver with the top-level page's URL.
+        let outcome = await run(1902, attempt(`{ site_key: 'frame-site-key-1' }`));
+        expect(outcome.error, JSON.stringify(outcome)).toBeUndefined();
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(asked.at(-1)).toMatchObject({
+          type: 'token',
+          site_key: 'frame-site-key-1',
+          pageUrl: 'https://shop.example.invalid/item',
+        });
+        state.isolatedWorldResults.push(true);
+        outcome = await run(1904, attempt(`{ site_key: 'dom-site-key-22' }`));
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(state.isolatedWorldCalls.at(-1)).toContain('"dom-site-key-22"');
+
+        // A key the page does not carry: the person, the solver not asked.
+        const before = asked.length;
+        state.isolatedWorldResults.push(false);
+        outcome = await run(1906, attempt(`{ site_key: 'another-sites-key' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'site_key_not_on_page' }),
+          ]),
+        );
+        expect(asked.length).toBe(before);
+
+        // An image: the one the host read from the page element, never the
+        // script's; an element it cannot read goes to the person.
+        state.isolatedWorldResults.push({ data: 'UElYRUxT' });
+        outcome = await run(1908, attempt(`{ type: 'image', image_selector: '#captcha-img' }`));
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(asked.at(-1)).toMatchObject({ type: 'image', image_base64: 'UElYRUxT' });
+        expect(state.isolatedWorldCalls.at(-1)).toContain('"#captcha-img"');
+        state.isolatedWorldResults.push({
+          error: 'the page may not read the image (cross-origin)',
+        });
+        outcome = await run(1910, attempt(`{ type: 'image', image_selector: '#elsewhere' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'image_not_on_page' }),
+          ]),
+        );
+
+        // The page leaves the site while the solver works: no solution.
+        onAsk = () => {
+          page.loadedUrls.push('https://other.example.invalid/');
+        };
+        outcome = await run(1912, attempt(`{ site_key: 'frame-site-key-1' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'page_changed' }),
+          ]),
+        );
+        expect(JSON.stringify(outcome)).not.toContain('the-solution');
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionEvalScript ends the run when the sandbox sends a malformed message', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        for (const [index, value] of [
+          'not json',
+          '{"t":"done","ok":true,"result":"1"}',
+          '[{"t":"call","id":-1,"ns":"browser","method":"goto","args":[]}]',
+          '[{"t":"call","id":1,"ns":"process","method":"exit","args":[]}]',
+          '[{"t":"done","ok":true,"result":{}}]',
+          42,
+        ].entries()) {
+          state.sandboxOverride = { pattern: /\.next\(\)$/, value };
+          const outcome = await runSandboxedScript(
+            server,
+            `sandbox-malformed-${index}`,
+            'await new Promise(() => undefined);',
+            1410 + index * 2,
+          );
+          expect(outcome.result).toBeNull();
+          expect(outcome.error?.code).toBe('INTERNAL');
+          expect(outcome.error?.message).toContain('malformed message');
+        }
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      expect(state.sandboxWindows.every(window => window.destroyed)).toBe(true);
+    });
+  });
+
+  test('sessionEvalScript refuses a sandbox call outside the script API', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        state.sandboxOverride = {
+          pattern: /\.next\(\)$/,
+          value:
+            '[{"t":"call","id":9001,"ns":"browser","method":"constructor","args":[]},' +
+            '{"t":"call","id":9002,"ns":"ah","method":"hasHandoff","args":[]}]',
+          once: true,
+        };
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-unknown-method',
+          'return "still running";',
+          1440,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toBe('still running');
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      const settles = state.sandboxWindows[0].sources.filter(source =>
+        source.includes('.settle(900'),
+      );
+      expect(settles).toHaveLength(2);
+      for (const settle of settles) {
+        expect(settle).toContain(', false, ');
+        expect(settle).toContain('INVALID_ARGUMENT');
+        expect(settle).toContain('is not part of the script API');
+      }
     });
   });
 

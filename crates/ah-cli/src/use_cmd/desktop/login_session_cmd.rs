@@ -265,6 +265,23 @@ pub struct LoginSessionArgs {
     /// applies no owner check (single-user local dev).
     #[arg(long)]
     pub owner: Option<String>,
+
+    /// Host the surface of an **approval request** (APR-AREQ3 of
+    /// `specs/Interactive-Login-Requests.md`) instead of a login: a real
+    /// Chromium on `--url`, whose window carries the application identity
+    /// `ah-approval-surface-<request id>` (so no screen capture ever records
+    /// it), driven by the server over the debugging pipe it passes with
+    /// `--cdp-pipe` (APR-AREQ6: no debugging port). The person completes the
+    /// step in the window; closing it ends the session.
+    #[arg(long, requires = "url", requires = "request_id", requires = "cdp_pipe")]
+    pub approval_surface: bool,
+
+    /// The daemon placed the approval surface browser's debugging pipe on file
+    /// descriptors 3 (the browser reads) and 4 (the browser writes). The
+    /// browser is started on them; this process never speaks on the pipe.
+    /// Only the daemon passes this.
+    #[arg(long, hide = true, requires = "approval_surface")]
+    pub cdp_pipe: bool,
 }
 
 impl LoginSessionArgs {
@@ -286,6 +303,18 @@ impl LoginSessionArgs {
     #[cfg(target_os = "linux")]
     async fn run_linux(self) -> Result<()> {
         use agent_browser_profiles::resolve_profile_dir;
+
+        // The approval surface's debugging pipe, taken off fds 3 and 4 before
+        // anything is started, so the compositor and the VNC server never
+        // inherit it (APR-AREQ6).
+        let approval_pipe = if self.cdp_pipe {
+            Some(
+                ah_approval_surface::browser::ChildPipeEnds::from_inherited()
+                    .context("the approval surface needs the daemon's debugging pipe")?,
+            )
+        } else {
+            None
+        };
 
         // Resolve the agent-owned profile and its Chromium user-data dir.
         let profile_dir = resolve_profile_dir(Some(&self.profile))?;
@@ -345,6 +374,8 @@ impl LoginSessionArgs {
             LoginSurfaceContext {
                 request_id: self.request_id.clone(),
                 owner: self.owner.clone(),
+                approval_surface: self.approval_surface,
+                approval_pipe,
             },
         )
         .await?;
@@ -370,7 +401,7 @@ impl LoginSessionArgs {
 /// stable per-invocation id is derived so the surface still gets its own
 /// isolated registry entry rather than a global one.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct LoginSurfaceContext {
     /// The owning `LoginRequest` id, when this login is driven by the durable
     /// request model. `None` for the legacy standalone CLI invocation.
@@ -378,6 +409,21 @@ pub(crate) struct LoginSurfaceContext {
     /// The identity permitted to drive the surface (the request owner). `None`
     /// applies no owner check (single-user local dev).
     pub owner: Option<String>,
+    /// The surface hosts an approval request's prepared page, not a login
+    /// (`--approval-surface`).
+    pub approval_surface: bool,
+    /// The approval surface browser's debugging pipe, from the daemon
+    /// (`--cdp-pipe`).
+    pub approval_pipe: Option<ah_approval_surface::browser::ChildPipeEnds>,
+}
+
+/// The approval request a real-Chromium surface hosts, and the debugging pipe
+/// its browser is driven over.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct ApprovalBrowser {
+    pub request_id: String,
+    pub pipe: ah_approval_surface::browser::ChildPipeEnds,
 }
 
 #[cfg(target_os = "linux")]
@@ -449,8 +495,7 @@ pub(crate) async fn run_login_session_with_context(
             run_visible_login(profile_dir, target, browser).await
         }
         LoginSessionSurface::RemoteView => {
-            assert_loopback_endpoint(novnc, "noVNC")?;
-            assert_loopback_endpoint(vnc, "VNC")?;
+            check_remote_view_endpoints(vnc, novnc, surface_ctx.approval_surface)?;
 
             // Ensure a display session. On a headless host this launches a
             // nested sway compositor; it must outlive both the browser and the
@@ -504,9 +549,12 @@ pub(crate) async fn run_login_session_with_context(
 
             println!("Login session ready for service: {}", target.display_name());
             println!("  Profile:     {}", profile_name);
-            println!("  VNC bind:    {}  (loopback only)", vnc);
             println!(
-                "  noVNC:       {}  (loopback; reached via the WebUI same-origin /novnc/ proxy)",
+                "  VNC bind:    {}  (loopback or a private socket only)",
+                vnc
+            );
+            println!(
+                "  noVNC:       {}  (reached via the WebUI same-origin /novnc/ proxy)",
                 novnc
             );
             println!();
@@ -528,8 +576,31 @@ pub(crate) async fn run_login_session_with_context(
             println!("same profile the agent drives, so no cookie transfer is needed. This exits");
             println!("automatically once login is detected (Ctrl-C to abort).");
 
-            let outcome =
-                run_visible_login_with_display(profile_dir, target, browser, display_session).await;
+            // An approval request's prepared page: the browser carries the
+            // approval surface's window identity and is driven over the
+            // daemon's debugging pipe.
+            let approval = if surface_ctx.approval_surface {
+                match (surface_ctx.request_id.clone(), surface_ctx.approval_pipe) {
+                    (Some(request_id), Some(pipe)) => Some(ApprovalBrowser { request_id, pipe }),
+                    _ => {
+                        let _ = provider.stop();
+                        let _ = super::login_surface_registry::teardown_surface(&registry_key);
+                        bail!(
+                            "an approval surface needs its request id and the daemon's debugging pipe"
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let outcome = run_visible_login_with_display(
+                profile_dir,
+                target,
+                browser,
+                display_session,
+                approval,
+            )
+            .await;
 
             // Tear the surface down on the (terminal) end of the login — the
             // surface's lifetime is the request's lifetime, not a clock. This is
@@ -552,7 +623,7 @@ async fn run_visible_login(
 ) -> Result<()> {
     let display_session = crate::display_session::DisplaySession::ensure()
         .context("Failed to ensure a display session for the login browser")?;
-    run_visible_login_with_display(profile_dir, target, browser, display_session).await
+    run_visible_login_with_display(profile_dir, target, browser, display_session, None).await
 }
 
 #[cfg(target_os = "linux")]
@@ -561,6 +632,7 @@ async fn run_visible_login_with_display(
     target: LoginTarget,
     browser: LoginSessionBrowser,
     display_session: crate::display_session::DisplaySession,
+    approval: Option<ApprovalBrowser>,
 ) -> Result<()> {
     match browser {
         LoginSessionBrowser::EmbeddedAutomation => {
@@ -578,7 +650,8 @@ async fn run_visible_login_with_display(
             run_embedded_login_with_display(profile_dir, service, display_session).await
         }
         LoginSessionBrowser::RealChromium => {
-            run_real_chromium_login_with_display(profile_dir, target, display_session).await
+            run_real_chromium_login_with_display(profile_dir, target, display_session, approval)
+                .await
         }
     }
 }
@@ -666,18 +739,34 @@ async fn run_real_chromium_login_with_display(
     profile_dir: std::path::PathBuf,
     target: LoginTarget,
     display_session: crate::display_session::DisplaySession,
+    approval: Option<ApprovalBrowser>,
 ) -> Result<()> {
     let user_data_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
     let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-    let mut child = real_chromium_command(&browser_binary, &user_data_dir, &target, &display_session)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "Failed to launch real Chromium login browser (tried '{}'). Ensure a Chromium-family browser is installed.",
-                browser_binary
-            )
-        })?;
+    let mut command = real_chromium_command(
+        &browser_binary,
+        &user_data_dir,
+        &target,
+        &display_session,
+        approval.as_ref().map(|approval| approval.request_id.as_str()),
+    )?;
+    if let Some(approval) = approval {
+        // A port file left by an older, port-driven run would name a port the
+        // browser started now never listens on.
+        ah_approval_surface::browser::remove_stale_devtools_port_file(&user_data_dir)
+            .context("cannot remove a stale DevToolsActivePort file")?;
+        // The browser inherits the daemon's debugging pipe on fds 3 and 4; the
+        // ends close in this process when `command` is dropped.
+        approval.pipe.install(command.as_std_mut());
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "Failed to launch real Chromium login browser (tried '{}'). Ensure a Chromium-family browser is installed.",
+            browser_binary
+        )
+    })?;
+    drop(command);
 
     // A custom `--url` has no automation provider to auto-detect login against,
     // so it uses a MANUAL completion signal instead of the provider-verification
@@ -792,14 +881,35 @@ async fn run_manual_url_login_wait(child: &mut tokio::process::Child, url: &Url)
     }
 }
 
+/// The real Chromium of a login, or, with `approval_request`, of an approval
+/// request's surface: then the shared surface command line of
+/// `ah_approval_surface::browser` (the debugging pipe, never a port, and the
+/// window identity the screen-activity exclusions recognise, APR-AREQ3 and
+/// APR-AREQ6), with this display's switches.
 #[cfg(target_os = "linux")]
 fn real_chromium_command(
     browser_binary: &str,
     user_data_dir: &std::path::Path,
     target: &LoginTarget,
     display_session: &crate::display_session::DisplaySession,
-) -> Command {
+    approval_request: Option<&str>,
+) -> Result<Command> {
     let mut command = Command::new(browser_binary);
+    if let Some(request_id) = approval_request {
+        let mut extra = vec!["--new-window".to_string()];
+        extra.extend(display_session.chromium_flags());
+        let args = ah_approval_surface::browser::surface_browser_args(
+            user_data_dir,
+            Some(&ah_screen_activity::exclusions::approval_surface_app_id(
+                request_id,
+            )),
+            &extra,
+            &target.login_url(),
+        )?;
+        command.args(args);
+        apply_display_env(&mut command, display_session);
+        return Ok(command);
+    }
     command
         .arg(format!("--user-data-dir={}", user_data_dir.display()))
         .arg("--password-store=basic")
@@ -809,6 +919,17 @@ fn real_chromium_command(
     for flag in display_session.chromium_flags() {
         command.arg(flag);
     }
+    apply_display_env(&mut command, display_session);
+    command.arg(target.login_url());
+    Ok(command)
+}
+
+/// The display session's environment on a browser command.
+#[cfg(target_os = "linux")]
+fn apply_display_env(
+    command: &mut Command,
+    display_session: &crate::display_session::DisplaySession,
+) {
     for (key, value) in display_session.env_overrides() {
         match value {
             Some(value) => {
@@ -819,8 +940,6 @@ fn real_chromium_command(
             }
         }
     }
-    command.arg(target.login_url());
-    command
 }
 
 #[cfg(target_os = "linux")]
@@ -962,6 +1081,40 @@ fn resolved_xdg_runtime_dir() -> Option<String> {
         return Some(fallback);
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+/// The remote view's VNC and noVNC endpoints: each a loopback `host:port` or a
+/// Unix socket (`unix:<path>`) in an owner-only directory
+/// (`ah_domain_types::login_surface::check_private_dir`). An approval
+/// surface's must both be such sockets (APR-AREQ6): a loopback port can be
+/// opened by every local user, bypassing the daemon's credentialed `/novnc/`
+/// proxy.
+fn check_remote_view_endpoints(vnc: &str, novnc: &str, approval_surface: bool) -> Result<()> {
+    use ah_domain_types::login_surface::{check_private_dir, unix_endpoint_path};
+    for (endpoint, label) in [(vnc, "VNC"), (novnc, "noVNC")] {
+        match unix_endpoint_path(endpoint) {
+            Some(socket) => {
+                let dir = socket
+                    .parent()
+                    .ok_or_else(|| anyhow!("{label} socket {endpoint} has no directory"))?;
+                check_private_dir(dir).with_context(|| {
+                    format!("{label} socket {endpoint} must be in an owner-only directory")
+                })?;
+            }
+            None if approval_surface => bail!(
+                "an approval surface's {label} server listens only on a Unix socket in a private \
+                 directory (APR-AREQ6), never on {endpoint}"
+            ),
+            None => assert_loopback_endpoint(endpoint, label)?,
+        }
+    }
+    if unix_endpoint_path(vnc).is_some() != unix_endpoint_path(novnc).is_some() {
+        bail!(
+            "the VNC server and the noVNC bridge must both be Unix sockets or both TCP endpoints"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1241,6 +1394,8 @@ mod tests {
             let ctx = LoginSurfaceContext {
                 request_id: Some(request_id.to_string()),
                 owner: Some(owner.to_string()),
+                approval_surface: false,
+                approval_pipe: None,
             };
             assert_eq!(ctx.registry_key(), request_id);
             // A standalone (task-less) invocation still gets its OWN isolated,
@@ -1361,6 +1516,40 @@ mod tests {
         assert!(err.to_string().contains("loopback"));
     }
 
+    /// APR-AREQ6: an approval surface's VNC server and noVNC bridge listen only
+    /// on Unix sockets in an owner-only directory, never on a loopback port
+    /// every local user can open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_surface_remote_view_listens_only_on_private_sockets() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let open = temp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let vnc = format!("unix:{}", private.join("vnc.sock").display());
+        let novnc = format!("unix:{}", private.join("novnc.sock").display());
+
+        check_remote_view_endpoints(&vnc, &novnc, true).expect("private sockets");
+        for (v, n) in [
+            ("127.0.0.1:5900", "127.0.0.1:6080"),
+            (vnc.as_str(), "127.0.0.1:6080"),
+            ("127.0.0.1:5900", novnc.as_str()),
+        ] {
+            let err = check_remote_view_endpoints(v, n, true).expect_err("a TCP port");
+            assert!(err.to_string().contains("APR-AREQ6"), "{err}");
+        }
+        let in_open = format!("unix:{}", open.join("novnc.sock").display());
+        assert!(check_remote_view_endpoints(&vnc, &in_open, true).is_err());
+        // A login surface keeps its loopback ports, but never half of each.
+        check_remote_view_endpoints("127.0.0.1:5900", "127.0.0.1:6080", false).unwrap();
+        assert!(check_remote_view_endpoints(&vnc, "127.0.0.1:6080", false).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[serial_test::parallel(env)]
@@ -1387,7 +1576,9 @@ mod tests {
             user_data_dir,
             &LoginTarget::Service(LoginService::Gemini),
             &display_session,
-        );
+            None,
+        )
+        .expect("the browser command");
 
         assert_eq!(command.as_std().get_program(), "/usr/bin/chromium");
         let args = command
@@ -1441,7 +1632,9 @@ mod tests {
             user_data_dir,
             &LoginTarget::Url(url.clone()),
             &display_session,
-        );
+            None,
+        )
+        .expect("the browser command");
 
         let args = command
             .as_std()
@@ -1671,5 +1864,68 @@ mod tests {
 
         assert_eq!(take_spawned_login_host_pid(&pid_rx), Some(4242));
         assert_eq!(take_spawned_login_host_pid(&pid_rx), None);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_surface_window_carries_the_identity_the_capture_exclusions_recognise() {
+        // APR-AREQ3: the approval surface is never recorded. The window's
+        // application identity is what screen capture recognises it by, so the
+        // command that launches the browser must set exactly that identity,
+        // and the browser is driven over the daemon's debugging pipe only.
+        let display_session =
+            crate::display_session::DisplaySession::for_test_wayland("wayland-test-10");
+        let url = Url::parse("https://shop.example.test/checkout").unwrap();
+        let command = real_chromium_command(
+            "/usr/bin/chromium",
+            std::path::Path::new("/tmp/agent-browser-profiles/default/browsers/chromium"),
+            &LoginTarget::Url(url.clone()),
+            &display_session,
+            Some("4711"),
+        )
+        .expect("the browser command");
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let identity = ah_screen_activity::exclusions::approval_surface_app_id("4711");
+        assert!(args.contains(&format!("--class={identity}")), "{args:?}");
+        // APR-AREQ6: driven over the daemon's pipe, never a debugging port.
+        assert!(
+            args.contains(&"--remote-debugging-pipe".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("--remote-debugging-port")
+                || a.starts_with("--remote-debugging-address")),
+            "{args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
+        assert!(
+            ah_screen_activity::exclusions::ExclusionPolicy::always_on()
+                .is_approval_surface(&[identity.as_str()])
+        );
+
+        // A login window is not an approval surface: no identity, no endpoint.
+        let login = real_chromium_command(
+            "/usr/bin/chromium",
+            std::path::Path::new("/tmp/agent-browser-profiles/default/browsers/chromium"),
+            &LoginTarget::Url(url),
+            &display_session,
+            None,
+        )
+        .expect("the browser command");
+        let login_args = login
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !login_args
+                .iter()
+                .any(|a| a.starts_with("--class=") || a.starts_with("--remote-debugging")),
+            "{login_args:?}"
+        );
     }
 }

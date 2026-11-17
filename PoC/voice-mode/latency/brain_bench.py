@@ -57,9 +57,33 @@ at once, because the limit will not clear within the run: exit 5
 (EXIT_PROVIDER_LIMIT), printing the provider's reset time when it gave one,
 and writing no export. The warm-up is checked the same way, right after each
 brain starts, so a limit already hit stops the bench before its first
-measured turn. Exit codes: 0 done, 2 another bench holds the lock, 3 the
-hosts did not become ready (or m1-mini's memory pressure turned critical),
-4 a run was rejected --attempts times, 5 the provider's usage limit.
+measured turn. A turn or warm-up the provider refused for the account
+itself (brain.account_refusal: the adapter's errorKind
+"authentication_failed", "oauth_org_not_allowed" or "billing_error", or the
+organization's "Your organization has disabled Claude subscription access
+for Claude Code" notice; seen 2026-11-17, when the account Agent Harbor
+chose was refused by its organization) is the same kind of failure: the run
+is rejected and the bench stops with exit 6 (EXIT_ACCOUNT_REFUSED), writing
+no export, since no retry on that account clears it. Exit codes: 0 done, 2
+another bench holds the lock, 3 the hosts did not become ready (or
+m1-mini's memory pressure turned critical), 4 a run was rejected --attempts
+times, 5 the provider's usage limit, 6 the provider refused the account.
+
+With --cloud gemini (VMP-M11, Q2, decided 2026-11-17 by Zahary Karadjov:
+the brain's answer spoken on the cloud path) the conversation's talker is
+Gemini Live (the conductor's --talker gemini, the key from
+../keys/with-gemini-key, as bench.py --preset gemini) instead of the gpu
+talker; STT stays --stt. As in bench.py's cloud preset, a cloud talker has
+no host of ours and no client count: each run declares it in its
+configuration (`config.path`, guard.cloud_spec_of) and records
+guard.cloud_talker() where the talker host's load and health would be, and
+guard's thresholds then check only those records. The bench refuses to
+start without GEMINI_API_KEY, and the key reaches the conductor only: each
+brain starts without it (brain_env, TALKER_KEY_VARS), since the brain's
+agent, and through Agent Harbor's ACP server the adapter and Claude Code,
+inherit the brain's environment and need no talker key. The export records the talker (`cloud`) and
+the cases it ran (`cases`: --variants × --utts), and check_brain_results.py
+--cloud gemini --variants ... checks exactly those.
 """
 
 # cspell:ignore utts getloadavg ncpu
@@ -83,7 +107,7 @@ HERE = Path(__file__).resolve().parent
 BRAIN_RUN = HERE.parent / "brain" / "run.sh"
 sys.path.insert(0, str(HERE.parent / "brain"))
 sys.path.insert(0, str(bench.CONDUCTOR))
-from brain import head_branch, usage_limit  # noqa: E402  (the brain's reading of a branch and of a limit refusal)
+from brain import head_branch, turn_refusal, usage_limit  # noqa: E402,F401  (the brain's reading of a branch and of a refusal)
 from transcripts import normalize  # noqa: E402
 SCHEMA = "voice-poc.latency.brain.v1"
 
@@ -100,6 +124,9 @@ WORKSPACE = Path.home() / "ah" / "dev"
 # The bench's exit when the provider refused a turn for its usage limit
 # (bench_runs); 2-4 are taken (main, bench_runs).
 EXIT_PROVIDER_LIMIT = 5
+# The bench's exit when the provider refused the brain's account
+# (brain.account_refusal): it does not clear by waiting.
+EXIT_ACCOUNT_REFUSED = 6
 
 
 def expected_answer(utt, workspace):
@@ -139,8 +166,25 @@ def run_name(stamp, variant, utt, k):
 # one run
 # --------------------------------------------------------------------------
 
+# The talkers' API keys: what talkers.py's GeminiTalker reads (GEMINI_API_KEY,
+# else GOOGLE_API_KEY), set for a --cloud bench by ../keys/with-gemini-key.
+# Only the conductor's talker uses one.
+TALKER_KEY_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def brain_env(environ=None):
+    """The environment a brain starts with: the bench's (`environ`, default
+    os.environ) without TALKER_KEY_VARS. The brain passes its environment on
+    to its agent (brain.py's AcpAgent, or ah's ACP server and access point,
+    which hand it to the adapter and Claude Code), and none of them needs a
+    talker key: keeping it out keeps a third-party agent from reading it."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if k not in TALKER_KEY_VARS}
+
+
 def start_brain(facts, log_path, port_file, args):
-    """brain/run.sh on a free port in its own process group; returns (proc, url, secs to ready)."""
+    """brain/run.sh on a free port in its own process group, in brain_env();
+    returns (proc, url, secs to ready)."""
     if port_file.exists():
         port_file.unlink()
     argv = ["bash", str(BRAIN_RUN), "--responder", "none", "--trace", "--port", "0", "--port-file", str(port_file),
@@ -150,7 +194,7 @@ def start_brain(facts, log_path, port_file, args):
     argv += brain_agent_argv(args)
     started = time.time()
     log = open(log_path, "w")
-    proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=brain_env())
     while not port_file.exists():
         if proc.poll() is not None or time.time() - started > args.brain_start_wait:
             stop_brain(proc)
@@ -175,6 +219,59 @@ def brain_agent_argv(args):
     return argv
 
 
+# The brain's route (brain_route) when it runs through Agent Harbor's ACP server.
+AH_ACP_ROUTE = "ah-acp-server"
+
+
+def ah_build(env=None):
+    """The Agent Harbor build brain/run.sh --ah-acp-server runs: its `ah`
+    (AH_BIN, else `ah` on PATH, as run.sh picks it), that binary's
+    `ah --version` (None when it cannot be run), the commit it was built from
+    when the bench is told (AH_COMMIT; None otherwise), and the adapter the
+    server runs (AH_ACP_ADAPTER, run.sh's default claude-code-acp)."""
+    env = brain_env(env)
+    ah = env.get("AH_BIN") or "ah"
+    try:
+        done = subprocess.run([ah, "--version"], capture_output=True, text=True, timeout=60, env=dict(env))
+        version = done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired):
+        version = None
+    return {"bin": ah, "version": version, "commit": env.get("AH_COMMIT") or None,
+            "adapter": env.get("AH_ACP_ADAPTER") or "claude-code-acp"}
+
+
+def brain_route(args, env=None):
+    """How the brain reached its agent, for the export: `brain_route`
+    (AH_ACP_ROUTE through Agent Harbor's ACP server, which selected the
+    session's account; "agent-command" for --brain-agent-command; "adapter"
+    when brain.py ran its --agent's adapter itself), `brain_agent_argv` (what
+    brain_agent_argv gave brain/run.sh) and, on AH_ACP_ROUTE, `ah_build`
+    (ah_build). check_brain_results.py requires them on AH_ACP_ROUTE, so the
+    results can state that the bench ran through ah's account selection."""
+    argv = brain_agent_argv(args)
+    if getattr(args, "brain_ah_acp_server", False):
+        route = AH_ACP_ROUTE
+    elif getattr(args, "brain_agent_command", None):
+        route = "agent-command"
+    else:
+        route = "adapter"
+    return {"brain_route": route, "brain_agent_argv": argv,
+            "ah_build": ah_build(env) if route == AH_ACP_ROUTE else None}
+
+
+def route_line(body):
+    """The markdown's line naming the brain's route (check_brain_results.py
+    requires it on AH_ACP_ROUTE)."""
+    route = body.get("brain_route")
+    if route == AH_ACP_ROUTE:
+        build = body.get("ah_build") or {}
+        return (f"- Brain route: {AH_ACP_ROUTE}: the brain ran through Agent Harbor's ACP server "
+                f"(`{' '.join(body.get('brain_agent_argv') or [])}`), which selected each session's account "
+                f"before starting its adapter ({build.get('adapter')}); ah build `{build.get('version')}`, "
+                f"commit {build.get('commit') or 'not given'}.")
+    return f"- Brain route: {route} (`{' '.join(body.get('brain_agent_argv') or []) or 'no extra arguments'}`)."
+
+
 def stop_brain(proc):
     """Stop the brain's whole process group (run.sh, brain.py, the adapter, Claude Code)."""
     if proc.poll() is None:
@@ -191,14 +288,15 @@ def stop_brain(proc):
 
 def fetch_trace(url, part="requests"):
     """GET /v1/brain/trace: its "requests" (each request's trace) or its
-    "warmup" (the warm-up turn's outcome, with brain.usage_limit's "limit")."""
+    "warmup" (the warm-up turn's outcome, with brain.turn_refusal's "limit")."""
     with urllib.request.urlopen(url + "/v1/brain/trace", timeout=30) as r:
         return json.loads(r.read()).get(part)
 
 
 def run_limit(trace, requests=()):
-    """The provider's usage-limit refusal among a run's brain requests, or
-    None (brain.usage_limit). From the brain's trace when it has one: the
+    """The provider's refusal among a run's brain requests, or None
+    (brain.turn_refusal: the usage limit, or the account). From the brain's
+    trace when it has one: the
     turn's reply text and its ACP error (message and errorKind); otherwise,
     and for a request missing from it, from the note the conductor got."""
     traced = set()
@@ -206,24 +304,38 @@ def run_limit(trace, requests=()):
         traced.add(t.get("id"))
         result = next((e for e in reversed(((t.get("turn") or {}).get("trace")) or [])
                        if e.get("what") == "prompt_result"), {})
-        found = usage_limit(t.get("raw") or t.get("note"), result.get("error_kind"), result.get("error"))
+        found = turn_refusal(t.get("raw") or t.get("note"), result.get("error_kind"), result.get("error"))
         if found:
             return dict(found, request=t.get("id"))
     for r in requests or []:
         if r.get("id") not in traced:
-            found = usage_limit(r.get("note"))
+            found = turn_refusal(r.get("note"))
             if found:
                 return dict(found, request=r.get("id"))
     return None
 
 
+def is_account_refusal(limit):
+    """Whether a refusal (run_limit, a record's "limit") is of the account;
+    one recorded before refusals had a kind is a usage limit."""
+    return (limit or {}).get("kind") == "account"
+
+
 def limit_reason(limit):
+    if is_account_refusal(limit):
+        return (f"the provider refused the brain's account ({limit.get('error_kind') or 'its notice'}): "
+                f"{limit['message']!r}")
     resets = f", resets {limit['resets']}" if limit.get("resets") else ""
     return f"the provider refused the brain's turn for its usage limit{resets}: {limit['message']!r}"
 
 
+def talker_of(args):
+    """The conductor's --talker: the cloud talker's spec with --cloud (guard.CLOUD_TALKERS), else --gpu-talker."""
+    return getattr(args, "cloud", None) or args.gpu_talker
+
+
 def conductor_argv(early, utt, report, brain_url, args):
-    argv = ["conductor.py", "--talker", args.gpu_talker, "--stt", args.stt, "--stt-model", args.stt_model,
+    argv = ["conductor.py", "--talker", talker_of(args), "--stt", args.stt, "--stt-model", args.stt_model,
             "--report-json", str(report), "--output-wav", str(report.with_suffix(".wav")),
             "--talker-prefill", "commit", "--vad-stop-secs", "0.2", "--max-wait", str(args.max_wait),
             "--stt-partials", str(PARTIALS), "--brain", brain_url, "--input-wav", str(wav_of(utt))]
@@ -242,7 +354,11 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     before, server_before, health_before = ready
     record = {"name": name, "variant": variant, "utt": utt, "repeat": k, "load_before": before,
               "server_before": server_before, "talker_health_before": health_before, "rc": None,
-              "expected": expected_answer(utt, args.workspace)}
+              "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args)}
+    cloud = getattr(args, "cloud", None)
+    if cloud:
+        # The run declares its cloud talker, so guard judges it as one (guard.cloud_spec_of).
+        record["config"] = {"path": cloud}
     trace = []
     warm_limit = None
     try:
@@ -253,14 +369,16 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
         proc = None
     if proc is not None:
         # The warm-up turn is part of the brain's start: refused for the
-        # provider's usage limit, the run is not measured at all.
+        # provider's usage limit or for the account, the run is not measured
+        # at all.
         try:
             record["warmup"] = fetch_trace(url, "warmup")
             warm_limit = (record["warmup"] or {}).get("limit")
         except OSError as e:
             record["warmup_error"] = str(e)
         if warm_limit:
-            record["rc"] = "provider usage limit at the warm-up"
+            record["rc"] = ("account refused at the warm-up" if is_account_refusal(warm_limit)
+                            else "provider usage limit at the warm-up")
             stop_brain(proc)
             proc = None
     if proc is not None:
@@ -280,7 +398,7 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
         finally:
             stop_brain(proc)
     record["load_after"] = guard.host_load()
-    record["server_after"] = guard.server_load(args.talker_ssh)
+    record["server_after"] = guard.cloud_talker(cloud) if cloud else guard.server_load(args.talker_ssh)
     wav = report.with_suffix(".wav")
     if wav.exists():
         wav.unlink()
@@ -377,9 +495,10 @@ def measure(data, trace, expected):
 
 def accepted_runs(out, stamp):
     """name -> report of every accepted run of `stamp`. A run the bench
-    accepted although the provider refused its turn for its usage limit (a
-    bench before EXIT_PROVIDER_LIMIT accepted those) is not one: resuming
-    the stamp runs it again."""
+    accepted although the provider refused its turn, for its usage limit or
+    for the account (a bench before EXIT_PROVIDER_LIMIT accepted the first,
+    one before EXIT_ACCOUNT_REFUSED the second), is not one: resuming the
+    stamp runs it again."""
     found = {}
     for path in sorted((out / "runs").glob(f"{stamp}-brain-*.json")):
         data = json.loads(path.read_text())
@@ -414,10 +533,19 @@ def plan(repeat, cases, alternate=False):
 def bench_runs(args):
     for utt, text in UTTERANCES.items():
         bench.make_wav(wav_of(utt), text)
+    # The conductor's environment: the bench's, with a --cloud talker's key
+    # (the brain's has none: brain_env).
     env = dict(os.environ, CONDUCTOR_CACHE=str(bench.CACHE), HF_HOME=str(bench.CACHE / "hf"),
                HF_HUB_DISABLE_TELEMETRY="1", PYTHONUNBUFFERED="1")
     threshold = threshold_of(args)
-    bench.wait_for_talker(args.gpu_talker)
+    talker = talker_of(args)
+    if talker in guard.CLOUD_TALKERS:
+        # A cloud talker is not probed (no host or /health of ours); it needs its key.
+        if talker == "gemini" and not (os.environ.get("GEMINI_API_KEY") or "").strip():
+            raise SystemExit("--cloud gemini needs the Gemini key in the environment: run the bench under "
+                             "../keys/with-gemini-key -- (../keys/README.md)")
+    else:
+        bench.wait_for_talker(talker)
     done = accepted_runs(args.out, args.stamp)
     everyday = isinstance(threshold, guard.EverydayThreshold)
     for variant, utt, k in plan(args.repeat, cases_of(args), alternate=everyday):
@@ -426,7 +554,7 @@ def bench_runs(args):
             continue
         for attempt in range(last_attempt(args.out, name) + 1, last_attempt(args.out, name) + args.attempts + 1):
             try:
-                ready = bench.wait_until_idle(args, args.gpu_talker, threshold)
+                ready = bench.wait_until_idle(args, talker, threshold)
             except bench.HostsBusy as e:
                 print(f"BLOCKED: {e}", flush=True)
                 return 3
@@ -436,9 +564,16 @@ def bench_runs(args):
             limit = data["bench"].get("limit")
             if limit:
                 # Rejected (measurement_reasons), and not worth another
-                # attempt or another run: the limit holds until it resets.
+                # attempt or another run: the limit holds until it resets,
+                # and an account refusal until another account is used.
                 reject(args.out, name, attempt)
                 print(f"  rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
+                if is_account_refusal(limit):
+                    print(f"STOPPED: the provider refused the brain's account ({limit['request']}, "
+                          f"{limit.get('error_kind') or 'its notice'}): {limit['message']!r}. Not an unanswered "
+                          f"result: the run failed. Rerun on an account the provider accepts "
+                          f"(exit {EXIT_ACCOUNT_REFUSED}).", flush=True)
+                    return EXIT_ACCOUNT_REFUSED
                 print(f"STOPPED: the provider's usage limit ({limit['request']}): {limit['message']!r}; "
                       f"{'resets ' + limit['resets'] if limit.get('resets') else 'no reset time given'}. "
                       f"Rerun when it has reset (exit {EXIT_PROVIDER_LIMIT}).", flush=True)
@@ -466,8 +601,10 @@ def reject(out, name, attempt):
 
 
 def cases_of(args):
-    variants = args.variants.split(",") if args.variants else list(VARIANTS)
-    utts = args.utts.split(",") if args.utts else list(UTTERANCES)
+    variants = getattr(args, "variants", None)
+    utts = getattr(args, "utts", None)
+    variants = variants.split(",") if variants else list(VARIANTS)
+    utts = utts.split(",") if utts else list(UTTERANCES)
     for v in variants:
         if v not in VARIANTS:
             raise SystemExit(f"unknown variant {v!r}; --list shows them")
@@ -531,8 +668,8 @@ def run_line(name, data):
             "feed_lag_max": data.get("meta", {}).get("feed_lag_max"), "rc": b["rc"],
             "brain_start_secs": b.get("brain_start_secs"), "expected": b["expected"],
             "brain_trace": data.get("brain_trace", []), "brain_requests": data.get("brain_requests", []),
-            "utterance": (data.get("utterances") or [None])[0],
-            "measured": measure(data, data.get("brain_trace", []), b["expected"])}
+            "utterance": (data.get("utterances") or [None])[0], "brain_agent_argv": b.get("brain_agent_argv"),
+            "config": b.get("config"), "measured": measure(data, data.get("brain_trace", []), b["expected"])}
 
 
 def export(args, stem):
@@ -544,7 +681,8 @@ def export(args, stem):
     for path in sorted((args.out / "runs" / "rejected").glob(f"{args.stamp}-brain-*.json")):
         rejected.append(run_line(path.stem, json.loads(path.read_text())))
     # A run accepted by a bench that did not yet recognise the provider's
-    # usage-limit refusal counts as rejected (run_limit), as on a resume.
+    # refusal (its usage limit, or the account) counts as rejected
+    # (run_limit), as on a resume.
     for r in runs:
         limit = r["accepted"] and run_limit(r["brain_trace"], r["brain_requests"])
         if limit:
@@ -557,7 +695,9 @@ def export(args, stem):
                                                     for v, (e, f) in VARIANTS.items()},
             "partials_secs": PARTIALS, "repeat": args.repeat, "threshold": threshold_of(args).as_dict(),
             "host_mode": bench.host_mode_of(threshold_of(args)),
-            "load_control": control, "runs": runs, "rejected": rejected, "summary": summary(runs)}
+            "load_control": control, "cloud": getattr(args, "cloud", None),
+            "cases": [list(c) for c in cases_of(args)], **brain_route(args), "runs": runs, "rejected": rejected,
+            "summary": summary(runs)}
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     stem.with_suffix(".json").write_text(json.dumps(body, indent=1, default=str) + "\n")
@@ -624,6 +764,12 @@ def markdown(body):
     if everyday:
         lines += [f"**{guard.EVERYDAY_LABEL}**", ""]
     lines += ["## Validity", ""]
+    if body.get("cloud"):
+        lines += [f"- Talker: the cloud talker {body['cloud']} ({guard.CLOUD_TALKERS.get(body['cloud'])}; "
+                  "brain_bench.py --cloud): no talker host or client count of ours, so each run records "
+                  "guard.cloud_talker() in their place and the talker host's load column reads –. STT: "
+                  "gpu-server-002, as with the gpu talker; its load is not recorded on this path.",
+                  f"- Cases: {', '.join(f'{v}/{u}' for v, u in body.get('cases') or [])}."]
     if everyday:
         server = [r["server_before"]["loadavg"][0] for r in body["runs"] if (r.get("server_before") or {}).get("loadavg")]
         lines += [f"- Conductor host {body['host']} (m1-mini everyday mode, guard.EverydayThreshold): every run's "
@@ -644,6 +790,8 @@ def markdown(body):
                   f"- Accepted runs: {len(body['runs'])}; rejected attempts: {len(body['rejected'])}. m4 load of the "
                   f"accepted runs (before and after): {fmt(min(loads) if loads else None)}–"
                   f"{fmt(max(loads) if loads else None)}."]
+    if body.get("brain_route"):
+        lines.append(route_line(body))
     if body.get("load_control"):
         c = body["load_control"]
         lines.append(f"- Load control: {c.get('decision')} ({c.get('summary', '')}). Criterion, fixed before "
@@ -662,7 +810,8 @@ def markdown(body):
     lines += table_rows(body)
     if everyday:
         lines += ["", "## Runs", "", "In the order they ran.", "",
-                  "| run | m1-mini load before/after | memory pressure before/after | gpu-server-002 load before/after "
+                  "| run | m1-mini load before/after | memory pressure before/after | "
+                  f"{'talker host (cloud: none)' if body.get('cloud') else 'gpu-server-002'} load before/after "
                   "| first useful | first note | sent | note |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for r in sorted(body["runs"], key=lambda r: r["load_before"].get("at") or 0):
@@ -705,6 +854,9 @@ def main():
                     help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
                          "guard.EverydayThreshold; the variants alternate within each repeat)")
     ap.add_argument("--gpu-talker", default=bench.GPU_TALKER)
+    ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
+                    help="talk through this cloud talker (conductor --talker gemini; the key from "
+                         "../keys/with-gemini-key) instead of --gpu-talker")
     ap.add_argument("--stt", default=bench.GPU_STT)
     ap.add_argument("--stt-model", default=bench.STT_MODEL)
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
@@ -751,6 +903,11 @@ def main():
         if args.export:
             print(f"not exported: the bench stopped on the provider's usage limit; resume with the same --stamp "
                   "once it has reset", flush=True)
+        return rc
+    if rc == EXIT_ACCOUNT_REFUSED:
+        if args.export:
+            print("not exported: the bench stopped because the provider refused the brain's account; resume with "
+                  "the same --stamp on an account it accepts", flush=True)
         return rc
     if args.export:
         print("exported", *export(args, args.export))

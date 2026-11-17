@@ -261,10 +261,29 @@ path dependency blocks the commit, a lint in an unrelated crate does not, a
 selection of half the members lints them all, and the pre-push hook runs on a
 vendored change.
 
+### Pre-push: a registered branch is not linted
+
+A push of a branch registered with the landing queue lints nothing:
+
+```
+clippy-push-gate: refs/heads/<branch> is registered with the landing queue, which lints the merged batch in its own push to agents -> nothing to lint, not recorded
+```
+
+The queue merges the branch into `agents` and lints the merged tree with this
+same hook, as its own push to `agents`, so the whole-workspace lint runs once,
+where the work lands. A session pushing its registered branch runs only the
+pre-commit stage's changed-file checks and the other pre-push hooks. The hook
+reads the registration from the workspace's record-store checkout
+(`.repro/records/landing/agent-harbor/branches/`). Every other push is linted
+as described below, both a direct push to `agents` and a push of an
+unregistered branch, and so is any push when the store cannot be read. See
+"Landing on `agents`" in `AGENTS.md` and `scripts/land_queue.py`.
+
 ### Pre-push: what the push changes
 
-The pre-push hook runs on every push (`always_run`, no `files` pattern) and
-`scripts/hooks/clippy-push-gate.py` first reads what the push changes: the
+The pre-push hook runs on every push (`always_run`, no `files` pattern). For a
+push to `agents`, `scripts/hooks/clippy-push-gate.py` first reads what the
+push changes: the
 difference between the remote tip prek reports for the ref (prek's
 `PRE_COMMIT_FROM_REF`, the fork point for a new branch) and the pushed commit,
 read as rule 2 below reads an incoming change.
@@ -455,6 +474,19 @@ fetched (git looked before that check, and rejects the push). When the
 remote cannot be read, the hook lets the push go on. prek runs the hooks for
 the first ref of a push only, so in a push of several refs the others are
 not checked.
+
+### Pre-push: the landing queue is landing on agents
+
+A direct push to `agents` can fail in seconds, before the lint, with
+`the landing queue is landing on agents; retry in N min`. While the landing
+queue gates a batch, it keeps a hold ref on the remote
+(`refs/landing/hold/<instance>/<started>-<expires>`), and `remote-tip-current`
+fails a direct push to `agents` instead of letting it race the queue's gate
+(metacraft-dev-guidelines `policies/agents-landing-queue.md` §3.9). Wait and
+push again: the hold is released as soon as the queue's push finishes, and
+counts for at most 30 minutes. A hold whose queue died lapses within 3
+minutes, and pushes to any other branch are never held. If your branch is
+registered with the queue, push the branch instead: that lands it.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 

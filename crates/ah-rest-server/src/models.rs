@@ -987,6 +987,26 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     });
 }
 
+/// The agent choice a `sessions.agent_config` column holds: its JSON, or,
+/// when the row has none or one this build cannot read, the default Claude
+/// choice every reader of a persisted session falls back to.
+pub(crate) fn agent_choice_from_config(config: Option<&str>) -> ah_domain_types::AgentChoice {
+    config.and_then(|config| serde_json::from_str(config).ok()).unwrap_or_else(|| {
+        ah_domain_types::AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: ah_domain_types::model_defaults::provider_model("claude"),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }
+    })
+}
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// Direct pool for explicitly broad local/background-worker code and test
@@ -1041,6 +1061,32 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         let _ = team;
         self.create_session(request).await
     }
+    /// Create the sessions of task `task_id` (whose row exists), bound to it
+    /// from the moment they are runnable: the task is in each session's first
+    /// durable row and in the store's task binding before the session becomes
+    /// visible to the executor.
+    ///
+    /// Binding afterwards (`associate_session_with_task`) left a window in
+    /// which the executor could claim the queued session, find no task and so
+    /// no execution contract, and launch it without the grant re-check and
+    /// without the workspace its contract pins (`TaskExecutor`'s
+    /// `task_launch_context`; `specs/Workspace-Repositories.md` § "Server-side
+    /// preparation under the admitted contract"). The database store
+    /// overrides this; the default, for in-memory test stores whose sessions
+    /// the executor does not claim from a durable queue, associates each
+    /// session after creating it.
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let session_ids = self.create_session_for_team(request, team).await?;
+        for session_id in &session_ids {
+            self.associate_session_with_task(session_id, task_id).await?;
+        }
+        Ok(session_ids)
+    }
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>>;
     async fn get_session_for_tenant(
         &self,
@@ -1065,6 +1111,39 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    /// Move `session_id` to `to` only if its status is one of `from`, and
+    /// append the status event when it moved. Returns whether this call moved
+    /// it.
+    ///
+    /// The status transitions that must not lose a race use it: the budget
+    /// pause (`crate::budget_pause`) and the approval that resumes it
+    /// (`crate::budget_approval`). A read-modify-write through
+    /// [`Self::update_session`] would write back a status another writer
+    /// changed in between (a stop, a terminal status, a second approver).
+    /// The database store decides it in one conditional `UPDATE`; this
+    /// default, for stores with no concurrent writers (tests, mocks), reads
+    /// and writes the session.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let Some(mut session) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if !from.contains(&session.session.status) {
+            return Ok(false);
+        }
+        session.session.status = to.clone();
+        self.update_session(session_id, &session).await?;
+        self.add_session_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
+    }
     /// Change a session's user-set priority (`specs/Inbox-Prioritization.md`)
     /// and return the level it had, or `None` when the store holds no record of
     /// the session that could carry a level.
@@ -1768,6 +1847,38 @@ impl SessionStore for InMemorySessionStore {
             self.lifecycle.session_updated(&session.session, Some(&previous), Some(None));
         }
         Ok(())
+    }
+
+    /// [`SessionStore::transition_session_status`] decided under the
+    /// sessions lock, so no other writer of this store interleaves.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let moved = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) if from.contains(&session.session.status) => {
+                    let previous = session.session.status.clone();
+                    session.session.status = to.clone();
+                    session.touch();
+                    Some((session.session.clone(), previous))
+                }
+                _ => None,
+            }
+        };
+        let Some((session, previous)) = moved else {
+            return Ok(false);
+        };
+        self.lifecycle.session_updated(&session, Some(&previous), Some(None));
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn update_session(
@@ -2797,6 +2908,7 @@ impl DatabaseSessionStore {
             SessionStatus::Finished => "finished".to_string(),
             SessionStatus::Reclaimed => "reclaimed".to_string(),
             SessionStatus::Interrupted => "interrupted".to_string(),
+            SessionStatus::PausedByBudget => "paused_by_budget".to_string(),
         }
     }
 
@@ -3075,22 +3187,7 @@ impl DatabaseSessionStore {
                 org_id: persisted.org_id,
                 project_id: record.project_id.clone().or(persisted.project_id),
                 task: task_info,
-                agent: record
-                    .agent_config
-                    .as_ref()
-                    .and_then(|config| serde_json::from_str(config).ok())
-                    .unwrap_or_else(|| ah_domain_types::AgentChoice {
-                        agent: AgentSoftwareBuild {
-                            software: AgentSoftware::Claude,
-                            version: "latest".to_string(),
-                        },
-                        model: ah_domain_types::model_defaults::provider_model("claude"),
-                        count: 1,
-                        settings: HashMap::new(),
-                        display_name: None,
-                        acp_stdio_launch_command: None,
-                        tier: None,
-                    }),
+                agent: agent_choice_from_config(record.agent_config.as_deref()),
                 runtime,
                 workspace,
                 vcs: task
@@ -4145,85 +4242,16 @@ where
     publication.get_or_try_init(publish).await.map(|_| ())
 }
 
-#[async_trait::async_trait]
-impl SessionStore for DatabaseSessionStore {
-    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
-        self.event_observers.add(observer);
-        true
-    }
-
-    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
-        Some(self.lifecycle.clone())
-    }
-
-    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| self.db.pool().clone())
-    }
-
-    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        Some(match self.database_access {
-            SessionDatabaseAccess::Request => {
-                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
-            }
-            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
-        })
-    }
-
-    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
-    }
-
-    async fn publish_delivered_inbound_message(
-        &self,
-        operation: &ah_local_db::SessionDeliveryOperation,
-    ) {
-        let Some(publisher) = self.inbound_messages.as_ref() else {
-            return;
-        };
-        let org_id = operation.org_id.clone();
-        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
-            publisher,
-            operation,
-            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
-        )
-        .await;
-        match outcome {
-            Ok(Some(event)) => debug!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                event_id = event.id,
-                kind = %event.kind,
-                "published a class-3 pointer for a finalized delivery"
-            ),
-            Ok(None) => {}
-            Err(error) => warn!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                "could not publish the class-3 pointer for a finalized delivery: {error}"
-            ),
-        }
-    }
-
-    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
-        self.create_session_for_team(request, None).await
-    }
-
-    async fn create_session_for_team(
+impl DatabaseSessionStore {
+    /// [`SessionStore::create_session_for_team`], with each session bound to
+    /// `task_id` (when given) from its first durable row and before it is
+    /// visible in the cache the executor claims from
+    /// ([`SessionStore::create_task_sessions`]).
+    async fn create_sessions_bound(
         &self,
         request: &CreateTaskRequest,
         team: Option<&ah_local_db::TeamId>,
+        task_id: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         // Backstop for the handlers' own refusal: a create-task request is a
         // CALLER's label map, and the server-owned launch/workspace labels are
@@ -4364,6 +4392,16 @@ impl SessionStore for DatabaseSessionStore {
                     session_id.clone(),
                     owning_team.as_ref().map(|team| team.as_str().to_string()),
                 );
+                // The task binding, likewise before the cache row: the
+                // executor claims queued sessions from the cache, and one it
+                // claimed before knowing the task would launch without the
+                // task's execution contract (`create_task_sessions`).
+                if let Some(task_id) = task_id {
+                    self.session_task_ids
+                        .write()
+                        .await
+                        .insert(session_id.clone(), task_id.to_string());
+                }
                 {
                     let mut sessions = self.sessions.write().await;
                     self.deleted_sessions.write().await.remove(&session_id);
@@ -4395,7 +4433,10 @@ impl SessionStore for DatabaseSessionStore {
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
-                        task_id: None, // TODO: Link to parent task
+                        // The task (its row exists) is in the first durable
+                        // row, written together with the launch parameters
+                        // that make the session runnable.
+                        task_id: task_id.map(str::to_string),
                         role: session_role_from_labels(&request.labels),
                         project_id: request.project_id.clone(),
                         repo_id: None,
@@ -4494,6 +4535,99 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(session_ids)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
+    }
+
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| self.db.pool().clone())
+    }
+
+    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        Some(match self.database_access {
+            SessionDatabaseAccess::Request => {
+                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+            }
+            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
+        })
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+    }
+
+    async fn publish_delivered_inbound_message(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return;
+        };
+        let org_id = operation.org_id.clone();
+        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
+            publisher,
+            operation,
+            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
+        )
+        .await;
+        match outcome {
+            Ok(Some(event)) => debug!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                event_id = event.id,
+                kind = %event.kind,
+                "published a class-3 pointer for a finalized delivery"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                "could not publish the class-3 pointer for a finalized delivery: {error}"
+            ),
+        }
+    }
+
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, None).await
+    }
+
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, Some(task_id)).await
     }
 
     async fn insert_session(
@@ -4775,6 +4909,7 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         if let Some(written) = written {
             let status = Self::string_to_session_status(&written);
+            log_terminal_transition(session_id, Some(&previous_status), &status);
             let mut published = terminal;
             published.status = status.clone();
             published.ended_at = Some(ended_at);
@@ -4788,6 +4923,61 @@ impl SessionStore for DatabaseSessionStore {
             self.lifecycle.session_updated(&published, Some(&previous_status), team);
         }
         Ok(())
+    }
+
+    /// [`SessionStore::transition_session_status`] as one conditional
+    /// `UPDATE` of the durable row (`ah_local_db::SessionStore::compare_and_set_status`),
+    /// then the cached copy and the status event. A writer that changed the
+    /// status between the read and the update makes it a no-op.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        if from.is_empty() || self.deleted_sessions.read().await.contains(session_id) {
+            return Ok(false);
+        }
+        let Some(current) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&current)).await?;
+        let expected: Vec<String> = from
+            .iter()
+            .map(|status| Self::session_status_to_string(status.clone()))
+            .collect();
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let moved = self
+            .db_session_store(&tenant)
+            .compare_and_set_status(
+                session_id,
+                &expected,
+                &Self::session_status_to_string(to.clone()),
+            )
+            .await?;
+        if !moved {
+            return Ok(false);
+        }
+        let updated = {
+            let mut sessions = self.sessions.write().await;
+            sessions.get_mut(session_id).map(|session| {
+                let previous = session.session.status.clone();
+                session.session.status = to.clone();
+                session.touch();
+                (session.session.clone(), previous)
+            })
+        };
+        if let Some((session, previous)) = updated {
+            log_terminal_transition(session_id, Some(&previous), &session.status);
+            let team = self.lifecycle_team_scope(session_id).await;
+            self.lifecycle.session_updated(&session, Some(&previous), team);
+        }
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn update_session(
@@ -4831,6 +5021,11 @@ impl SessionStore for DatabaseSessionStore {
             sessions.insert(session_id.to_string(), session.clone());
             previous
         };
+        log_terminal_transition(
+            session_id,
+            previous_status.as_ref(),
+            &session.session.status,
+        );
 
         {
             let session_store = self.db_session_store(&tenant);
@@ -5590,6 +5785,42 @@ impl ah_local_db::session_git_state::Store for DatabaseSessionStore {
     }
 }
 
+/// Log a session's move into a terminal status, naming the code that wrote it.
+///
+/// A session that ends while something else is still starting it (a resumed
+/// launch, a wake) is otherwise hard to explain after the fact: the status is
+/// written through the one store from many places. The writer is read from the
+/// stack, keeping only this crate's frames (the symbol names, not file paths),
+/// and the cost is paid once per session end.
+fn log_terminal_transition(
+    session_id: &str,
+    previous: Option<&SessionStatus>,
+    status: &SessionStatus,
+) {
+    if !status.is_terminal() || previous.is_some_and(|previous| previous == status) {
+        return;
+    }
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let writer: Vec<&str> = backtrace
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, symbol)| symbol))
+        .filter(|symbol| {
+            // The store's own methods are trait-impl frames
+            // (`<ah_rest_server::models::DatabaseSessionStore as …>::…`) and
+            // are left out by the prefix; what remains is who called them.
+            symbol.starts_with("ah_rest_server::") && !symbol.contains("log_terminal_transition")
+        })
+        .take(4)
+        .collect();
+    tracing::info!(
+        session_id,
+        previous = ?previous,
+        status = %status,
+        writer = %writer.join(" <- "),
+        "the session reached a terminal status"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5635,6 +5866,48 @@ mod tests {
     /// read back from the record (a server restart), it names the same
     /// endpoint, style and model, carries no configured credential, and is
     /// marked as having lost it; nothing in the stored record holds the key.
+    /// A session's move to a terminal status is logged once, with the code that
+    /// wrote it: here this test's own helper, the frame above the store's.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    #[serial_test::parallel(env)]
+    async fn a_session_reaching_a_terminal_status_logs_its_writer() -> anyhow::Result<()> {
+        async fn stop_through_the_store(
+            store: &DatabaseSessionStore,
+            id: &str,
+            status: SessionStatus,
+        ) -> anyhow::Result<()> {
+            let mut session = store.get_session(id).await?.expect("session");
+            session.session.status = status;
+            store.update_session(id, &session).await
+        }
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        stop_through_the_store(&store, &id, SessionStatus::Running).await?;
+        assert!(
+            !logs_contain("the session reached a terminal status"),
+            "a move to a status that is not terminal is not logged"
+        );
+        stop_through_the_store(&store, &id, SessionStatus::Stopped).await?;
+        assert!(logs_contain("the session reached a terminal status"));
+        assert!(logs_contain("status=stopped"));
+        // The async test's frames sit between the two names
+        // (`…::{{closure}}::stop_through_the_store::{{closure}}`).
+        assert!(
+            logs_contain(
+                "writer=ah_rest_server::models::tests::\
+                 a_session_reaching_a_terminal_status_logs_its_writer"
+            ),
+            "the writer names the calling code"
+        );
+        assert!(
+            logs_contain("stop_through_the_store"),
+            "the writer names the function that wrote the status"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_stored_llm_provider_keeps_its_endpoint_and_never_its_credential()

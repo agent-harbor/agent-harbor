@@ -24,6 +24,13 @@
 //! a person: it is announced in the inbox and waits its cancel window
 //! ([`super::approvals`]).
 //!
+//! The payment capability is granted only where APR-AREQ6 is met (only the
+//! person can decide a request or drive its surface,
+//! [`crate::person_credential::apr_areq6_status`]): elsewhere a grant of it,
+//! or a workspace default or profile that includes it, is refused and audited
+//! with a message naming APR-AREQ6, a default is not applied, and a payment
+//! grant recorded before covers nothing.
+//!
 //! Routes:
 //! - GET  /api/v1/capability-policy                  - both policies
 //! - PUT  /api/v1/capability-policy/{scope}          - set one (`org`, `workspace`)
@@ -46,14 +53,15 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{
-    ApprovalAuditEvent, ApprovalStep, Capability, CapabilityGrant, CapabilityGrantDocument,
-    CapabilityGrantLinks, CapabilityGrantList, CapabilityGrantQuery, CapabilityPolicy,
-    CapabilityPolicyBody, CapabilityPolicyDocument, CreateCapabilityGrants, GrantSpec, GrantUse,
-    LoginStatus, MessageTemplate, PolicyScope, RevokeCapabilityGrant,
+    ApprovalAuditEvent, ApprovalStep, ApprovalStepKind, Capability, CapabilityGrant,
+    CapabilityGrantDocument, CapabilityGrantLinks, CapabilityGrantList, CapabilityGrantQuery,
+    CapabilityPolicy, CapabilityPolicyBody, CapabilityPolicyDocument, CreateCapabilityGrants,
+    GrantSpec, GrantUse, LoginStatus, MessageTemplate, PolicyScope, RevokeCapabilityGrant,
 };
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
 };
 use chrono::{DateTime, Duration, Utc};
 use tracing::warn;
@@ -85,11 +93,11 @@ fn grant_document(record: &LoginRequestRecord) -> ServerResult<CapabilityGrantDo
 
 /// The policy record of `scope`, if one was ever written.
 async fn find_policy(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     scope: PolicyScope,
 ) -> ServerResult<Option<LoginRequestRecord>> {
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let rows = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityPolicy),
@@ -113,7 +121,7 @@ async fn ensure_policy(
     scope: PolicyScope,
     actor: &Caller,
 ) -> ServerResult<LoginRequestRecord> {
-    if let Some(row) = find_policy(state, tenant, scope).await? {
+    if let Some(row) = find_policy(state.db.as_ref(), tenant, scope).await? {
         return Ok(row);
     }
     let document = CapabilityPolicyDocument {
@@ -146,6 +154,16 @@ fn policy_response(record: &LoginRequestRecord) -> ServerResult<CapabilityPolicy
 
 /// GET /api/v1/capability-policy: the organization's cap and the workspace's
 /// policy (a scope never written is served empty).
+#[utoipa::path(
+    get,
+    path = "/api/v1/capability-policy",
+    responses(
+        (status = 200, description = "The organization's cap and the workspace's policy, in that order (a scope never written is served empty)", body = [CapabilityPolicy]),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn get_capability_policy(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -160,14 +178,16 @@ pub async fn get_capability_policy(
     )?;
     let mut out = Vec::new();
     for scope in [PolicyScope::Org, PolicyScope::Workspace] {
-        out.push(match find_policy(&state, &tenant, scope).await? {
-            Some(row) => policy_response(&row)?,
-            None => CapabilityPolicy {
-                scope,
-                policy: CapabilityPolicyBody::default(),
-                audit: Vec::new(),
+        out.push(
+            match find_policy(state.db.as_ref(), &tenant, scope).await? {
+                Some(row) => policy_response(&row)?,
+                None => CapabilityPolicy {
+                    scope,
+                    policy: CapabilityPolicyBody::default(),
+                    audit: Vec::new(),
+                },
             },
-        });
+        );
     }
     Ok(Json(out))
 }
@@ -188,7 +208,7 @@ pub(crate) async fn workspace_template(
     tenant: &TenantContext,
     name: &str,
 ) -> ServerResult<Option<MessageTemplate>> {
-    let Some(row) = find_policy(state, tenant, PolicyScope::Workspace).await? else {
+    let Some(row) = find_policy(state.db.as_ref(), tenant, PolicyScope::Workspace).await? else {
         return Ok(None);
     };
     Ok(policy_document(&row)?.policy.templates.get(name).cloned())
@@ -197,7 +217,27 @@ pub(crate) async fn workspace_template(
 /// PUT /api/v1/capability-policy/{scope}
 ///
 /// A person holding `org.change` sets the ceiling, defaults and profiles of a
-/// scope. The change is audited on the policy record.
+/// scope. The change is audited on the policy record. On a single-user daemon
+/// it needs the person's UI credential (APR-AREQ6,
+/// [`crate::person_credential::require_person_ui_credential`]). A default that pays
+/// grants every new session the payment capability with no one asked, so it
+/// needs the person, confirmed by the operating system
+/// ([`crate::person_credential::require_person_for_payment`]).
+#[utoipa::path(
+    put,
+    path = "/api/v1/capability-policy/{scope}",
+    params(("scope" = String, Path, description = "`org` or `workspace`")),
+    request_body = CapabilityPolicyBody,
+    responses(
+        (status = 200, description = "The policy as set, with its audit trail", body = CapabilityPolicy),
+        (status = 400, description = "Unknown scope, a capability named twice in the ceiling, defaults or profiles in the organization policy, or an invalid spec or template", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, no person credential (APR-AREQ6), no `org.change` grant, or a paying default or profile this deployment refuses", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
+// One parameter per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn put_capability_policy(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -205,6 +245,7 @@ pub async fn put_capability_policy(
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
     Path(scope): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<CapabilityPolicyBody>,
 ) -> ServerResult<Json<CapabilityPolicy>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -212,6 +253,23 @@ pub async fn put_capability_policy(
         &caller,
         "an agent's credential cannot change a capability policy",
     )?;
+    // A policy sets what sessions may be granted and what every new session
+    // holds: the person's, as a grant is (APR-AREQ6).
+    if let Err(refusal) = crate::person_credential::require_person_ui_credential(
+        &state,
+        &headers,
+        &Method::PUT,
+        "changing a capability policy",
+    ) {
+        warn!(
+            target: "ah_audit",
+            event = "person_credential_refused",
+            actor = %caller.id,
+            reason = %refusal,
+            "a capability policy change was refused without the person credential"
+        );
+        return Err(ServerError::Forbidden(refusal));
+    }
     if !caller_holds(&state, &tenant, &principal, RequestCategory::OrgChange).await {
         return Err(ServerError::Forbidden(
             "changing a capability policy needs the org.change grant".to_string(),
@@ -244,6 +302,47 @@ pub async fn put_capability_policy(
         check_specs_shape(specs)?;
     }
     check_specs_shape(&body.defaults)?;
+    // A default or a profile that pays would grant the payment capability to
+    // sessions: refused, like a grant, where APR-AREQ6 is not met. A ceiling
+    // only caps and may name it. A paying profile is granted only through
+    // `create_capability_grants`, which asks for the person then; a paying
+    // default is materialized for every new session with nobody asked, so the
+    // person confirms it now (APR-AREQ6).
+    let pays = |specs: &[GrantSpec]| {
+        specs
+            .iter()
+            .find(|spec| spec.capability == Capability::Pay && !spec.deny)
+            .cloned()
+    };
+    let paying =
+        pays(&body.defaults).or_else(|| body.profiles.values().find_map(|specs| pays(specs)));
+    if let Some(spec) = paying {
+        if let Err(why) = crate::person_credential::apr_areq6_status(&state) {
+            return Err(refuse_grant(
+                &state,
+                &tenant,
+                &caller,
+                &spec,
+                &crate::person_credential::payment_refusal(&why),
+            )
+            .await);
+        }
+    }
+    if let Some(spec) = pays(&body.defaults) {
+        // Boxed: the prompt's future would otherwise sit inline in this
+        // handler's, on a stack a debug build already runs near its end
+        // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+        if let Err(refusal) = Box::pin(crate::person_credential::require_person_for_payment(
+            &state,
+            &headers,
+            &Method::PUT,
+            "making the payment capability a default of every new Agent Harbor session",
+        ))
+        .await
+        {
+            return Err(refuse_grant(&state, &tenant, &caller, &spec, &refusal).await);
+        }
+    }
     for (name, template) in &body.templates {
         if name.trim().is_empty() {
             return Err(ServerError::BadRequest(
@@ -368,7 +467,7 @@ fn within_policy(
 /// workspace policy is an empty ceiling: nothing) and within the organization's
 /// cap when it has one. Returns the resolved expiry.
 async fn check_ceilings(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     spec: &GrantSpec,
 ) -> ServerResult<Result<String, String>> {
@@ -377,14 +476,14 @@ async fn check_ceilings(
         Ok(expires) => expires,
         Err(why) => return Ok(Err(why)),
     };
-    let workspace = match find_policy(state, tenant, PolicyScope::Workspace).await? {
+    let workspace = match find_policy(db, tenant, PolicyScope::Workspace).await? {
         Some(row) => policy_document(&row)?.policy,
         None => CapabilityPolicyBody::default(),
     };
     if let Err(why) = within_policy(spec, PolicyScope::Workspace, &workspace, &expires, now) {
         return Ok(Err(why));
     }
-    if let Some(row) = find_policy(state, tenant, PolicyScope::Org).await? {
+    if let Some(row) = find_policy(db, tenant, PolicyScope::Org).await? {
         let org = policy_document(&row)?.policy;
         if let Err(why) = within_policy(spec, PolicyScope::Org, &org, &expires, now) {
             return Ok(Err(why));
@@ -447,7 +546,7 @@ struct NewGrant<'a> {
 /// session's older in-force grant of the same capability (a newer grant
 /// narrows or raises it; it never stacks a second budget on it).
 async fn create_grant(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     new: NewGrant<'_>,
 ) -> ServerResult<LoginRequestRecord> {
@@ -459,7 +558,7 @@ async fn create_grant(
         source,
         actor,
     } = new;
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let older = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityGrant),
@@ -564,13 +663,31 @@ async fn refuse_grant(
 /// A person grants a session capabilities by profile name, explicitly, or both.
 /// Each needs the person to hold the capability's category and must stay within
 /// the ceilings of the organization and workspace policies; one that does not is
-/// refused and audited, and nothing at all is granted.
+/// refused and audited, and nothing at all is granted. On a single-user daemon
+/// every grant needs the person's UI credential
+/// ([`crate::person_credential::require_person_ui_credential`]). Granting the payment
+/// capability also needs the person, confirmed by the operating system each
+/// time (APR-AREQ6, [`crate::person_credential::require_person_for_payment`]).
+#[utoipa::path(
+    post,
+    path = "/api/v1/capability-grants",
+    request_body = CreateCapabilityGrants,
+    responses(
+        (status = 200, description = "Every grant made, each within the ceilings of the organization and workspace policies", body = CapabilityGrantList),
+        (status = 400, description = "Nothing to grant, an unknown profile, or an invalid spec", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "Refused and audited (nothing is granted): an agent's credential, no person credential (APR-AREQ6), a category the person does not hold, or a grant outside the ceilings", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "The named session does not exist", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn create_capability_grants(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
     Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateCapabilityGrants>,
 ) -> ServerResult<Json<CapabilityGrantList>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -593,6 +710,24 @@ pub async fn create_capability_grants(
         )
         .await);
     }
+    // A grant lets the session take steps of its kind with nobody deciding
+    // each: the person's, as a decision is (APR-AREQ6).
+    if let Err(refusal) = crate::person_credential::require_person_ui_credential(
+        &state,
+        &headers,
+        &Method::POST,
+        "granting a session capabilities",
+    ) {
+        let spec = body.grants.first().cloned().unwrap_or(GrantSpec {
+            capability: Capability::Pay,
+            limits: Default::default(),
+            cancel_window_seconds: None,
+            expires_at: None,
+            duration_seconds: None,
+            deny: false,
+        });
+        return Err(refuse_grant(&state, &tenant, &caller, &spec, &refusal).await);
+    }
     if state.session_store.get_session(&body.session_id).await?.is_none() {
         return Err(ServerError::SessionNotFound(body.session_id.clone()));
     }
@@ -601,7 +736,7 @@ pub async fn create_capability_grants(
     // the profile's grant of the same capability.
     let mut specs: Vec<(GrantSpec, Option<String>)> = Vec::new();
     if let Some(name) = &body.profile {
-        let row = find_policy(&state, &tenant, PolicyScope::Workspace).await?;
+        let row = find_policy(state.db.as_ref(), &tenant, PolicyScope::Workspace).await?;
         let policy = match row {
             Some(row) => policy_document(&row)?.policy,
             None => CapabilityPolicyBody::default(),
@@ -638,6 +773,20 @@ pub async fn create_capability_grants(
             )
             .await);
         }
+        // APR-AREQ6: until only the person can decide a request or drive its
+        // surface on this deployment, no session may pay on its own.
+        if spec.capability == Capability::Pay && !spec.deny {
+            if let Err(why) = crate::person_credential::apr_areq6_status(&state) {
+                return Err(refuse_grant(
+                    &state,
+                    &tenant,
+                    &caller,
+                    spec,
+                    &crate::person_credential::payment_refusal(&why),
+                )
+                .await);
+            }
+        }
         if spec.deny {
             // A denial narrows a default away; it needs no ceiling and no expiry
             // beyond the session's default horizon.
@@ -646,16 +795,37 @@ pub async fn create_capability_grants(
             checked.push((spec, source, expires));
             continue;
         }
-        match check_ceilings(&state, &tenant, spec).await? {
+        match check_ceilings(state.db.as_ref(), &tenant, spec).await? {
             Ok(expires) => checked.push((spec, source, expires)),
             Err(why) => return Err(refuse_grant(&state, &tenant, &caller, spec, &why).await),
+        }
+    }
+    // Only the person grants a session the payment capability (APR-AREQ6):
+    // asked last, so nobody is prompted for a grant refused anyway.
+    if let Some((spec, _, _)) = checked
+        .iter()
+        .find(|(spec, _, _)| spec.capability == Capability::Pay && !spec.deny)
+    {
+        // Boxed, as in `put_capability_policy`.
+        if let Err(refusal) = Box::pin(crate::person_credential::require_person_for_payment(
+            &state,
+            &headers,
+            &Method::POST,
+            &format!(
+                "granting Agent Harbor session {} the payment capability",
+                body.session_id
+            ),
+        ))
+        .await
+        {
+            return Err(refuse_grant(&state, &tenant, &caller, spec, &refusal).await);
         }
     }
 
     let mut items = Vec::new();
     for (spec, source, expires) in checked {
         let record = create_grant(
-            &state,
+            state.db.as_ref(),
             &tenant,
             NewGrant {
                 session_id: &body.session_id,
@@ -677,6 +847,21 @@ pub async fn create_capability_grants(
 ///
 /// The grants of the tenant, in force or not, with their uses and audit
 /// trails, where a person can revoke them.
+#[utoipa::path(
+    get,
+    path = "/api/v1/capability-grants",
+    params(
+        ("sessionId" = Option<String>, Query, description = "Only this session's grants"),
+        ("status" = Option<String>, Query, description = "Only grants in this status")
+    ),
+    responses(
+        (status = 200, description = "The tenant's grants, in force or not, with their uses and audit trails", body = CapabilityGrantList),
+        (status = 400, description = "Unknown status filter", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn list_capability_grants(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -715,6 +900,21 @@ pub async fn list_capability_grants(
 ///
 /// A person holding the capability's category revokes the grant; from then on
 /// its steps need an approval again.
+#[utoipa::path(
+    post,
+    path = "/api/v1/capability-grants/{id}/revoke",
+    params(("id" = String, Path, description = "The capability grant id")),
+    request_body(content = Option<RevokeCapabilityGrant>, description = "Why, optionally"),
+    responses(
+        (status = 200, description = "Revoked; its steps need an approval again", body = CapabilityGrant),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, or a person without the capability's category", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such capability grant", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The grant is no longer in force", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn revoke_capability_grant(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -790,12 +990,19 @@ pub(crate) struct Covered {
 /// ceilings in force now, so its uses and period budget are tracked like any
 /// grant. A capability the session has any grant record for, in force, revoked
 /// or expired, is left alone: a revocation is not undone by a default.
+///
+/// `payments` is whether this deployment meets APR-AREQ6
+/// ([`crate::person_credential::apr_areq6_status`]), which only a caller with
+/// the server's state can tell; `None` (the browser host's captcha path) leaves
+/// a paying default for a payment step to apply, which a later call that can
+/// tell does.
 async fn materialize_defaults(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     session_id: &str,
+    payments: Option<&Result<(), String>>,
 ) -> ServerResult<()> {
-    let Some(row) = find_policy(state, tenant, PolicyScope::Workspace).await? else {
+    let Some(row) = find_policy(db, tenant, PolicyScope::Workspace).await? else {
         return Ok(());
     };
     let defaults = policy_document(&row)?.policy.defaults;
@@ -803,7 +1010,7 @@ async fn materialize_defaults(
         return Ok(());
     }
     let _guard = MATERIALIZE.lock().await;
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let existing = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityGrant),
@@ -812,16 +1019,29 @@ async fn materialize_defaults(
         })
         .await?;
     for spec in defaults.iter().filter(|spec| !spec.deny) {
+        if spec.capability == Capability::Pay {
+            match payments {
+                Some(Ok(())) => {}
+                Some(Err(why)) => {
+                    warn!(
+                        reason = %crate::person_credential::payment_refusal(why),
+                        "workspace default not applied"
+                    );
+                    continue;
+                }
+                None => continue,
+            }
+        }
         let had = existing
             .iter()
             .any(|row| grant_document(row).is_ok_and(|d| d.spec.capability == spec.capability));
         if had {
             continue;
         }
-        match check_ceilings(state, tenant, spec).await? {
+        match check_ceilings(db, tenant, spec).await? {
             Ok(expires) => {
                 create_grant(
-                    state,
+                    db,
                     tenant,
                     NewGrant {
                         session_id,
@@ -858,7 +1078,8 @@ pub(crate) async fn reserve_cover(
     step: &ApprovalStep,
     request_id: &str,
 ) -> ServerResult<Option<Covered>> {
-    materialize_defaults(state, tenant, session_id).await?;
+    let payments = crate::person_credential::apr_areq6_status(state);
+    materialize_defaults(state.db.as_ref(), tenant, session_id, Some(&payments)).await?;
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let rows = store
         .list(&LoginRequestFilter {
@@ -868,6 +1089,9 @@ pub(crate) async fn reserve_cover(
             ..Default::default()
         })
         .await?;
+    // A payment grant recorded before this deployment stopped meeting
+    // APR-AREQ6 (or before AQ9) covers nothing: the person pays.
+    let payments_allowed = payments.is_ok();
     for row in rows {
         if is_past(row.expires_at.as_deref()) {
             continue;
@@ -877,6 +1101,7 @@ pub(crate) async fn reserve_cover(
         };
         let spec = &document.spec;
         if spec.deny
+            || (spec.capability == Capability::Pay && !payments_allowed)
             || spec.capability.category() != category
             || document.spec.limits.covers(spec.capability, step).is_err()
         {
@@ -943,6 +1168,124 @@ pub(crate) async fn reserve_cover(
     Ok(None)
 }
 
+/// A step every required category of which a grant covers: the grant of the
+/// request's own category, and one grant for each further category it also
+/// requires, each with its use reserved.
+#[derive(Debug, Clone)]
+pub(crate) struct CoverSet {
+    /// The grant of the request's own category (`pay` for an order): the one
+    /// recorded as `coveredBy`, and the one a vault fill of the payment is
+    /// authorized by.
+    pub primary: Covered,
+    /// The grants of the further categories (`sign` for a lease), in the order
+    /// the request requires them.
+    pub also: Vec<Covered>,
+}
+
+impl CoverSet {
+    /// The cancel window the step waits: the longest of its grants', so no
+    /// grant's window is cut short by another's.
+    pub fn window_seconds(&self) -> u64 {
+        self.also
+            .iter()
+            .map(|covered| covered.window_seconds)
+            .fold(self.primary.window_seconds, u64::max)
+    }
+
+    /// The ids of the further grants.
+    pub fn also_grant_ids(&self) -> Vec<String> {
+        self.also.iter().map(|covered| covered.grant_id.clone()).collect()
+    }
+}
+
+/// The step a grant of `category` judges when a request of `step` requires
+/// that category: the step itself for the category it needs anyway
+/// (APR-AREQ2), and, for `legal.approve` on any other step, signing the
+/// contract of the same counterparty, site, amount and currency, so the `sign`
+/// grant's counterparties, sites and caps decide it as they decide a contract
+/// step. `None`: no capability covers that category for this step, and a
+/// person decides. Retiring a machine is no step a request carries, so no
+/// grant ever covers it (Fleet-Economics.md).
+pub(crate) fn step_under_category(
+    step: &ApprovalStep,
+    category: RequestCategory,
+) -> Option<ApprovalStep> {
+    let own = Capability::covering(step.kind)
+        .iter()
+        .any(|capability| capability.category() == category);
+    if own {
+        return Some(step.clone());
+    }
+    match category {
+        RequestCategory::LegalApprove => Some(ApprovalStep {
+            kind: ApprovalStepKind::Contract,
+            summary: format!("Sign: {}", step.summary),
+            ..step.clone()
+        }),
+        _ => None,
+    }
+}
+
+/// Find grants of `session_id` covering `step` under `category` and under each
+/// of `also_requires`, and reserve a use against each ([`reserve_cover`]). The
+/// step is covered only when every category is: a session holding `pay` alone
+/// does not complete a lease, which needs `sign` too (FBAL-AREQ9,
+/// Fleet-Economics.md). When one category is not covered, the uses already
+/// reserved are given back and `None` says a person decides.
+pub(crate) async fn reserve_covers(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    category: RequestCategory,
+    also_requires: &[RequestCategory],
+    step: &ApprovalStep,
+    request_id: &str,
+) -> ServerResult<Option<CoverSet>> {
+    // Every category must have a step a grant can judge before any use is
+    // reserved, so an uncoverable category reserves nothing.
+    let mut also_steps = Vec::with_capacity(also_requires.len());
+    for extra in also_requires {
+        match step_under_category(step, *extra) {
+            Some(extra_step) => also_steps.push((*extra, extra_step)),
+            None => return Ok(None),
+        }
+    }
+    let Some(primary) =
+        reserve_cover(state, tenant, session_id, category, step, request_id).await?
+    else {
+        return Ok(None);
+    };
+    let mut set = CoverSet {
+        primary,
+        also: Vec::with_capacity(also_steps.len()),
+    };
+    for (extra, extra_step) in &also_steps {
+        let reserved =
+            reserve_cover(state, tenant, session_id, *extra, extra_step, request_id).await;
+        match reserved {
+            Ok(Some(covered)) => set.also.push(covered),
+            outcome => {
+                for covered in std::iter::once(&set.primary).chain(&set.also) {
+                    cancel_use(
+                        state,
+                        tenant,
+                        &covered.grant_id,
+                        request_id,
+                        &format!(
+                            "not every required category is granted ({} is not)",
+                            extra.as_str()
+                        ),
+                    )
+                    .await;
+                }
+                outcome?;
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(set))
+}
+
 /// A granted step was cancelled, rejected, expired or withdrawn before it ran:
 /// its use no longer counts against the grant's period cap, and the grant's
 /// audit says so.
@@ -980,5 +1323,172 @@ pub(crate) async fn cancel_use(
         .await
     {
         warn!(grant_id, error = %error, "a cancelled granted step could not be recorded on its grant");
+    }
+}
+
+// =============================================================================
+// Captcha solves (BRW-AREQ3)
+// =============================================================================
+
+/// What a session's grants say about solving a captcha on a site through a
+/// solver provider (`specs/Browser-Automation/Browser-Command.md` § "Solving a
+/// captcha").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptchaCover {
+    /// Grant `grant_id` covers it; the use is recorded on the grant.
+    Covered { grant_id: String },
+    /// No grant of the session in force covers it: the person solves it.
+    NotGranted,
+    /// A covering grant has a cancel window. A captcha cannot wait for one
+    /// (it expires in minutes and the page waits on it), so the person
+    /// solves it; a grant meant for solving captchas sets
+    /// `cancelWindowSeconds = 0`.
+    HasCancelWindow {
+        grant_id: String,
+        window_seconds: u64,
+    },
+}
+
+/// Find a grant of `session_id` in force that covers solving a captcha on
+/// `site` (`solve_captcha`, its `sites` limit; [`ah_rest_api_contract::CapabilityLimits::covers`]
+/// with a captcha step), and record the attempt `attempt_id` as a use of it,
+/// with an audit entry, inside the write that re-checks the grant is still in
+/// force. The workspace defaults the session has not been given yet first
+/// become grant records of its own, as for any granted step
+/// (`materialize_defaults`).
+///
+/// Called by the daemon's browser host (`ah browser` outside every sandbox)
+/// with the session id the daemon gave it, never with one a session names,
+/// over the daemon's own database.
+///
+/// A grant with an amount cap does not cover a solve: a captcha step states
+/// no amount (its cost is known only after the provider answers), and the
+/// provider's own monthly cap bounds the spend.
+pub async fn reserve_captcha_cover(
+    database: &ah_local_db::Database,
+    tenant: &TenantContext,
+    session_id: &str,
+    site: &str,
+    attempt_id: &str,
+) -> ServerResult<CaptchaCover> {
+    let step = ApprovalStep {
+        kind: ah_rest_api_contract::ApprovalStepKind::Captcha,
+        summary: format!("solve the captcha on {site}"),
+        counterparty: None,
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: Vec::new(),
+        site: Some(site.to_string()),
+        amount_minor: None,
+        currency: None,
+    };
+    // The workspace defaults apply to a solve as to any granted step: they
+    // become grant records of the session's own first.
+    // Without the server's state this path cannot tell whether the
+    // deployment meets APR-AREQ6, so a paying default waits for a payment
+    // step (`reserve_cover`).
+    materialize_defaults(database, tenant, session_id, None).await?;
+    let store = LoginRequestStore::new(database, tenant);
+    let rows = store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::CapabilityGrant),
+            status: Some(DbStatus::Pending),
+            session_id: Some(session_id.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let mut windowed = None;
+    for row in rows {
+        if is_past(row.expires_at.as_deref()) {
+            continue;
+        }
+        let Ok(document) = grant_document(&row) else {
+            continue;
+        };
+        let spec = &document.spec;
+        if spec.deny
+            || spec.capability != Capability::SolveCaptcha
+            || spec.limits.covers(spec.capability, &step).is_err()
+        {
+            continue;
+        }
+        let grant_id = row.id.0.to_string();
+        if spec.window_seconds() > 0 {
+            if windowed.is_none() {
+                windowed = Some(CaptchaCover::HasCancelWindow {
+                    grant_id,
+                    window_seconds: spec.window_seconds(),
+                });
+            }
+            continue;
+        }
+        let expires = row.expires_at.clone();
+        let entry = audit_entry(
+            ApprovalAuditEvent::Used,
+            None,
+            None,
+            Some(format!("captcha solve {attempt_id} on {site}")),
+        );
+        let now = now_timestamp();
+        let reserved = store
+            .update_approval(row.id, |current, stored| {
+                if !current.is_pending() || is_past(expires.as_deref()) {
+                    return Err(ah_local_db::Error::generic(
+                        "Cannot transition login request: grant no longer in force",
+                    ));
+                }
+                let mut uses: Vec<GrantUse> = stored
+                    .get("uses")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| ah_local_db::Error::generic(error.to_string()))?
+                    .unwrap_or_default();
+                uses.push(GrantUse {
+                    at: now.clone(),
+                    request_id: attempt_id.to_string(),
+                    amount_minor: None,
+                    cancelled: false,
+                });
+                set_field(stored, "uses", &uses)?;
+                push_audit(stored, &entry)?;
+                Ok(None)
+            })
+            .await;
+        if reserved.is_ok() {
+            return Ok(CaptchaCover::Covered { grant_id });
+        }
+    }
+    Ok(windowed.unwrap_or(CaptchaCover::NotGranted))
+}
+
+/// Add an entry to grant `grant_id`'s audit trail about captcha solve
+/// `attempt_id` (its outcome: solved, failed, the cap reached). A failure to
+/// write is logged; the solve's own audit event stands.
+pub async fn audit_captcha_use(
+    database: &ah_local_db::Database,
+    tenant: &TenantContext,
+    grant_id: &str,
+    attempt_id: &str,
+    detail: &str,
+) {
+    let Ok(id) = parse_id(grant_id) else { return };
+    let store = LoginRequestStore::new(database, tenant);
+    let entry = audit_entry(
+        ApprovalAuditEvent::Used,
+        None,
+        None,
+        Some(format!("captcha solve {attempt_id}: {detail}")),
+    );
+    if let Err(error) = store
+        .update_approval(id, |_current, stored| {
+            push_audit(stored, &entry)?;
+            Ok(None)
+        })
+        .await
+    {
+        warn!(grant_id, error = %error, "a captcha solve could not be recorded on its grant");
     }
 }

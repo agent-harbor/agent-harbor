@@ -346,9 +346,31 @@ async fn visible_candidates(
     Ok(visible)
 }
 
-/// The route [`session_team_scope_middleware`] admits a session without a row
-/// on, for its remote proxy's usage records (LRC-AREQ1).
-const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
+/// The route of the context breakdown, which the middleware likewise lets
+/// through for a session with no hub row that a remote proxy bound to the
+/// caller (LRC-AREQ4): the handler authorizes it itself.
+const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
+
+/// The routes [`session_team_scope_middleware`] admits a session without a row
+/// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
+/// context breakdown, and the usage summary and its stream, which are computed
+/// from those same records (`specs/REST-Service/API.md` § Session Usage
+/// Summary).
+const PROXY_USAGE_ROUTES: [&str; 4] = [
+    "/sessions/:id/events",
+    CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/usage-summary",
+    "/sessions/:id/usage-summary/stream",
+];
+
+/// Whether `matched_path` is one of [`PROXY_USAGE_ROUTES`]. A function of its
+/// own so the iterator's temporaries stay out of the middleware's future,
+/// whose frame sits on every request's stack (debug builds keep it close to a
+/// test thread's stack size).
+#[inline(never)]
+fn is_proxy_usage_route(matched_path: &str) -> bool {
+    PROXY_USAGE_ROUTES.iter().any(|route| matched_path.ends_with(route))
+}
 
 /// Marks a `GET /api/v1/sessions/{id}/events` request that
 /// [`session_team_scope_middleware`] admitted only for the remote proxy's
@@ -356,7 +378,9 @@ const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProxyUsageOnlyStream;
 
-fn request_extensions_admit_proxy_usage_only(extensions: &axum::http::Extensions) -> bool {
+pub(crate) fn request_extensions_admit_proxy_usage_only(
+    extensions: &axum::http::Extensions,
+) -> bool {
     extensions.get::<ProxyUsageOnlyStream>().is_some()
 }
 
@@ -388,10 +412,11 @@ async fn session_row_exists_in_org(
 }
 
 /// The launcher on record of the session `session_id` the hub holds a row
-/// for in organization `org_id` (the user who created its task; `None` when
-/// none is recorded), or `None` when it holds no row for it there
-/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
-/// its launcher's alone).
+/// for in organization `org_id` (the user who created its task, or, for a
+/// direct session, which has no task, the user its first registration was
+/// authenticated as; `None` when none is recorded), or `None` when it holds
+/// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
+/// session with a row are its launcher's alone).
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
@@ -407,14 +432,29 @@ pub(crate) async fn session_launcher_in_org(
             tracing::error!(session_id, error = %error, "failed to read the session's launcher");
             ServerError::Internal("Session launcher lookup is unavailable".to_string())
         })?;
+    let launcher = launcher.flatten();
+    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
+    // registration recorded its launcher. It is read separately, through the
+    // single-user-only route's own store, never joined into the query above:
+    // a hosted deployment's serving role has no authority on that table.
+    if launcher.is_none() {
+        if let Some(direct) =
+            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
+                .await?
+        {
+            return Ok(Some(
+                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
+            ));
+        }
+    }
     // A row the session store sees but the database records no launcher for
     // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher.flatten()))
+    Ok(Some(launcher))
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
 /// remote proxy of its organization bound `session_id`'s usage records to.
-fn usage_bound_to_caller(
+pub(crate) fn usage_bound_to_caller(
     state: &AppState,
     tenant_ctx: &TenantContext,
     extensions: &axum::http::Extensions,
@@ -571,7 +611,7 @@ pub(crate) async fn session_team_scope_middleware(
     // appearing later is not served on it. A session with a row is never
     // admitted here: its ordinary team and ownership check above decides.
     let mut req = req;
-    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+    if !authorized && is_proxy_usage_route(matched_path.as_str()) {
         let bound_to_caller = state
             .proxy_usage
             .owner_of(tenant_ctx.org_id().as_str(), &session_id)
@@ -610,6 +650,12 @@ pub(crate) async fn session_team_scope_middleware(
             selected_team = team_ctx.team().map(|team| team.as_str()).unwrap_or("<org-level>"),
             "selected team does not own requested session"
         );
+        // The context breakdown's `404` carries its code (API.md § Context
+        // Breakdown): `session_not_found`, never told apart from a session the
+        // caller may not read.
+        if matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE) {
+            return crate::handlers::context_breakdown::session_not_found().into_response();
+        }
         // Fail as not-found so a caller cannot use team selection to enumerate
         // session ids belonging to another team in the same organization. A
         // handle or prefix the path resolver replaced by this id is named as
@@ -1409,6 +1455,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionEnded(_) => "session_ended",
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
+        SessionEvent::SpendWarning(_) => "spend_warning",
+        SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
+        SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1538,6 +1587,27 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::ProxyRateLimitAbsorbed(event) => {
             format!("Proxy absorbed rate limit ({} attempts)", event.attempts)
         }
+        SessionEvent::SpendWarning(event) => format!(
+            "Spend warning: {} {} at {}% of limit {}",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.soft_warn_percent,
+            event.limit
+        ),
+        SessionEvent::BudgetCircuitBreakerTripped(event) => format!(
+            "Paused by budget: {} {} limit {} reached (spent {})",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.limit,
+            event.spent
+        ),
+        SessionEvent::BudgetOverrideApproved(event) => format!(
+            "Budget approved: {} {} +{} (new limit {})",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.delta,
+            event.new_limit
+        ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
         }
@@ -2175,7 +2245,8 @@ fn legacy_status_tie_rank(status: &SessionStatus) -> u8 {
         SessionStatus::Provisioning => 1,
         SessionStatus::Running => 2,
         SessionStatus::Pausing => 3,
-        SessionStatus::Paused => 4,
+        // A budget pause is a pause: the two never tie in practice.
+        SessionStatus::Paused | SessionStatus::PausedByBudget => 4,
         SessionStatus::Resuming => 5,
         SessionStatus::Stopping => 6,
         SessionStatus::Interrupted => 7,
@@ -5645,11 +5716,38 @@ pub async fn get_session(
             }
         }
     };
-    let view = SessionView::new(internal_session.session);
+    // Read after the reconciliation above: the row may have caught up since,
+    // which is still the truth about the status reported.
+    let stored = state
+        .session_store
+        .get_session_for_tenant(
+            &session_id,
+            &tenant_id_string(&tenant_ctx),
+            allow_unscoped_sessions(&state),
+        )
+        .await?;
+    let persisted = terminal_status_is_persisted(
+        &internal_session.session.status,
+        stored.as_ref().map(|stored| &stored.session.status),
+    );
+    let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
     Ok(Json(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
     }))
+}
+
+/// Whether the store (`stored`, the status its row holds) already holds the
+/// terminal status the API reports (`reported`, which while a row is not
+/// terminal comes from the latest status event,
+/// [`reconcile_session_with_event_summary`]). The window this closes is the
+/// second between a session's end reaching its event log and the server
+/// writing its row after the teardown (Session-Lifecycle.md).
+pub(crate) fn terminal_status_is_persisted(
+    reported: &SessionStatus,
+    stored: Option<&SessionStatus>,
+) -> bool {
+    session_status_is_terminal(reported) && stored == Some(reported)
 }
 
 /// Why a branch is being created, and therefore what it owes (M35).
@@ -10175,13 +10273,69 @@ pub async fn delete_session(
     // Read before anything changes, so a body the server cannot read deletes
     // nothing.
     let reason = crate::session_deletion::parse_delete_body(&body)?;
+    delete_held_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        internal_session,
+        reason.as_deref(),
+        ParentNotice::Tell(&team_ctx),
+    )
+    .await
+}
+
+/// Whether a deletion tells a sub-session's parent.
+enum ParentNotice<'a> {
+    /// Tell it, when this caller can see it ([`crate::session_deletion::tell_the_parent`]).
+    Tell(&'a ah_local_db::TeamContext),
+    /// Tell it nothing: it was told already, by the server whose deletion
+    /// this one follows.
+    Skip,
+}
+
+/// Delete this machine's copy of `session_id` because a server it uploads
+/// the session to deleted it there (operator decision, 2026-11-12,
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 6):
+/// the deletion `DELETE /api/v1/sessions/{id}` makes, without telling a
+/// parent a second time. `Ok` once this machine holds no copy, also when it
+/// held none.
+pub async fn delete_session_deleted_upstream(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let internal_session = match require_tenant_session(state, tenant_ctx, session_id).await {
+        Ok(internal_session) => internal_session,
+        Err(ServerError::SessionNotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    delete_held_session(
+        state,
+        tenant_ctx,
+        session_id,
+        internal_session,
+        None,
+        ParentNotice::Skip,
+    )
+    .await
+}
+
+/// The deletion itself, of a session this server holds.
+async fn delete_held_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    internal_session: InternalSession,
+    reason: Option<&str>,
+    parent: ParentNotice<'_>,
+) -> ServerResult<()> {
     let was_terminal = internal_session.session.status.is_terminal();
 
     // The executor is the only authoritative source for remote workspace
     // inspection. Capture it before task-controller cancellation, status
     // events, database deletion, or durable-alias reclamation can destroy the
     // route, executor, or metadata needed by the capture.
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+    teardown_active_vm_session_for_lifecycle(state, session_id, "delete session").await?;
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
@@ -10193,9 +10347,9 @@ pub async fn delete_session(
     // release from. The caller sees the failure and the session stays
     // addressable, so `DELETE` can be retried.
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.cancel_task(&session_id).await {
+        if let Err(e) = controller.cancel_task(session_id).await {
             if is_db_unavailable(&e) {
-                maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+                maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
             } else {
                 warn!(
                     session_id = %session_id,
@@ -10214,14 +10368,14 @@ pub async fn delete_session(
             SessionStatus::Cancelled,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
-            maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+        if let Err(e) = state.session_store.add_session_event(session_id, event).await {
+            maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
         }
     }
 
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
         DurableSessionInspectionStore::new(recordings_dir)
-            .remove_session_async(tenant_ctx.org_id().as_str(), &session_id)
+            .remove_session_async(tenant_ctx.org_id().as_str(), session_id)
             .await
             .map_err(|error| {
                 ServerError::Internal(format!(
@@ -10231,42 +10385,92 @@ pub async fn delete_session(
         // The recording stays on disk; the marker keeps it from listing the
         // session again, now and after a restart. Written before the row is
         // removed, so a failure leaves the session in place for a retry.
-        crate::session_deletion::mark_recording_deleted(
-            recordings_dir,
-            &session_id,
-            reason.as_deref(),
-        )
+        crate::session_deletion::mark_recording_deleted(recordings_dir, session_id, reason)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "failed to mark the recording of session '{session_id}' deleted; it was not \
+                 deleted: {error}"
+                ))
+            })?;
+        // Nor does its recording summary list it.
+        crate::recording_summaries::forget(state, session_id).await;
+    }
+
+    // A direct session's origin deletes its own copy too (decision 6). Its
+    // origin goes with the row, so the deletion is kept for it first; a
+    // failure leaves the session in place for a retry.
+    let origin = crate::session_deletion::record_for_origin(state, tenant_ctx, session_id)
         .await
         .map_err(|error| {
             ServerError::Internal(format!(
-                "failed to mark the recording of session '{session_id}' deleted; it was not \
-                 deleted: {error}"
+                "failed to record the deletion of session '{session_id}' for its origin \
+                 machine; it was not deleted: {error}"
             ))
         })?;
-        // Nor does its recording summary list it.
-        crate::recording_summaries::forget(&state, &session_id).await;
-    }
 
     // Delete from database. The session-store write IS the OLTP control write;
     // an outage here is exactly the §4 case the safety path covers. Deleting
     // the row is what ends a hosted session on its executor: the store
     // enqueues its `EndSession` in the delete's own transaction
     // (Executor-Enrollment §3.1.1, D8; `ah_local_db::SessionStore::delete`).
-    if let Err(e) = state.session_store.delete_session(&session_id).await {
-        maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+    let deleted = state.session_store.delete_session(session_id).await;
+    if let Err(e) = &deleted {
+        let fallback = maybe_safety_fallback_stop(state, session_id, e, "cancel session").await;
+        if let Err(error) = fallback {
+            // The row stays, so the origin must not delete its copy: the
+            // deletion recorded for it above is forgotten, and a retried
+            // DELETE records it again.
+            if let Some(origin) = &origin {
+                crate::session_deletion::forget_for_origin(
+                    state,
+                    tenant_ctx.org_id().as_str(),
+                    origin,
+                    session_id,
+                )
+                .await;
+            }
+            return Err(error);
+        }
     }
+    // The safety path can stop a session without deleting its row; its
+    // origin is told only of a session this server no longer holds.
+    let origin = match origin {
+        Some(origin) if deleted.is_err() => {
+            crate::session_deletion::forget_for_origin(
+                state,
+                tenant_ctx.org_id().as_str(),
+                &origin,
+                session_id,
+            )
+            .await;
+            None
+        }
+        origin => origin,
+    };
 
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
-    crate::session_deletion::forget_index_entry(&state, tenant_ctx.org_id().as_str(), &session_id)
+    crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
         .await;
-    crate::session_deletion::tell_the_parent(
-        &state,
-        &team_ctx,
-        &internal_session.session,
-        reason.as_deref(),
-    )
-    .await;
+    if let Some(origin) = origin {
+        crate::session_deletion::tell_the_origin(
+            state,
+            tenant_ctx.org_id().as_str(),
+            &origin,
+            vec![session_id.to_string()],
+            None,
+        );
+    }
+    if let ParentNotice::Tell(team_ctx) = parent {
+        crate::session_deletion::tell_the_parent(
+            state,
+            team_ctx,
+            &internal_session.session,
+            reason,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -10570,40 +10774,177 @@ fn prompt_delivery_error_has_reportable_operation(
             ))
 }
 
-/// Inject a prompt/message into a running session.
+/// Inject a prompt/message into a running session
+/// (`POST /api/v1/sessions/{id}/prompt`).
+///
+/// A direct session is delivered by its origin, over the origin's reverse
+/// stream, and the origin's answer is relayed ([`relay_direct_session_prompt`]);
+/// every other session is delivered here ([`deliver_admitted_prompt`]).
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
+) -> ServerResult<Response> {
+    let (session, participant) =
+        admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await?;
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return Ok(relay_direct_session_prompt(
+            &state,
+            &tenant_ctx,
+            &direct.origin_device_id,
+            &session_id,
+            payload,
+        )
+        .await);
+    }
+    deliver_admitted_prompt(
+        &state,
+        &tenant_ctx,
+        session_id,
+        session,
+        participant,
+        payload,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+/// Deliver a prompt to a session this server runs, never relaying it: what a
+/// daemon calls for the `prompt` request its reverse stream carries
+/// (specs/REST-Service/API.md § Send Prompt to Existing Session, "A direct
+/// session"). The checks and the delivery are [`prompt_session`]'s. Not
+/// relaying is what keeps a relayed prompt from being relayed again, whatever
+/// this server's own direct-session table holds.
+pub async fn prompt_session_here(
+    tenant_ctx: &TenantContext,
+    principal: &crate::middleware::tenant::RequestPrincipal,
+    state: &AppState,
+    session_id: String,
+    payload: SessionPromptRequest,
 ) -> ServerResult<Json<SessionPromptResponse>> {
-    let message = payload.prompt.trim();
-    if message.is_empty() {
+    let (session, participant) =
+        admit_prompt(state, tenant_ctx, principal, &session_id, &payload).await?;
+    deliver_admitted_prompt(state, tenant_ctx, session_id, session, participant, payload).await
+}
+
+/// The checks every prompt passes before it is delivered or relayed: a
+/// non-empty prompt, a well-formed operation id, a session of the caller's
+/// tenant and a `from` the caller may assert. Returns the session and the
+/// authorized sender.
+async fn admit_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &crate::middleware::tenant::RequestPrincipal,
+    session_id: &str,
+    payload: &SessionPromptRequest,
+) -> ServerResult<(InternalSession, Option<ah_rest_api_contract::Participant>)> {
+    if payload.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest("prompt cannot be empty".into()));
     }
     if let Some(operation_id) = payload.operation_id.as_deref() {
         validate_delivery_operation_id(operation_id)?;
     }
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
     // Multi-Participant-Sessions M0: authorize the additive `from` sender
     // against the caller's credential. Omitting `from` attributes the delivery
     // to the caller unchanged (back-compatible); an identity the caller is not
-    // authorized for is rejected before anything is recorded.
+    // authorized for is rejected before anything is recorded or relayed.
     let participant = match payload.from.as_ref() {
         Some(from) => Some(
             crate::handlers::running_agent::authorize_prompt_from_for_request(
-                &state,
-                &principal,
-                &tenant_ctx,
-                &session,
-                from,
+                state, principal, tenant_ctx, &session, from,
             )
             .await?,
         ),
         None => None,
     };
+    Ok((session, participant))
+}
+
+/// Relay a prompt for a direct session to its origin and answer what the
+/// origin answers (specs/REST-Service/API.md § Send Prompt to Existing
+/// Session, "A direct session"). Nothing is committed here: the origin owns
+/// the session's inbox, journal and context limit. The request always
+/// carries an operation id, so a `503` names the operation a retry must
+/// repeat; after `origin_no_answer` the prompt may or may not have been
+/// delivered, and the origin's journal answers that retry.
+async fn relay_direct_session_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    origin_device_id: &str,
+    session_id: &str,
+    mut payload: SessionPromptRequest,
+) -> Response {
+    let operation_id = payload
+        .operation_id
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+        .clone();
+    let answer = state
+        .daemon_channels
+        .request_prompt(
+            tenant_ctx.org_id().as_str(),
+            origin_device_id,
+            session_id,
+            payload,
+        )
+        .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "code": crate::handlers::direct_sessions::origin_error_code(&error),
+                    "message": error.to_string(),
+                    "operationId": operation_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        // Passed through as the origin sent it, so fields this server does
+        // not know survive. An answer that is not a JSON object cannot be a
+        // prompt response; the prompt may still have been delivered, so the
+        // caller is told which operation to retry.
+        if answer.body.is_object() {
+            return (status, Json(answer.body)).into_response();
+        }
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "code": "origin_malformed_answer",
+                "message": "the machine running this session sent an answer that is not a prompt response",
+                "operationId": operation_id,
+            })),
+        )
+            .into_response();
+    }
+    // A refusal is relayed with its status and body, and its Retry-After.
+    match direct_session_answer::<serde_json::Value>(Ok(answer), "prompt answer") {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(refusal)) => refusal,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Deliver a prompt [`admit_prompt`] admitted to a session this server runs.
+async fn deliver_admitted_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: String,
+    session: InternalSession,
+    participant: Option<ah_rest_api_contract::Participant>,
+    payload: SessionPromptRequest,
+) -> ServerResult<Json<SessionPromptResponse>> {
+    let message = payload.prompt.trim();
 
     // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
     // selects a dedicated structured live subscriber or the durable dormant
@@ -10664,7 +11005,7 @@ pub async fn prompt_session(
         }));
     }
     if !is_stable_retry {
-        let current_context = current_context_chars(&state, &session_id, &session.session).await?;
+        let current_context = current_context_chars(state, &session_id, &session.session).await?;
         if current_context + message_chars > MAX_CONTEXT_CHARS {
             let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
             let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);
@@ -15200,7 +15541,7 @@ fn session_event_to_sse_inner(
 /// the owner's own timeline sends neither and sees the unredacted stream. The
 /// M6 capability-token resolution will set this scope server-side for a grantee
 /// so it can never be downgraded by the client.
-fn viewer_scope_redacts(query: &HashMap<String, String>) -> RedactionPolicy {
+pub(crate) fn viewer_scope_redacts(query: &HashMap<String, String>) -> RedactionPolicy {
     let view_shared = query.get("view").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
     let redact_secrets = query
         .get("redact")
@@ -15491,6 +15832,18 @@ fn redact_rendered_export(rendered: String, policy: RedactionPolicy) -> String {
     }
 }
 
+/// A session's events as a JSON array, each in the public form the event
+/// streams serve.
+fn render_events_json(events: &[SessionEvent], policy: RedactionPolicy) -> String {
+    serde_json::Value::Array(
+        events
+            .iter()
+            .map(|event| public_session_event_json_scoped(event, policy))
+            .collect(),
+    )
+    .to_string()
+}
+
 /// Redaction milestone **S2**: policy-aware conversation-export builder. The
 /// public handler passes [`RedactionPolicy::None`] (behavior unchanged this
 /// stage); a later stage wires an external viewer scope to a redacting policy.
@@ -15513,6 +15866,20 @@ async fn export_conversation_scoped(
                 conversation_export::render_markdown(session, &events),
                 policy,
             );
+            Ok(Json(ConversationExportResponse {
+                format,
+                content,
+                session_id,
+            })
+            .into_response())
+        }
+        // The raw event stream (specs/REST-Service/API.md, "Conversation
+        // Export"): what a client keeps as the record of what the agent did.
+        "json" => {
+            // Scoped per event, as the event streams are: a text scrub of the
+            // rendered output narrows a content-category policy to secrets
+            // only, and would hand a shared viewer the tool output it hides.
+            let content = render_events_json(&events, policy);
             Ok(Json(ConversationExportResponse {
                 format,
                 content,
@@ -15554,7 +15921,7 @@ async fn export_conversation_scoped(
             )?)
         }
         other => Err(ServerError::BadRequest(format!(
-            "Unsupported export format: '{}'. Supported formats: markdown, html, pdf.",
+            "Unsupported export format: '{}'. Supported formats: markdown, json, html, pdf.",
             other
         ))),
     }
@@ -19495,6 +19862,7 @@ mod tests {
         );
         let registered = crate::handlers::direct_sessions::register_direct_session(
             Extension(tenant.clone()),
+            None,
             State(state.clone()),
             Path(SESSION.to_string()),
             headers,
@@ -19769,6 +20137,7 @@ mod tests {
                 .then(|| DateTime::from_timestamp_millis(Self::T as i64 + 30_000).unwrap());
             crate::handlers::direct_sessions::register_direct_session(
                 Extension(self.tenant.clone()),
+                None,
                 State(self.state.clone()),
                 Path(id.to_string()),
                 headers,
@@ -21417,6 +21786,7 @@ mod tests {
         );
         let answer = crate::handlers::direct_sessions::register_direct_session(
             Extension(hub.tenant.clone()),
+            None,
             State(hub.state.clone()),
             Path("direct-1".to_string()),
             headers,
@@ -21586,6 +21956,52 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
+    fn the_json_export_is_the_event_stream_in_its_public_form() {
+        let events = vec![
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::status(SessionStatus::Completed, 2),
+        ];
+        let rendered: serde_json::Value =
+            serde_json::from_str(&render_events_json(&events, RedactionPolicy::None))
+                .expect("a JSON array");
+        let rendered = rendered.as_array().expect("an array");
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[1]["type"], "status");
+        assert_eq!(rendered[1]["status"], "completed");
+        assert_eq!(rendered[1], public_session_event_json(&events[1]));
+    }
+
+    /// A shared viewer's `format=json` export hides what the event streams hide
+    /// from it: a content category, not only secret shapes.
+    #[test]
+    fn the_json_export_applies_a_content_category_policy() {
+        let events = vec![SessionEvent::tool_result(
+            "Read".to_string(),
+            "CATEGORY-HIDDEN-OUTPUT".to_string(),
+            "tool-1".to_string(),
+            SessionToolStatus::Completed,
+            1,
+        )];
+        assert!(
+            render_events_json(&events, RedactionPolicy::None).contains("CATEGORY-HIDDEN-OUTPUT"),
+            "vacuity guard: the owner sees the output"
+        );
+        let shared =
+            RedactionPolicy::ContentCategory(ah_rest_api_contract::redaction::ContentRedaction {
+                tool_output: true,
+                ..Default::default()
+            });
+        let rendered = render_events_json(&events, shared);
+        assert!(!rendered.contains("CATEGORY-HIDDEN-OUTPUT"), "{rendered}");
+        assert_eq!(
+            rendered,
+            serde_json::Value::Array(vec![public_session_event_json_scoped(&events[0], shared)])
+                .to_string(),
+            "the same form the event streams serve this viewer"
+        );
+    }
+
+    #[test]
     fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
         let rendered = format!(
             "## Tool Result: Bash (ok)\n\n```\nran deploy using {S2_AWS_KEY}\n```\n\nbenign line\n"

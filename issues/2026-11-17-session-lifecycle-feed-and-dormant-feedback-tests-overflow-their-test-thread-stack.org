@@ -1,0 +1,58 @@
+#+TITLE: Two ah-rest-server tests overflow their test thread's stack on agents: the tenant-scoped lifecycle feed and the dormant feedback resume
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 4ae852bdb43 (on `agents`)
+  :area: crates/ah-rest-server/tests/tenant_isolation.rs (test_session_lifecycle_feed_is_scoped_to_authenticated_tenant); crates/ah-rest-server/tests/complete_rest_m17_feedback.rs (test_session_feedback_respond_resumes_dormant_session)
+  :END:
+
+* Observed
+
+  Linux x86_64, debug build (=CARGO_PROFILE_DEV_DEBUG=0=), in a clean worktree
+  of =4ae852bdb43=, run together with one passing control test:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server -E 'test(test_session_feedback_respond_resumes_dormant_session) | test(test_api_list_only_shows_tenant_tasks) | test(test_session_lifecycle_feed_is_scoped_to_authenticated_tenant)' --test-threads 8
+
+  SIGABRT [   5.407s] (2/3) ah-rest-server::tenant_isolation test_session_lifecycle_feed_is_scoped_to_authenticated_tenant
+    thread 'test_session_lifecycle_feed_is_scoped_to_authenticated_tenant' has overflowed its stack
+  SIGABRT [  10.255s] (3/3) ah-rest-server::complete_rest_m17_feedback test_session_feedback_respond_resumes_dormant_session
+    thread 'test_session_feedback_respond_resumes_dormant_session' has overflowed its stack
+  Summary [  10.653s] 3 tests run: 1 passed, 2 failed, 3824 skipped
+  #+end_example
+
+  Neither test is on the list of 83 =ah-rest-server= tests that failed at
+  =1982f99bb6b= (the Spend-Circuit-Breakers M5 round A base). Both are plain
+  =#[tokio::test]= bodies, so the server they start and the requests they
+  drive run on the 2 MiB test thread and its current-thread runtime. They
+  fail the same way with the Spend-Circuit-Breakers M5 round B change on
+  top, which does not touch either test or the paths they drive beyond a
+  status check in =session_delivery= and the added routes, which it builds in
+  a separate router function to keep =build_app='s frame unchanged. Whether
+  the overflow came in with the =origin/agents= merge or with round A, which
+  that merge brought together, was not bisected.
+
+  It is the class of
+  =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  and =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=.
+
+* Expected
+
+  Each test passes in a debug build on the default 2 MiB test-thread stack,
+  as every =ah-rest-server= test that drives the server is required to
+  (AGENTS.md, "Testing your changes": the package tests of a changed crate
+  are the gate a change is reviewed against, so a test that aborts on the
+  stack hides what it checks). What each verifies is specified in
+  =specs/Remote-Mode.md= § 3.2 (the coarse lifecycle feed of Federated-Remote-Daemon
+  M2, scoped like the session list) and in =specs/REST-Service/API.md=
+  § "Feedback" (=POST .../respond=, which resumes a dormant session).
+
+* Notes
+
+  The codebase's fixes for this class are boxing the large futures the test
+  body awaits (=2d0402799=), building route groups in their own
+  =#[inline(never)]= functions (=server::budget_approval_routes=, the usage
+  routes), or running the body on =ah_core::async_entrypoint='s
+  =ENTRYPOINT_STACK_BYTES= stack.

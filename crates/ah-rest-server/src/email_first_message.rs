@@ -34,8 +34,9 @@
 
 use ah_bot_manager::{ChatOrgInstall, EmailApiClient, OutboundEmail};
 use ah_local_db::{
-    EmailOutbound, EmailThreadOwner, EmailThreadOwnerKind, LoginRequestRecord, LoginRequestStore,
-    LoginStatus as DbStatus, NewOutbound, OutboundState, StoredOutbound, TenantContext,
+    EmailOutbound, EmailThreadOwner, EmailThreadOwnerKind, EmailThreads, LoginRequestRecord,
+    LoginRequestStore, LoginStatus as DbStatus, NewOutbound, OutboundState, ReplyTarget,
+    StoredOutbound, StoredThread, TenantContext, ThreadTurn,
 };
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{
@@ -50,8 +51,8 @@ use crate::email_agent_threads::{AgentSendError, AgentThreads};
 use crate::email_inbound::{install_to_org, resolve_email_client};
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::approvals::{
-    Caller, approval_document, audit_entry, load_request, push_audit, raise_approval,
-    request_response,
+    Caller, approval_document, audit_entry, load_request, push_audit, raise_approval_for_session,
+    request_response, request_session, request_task,
 };
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
@@ -323,40 +324,6 @@ async fn prepare(
     })
 }
 
-/// The session an SDK caller's request is made for: the token's own, or the one
-/// the body names when it is a session of the token's task. A session the
-/// caller does not own is refused, so an agent cannot ride another session's
-/// capability grants.
-async fn effective_session(
-    state: &AppState,
-    tenant: &TenantContext,
-    caller: &Caller,
-    sdk: Option<&SdkAuthContext>,
-    requested: Option<&String>,
-) -> ServerResult<Option<String>> {
-    let (Some(task), Some(sdk)) = (&caller.task_scope, sdk) else {
-        // An agent's credential that is not task-scoped has no task its
-        // session could be checked against, so it cannot name a session (and
-        // spend that session's grants). A person may: the decision is theirs.
-        if caller.kind == ah_rest_api_contract::ApprovalActorKind::Agent && requested.is_some() {
-            return Err(ServerError::Forbidden(
-                "an agent credential not scoped to a task cannot name a session".to_string(),
-            ));
-        }
-        return Ok(requested.cloned());
-    };
-    let Some(session) = sdk.session_id.as_ref().or(requested).filter(|id| !id.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    if !crate::sdk_auth::session_belongs_to_task(state, tenant, session, task).await? {
-        return Err(ServerError::Forbidden(
-            "the session is not a session of this task".to_string(),
-        ));
-    }
-    Ok(Some(session.clone()))
-}
-
 /// Start a first message: validate it, refuse a suppressed recipient, raise
 /// its approval request and record it. Returns where it is (sent at once when
 /// a grant with no cancel window covers it and the message is due).
@@ -404,24 +371,72 @@ pub async fn start(
 
     let prepared = prepare(state, tenant, &mailbox, &to, &request).await?;
     let session_id =
-        effective_session(state, tenant, caller, sdk, request.session_id.as_ref()).await?;
+        request_session(state, tenant, caller, sdk, request.session_id.as_ref()).await?;
+    let task_id = request_task(caller, request.task_id.as_ref())?;
     let expires_at = match &request.expires_at {
         Some(at) => at.clone(),
         None => (chrono::Utc::now() + DEFAULT_REQUEST_LIFETIME)
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
-    let record = raise_approval(
+    let request_id = raise_and_record(
         state,
         tenant,
         caller,
-        sdk,
+        &mailbox,
+        &to,
+        prepared,
+        RaiseParams {
+            evidence: request.evidence.clone(),
+            task_id,
+            session_id,
+            expires_at,
+            reply_to: None,
+        },
+    )
+    .await?;
+    // A covered step with no cancel window is already decided: send it now.
+    progress(state, tenant, caller, &request_id, true).await
+}
+
+/// What [`raise_and_record`] needs beyond the prepared message.
+struct RaiseParams {
+    evidence: Vec<ah_rest_api_contract::ApprovalEvidence>,
+    task_id: Option<String>,
+    session_id: Option<String>,
+    expires_at: String,
+    /// For a reminder: the thread and message it replies to.
+    reply_to: Option<ReplyTarget>,
+}
+
+/// Raise the approval request of a prepared message and record the message
+/// under it, so it can be sent once the request is decided. Returns the
+/// request's id. A message that cannot be recorded leaves no request behind.
+async fn raise_and_record(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    mailbox: &Mailbox,
+    to: &str,
+    prepared: Prepared,
+    params: RaiseParams,
+) -> ServerResult<String> {
+    let org_id = tenant.org_id().as_str().to_string();
+    // `params.session_id` is already the caller's own (`request_session`) or the
+    // session that owns a reminder's thread, so it is not checked again.
+    let record = raise_approval_for_session(
+        state,
+        tenant,
+        caller,
+        params.session_id.clone(),
+        params.task_id.clone(),
         CreateApprovalRequest {
             category: RequestCategory::PublicationApprove.as_str().to_string(),
             step: prepared.step,
-            evidence: request.evidence.clone(),
-            task_id: request.task_id.clone(),
-            session_id,
-            expires_at,
+            evidence: params.evidence,
+            task_id: params.task_id,
+            session_id: params.session_id,
+            expires_at: params.expires_at,
+            surface: None,
         },
     )
     .await?;
@@ -449,9 +464,10 @@ pub async fn start(
             &NewOutbound {
                 request_id: &request_id,
                 channel_id: &mailbox.install.channel_id,
-                to_address: &to,
+                to_address: to,
                 subject: &prepared.subject,
                 owner: &owner,
+                reply_to: params.reply_to.as_ref(),
             },
         )
         .await?;
@@ -465,8 +481,7 @@ pub async fn start(
         withdraw_orphan(state, tenant, &record).await;
         return Err(internal(error));
     }
-    // A covered step with no cancel window is already decided: send it now.
-    progress(state, tenant, caller, &request_id, true).await
+    Ok(request_id)
 }
 
 /// Withdraw an approval request whose email record could not be made.
@@ -523,6 +538,143 @@ pub async fn deliver(
     request_id: &str,
 ) -> ServerResult<FirstEmailStatus> {
     progress(state, tenant, caller, request_id, true).await
+}
+
+/// How long the approval request of a reminder lives when no one decides it.
+const REMINDER_REQUEST_LIFETIME: chrono::Duration = chrono::Duration::days(3);
+
+/// The caller a server-prepared reminder is raised and delivered as: an
+/// agent's identity, so it can never approve its own request (APR-AREQ2), and
+/// no task scope, because no agent token is involved.
+pub(crate) fn follow_up_caller() -> Caller {
+    Caller {
+        id: "agent:email-follow-up".to_string(),
+        kind: ah_rest_api_contract::ApprovalActorKind::Agent,
+        task_scope: None,
+    }
+}
+
+/// The subject a reminder carries: the thread's, as a reply.
+fn reminder_subject(thread_subject: &str) -> String {
+    if thread_subject.trim_start().to_ascii_lowercase().starts_with("re:") {
+        thread_subject.trim().to_string()
+    } else {
+        format!("Re: {}", thread_subject.trim())
+    }
+}
+
+/// Prepare the reminder of `thread` carrying `text`: raise its approval request
+/// (`publication.approve`) as a reply in the thread, to the thread's
+/// counterparty, from its mailbox, under the thread owner's session so that a
+/// capability grant of that session may cover it, exactly as for any other
+/// message (EML-AREQ3). Sends at once when a grant with no cancel window
+/// covers it. A suppressed counterparty or a revoked mailbox is refused and no
+/// request is raised (the outer error); once raised, the request's id is
+/// returned with where the message is, or the error of the send that followed,
+/// so the caller can record the request either way.
+pub(crate) async fn start_reminder(
+    state: &AppState,
+    tenant: &TenantContext,
+    thread: &StoredThread,
+    text: &str,
+) -> ServerResult<(String, ServerResult<FirstEmailStatus>)> {
+    let org_id = tenant.org_id().as_str().to_string();
+    validate_text(text).map_err(ServerError::BadRequest)?;
+    let mailbox = resolve_mailbox(state, &org_id, Some(&thread.channel_id)).await?;
+    let to = thread.counterparty.clone();
+    let threads = AgentThreads::new(Arc::clone(&state.db));
+    if let Some(suppressed) = threads.suppression(&mailbox.install, &to).await.map_err(internal)? {
+        return Err(ServerError::Conflict(format!(
+            "{to} is suppressed ({}): a bounce or complaint means the organization no longer writes to it",
+            suppressed.reason.as_str()
+        )));
+    }
+    let subject = reminder_subject(&thread.subject);
+    let caller = follow_up_caller();
+    let step = ApprovalStep {
+        kind: ApprovalStepKind::Message,
+        summary: format!("Email reminder to {to}: {subject}").chars().take(250).collect(),
+        counterparty: Some(to.clone()),
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: Some(text.to_string()),
+        details: vec![
+            ApprovalDetail {
+                label: "from".to_string(),
+                value: mailbox.address.clone(),
+            },
+            ApprovalDetail {
+                label: "subject".to_string(),
+                value: subject.clone(),
+            },
+            ApprovalDetail {
+                label: "thread".to_string(),
+                value: "a reminder: no reply to the earlier message arrived".to_string(),
+            },
+        ],
+        site: None,
+        amount_minor: None,
+        currency: None,
+    };
+    let (session_id, task_id) = match thread.owner.kind {
+        EmailThreadOwnerKind::Session => (Some(thread.owner.id.clone()), None),
+        EmailThreadOwnerKind::Task => (None, Some(thread.owner.id.clone())),
+        EmailThreadOwnerKind::Agent => (None, None),
+    };
+    let request_id = raise_and_record(
+        state,
+        tenant,
+        &caller,
+        &mailbox,
+        &to,
+        Prepared { subject, step },
+        RaiseParams {
+            evidence: Vec::new(),
+            task_id,
+            session_id,
+            expires_at: (chrono::Utc::now() + REMINDER_REQUEST_LIFETIME)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            reply_to: Some(ReplyTarget {
+                thread_id: thread.thread_id.clone(),
+                message_id: thread.last_sent_message_id.clone(),
+            }),
+        },
+    )
+    .await?;
+    let status = progress(state, tenant, &caller, &request_id, true).await;
+    Ok((request_id, status))
+}
+
+/// Where the reminder (or first message) decided by `request_id` is, sending
+/// it first when it is a reminder that is due. A reminder is the server's own
+/// message: nobody else delivers it, so it leaves when its request is decided
+/// and, for a grant's cancel window, when the thread is next read.
+pub(crate) async fn settle_reminder(
+    state: &AppState,
+    tenant: &TenantContext,
+    request_id: &str,
+) -> ServerResult<FirstEmailStatus> {
+    let org_id = tenant.org_id().as_str().to_string();
+    let outbound = read_outbound(state, &org_id, request_id).await?;
+    progress(
+        state,
+        tenant,
+        &follow_up_caller(),
+        request_id,
+        outbound.reply_to.is_some(),
+    )
+    .await
+}
+
+/// Whether `request_id` is the approval request of a reminder.
+pub(crate) async fn is_reminder(state: &AppState, org_id: &str, request_id: &str) -> bool {
+    let Ok(mut tx) = state.db.begin_tenant_tx(org_id).await else {
+        return false;
+    };
+    let row = EmailOutbound::get(tx.as_mut(), org_id, request_id).await;
+    let _ = tx.commit().await;
+    matches!(row, Ok(Some(outbound)) if outbound.reply_to.is_some())
 }
 
 async fn read_outbound(
@@ -696,6 +848,28 @@ async fn send_claimed(
     if let Err(why) = validate_text(text) {
         return Outcome::Refused(format!("the approved text cannot be sent: {why}"));
     }
+    // A reminder asks for an answer that has not come: once one arrived (or
+    // the thread was closed) it would be sent into a conversation that moved
+    // on, so it is not sent.
+    if let Some(target) = &outbound.reply_to {
+        let turn = async {
+            let mut tx = state.db.begin_tenant_tx(org_id).await?;
+            let thread = EmailThreads::get(tx.as_mut(), org_id, &target.thread_id).await?;
+            tx.commit().await?;
+            anyhow::Ok(thread.map(|thread| thread.turn))
+        }
+        .await;
+        match turn {
+            Ok(Some(ThreadTurn::Them)) => {}
+            Ok(_) => {
+                return Outcome::Refused(
+                    "the thread moved on after the reminder was prepared (a reply arrived or it was closed)"
+                        .to_string(),
+                );
+            }
+            Err(error) => return Outcome::NotSent(internal(error)),
+        }
+    }
     let mailbox = match resolve_mailbox(state, org_id, Some(&outbound.channel_id)).await {
         Ok(mailbox) => mailbox,
         Err(error) => return Outcome::NotSent(error),
@@ -711,8 +885,12 @@ async fn send_claimed(
         subject: outbound.subject.clone(),
         text_body: text.to_string(),
         html_body: None,
-        in_reply_to: None,
-        references: Vec::new(),
+        in_reply_to: outbound.reply_to.as_ref().map(|target| target.message_id.clone()),
+        references: outbound
+            .reply_to
+            .as_ref()
+            .map(|target| vec![target.thread_id.clone()])
+            .unwrap_or_default(),
     };
     let threads = AgentThreads::new(Arc::clone(&state.db));
     match threads.send(&mailbox.install, &client, &outbound.owner, mail).await {

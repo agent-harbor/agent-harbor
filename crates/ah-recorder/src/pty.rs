@@ -39,6 +39,37 @@ impl ChildKiller for PtyProcessGroupKiller {
     }
 }
 
+/// Wakes the capture thread's event wait once the wrapped killer returns, so a
+/// shutdown never depends on the thread noticing by itself (PTYE-AREQ1).
+#[cfg(unix)]
+struct WakingKiller {
+    inner: Box<dyn ChildKiller + Send + Sync>,
+    waker: crate::pty_wait::PtyWaker,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for WakingKiller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakingKiller").finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+impl ChildKiller for WakingKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        let result = self.inner.kill();
+        self.waker.wake();
+        result
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(Self {
+            inner: self.inner.clone_killer(),
+            waker: self.waker.clone(),
+        })
+    }
+}
+
 /// Configuration for PTY session recording
 #[derive(Debug, Clone)]
 pub struct PtyRecorderConfig {
@@ -244,22 +275,138 @@ pub fn exit_was_signal(status: &portable_pty::ExitStatus) -> bool {
 /// a descendant inherited the slave descriptor and keeps it open.
 const PTY_EXIT_DRAIN_QUIET_PERIOD: Duration = Duration::from_millis(100);
 const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// How long the reader waits for output before it checks whether the child
-/// exited (the PTY need not report EOF while a descendant holds the slave).
+/// The timed path only (targets without a kernel child-exit notification, or
+/// when registering one failed): how long the reader waits for output before
+/// it checks whether the child exited. The event-driven path
+/// ([`crate::pty_wait`]) has no such timer (PTYE-AREQ1).
 const PTY_READ_WAIT: Duration = Duration::from_millis(10);
-/// How often the top of the capture loop refreshes the residual process group
-/// while the child runs. Members only matter once the child exits, and the exit
-/// path refreshes before the leader is reaped, so this only bounds how stale the
-/// set is meanwhile. (Off Linux, `try_wait_after_process_refresh` still
-/// refreshes before each wait check, since it cannot observe an exit without
-/// reaping; there the refresh lists the session's own process group, which is
-/// cheap.)
+/// The timed path only: how often the top of the capture loop refreshes the
+/// residual process group while the child runs. The event-driven path refreshes
+/// once, when the child's exit is reported and before the leader is reaped.
 #[cfg(unix)]
 const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The most input held for an agent that is not reading it. Far more than
 /// anyone types; a write that would exceed it is refused whole.
 pub const PTY_INPUT_QUEUE_LIMIT: usize = 1024 * 1024;
+
+/// The most PTY output the reader queues ahead of the consumer, in bytes.
+///
+/// Past it the reader stops reading the PTY, so the agent's own writes block
+/// (kernel backpressure) instead of the backlog growing without bound while a
+/// slow consumer renders. Control events (`Exit`, `Resize`, `Error`) are not
+/// counted and are never delayed by it, so they wait behind at most this much
+/// output.
+pub const PTY_DATA_BACKLOG_LIMIT: usize = 2 * 1024 * 1024;
+
+/// How often a reader blocked on a full backlog re-checks that the consumer
+/// is still there.
+const PTY_BACKLOG_RECHECK: Duration = Duration::from_millis(50);
+
+/// Byte-credit gate between the PTY reader and the consumer of its events.
+///
+/// The event channel stays unbounded so control events can never block, but
+/// the `Data` bytes in it are bounded: the reader [`acquire`](Self::acquire)s
+/// credit for a chunk before queueing it, and the consumer
+/// [`release`](Self::release)s it once it takes the chunk. The gate only
+/// limits anything while a consumer has it enforced
+/// ([`enforce`](Self::enforce) until [`disengage`](Self::disengage)): a
+/// consumer that never releases (a test draining the channel by hand, or one
+/// that has stopped taking events to tear down) would otherwise stall the
+/// reader for good.
+#[derive(Debug)]
+pub struct DataBacklog {
+    queued: Mutex<usize>,
+    released: std::sync::Condvar,
+    enforced: std::sync::atomic::AtomicBool,
+    /// Set by [`disengage`](Self::disengage): the gate never limits again.
+    disengaged: std::sync::atomic::AtomicBool,
+    limit: usize,
+}
+
+impl DataBacklog {
+    /// A gate that lets `limit` bytes queue once enforced.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            queued: Mutex::new(0),
+            released: std::sync::Condvar::new(),
+            enforced: std::sync::atomic::AtomicBool::new(false),
+            disengaged: std::sync::atomic::AtomicBool::new(false),
+            limit,
+        }
+    }
+
+    /// Start limiting the reader: the consumer promises to `release` what it takes.
+    /// Does nothing once disengaged: a consumer attaching after the agent
+    /// already ended (Windows' exit watchdog disengages the gate) must not
+    /// hold back the agent's last output.
+    pub fn enforce(&self) {
+        let _queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.disengaged.load(std::sync::atomic::Ordering::SeqCst) {
+            self.enforced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Stop limiting the reader, and wake one waiting for credit: the consumer
+    /// takes no more events (it is tearing down), and the reader must reach
+    /// the PTY's end instead of waiting for credit that will never come back.
+    /// It is final: a later [`enforce`](Self::enforce) does nothing.
+    pub fn disengage(&self) {
+        // Under the lock, so it cannot interleave with `enforce`, and a
+        // reader between its check of `enforced` and its wait cannot miss
+        // the wake-up.
+        let _queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        self.disengaged.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.enforced.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_all();
+    }
+
+    /// Bytes queued and not yet released.
+    pub fn queued_bytes(&self) -> usize {
+        *self.queued.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until `len` more bytes may be queued, then count them.
+    ///
+    /// `while_waiting` runs at every re-check while the queue is full (the
+    /// reader's periodic duties go on while it waits) and returns whether the
+    /// consumer has gone away. When it has, this returns `false` and nothing
+    /// was counted. A chunk larger than the limit is let through once the
+    /// queue is empty.
+    pub fn acquire(&self, len: usize, mut while_waiting: impl FnMut() -> bool) -> bool {
+        if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        while *queued > 0 && *queued + len > self.limit {
+            if while_waiting() {
+                return false;
+            }
+            if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+                // Disengaged while waiting: nothing is counted from now on.
+                return true;
+            }
+            queued = self
+                .released
+                .wait_timeout(queued, PTY_BACKLOG_RECHECK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *queued += len;
+        true
+    }
+
+    /// Give back the credit of `len` bytes the consumer took (saturating:
+    /// bytes queued before the gate was enforced were never counted).
+    pub fn release(&self, len: usize) {
+        if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        *queued = queued.saturating_sub(len);
+        self.released.notify_all();
+    }
+}
 
 /// How the PTY input queue waits for room: `poll(2)` on a duplicate of the
 /// master's descriptor (the slave's input queue is the master's write side).
@@ -373,6 +520,8 @@ pub struct PtyRecorder {
     config: PtyRecorderConfig,
     /// Event sender
     tx: mpsc::UnboundedSender<PtyEvent>,
+    /// Bounds the output bytes queued in the event channel.
+    backlog: Arc<DataBacklog>,
     /// Writer for sending input to the PTY: a [`QueuedWriter`], so input the
     /// agent is not reading yet is held in order instead of failing.
     writer: Option<Box<dyn std::io::Write + Send>>,
@@ -381,6 +530,14 @@ pub struct PtyRecorder {
     /// Members captured while the original PTY leader proves group continuity.
     #[cfg(unix)]
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
+    /// Event-driven wait for the capture thread, registered right after spawn;
+    /// `None` where unsupported, which keeps the timed path.
+    #[cfg(unix)]
+    waiter: Option<crate::pty_wait::PtyWaiter>,
+    /// How many times the capture thread's loop turned; tests bound how often
+    /// an idle recorder wakes (PTYE-AREQ1).
+    #[cfg(test)]
+    capture_turns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Handle that allows the caller to resize the PTY while capture is in
@@ -547,6 +704,29 @@ impl PtyRecorder {
         self.child.try_wait()
     }
 
+    /// Block until the child can be reaped. With a registered exit
+    /// notification the thread sleeps until the kernel reports the exit; without
+    /// one (or after it was consumed, when the status is a moment from being
+    /// reapable) it re-checks every [`PTY_EXIT_DRAIN_POLL_INTERVAL`].
+    #[cfg(unix)]
+    fn wait_after_process_refresh(
+        &mut self,
+        waiter: &mut Option<crate::pty_wait::PtyWaiter>,
+    ) -> std::io::Result<portable_pty::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait_after_process_refresh()? {
+                return Ok(status);
+            }
+            match waiter {
+                Some(waiter) if waiter.watching_child() => {
+                    waiter.wait(None);
+                }
+                _ => thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     fn wait_after_process_refresh(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
         loop {
             if let Some(status) = self.try_wait_after_process_refresh()? {
@@ -578,6 +758,19 @@ impl PtyRecorder {
         // interactive session, and never over a value the caller set.
         let mut args = args.to_vec();
         let mut env_vars = config.env_vars.clone();
+        // The PTY child starts with every descriptor above stderr closed, so what
+        // the server handed this recorder reaches it through a one-shot socket
+        // (`ah_proc_contain::launch_secrets`).
+        #[cfg(unix)]
+        if let Some(values) = ah_proc_contain::launch_secrets::held() {
+            match ah_proc_contain::launch_secrets::serve_once(values.clone()) {
+                Ok(socket) => env_vars.push((
+                    ah_proc_contain::launch_secrets::SOCKET_ENV.to_string(),
+                    socket.to_string_lossy().into_owned(),
+                )),
+                Err(error) => tracing::warn!(%error, "could not hand the launch's secrets on"),
+            }
+        }
         crate::non_interactive::apply_non_interactive_launch(
             config.non_interactive,
             cmd,
@@ -720,6 +913,22 @@ impl PtyRecorder {
         let input_status = writer.as_ref().map(QueuedWriter::status);
         let writer = writer.map(|writer| Box::new(writer) as Box<dyn std::io::Write + Send>);
 
+        // Register for the child's exit now, as early as possible: an exit
+        // before the capture thread starts is then still reported. A child that
+        // is already gone is reported as exited by the first wait.
+        #[cfg(unix)]
+        let waiter = pair.master.as_raw_fd().and_then(|fd| {
+            match crate::pty_wait::PtyWaiter::new(fd, child.process_id()) {
+                Ok(waiter) => Some(waiter),
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::Unsupported {
+                        warn!(%error, "Event-driven PTY wait unavailable; polling instead");
+                    }
+                    None
+                }
+            }
+        });
+
         let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
 
         #[cfg(unix)]
@@ -738,13 +947,24 @@ impl PtyRecorder {
             child,
             config,
             tx,
+            backlog: Arc::new(DataBacklog::new(PTY_DATA_BACKLOG_LIMIT)),
             writer,
             input_status,
             #[cfg(unix)]
             residual_process_group,
+            #[cfg(unix)]
+            waiter,
+            #[cfg(test)]
+            capture_turns: Arc::default(),
         };
 
         Ok((recorder, rx))
+    }
+
+    /// The gate bounding the output queued for the consumer. Hand it to the
+    /// consumer ([`RecordingSession::attach_backlog`]) before capture starts.
+    pub fn backlog(&self) -> Arc<DataBacklog> {
+        self.backlog.clone()
     }
 
     /// Start capturing PTY output in a background thread
@@ -808,6 +1028,17 @@ impl PtyRecorder {
                 debug!("PTY recorder thread started, entering main loop");
                 #[cfg(unix)]
                 let mut last_group_refresh = Instant::now();
+                // The event-driven wait, when it could be registered. It is the
+                // only thing that blocks while the child runs and is silent.
+                #[cfg(unix)]
+                let mut waiter = self.waiter.take();
+                // The last wait reported a hang-up: a read that still finds
+                // nothing must not turn into a spin.
+                #[cfg(unix)]
+                let mut hangup_seen = false;
+                // The kernel reported the exit but reading the status failed.
+                #[cfg(unix)]
+                let mut exit_unreaped = false;
 
                 // Check initial child status
                 match self.try_wait_after_process_refresh() {
@@ -815,6 +1046,10 @@ impl PtyRecorder {
                         observed_exit_code = Some(status.exit_code());
                         observed_signal = exit_was_signal(&status);
                         exit_drain_deadline = Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
+                        #[cfg(unix)]
+                        if let Some(waiter) = waiter.as_mut() {
+                            waiter.stop_watching_child();
+                        }
                         debug!(
                             "Child already exited at thread start with status: {:?}",
                             status
@@ -829,8 +1064,12 @@ impl PtyRecorder {
                 }
 
                 loop {
+                    #[cfg(test)]
+                    self.capture_turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(unix)]
-                    if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                    if waiter.is_none()
+                        && last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL
+                    {
                         if let Some(process_group) = &self.residual_process_group {
                             process_group.refresh();
                         }
@@ -862,11 +1101,34 @@ impl PtyRecorder {
                             let data = buf[..n].to_vec();
                             trace!(bytes = n, "Read PTY output");
 
+                            #[cfg(unix)]
+                            {
+                                hangup_seen = false;
+                            }
                             if exit_drain_deadline.is_some() {
                                 exit_drain_deadline =
                                     Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                             }
 
+                            // Backpressure: stop reading while the consumer is
+                            // behind, so the agent blocks on its own write.
+                            // The process group is refreshed while it waits,
+                            // as the loop would: helpers spawned meanwhile
+                            // are pinned before they can be re-parented away.
+                            let consumer_gone = || {
+                                #[cfg(unix)]
+                                if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                                    if let Some(process_group) = &self.residual_process_group {
+                                        process_group.refresh();
+                                    }
+                                    last_group_refresh = Instant::now();
+                                }
+                                self.tx.is_closed()
+                            };
+                            if !self.backlog.acquire(n, consumer_gone) {
+                                debug!("PTY event consumer is gone; stopping the reader");
+                                break;
+                            }
                             if let Err(e) = self.tx.send(PtyEvent::Data(data)) {
                                 debug!(
                                     "Failed to send PTY data event: {}. Main thread may have exited.",
@@ -886,7 +1148,80 @@ impl PtyRecorder {
                                     break;
                                 }
 
+                                // Wait for the final bytes, or for the deadline.
+                                #[cfg(unix)]
+                                if let Some(waiter) = waiter.as_mut() {
+                                    waiter.wait(Some(deadline - now));
+                                    continue;
+                                }
                                 thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL.min(deadline - now));
+                                continue;
+                            }
+
+                            // Event-driven idle wait: block until the PTY has
+                            // output, the child exits or a shutdown wakes us.
+                            // Nothing here runs on a timer (PTYE-AREQ1).
+                            #[cfg(unix)]
+                            if let Some(waiter) = waiter.as_mut() {
+                                if hangup_seen {
+                                    // A hang-up that reads cannot see: wait out
+                                    // the period instead of spinning.
+                                    thread::sleep(PTY_READ_WAIT);
+                                }
+                                let wakeup = if exit_unreaped {
+                                    // The exit was reported but the status could
+                                    // not be read: retry, not wait for an event
+                                    // that was already consumed.
+                                    thread::sleep(PTY_READ_WAIT);
+                                    crate::pty_wait::Wakeup {
+                                        child_exited: true,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    waiter.wait(None)
+                                };
+                                hangup_seen = wakeup.hangup && !wakeup.child_exited;
+                                let exit = if wakeup.child_exited {
+                                    // The kernel reported the exit: scan the
+                                    // group while the zombie leader still pins
+                                    // it, then reap.
+                                    waiter.stop_watching_child();
+                                    if let Some(process_group) = &self.residual_process_group {
+                                        process_group.refresh();
+                                    }
+                                    match self.child.try_wait() {
+                                        // The status is a moment from being
+                                        // reapable: re-check briefly.
+                                        Ok(None) => {
+                                            Some(self.wait_after_process_refresh(&mut None))
+                                        }
+                                        other => other.transpose(),
+                                    }
+                                } else if wakeup.woken {
+                                    self.try_wait_after_process_refresh().transpose()
+                                } else {
+                                    None
+                                };
+                                match exit {
+                                    Some(Ok(status)) => {
+                                        exit_unreaped = false;
+                                        observed_exit_code = Some(status.exit_code());
+                                        observed_signal = exit_was_signal(&status);
+                                        exit_drain_deadline =
+                                            Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
+                                        waiter.stop_watching_child();
+                                        debug!(
+                                            exit_code = ?status.exit_code(),
+                                            "Child exited (reported by the kernel)"
+                                        );
+                                    }
+                                    Some(Err(e)) => {
+                                        debug!("Failed to check child status: {}", e);
+                                        exit_unreaped = wakeup.child_exited || exit_unreaped;
+                                        thread::sleep(PTY_READ_WAIT);
+                                    }
+                                    None => {}
+                                }
                                 continue;
                             }
 
@@ -945,9 +1280,19 @@ impl PtyRecorder {
                 // `try_wait()` may consume the status on some portable-pty
                 // backends. Preserve the first observed status instead of
                 // waiting a second time and losing the real exit code.
+                //
+                // Output is no longer watched (the master reports a hang-up
+                // for good once the slave closed); only the child is.
+                #[cfg(unix)]
+                if let Some(waiter) = waiter.as_mut() {
+                    waiter.stop_watching_output();
+                }
                 let (exit_code, signaled) = match observed_exit_code {
                     Some(code) => (code, observed_signal),
                     None => {
+                        #[cfg(unix)]
+                        let status = self.wait_after_process_refresh(&mut waiter)?;
+                        #[cfg(not(unix))]
                         let status = self.wait_after_process_refresh()?;
                         (status.exit_code(), exit_was_signal(&status))
                     }
@@ -1051,11 +1396,20 @@ impl PtyRecorder {
         // cannot survive recorder shutdown. Other platforms retain
         // portable-pty's native child killer.
         #[cfg(unix)]
-        let child_killer: Box<dyn ChildKiller + Send + Sync> = match &self.residual_process_group {
-            Some(process_group) => Box::new(PtyProcessGroupKiller {
-                process_group: process_group.clone(),
-            }),
-            None => self.child.clone_killer(),
+        let child_killer: Box<dyn ChildKiller + Send + Sync> = {
+            let killer: Box<dyn ChildKiller + Send + Sync> = match &self.residual_process_group {
+                Some(process_group) => Box::new(PtyProcessGroupKiller {
+                    process_group: process_group.clone(),
+                }),
+                None => self.child.clone_killer(),
+            };
+            match &self.waiter {
+                Some(waiter) => Box::new(WakingKiller {
+                    inner: killer,
+                    waker: waiter.waker(),
+                }),
+                None => killer,
+            }
         };
         #[cfg(not(unix))]
         let child_killer = self.child.clone_killer();
@@ -1081,12 +1435,21 @@ impl PtyRecorder {
         {
             if let Some(pid) = self.child.process_id() {
                 let watchdog_tx = self.tx.clone();
+                let backlog = self.backlog.clone();
                 thread::spawn(move || {
                     let exit_code = wait_for_windows_process_exit(pid);
                     debug!(
                         pid,
                         exit_code, "Windows child-exit watchdog observed process exit"
                     );
+                    // The reader may be waiting for credit with the agent's
+                    // last output unread: free it, and give it a head start
+                    // of one exit drain period to forward that output before
+                    // `Exit` is queued. A fixed delay, not a quiet period: a
+                    // reader slower than that can still forward output after
+                    // `Exit`, as it could before the gate existed.
+                    backlog.disengage();
+                    thread::sleep(PTY_EXIT_DRAIN_QUIET_PERIOD);
                     let _ = watchdog_tx.send(PtyEvent::Exit {
                         code: Some(exit_code),
                         signaled: false,
@@ -1160,6 +1523,8 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Credit for the output bytes taken from `rx` (see [`DataBacklog`]).
+    backlog: Option<Arc<DataBacklog>>,
     /// Resizes the local PTY (`None` when the PTY is not local: a remote
     /// session, a piped Windows child, or a test session).
     pty_control: Option<PtyResizer>,
@@ -1233,6 +1598,7 @@ impl RecordingSession {
             link_scanner: None,
             link_event_idx: 0,
             input_gate: None,
+            backlog: None,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
@@ -1455,7 +1821,41 @@ impl RecordingSession {
     /// This should be called in a loop until it returns None (child exited).
     /// Receive the next PTY event from the channel (without processing it)
     pub async fn next_event(&mut self) -> Option<PtyEvent> {
-        self.rx.recv().await
+        let event = self.rx.recv().await;
+        self.release_backlog(&event);
+        event
+    }
+
+    fn release_backlog(&self, event: &Option<PtyEvent>) {
+        if let (Some(backlog), Some(PtyEvent::Data(data))) = (&self.backlog, event) {
+            backlog.release(data.len());
+        }
+    }
+
+    /// Bound the output the reader queues for this session: the session
+    /// returns the gate's credit as it takes events, so the reader waits
+    /// (and the agent with it) while the consumer is behind.
+    pub fn attach_backlog(&mut self, backlog: Arc<DataBacklog>) {
+        backlog.enforce();
+        self.backlog = Some(backlog);
+    }
+
+    /// The session takes no more events: let the PTY reader run to the end of
+    /// the output instead of waiting for credit (see [`DataBacklog::disengage`]).
+    fn disengage_backlog(&self) {
+        if let Some(backlog) = &self.backlog {
+            backlog.disengage();
+        }
+    }
+
+    /// Output bytes queued and not yet taken (0 without an attached gate).
+    pub fn pending_bytes(&self) -> usize {
+        self.backlog.as_ref().map_or(0, |b| b.queued_bytes())
+    }
+
+    /// Events the PTY reader has queued that the consumer has not taken yet.
+    pub fn pending_events(&self) -> usize {
+        self.rx.len()
     }
 
     /// Kill the child process
@@ -1545,6 +1945,16 @@ impl RecordingSession {
         self.recording_terminal_state
             .as_ref()
             .map(|state| state.borrow().visible_text())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::visible_text`] with the same text, dim cells blank, beside it;
+    /// both empty when the recording keeps no terminal model. The draft is read
+    /// from it (Live-Upgrades.md § Safe checkpoint, "Capture").
+    pub fn visible_texts(&self) -> crate::screen_snapshot::ScreenText {
+        self.recording_terminal_state
+            .as_ref()
+            .map(|state| state.borrow().visible_texts())
             .unwrap_or_default()
     }
 
@@ -1745,6 +2155,9 @@ impl RecordingSession {
     /// bounds its wait without cancelling this future, retaining the process
     /// and capture capabilities until they genuinely finish.
     pub(crate) async fn retire_capture(&mut self) -> Result<Option<String>> {
+        // No more events are taken from here on: a reader waiting for credit
+        // would otherwise never finish.
+        self.disengage_backlog();
         // Keep the actual handle here across awaits and errors. In particular,
         // cancellation must not detach a blocking join task that owns the handle.
         while self.recorder_thread.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -1810,6 +2223,10 @@ impl RecordingSession {
     }
 
     async fn finalize_inner(mut self) -> Result<()> {
+        // No more events are taken from here on: free a reader waiting for
+        // credit, or it would hold the join below until its timeout.
+        self.disengage_backlog();
+
         // Wait for the recorder (PTY capture) thread to finish.
         //
         // The capture thread normally exits on its own once the child closes
@@ -1892,6 +2309,114 @@ pub(crate) fn join_capture_readers(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::TerminalState;
+
+    #[test]
+    fn backlog_holds_the_reader_past_the_limit_until_the_consumer_takes_output() {
+        let backlog = Arc::new(DataBacklog::new(100));
+        backlog.enforce();
+        assert!(backlog.acquire(60, || false));
+        assert!(backlog.acquire(40, || false));
+        let waiting = backlog.clone();
+        let reader = thread::spawn(move || waiting.acquire(10, || false));
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !reader.is_finished(),
+            "the reader must wait while the queue is full"
+        );
+        assert_eq!(backlog.queued_bytes(), 100);
+        backlog.release(60);
+        assert!(reader.join().unwrap());
+        assert_eq!(backlog.queued_bytes(), 50);
+    }
+
+    #[test]
+    fn a_reader_waiting_for_credit_keeps_doing_its_periodic_duties() {
+        let backlog = Arc::new(DataBacklog::new(10));
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        let waiting = backlog.clone();
+        let rechecks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = rechecks.clone();
+        let reader = thread::spawn(move || {
+            waiting.acquire(5, || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            })
+        });
+        // Poll with a generous deadline: a loaded host may run the waiting
+        // thread late, but it must keep re-checking.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rechecks.load(std::sync::atomic::Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seen = rechecks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            seen >= 3,
+            "the waiting reader ran its duties only {seen} times in 30 s"
+        );
+        assert!(
+            !reader.is_finished(),
+            "the reader must still wait while the queue is full"
+        );
+        backlog.release(10);
+        assert!(reader.join().unwrap());
+    }
+
+    #[test]
+    fn backlog_lets_a_chunk_larger_than_the_limit_through_an_empty_queue() {
+        let backlog = DataBacklog::new(100);
+        backlog.enforce();
+        assert!(backlog.acquire(500, || false));
+    }
+
+    #[test]
+    fn backlog_gives_up_when_the_consumer_is_gone() {
+        let backlog = DataBacklog::new(10);
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        assert!(!backlog.acquire(5, || true));
+        assert_eq!(backlog.queued_bytes(), 10);
+    }
+
+    #[test]
+    fn backlog_does_not_limit_until_a_consumer_enforces_it() {
+        let backlog = DataBacklog::new(10);
+        assert!(backlog.acquire(1_000, || false));
+        assert_eq!(backlog.queued_bytes(), 0);
+        backlog.release(1_000);
+    }
+
+    #[test]
+    fn disengaging_the_backlog_frees_a_reader_waiting_for_credit() {
+        let backlog = Arc::new(DataBacklog::new(10));
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        let waiting = backlog.clone();
+        let reader = thread::spawn(move || waiting.acquire(5, || false));
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !reader.is_finished(),
+            "the reader must wait while the queue is full"
+        );
+        backlog.disengage();
+        let started = Instant::now();
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reader.is_finished(),
+            "a disengaged gate must free the waiting reader"
+        );
+        assert!(reader.join().unwrap());
+        // Nothing is counted once disengaged, and enforcing again does not
+        // bring the limit back.
+        backlog.enforce();
+        assert!(backlog.acquire(1_000, || false));
+        assert_eq!(backlog.queued_bytes(), 10);
+    }
+
     /// NI-OD5: a recorder tells an agent killed by a signal from one that
     /// exited with status 1, which portable-pty reports alike as code 1.
     /// Read from a real child killed by `SIGKILL` and from one that exits 1,
@@ -1911,9 +2436,6 @@ mod tests {
         assert!(!super::exit_was_signal(&exited), "{exited}");
         assert!(!super::exit_was_signal(&status_of("exit 0")));
     }
-
-    use super::*;
-    use crate::TerminalState;
 
     fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
         let timestamp = std::time::SystemTime::now()
@@ -2101,41 +2623,240 @@ mod tests {
     #[cfg(unix)]
     const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
 
-    /// A quiet child costs the capture loop a few group refreshes a second,
-    /// not one per turn of the loop: refreshing on every 10 ms wait held
-    /// recorders at one to two cores. Linux only, where the exit path
-    /// refreshes only once the child has exited, so the count is the loop's
-    /// alone; on macOS the CPU-budget integration test
-    /// (`crates/ah-cli/tests/quiet_session_cpu_budget.rs`) covers it.
-    #[cfg(target_os = "linux")]
+    /// An idle recorder wakes only when something happens (PTYE-AREQ1): while
+    /// the child runs and is silent the capture thread neither turns its loop
+    /// nor scans the process group on a timer. The polling loop turned 100
+    /// times a second here and scanned the group at every turn on macOS.
+    #[cfg(unix)]
     #[test]
-    fn a_quiet_childs_process_group_is_refreshed_a_few_times_a_second() {
+    fn an_idle_recorder_does_essentially_no_work() {
         let (recorder, _events) = PtyRecorder::spawn(
             "sh",
-            &["-c".to_string(), "sleep 5".to_string()],
+            &["-c".to_string(), "exec sleep 30".to_string()],
             PtyRecorderConfig::default(),
         )
         .expect("spawn a quiet PTY child");
         let group = recorder.residual_process_group().expect("the child leads its process group");
+        let turns = Arc::clone(&recorder.capture_turns);
         let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
-        let quiet = Duration::from_millis(1500);
-        let before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        // Let the thread start and settle, then watch a quiet window.
+        thread::sleep(Duration::from_millis(500));
+        let turns_before = turns.load(std::sync::atomic::Ordering::Relaxed);
+        let refreshes_before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        let quiet = Duration::from_secs(3);
         thread::sleep(quiet);
-        let refreshes = group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let turned = turns.load(std::sync::atomic::Ordering::Relaxed) - turns_before;
+        let refreshed =
+            group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - refreshes_before;
         killer.kill().expect("terminate the quiet child");
         capture
             .join()
             .expect("PTY capture thread must not panic")
             .expect("PTY capture must finish after the child is killed");
-        // 1.5 s at one refresh per 250 ms is 6; the slack absorbs a loaded host.
         assert!(
-            refreshes <= 10,
-            "the capture loop refreshed the process group {refreshes} times in {quiet:?}"
+            turned <= 2,
+            "the capture loop turned {turned} times in a quiet {quiet:?} (polling does ~300)"
+        );
+        assert_eq!(
+            refreshed, 0,
+            "the capture loop scanned the process group {refreshed} times in a quiet {quiet:?}"
+        );
+    }
+
+    /// Collect events until `Exit` (inclusive) or `timeout`; returns what was
+    /// seen and whether `Exit` arrived. Polls the channel only in the test.
+    #[cfg(unix)]
+    fn collect_until_exit(
+        events: &mut mpsc::UnboundedReceiver<PtyEvent>,
+        timeout: Duration,
+    ) -> (Vec<PtyEvent>, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(event) => {
+                    let exited = matches!(event, PtyEvent::Exit { .. });
+                    seen.push(event);
+                    if exited {
+                        return (seen, true);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        (seen, false)
+    }
+
+    #[cfg(unix)]
+    fn data_of(events: &[PtyEvent]) -> String {
+        let bytes: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                PtyEvent::Data(data) => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Output written after an idle stretch is delivered, all of it before
+    /// `Exit`, and nothing follows `Exit`.
+    #[cfg(unix)]
+    #[test]
+    fn output_after_a_quiet_stretch_precedes_exit() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf one; sleep 0.4; printf two; sleep 0.4; printf three; exit 5".to_string(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert_eq!(data_of(&seen), "onetwothree");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(5), .. })),
+            "{seen:?}"
+        );
+        assert!(events.try_recv().is_err(), "an event followed Exit");
+    }
+
+    /// A child that exits while a descendant still holds the slave open gives
+    /// no EOF: the exit is reported from the kernel's exit notification, after
+    /// the bounded quiet period, and the descendant's group is still reachable.
+    #[cfg(unix)]
+    #[test]
+    fn exit_is_reported_while_a_descendant_holds_the_slave() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 60 & echo started; exit 7".to_string(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let started = Instant::now();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert!(data_of(&seen).contains("started"), "{seen:?}");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(7), .. })),
+            "{seen:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "Exit took {elapsed:?}");
+        capture.join().expect("no panic").expect("capture succeeds");
+        killer.kill().expect("terminate the descendant");
+    }
+
+    /// A child that exits before the capture thread starts (so before its
+    /// first wait) still yields its output and exit status.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_exited_before_capture_started_is_reported() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "printf early; exit 3".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        thread::sleep(Duration::from_millis(500));
+        let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert_eq!(data_of(&seen), "early");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(3), .. })),
+            "{seen:?}"
+        );
+    }
+
+    /// Killing an idle recorded child ends the capture promptly with `Exit`.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_while_idle_ends_the_capture_promptly() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "exec sleep 60".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        thread::sleep(Duration::from_millis(400));
+        let started = Instant::now();
+        killer.kill().expect("terminate the child");
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// While the child is idle, a resize reaches the event stream and the
+    /// PTY, and injected input reaches the child (and its echo the stream),
+    /// without waiting for any timer.
+    #[cfg(unix)]
+    #[test]
+    fn resize_and_input_work_while_the_recorder_is_idle() {
+        let (mut recorder, mut events) =
+            PtyRecorder::spawn("cat", &[], PtyRecorderConfig::default()).expect("spawn cat");
+        let mut writer = recorder.take_writer().expect("a PTY writer");
+        let (capture, mut killer, controller) = recorder.start_capture_and_get_killer();
+        thread::sleep(Duration::from_millis(400));
+
+        controller.resize(100, 30).expect("resize while idle");
+        let started = Instant::now();
+        writer.write_all(b"ping\n").expect("queue input");
+        writer.flush().expect("flush input");
+        let mut seen = Vec::new();
+        while Instant::now() - started < Duration::from_secs(5) {
+            match events.try_recv() {
+                Ok(event) => seen.push(event),
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+            if seen.iter().any(|e| {
+                matches!(
+                    e,
+                    PtyEvent::Resize {
+                        cols: 100,
+                        rows: 30
+                    }
+                )
+            }) && data_of(&seen).contains("ping")
+            {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                PtyEvent::Resize {
+                    cols: 100,
+                    rows: 30
+                }
+            )),
+            "no Resize event; saw {seen:?}"
         );
         assert!(
-            refreshes >= 1,
-            "the capture loop still refreshes the process group"
+            data_of(&seen).contains("ping"),
+            "input was not echoed; saw {seen:?}"
         );
+        killer.kill().expect("terminate cat");
+        let (_, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited);
     }
 
     #[cfg(unix)]

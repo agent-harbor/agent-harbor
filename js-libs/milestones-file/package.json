@@ -1,7 +1,7 @@
 {
   "name": "@agent-harbor/milestones-file",
   "version": "0.6.17",
-  "description": "Org-mode milestone file parser and writer for Agent Harbor",
+  "description": "Org-mode milestone file parser (through the oq CLI) and writer for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -31,9 +31,6 @@
   ],
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only",
-  "dependencies": {
-    "orga": "^4.5.1"
-  },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "typescript": "5.9.3",

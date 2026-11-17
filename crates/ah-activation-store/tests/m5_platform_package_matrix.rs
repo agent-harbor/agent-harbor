@@ -138,6 +138,59 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_native_activation_blocks_live_version_cleanup(&mut log);
 }
 
+/// APR-AREQ6 (`specs/Interactive-Login-Requests.md`): an installed Linux build
+/// confirms the person through the polkit action
+/// `org.agentharbor.approval.confirm-person`, so both packages that ship `ah`
+/// install its policy where polkit reads actions, and every script that
+/// expands the nFPM configs expands the directory it comes from (nFPM itself
+/// does not expand `contents[].src`).
+#[test]
+fn e2e_native_linux_nfpm_packages_install_the_approval_polkit_action() {
+    let log = TestLog::new("e2e_native_linux_nfpm_packages_install_the_approval_polkit_action");
+    const SRC: &str = "${POLKIT_DIR}/org.agentharbor.approval.policy";
+    const DST: &str = "/usr/share/polkit-1/actions/org.agentharbor.approval.policy";
+    for path in [
+        "packaging/nfpm/agent-harbor.yaml",
+        "packaging/nfpm/agent-harbor-cli.yaml",
+    ] {
+        let entries = nfpm_entries(path, &log);
+        assert!(
+            entries.iter().any(|entry| entry.src == SRC && entry.dst == DST),
+            "{path} must install {SRC} at {DST}; entries={entries:#?}; {}",
+            log.failure_hint()
+        );
+    }
+    let policy = read_repo(
+        "packaging/linux/polkit/org.agentharbor.approval.policy",
+        &log,
+    );
+    assert!(
+        policy.contains(r#"<action id="org.agentharbor.approval.confirm-person">"#),
+        "the packaged policy declares the action the daemon asks for; {}",
+        log.failure_hint()
+    );
+
+    let mut expanders = vec![PathBuf::from("scripts/build-lightweight-packages.sh")];
+    let upgrade_tests = repo_root().join("tests/native-linux-package-upgrade");
+    for entry in fs::read_dir(&upgrade_tests).expect("the package upgrade tests") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|ext| ext == "sh") {
+            expanders.push(path.strip_prefix(repo_root()).expect("in the repo").to_path_buf());
+        }
+    }
+    for script in expanders {
+        let text = read_repo(&script.to_string_lossy(), &log);
+        if text.contains("s|\\${SYSTEMD_DIR}|") {
+            assert!(
+                text.contains("s|\\${POLKIT_DIR}|"),
+                "{} expands the nFPM configs but not ${{POLKIT_DIR}}; {}",
+                script.display(),
+                log.failure_hint()
+            );
+        }
+    }
+}
+
 #[test]
 fn e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send() {
     let log = TestLog::new("e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send");

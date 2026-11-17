@@ -60,6 +60,8 @@ use axum::{Extension, Json};
 #[path = "common/failure_log.rs"]
 mod failure_log;
 use failure_log::FailureLog;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -176,6 +178,10 @@ struct Harness {
     controller: Arc<RecordingController>,
     resolver: Arc<StubGranteeResolver>,
     tenant: TenantContext,
+    /// The person's UI credential (the desktop app's token): with the
+    /// operating system's confirmation, which the stand-in gives, it is the
+    /// person credential a decision needs (APR-AREQ6).
+    ui_token: String,
 }
 
 /// An authority for an authenticated, bound person holding exactly `grants`.
@@ -209,12 +215,34 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        // A host where the person confirms every prompt (APR-AREQ6), so these
+        // tests decide as the person does; `approval_person_credential.rs`
+        // covers the refusals.
+        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
+        let ui_token = state
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint the person's UI token");
         Self {
             state,
             controller,
             resolver,
             tenant: TenantContext::default(),
+            ui_token,
         }
+    }
+
+    /// The headers of `caller`'s request: a person's carry the UI credential
+    /// of the person's desktop app; an agent has none.
+    fn headers(&self, caller: &Caller) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if matches!(caller, Caller::Person(_)) {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("AhUiToken {}", self.ui_token).parse().expect("header"),
+            );
+        }
+        headers
     }
 
     /// Set the grants the next person caller resolves to.
@@ -225,10 +253,35 @@ impl Harness {
     /// A task-backed session parked on a request: `Paused`, as
     /// `Session::await_approval` leaves it.
     async fn parked_session(&self) -> String {
-        let store = &self.state.session_store;
-        let ids = store.create_session(&make_task_request()).await.expect("create session");
-        let session_id = ids.first().cloned().expect("session id");
+        let session_id = self.session().await;
         self.set_status(&session_id, SessionStatus::Paused).await;
+        session_id
+    }
+
+    /// A session persisted under `task` (the task row is created on first
+    /// use), the way a launched task's session is: an agent's SDK token scoped
+    /// to `task` owns it, and an agent of another task does not.
+    async fn task_session(&self, task: &str) -> String {
+        let store = &self.state.session_store;
+        // The task row exists once; creating it again is a harmless refusal,
+        // and a real failure shows when the session is inserted below.
+        let _ = ah_local_db::TaskStore::new(self.state.db.pool(), &self.tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(task.to_string())),
+                prompt: "acquire servers".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await;
+        let seed = store.create_session(&make_task_request()).await.expect("create session");
+        let mut internal =
+            store.get_session(&seed[0]).await.unwrap().expect("the seed session exists");
+        internal.session.id = format!("ses-{}", uuid::Uuid::new_v4().simple());
+        let session_id = internal.session.id.clone();
+        store
+            .insert_session(internal, Some(task.to_string()), None)
+            .await
+            .expect("insert the task's session");
         session_id
     }
 
@@ -280,6 +333,7 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(id.to_string()),
+            self.headers(caller),
             Json(body),
         )
         .await
@@ -441,6 +495,7 @@ fn request_for(step: ApprovalStep, session_id: Option<String>) -> CreateApproval
         }],
         task_id: None,
         session_id,
+        surface: None,
         expires_at: in_hours(24),
     }
 }
@@ -656,7 +711,8 @@ async fn approval_request_refuses_agent_approver() {
         "{by_other_agent:?}"
     );
 
-    // 3. A principal carrying the agent role is an agent too.
+    // 3. A principal carrying the agent role is an agent too: it cannot see a
+    //    request it did not raise, and is refused on one it did.
     let by_agent_role = harness
         .decide(
             &Caller::PersonWithAgentRole("bot-1"),
@@ -665,8 +721,33 @@ async fn approval_request_refuses_agent_approver() {
         )
         .await;
     assert!(
-        matches!(by_agent_role, Err(ServerError::Forbidden(_))),
+        matches!(by_agent_role, Err(ServerError::NotFound(_))),
         "{by_agent_role:?}"
+    );
+    let bot_request = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::PersonWithAgentRole("bot-1").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, "seller-b@example.test", "Hello."),
+            None,
+        )),
+    )
+    .await
+    .expect("the agent JWT raises its own request")
+    .0;
+    let by_own_raiser = harness
+        .decide(
+            &Caller::PersonWithAgentRole("bot-1"),
+            &bot_request.id,
+            approve(None),
+        )
+        .await;
+    assert!(
+        matches!(by_own_raiser, Err(ServerError::Forbidden(_))),
+        "{by_own_raiser:?}"
     );
 
     // 4. A person without any grant is refused.
@@ -694,8 +775,8 @@ async fn approval_request_refuses_agent_approver() {
     assert_eq!(harness.status_of(&session_id).await, SessionStatus::Paused);
     assert!(harness.controller.injected_for(&session_id).is_empty());
 
-    // Every refusal is audited with who tried; the other agent's, which could
-    // not see the request at all, is not on it.
+    // Every refusal is audited with who tried; the other agents', which could
+    // not see the request at all, are not on it.
     let refusals: Vec<_> = after
         .audit
         .iter()
@@ -707,10 +788,6 @@ async fn approval_request_refuses_agent_approver() {
         vec![
             (
                 "agent:acq-agent".to_string(),
-                ah_rest_api_contract::ApprovalActorKind::Agent
-            ),
-            (
-                "agent:bot-1".to_string(),
                 ah_rest_api_contract::ApprovalActorKind::Agent
             ),
             (
@@ -795,9 +872,13 @@ async fn approval_request_expires_and_withdraws() {
                 step: message_step(None, "seller-c@example.test", "Hello."),
                 evidence: vec![],
                 requested_by: Some("agent:acq-agent".into()),
+                surface: None,
                 decision: None,
                 covered_by: None,
                 pending_grant: None,
+                also_requires: vec![],
+                also_covered_by: vec![],
+                order: None,
                 audit: vec![],
             })
             .unwrap(),
@@ -1063,15 +1144,19 @@ impl Harness {
         scope: &str,
         body: CapabilityPolicyBody,
     ) -> Result<CapabilityPolicy, ServerError> {
-        put_capability_policy(
+        // Boxed: these handlers' futures are large in a debug build, and
+        // inline they overflow the 2 MiB test thread (see
+        // issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+        Box::pin(put_capability_policy(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
             Path(scope.to_string()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }
@@ -1094,14 +1179,16 @@ impl Harness {
         caller: &Caller,
         body: CreateCapabilityGrants,
     ) -> Result<CapabilityGrantList, ServerError> {
-        create_capability_grants(
+        // Boxed, as in `put_policy`.
+        Box::pin(create_capability_grants(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }
@@ -1188,8 +1275,9 @@ impl Harness {
 
     /// An ordinary session (not parked) for tests that only need an id.
     async fn session(&self) -> String {
-        let ids = self.state.session_store.create_session(&make_task_request()).await.unwrap();
-        ids[0].clone()
+        // Boxed: the long scenario tests await this many times, and an inlined
+        // future would grow their stack past the test thread's.
+        Box::pin(self.task_session(AGENT_TASK)).await
     }
 
     async fn operator_ceiling(&self, ceiling: Vec<CeilingEntry>) {
@@ -2208,4 +2296,434 @@ async fn granted_step_waits_cancel_window() {
         ah_rest_api_contract::DEFAULT_CANCEL_WINDOW_SECONDS
     );
     assert!(harness.message(&default_session, None, A).await.pending_grant.is_some());
+}
+
+/// An agent cannot raise a request for a session that is not its own and so
+/// spend that session's capability grants (APR-AREQ4: a grant is the session's;
+/// each use is audited). Agent A's session holds an immediate `message_new`
+/// grant; agent B (another task) names it, and so does agent A's own task when
+/// the token's session differs. Both are refused with 403, nothing is spent and
+/// no request is stored; the refusal is audited. A person's request for a
+/// session keeps working, and an agent's own session is covered as before.
+#[tokio::test]
+async fn agent_cannot_spend_another_sessions_capability_grants() {
+    let mut log = FailureLog::new(
+        "approval-requests",
+        "agent-cannot-spend-another-sessions-grants",
+    );
+    let harness = Harness::new().await;
+    harness.operator_ceiling(vec![ceiling(Capability::MessageNew, limits())]).await;
+    let a_session = harness.task_session("task-a").await;
+    harness
+        .grant_specs(
+            &a_session,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("grant agent A's session an immediate message capability");
+
+    let by = |task: &'static str, token_session: Option<&str>, body_session: &str| {
+        let mut ctx = agent_context(task);
+        ctx.session_id = token_session.map(str::to_string);
+        let request = request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(body_session.to_string()),
+        );
+        create_approval_request(
+            Extension(harness.tenant.clone()),
+            Extension(RequestPrincipal::default()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            Some(Extension(ctx)),
+            State(harness.state.clone()),
+            Json(request),
+        )
+    };
+
+    // Agent B (another task) names A's session with no session of its own on
+    // the token: refused.
+    let b_session = harness.task_session("task-b").await;
+    let refused = by("task-b", None, &a_session).await;
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "agent B naming A's session must be refused: {refused:?}"
+    );
+    // With a session of its own on the token, the token's session wins: the
+    // request is B's, bound to B's session, and A's grant does not cover it.
+    let bound = by("task-b", Some(b_session.as_str()), &a_session).await.expect("B's request");
+    assert_eq!(bound.0.session_id.as_deref(), Some(b_session.as_str()));
+    assert_eq!(
+        bound.0.status,
+        LoginStatus::Pending,
+        "A's grant must not cover B's step"
+    );
+    // A's own task naming a session of a task it does not own is refused too.
+    let refused = by("task-a", None, &b_session).await;
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "{refused:?}"
+    );
+    log.record(format_args!("agent B and a foreign session were refused"));
+
+    // Nothing was spent and no request was stored for A's session.
+    let grants = harness.grants_of(&a_session).await;
+    assert!(
+        grants.iter().all(|g| g.uses.is_empty()),
+        "A's grant must be unspent: {:?}",
+        grants.iter().map(|g| &g.uses).collect::<Vec<_>>()
+    );
+    let store = LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant);
+    let stored = store
+        .list(&ah_local_db::LoginRequestFilter {
+            kind: Some(RequestKind::Approval),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        stored.iter().all(|r| r.session_id.as_deref() != Some(a_session.as_str())),
+        "no request is stored for A's session: {}",
+        stored.len()
+    );
+
+    // The owner's own session is still covered by its grant.
+    let own = by("task-a", Some(a_session.as_str()), &a_session).await.expect("own session");
+    assert_eq!(
+        own.0.status,
+        LoginStatus::Completed,
+        "A's own grant covers A's step"
+    );
+
+    // A person's request for a session is the person's call (APR-AREQ4).
+    let person = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Person("operator").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(b_session.clone()),
+        )),
+    )
+    .await
+    .expect("a person may raise for a session");
+    assert_eq!(person.0.session_id.as_deref(), Some(b_session.as_str()));
+
+    // An agent JWT with no task scope cannot name a session either.
+    let jwt_agent = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::PersonWithAgentRole("agent-jwt").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(a_session.clone()),
+        )),
+    )
+    .await;
+    assert!(
+        matches!(jwt_agent, Err(ServerError::Forbidden(_))),
+        "{jwt_agent:?}"
+    );
+
+    // Nor can it read, list or withdraw a request another agent raised: a
+    // request carries the exact message, evidence and counterparties, and
+    // withdrawing would cancel a granted step in its window. It is "not
+    // found" to it, and the request is untouched.
+    let theirs = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-z@example.test", "Hello."),
+            Some(harness.task_session(AGENT_TASK).await),
+        ))
+        .await
+        .expect("raise");
+    let jwt = Caller::PersonWithAgentRole("agent-jwt");
+    let read = harness.get(&jwt, &theirs.id).await;
+    assert!(matches!(read, Err(ServerError::NotFound(_))), "{read:?}");
+    let withdrawn = harness.withdraw(&jwt, &theirs.id).await;
+    assert!(
+        matches!(withdrawn, Err(ServerError::NotFound(_))),
+        "{withdrawn:?}"
+    );
+    let listed = list_approval_requests(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Query(ApprovalListQuery::default()),
+    )
+    .await
+    .expect("list")
+    .0;
+    assert!(
+        listed.items.is_empty(),
+        "an agent JWT lists only what it raised: {:?}",
+        listed.items.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    let after = harness.get(&Caller::Agent(AGENT_TASK), &theirs.id).await.unwrap();
+    assert_eq!(after.status, LoginStatus::Pending);
+
+    // Nor can an agent JWT tag a request with another task, which would make
+    // a spoofed request appear in that task's agent's list.
+    let mut spoof = request_for(message_step(None, "seller-x@example.test", "Hi."), None);
+    spoof.task_id = Some(AGENT_TASK.to_string());
+    let spoofed = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(spoof),
+    )
+    .await;
+    assert!(
+        matches!(spoofed, Err(ServerError::Forbidden(_))),
+        "{spoofed:?}"
+    );
+    let task_list = list_approval_requests(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Agent(AGENT_TASK).principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        Caller::Agent(AGENT_TASK).sdk(),
+        State(harness.state.clone()),
+        Query(ApprovalListQuery::default()),
+    )
+    .await
+    .expect("list")
+    .0;
+    assert!(
+        task_list
+            .items
+            .iter()
+            .all(|r| r.requested_by.as_deref() != Some("agent:agent-jwt")),
+        "no request of the JWT agent appears in the task's list"
+    );
+
+    // What an agent JWT raised itself it still reads and lists.
+    let mine = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, "seller-y@example.test", "Hi."),
+            None,
+        )),
+    )
+    .await
+    .expect("an agent JWT raises its own request")
+    .0;
+    harness.get(&jwt, &mine.id).await.expect("reads its own request");
+    // A person reads every request of the organization.
+    harness
+        .get(&Caller::Person("operator"), &theirs.id)
+        .await
+        .expect("a person reads it");
+}
+
+/// BRW-AREQ3 / APR-AREQ4: what `reserve_captcha_cover` (the daemon's browser
+/// host's check before a captcha goes to a solver provider) accepts. Only the
+/// session's own `solve_captcha` grant in force, whose `sites` limit names
+/// the page's host, with no cancel window and no amount cap, covers a solve,
+/// and each covered attempt is recorded as a use on the grant. Another
+/// session's grant, another capability, a site outside the grant, a grant
+/// with a window or an amount cap, and a revoked grant do not cover it.
+#[tokio::test]
+async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
+    use ah_rest_server::handlers::session_capabilities::{
+        CaptchaCover, audit_captcha_use, reserve_captcha_cover,
+    };
+    let mut log = FailureLog::new("approval-requests", "captcha-cover");
+    let harness = Harness::new().await;
+    let session = harness.session().await;
+    let other_session = harness.session().await;
+    let site = "captcha.example.invalid";
+    harness
+        .operator_ceiling(vec![
+            ceiling(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site, "other.example.invalid"]),
+                    ..limits()
+                },
+            ),
+            ceiling(Capability::MessageNew, limits()),
+        ])
+        .await;
+    let db = harness.state.db.as_ref();
+    let tenant = harness.tenant.clone();
+    let cover = |session: String, site: &'static str, attempt: &'static str| {
+        let tenant = tenant.clone();
+        async move {
+            reserve_captcha_cover(db, &tenant, &session, site, attempt)
+                .await
+                .expect("cover")
+        }
+    };
+
+    // Nothing granted by default.
+    assert_eq!(
+        cover(session.clone(), site, "a0").await,
+        CaptchaCover::NotGranted
+    );
+
+    // Another capability, and another session's captcha grant, do not cover.
+    harness
+        .grant_specs(
+            &session,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("message grant");
+    harness
+        .grant_specs(
+            &other_session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("other session's grant");
+    assert_eq!(
+        cover(session.clone(), site, "a1").await,
+        CaptchaCover::NotGranted
+    );
+
+    // A grant with a cancel window is reported, and does not cover.
+    let windowed = harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(600),
+            )],
+        )
+        .await
+        .expect("windowed grant")
+        .items[0]
+        .id
+        .clone();
+    match cover(session.clone(), site, "a2").await {
+        CaptchaCover::HasCancelWindow {
+            grant_id,
+            window_seconds: 600,
+        } if grant_id == windowed => {}
+        other => panic!("a windowed grant must not cover a solve: {other:?}"),
+    }
+    harness.revoke(&Caller::Person("operator"), &windowed).await.expect("revoke");
+
+    // The covering grant: its site only.
+    let granted = harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("grant")
+        .items[0]
+        .id
+        .clone();
+    log.record(format_args!("grant={granted}"));
+    assert_eq!(
+        cover(session.clone(), "other.example.invalid", "a3").await,
+        CaptchaCover::NotGranted,
+        "a site outside the grant"
+    );
+    assert_eq!(
+        cover(session.clone(), site, "a4").await,
+        CaptchaCover::Covered {
+            grant_id: granted.clone()
+        }
+    );
+    audit_captcha_use(
+        db,
+        &tenant,
+        &granted,
+        "a4",
+        "solved by fixture for 1 USD minor units",
+    )
+    .await;
+    let record = harness
+        .grants_of(&session)
+        .await
+        .into_iter()
+        .find(|grant| grant.id == granted)
+        .expect("the grant");
+    log.record(format_args!("record={record:?}"));
+    let recorded = serde_json::to_string(&record).unwrap();
+    assert!(
+        recorded.contains("captcha solve a4 on captcha.example.invalid")
+            && recorded.contains("solved by fixture"),
+        "the attempt and its outcome are on the grant's trail: {recorded}"
+    );
+    assert!(
+        !recorded.contains("captcha solve a3"),
+        "an uncovered attempt is not a use: {recorded}"
+    );
+    assert_eq!(record.uses.len(), 1, "one covered attempt, one use");
+
+    // Revoked, it covers nothing.
+    harness.revoke(&Caller::Person("operator"), &granted).await.expect("revoke");
+    assert_eq!(
+        cover(session.clone(), site, "a5").await,
+        CaptchaCover::NotGranted
+    );
+
+    // A workspace default covers a session that has no grant of its own, as
+    // for any granted step; it does not undo the revocation above.
+    let captcha_ceiling = ceiling(
+        Capability::SolveCaptcha,
+        CapabilityLimits {
+            sites: names(&[site]),
+            ..limits()
+        },
+    );
+    harness
+        .put_policy(
+            &Caller::Person("operator"),
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![captcha_ceiling],
+                defaults: vec![spec(
+                    Capability::SolveCaptcha,
+                    CapabilityLimits {
+                        sites: names(&[site]),
+                        ..limits()
+                    },
+                    Some(0),
+                )],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a workspace default");
+    let defaulted = harness.session().await;
+    match cover(defaulted.clone(), site, "a6").await {
+        CaptchaCover::Covered { .. } => {}
+        other => panic!("a workspace default must cover a solve: {other:?}"),
+    }
+    assert_eq!(
+        cover(session.clone(), site, "a7").await,
+        CaptchaCover::NotGranted,
+        "a default does not undo a revocation"
+    );
 }

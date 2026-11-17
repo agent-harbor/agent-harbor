@@ -161,6 +161,11 @@ pub struct Waiting {
     /// one (`SessionAwaitingInput.request`, `AgentQuestion.request`): the
     /// feedback request an answer to the item resolves.
     pub request_id: Option<String>,
+    /// The pause metadata of a budget pause
+    /// ([`ah_inbox::InboxItemKind::BudgetApprovalRequired`]): the first trip
+    /// of the pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ah_rest_api_contract::BudgetPauseState>,
 }
 
 impl Waiting {
@@ -224,6 +229,40 @@ pub struct WaitFold {
     /// The state of a session whose recorder publishes none, read from its
     /// parks and releases (`legacy-park`), with when it was entered.
     legacy: Option<(ah_agent_activity::SessionState, u64)>,
+    /// A budget pause (`BudgetCircuitBreakerTripped`), kept apart from
+    /// [`Self::waiting`] because its release rule is its own: only a budget
+    /// approval (`BudgetOverrideApproved`), a resume, or a final status that
+    /// ends the wait releases it. The in-flight turn's tool calls and the
+    /// recorder's published states that follow a trip release nothing, since
+    /// the session stays paused until someone approves
+    /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). While it holds
+    /// it is what the session waits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<Waiting>,
+    /// The ceilings approvals raised (`BudgetOverrideApproved`), one per
+    /// scope, window and unit, with the start of the window the approval
+    /// fell in. A trip of the same window below the raised ceiling was
+    /// decided before the approval (a refused turn racing it) and parks
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved_ceilings: Vec<ApprovedCeiling>,
+}
+
+/// A ceiling an approval raised, as [`WaitFold`] remembers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ApprovedCeiling {
+    scope: String,
+    window: String,
+    unit: String,
+    window_start_ms: i64,
+    new_limit: u64,
+}
+
+/// The start of the window `window` that `at_ms` falls in: 0 for a lifecycle
+/// window and for an unknown one.
+fn window_start_of(window: &str, at_ms: i64) -> i64 {
+    ah_domain_types::spend::SpendWindowKind::parse(window)
+        .map_or(0, |window| window.window_start_ms(at_ms))
 }
 
 impl WaitFold {
@@ -236,9 +275,9 @@ impl WaitFold {
         fold
     }
 
-    /// What the session waits on, if anything.
+    /// What the session waits on, if anything: a budget pause first.
     pub fn waiting(&self) -> Option<&Waiting> {
-        self.waiting.as_ref()
+        self.budget.as_ref().or(self.waiting.as_ref())
     }
 
     /// What the session waits on while its status is `status`: the fold's
@@ -249,9 +288,10 @@ impl WaitFold {
         &self,
         status: Option<&ah_rest_api_contract::SessionStatus>,
     ) -> Option<&Waiting> {
-        self.waiting
-            .as_ref()
-            .filter(|waiting| !status.is_some_and(|status| status_ends_wait(waiting.kind, status)))
+        let open = |waiting: &&Waiting| {
+            !status.is_some_and(|status| status_ends_wait(waiting.kind, status))
+        };
+        self.budget.as_ref().filter(open).or_else(|| self.waiting.as_ref().filter(open))
     }
 
     /// Project the fold onto the session view's activity for a session in
@@ -342,6 +382,8 @@ impl WaitFold {
             | SessionEvent::AgentQuestion(_)
             | SessionEvent::LoginRequired(_)
             | SessionEvent::ApprovalRequired(_)
+            | SessionEvent::BudgetCircuitBreakerTripped(_)
+            | SessionEvent::BudgetOverrideApproved(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -362,6 +404,7 @@ impl WaitFold {
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
                 | SessionEvent::ApprovalRequired(_)
+                | SessionEvent::BudgetCircuitBreakerTripped(_)
         )
     }
 
@@ -394,9 +437,32 @@ impl WaitFold {
                 Kind::ApprovalRequest,
                 Some(String::from_utf8_lossy(&approval.summary).into_owned()),
             ),
+            SessionEvent::BudgetCircuitBreakerTripped(trip) => self.park_budget(event, trip),
+            // A budget approval releases the budget pause alone; the resume
+            // that follows it releases the rest.
+            SessionEvent::BudgetOverrideApproved(approved) => {
+                self.budget = None;
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let ceiling = ApprovedCeiling {
+                    scope: text(&approved.scope),
+                    window: text(&approved.window),
+                    unit: text(&approved.unit),
+                    window_start_ms: window_start_of(
+                        &text(&approved.window),
+                        i64::try_from(approved.timestamp.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                    ),
+                    new_limit: approved.new_limit,
+                };
+                self.approved_ceilings.retain(|known| {
+                    (&known.scope, &known.window, &known.unit)
+                        != (&ceiling.scope, &ceiling.window, &ceiling.unit)
+                });
+                self.approved_ceilings.push(ceiling);
+            }
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
+                self.budget = None;
                 // A new execution: what the previous one published before its
                 // `ended` is not the state of a wait this one opens.
                 self.published_before_end = None;
@@ -413,6 +479,13 @@ impl WaitFold {
                     .is_some_and(|waiting| status_ends_wait(waiting.kind, &status.status))
                 {
                     self.waiting = None;
+                }
+                if self
+                    .budget
+                    .as_ref()
+                    .is_some_and(|budget| status_ends_wait(budget.kind, &status.status))
+                {
+                    self.budget = None;
                 }
             }
             SessionEvent::SessionActivityObservation(observation) => {
@@ -443,6 +516,53 @@ impl WaitFold {
             return;
         }
         self.legacy = Some((state, at));
+    }
+
+    /// A hard spend cap paused the session. A second trip while it is paused
+    /// (a refused retry, another cap) keeps the first one's start and pause
+    /// metadata: the pause is one wait, approved once.
+    fn park_budget(
+        &mut self,
+        event: &SessionEvent,
+        trip: &ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent,
+    ) {
+        // The trip's own millisecond time, not the event's whole seconds:
+        // the earliest paused session stands for a consolidated item, and
+        // siblings refused within one second must still be ordered.
+        let at = i64::try_from(trip.tripped_at_ms)
+            .ok()
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .or_else(|| crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp()));
+        let Some(at) = at else {
+            return;
+        };
+        let pause = trip.budget_pause();
+        let window_start = window_start_of(
+            &pause.window,
+            i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+        );
+        let stale = self.approved_ceilings.iter().any(|approved| {
+            approved.scope == pause.scope
+                && approved.window == pause.window
+                && approved.unit == pause.unit
+                && approved.window_start_ms == window_start
+                && pause.limit_value < approved.new_limit
+        });
+        if stale {
+            return;
+        }
+        match &mut self.budget {
+            Some(budget) => budget.since = budget.since.min(at),
+            None => {
+                self.budget = Some(Waiting {
+                    kind: ah_inbox::InboxItemKind::BudgetApprovalRequired,
+                    since: at,
+                    question: None,
+                    request_id: None,
+                    budget: Some(trip.budget_pause()),
+                })
+            }
+        }
     }
 
     /// The agent parked (or reported more about the park it is in). A
@@ -488,6 +608,7 @@ impl WaitFold {
                     since: at,
                     question,
                     request_id,
+                    budget: None,
                 })
             }
         }
@@ -594,6 +715,7 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
+        ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
     }
 }
 
@@ -624,7 +746,33 @@ pub struct InboxTracker {
     /// Signalled on every event that can change what a session waits on,
     /// so the cache-expiry notifier re-reads the inbox.
     changed: Arc<tokio::sync::Notify>,
+    /// Every `BudgetCircuitBreakerTripped` the store publishes, for the
+    /// budget-pause coordinator ([`crate::budget_pause`]).
+    budget_trips: BudgetTrips,
 }
+
+/// A session's budget trip as the store published it.
+#[derive(Debug, Clone)]
+pub struct BudgetTrip {
+    pub session_id: String,
+    pub trip: ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent,
+}
+
+/// The channel the tracker publishes [`BudgetTrip`]s on. A broadcast, so a
+/// tracker whose trips nobody reads (a server built without the coordinator)
+/// keeps nothing.
+#[derive(Clone)]
+struct BudgetTrips(tokio::sync::broadcast::Sender<BudgetTrip>);
+
+impl Default for BudgetTrips {
+    fn default() -> Self {
+        Self(tokio::sync::broadcast::channel(BUDGET_TRIP_BACKLOG).0)
+    }
+}
+
+/// How many trips wait for the coordinator before the oldest is dropped (the
+/// coordinator logs a lag). Trips are rare: one per paused session.
+const BUDGET_TRIP_BACKLOG: usize = 1024;
 
 impl std::fmt::Debug for InboxTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -638,6 +786,13 @@ impl std::fmt::Debug for InboxTracker {
 
 impl SessionEventObserver for InboxTracker {
     fn observe(&self, session_id: &str, event: &SessionEvent) {
+        if let SessionEvent::BudgetCircuitBreakerTripped(trip) = event {
+            // No receiver is not an error: nothing coordinates pauses here.
+            let _ = self.budget_trips.0.send(BudgetTrip {
+                session_id: session_id.to_string(),
+                trip: trip.clone(),
+            });
+        }
         if !WaitFold::is_relevant(event) {
             return;
         }
@@ -694,6 +849,11 @@ impl InboxTracker {
 
     pub fn settings(&self) -> &InboxSettings {
         &self.settings
+    }
+
+    /// Every budget trip the watched store publishes from now on.
+    pub fn budget_trips(&self) -> tokio::sync::broadcast::Receiver<BudgetTrip> {
+        self.budget_trips.0.subscribe()
     }
 
     /// Resolves at the next event that can change what a session waits on.
@@ -777,6 +937,18 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
+    /// The budget approval of a `budget_approval_required` item.
+    budget: Option<ah_rest_api_contract::InboxBudgetApproval>,
+}
+
+/// One session paused on a tripped cap, before the sessions paused on the
+/// same cap are folded into one item.
+struct BudgetMember {
+    session: Session,
+    waiting: Waiting,
+    pause: ah_rest_api_contract::BudgetPauseState,
+    campaign: Option<String>,
+    cache_warmth: Option<SessionCacheWarmth>,
 }
 
 /// The inbox ranked at the server clock's now, each item with what the
@@ -838,7 +1010,17 @@ async fn ranked_inbox(
     sessions.extend(recorded);
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
-    for session in sessions.into_iter().filter(|session| !dismisses(&session.status)) {
+    // The sessions paused on each tripped cap (`budget_pause::pause_key`),
+    // ordered by key so the items come out in one order on every read.
+    let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
+    // A Manager baseline's own sessions (its start and its feeds) are the
+    // Manager's machinery, answered by the proxy and ended by their host:
+    // never inbox items (`specs/Manager-Agent.md` § the proxy-fed baseline
+    // host).
+    for session in sessions.into_iter().filter(|session| {
+        !dismisses(&session.status)
+            && !crate::manager_session::is_feed_session(&session.task.labels)
+    }) {
         // One history load serves both trackers, whichever needs it first.
         let history = tokio::sync::OnceCell::<Vec<SessionEvent>>::new();
         let load = || async {
@@ -864,6 +1046,19 @@ async fn ranked_inbox(
             continue;
         };
         let cache_warmth = state.cache_warmth.session_warmth(&session, load).await;
+        if let Some(pause) = waiting.budget.clone() {
+            // Folded with the other sessions paused on the same cap below.
+            let campaign = crate::budget_pause::session_campaign(state, &session).await;
+            let key = crate::budget_pause::pause_key(&pause, &session.id, campaign.as_deref());
+            budget_groups.entry(key).or_default().push(BudgetMember {
+                session,
+                waiting,
+                pause,
+                campaign,
+                cache_warmth,
+            });
+            continue;
+        }
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),
@@ -885,10 +1080,16 @@ async fn ranked_inbox(
                     .labels
                     .get(crate::manager_session::MANAGER_ROLE_LABEL)
                     .cloned(),
+                budget: None,
             },
         );
     }
     let now = state.cache_warmth.clock().now();
+    for members in budget_groups.into_values() {
+        let (candidate, context) = budget_item(state, members, now);
+        contexts.insert(candidate.session_id.clone(), context);
+        candidates.push(candidate);
+    }
     let selector = &state.inbox.settings().selector;
     let ranked = ah_inbox::rank(candidates, selector, now);
     let next_change_at = ah_inbox::next_change(&ranked, selector, now);
@@ -904,6 +1105,73 @@ async fn ranked_inbox(
         now,
         next_change_at,
     })
+}
+
+/// The one item of the sessions paused on one tripped cap
+/// (`specs/Spend-Circuit-Breakers.md` § "Boundary 2", item 3: one
+/// consolidated approval item for a campaign or higher scope).
+///
+/// The earliest paused session stands for the item: its id, its wait's start
+/// and its cache warmth (the boost and the countdown) are the item's, and its
+/// pause metadata is the item's. The item is `high`, or `urgent` when any of
+/// its sessions is (§ "Smart Inbox Escalation & Notification Routing").
+fn budget_item(
+    state: &AppState,
+    mut members: Vec<BudgetMember>,
+    now: DateTime<Utc>,
+) -> (InboxCandidate, ItemContext) {
+    use ah_domain_types::SessionPriority;
+    members.sort_by(|a, b| {
+        (a.waiting.since, a.session.id.as_str()).cmp(&(b.waiting.since, b.session.id.as_str()))
+    });
+    let priority =
+        if members.iter().any(|member| member.session.priority == SessionPriority::Urgent) {
+            SessionPriority::Urgent
+        } else {
+            SessionPriority::High
+        };
+    let paused_sessions = members.iter().map(|member| member.session.id.clone()).collect();
+    let first = members.swap_remove(0);
+    let cache_expires_in_secs = first
+        .cache_warmth
+        .as_ref()
+        .filter(|warmth| {
+            matches!(
+                warmth.state,
+                ah_rest_api_contract::CacheWarmthState::Warm
+                    | ah_rest_api_contract::CacheWarmthState::Expiring
+            )
+        })
+        .and_then(|warmth| warmth.deadline)
+        .and_then(|deadline| u64::try_from((deadline - now).num_seconds()).ok());
+    let candidate = InboxCandidate {
+        id: first.waiting.item_id(&first.session.id),
+        session_id: first.session.id.clone(),
+        kind: ah_inbox::InboxItemKind::BudgetApprovalRequired,
+        priority,
+        entered_at: first.waiting.since,
+        warmth: state.cache_warmth.estimate(&first.session.id),
+    };
+    let context = ItemContext {
+        session: summary(&first.session),
+        question: None,
+        cache_warmth: first.cache_warmth,
+        request_id: None,
+        status: first.session.status.clone(),
+        manager_role: first
+            .session
+            .task
+            .labels
+            .get(crate::manager_session::MANAGER_ROLE_LABEL)
+            .cloned(),
+        budget: Some(ah_rest_api_contract::InboxBudgetApproval {
+            pause: first.pause,
+            campaign_id: first.campaign,
+            paused_sessions,
+            cache_expires_in_secs,
+        }),
+    };
+    (candidate, context)
 }
 
 /// An item's title: the session's description, else its prompt's title,
@@ -947,6 +1215,7 @@ fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
+        ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
     }
 }
 
@@ -988,6 +1257,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         entered_at: item.candidate.entered_at,
         question: context.question,
         cache_warmth: context.cache_warmth,
+        budget: context.budget,
         server: None,
     }
 }

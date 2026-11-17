@@ -169,6 +169,8 @@ impl std::fmt::Debug for ManagerEvaluationSetup {
 #[derive(Clone, Default)]
 pub struct ManagerEvaluationSlot {
     inner: Arc<RwLock<Option<ManagerEvaluationSetup>>>,
+    /// Why the server could not start its Manager, when it tried.
+    refusal: Arc<RwLock<Option<String>>>,
 }
 
 impl ManagerEvaluationSlot {
@@ -181,6 +183,17 @@ impl ManagerEvaluationSlot {
     /// The installed setup, if any.
     pub fn get(&self) -> Option<ManagerEvaluationSetup> {
         self.inner.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Record why the server could not start its Manager
+    /// (`crate::manager_fresh_spawn::install`).
+    pub fn refuse(&self, why: String) {
+        *self.refusal.write().unwrap_or_else(|poison| poison.into_inner()) = Some(why);
+    }
+
+    /// Why the server could not start its Manager, when it tried.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal.read().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 }
 
@@ -817,8 +830,11 @@ impl ManagerItemEvaluator {
             }
             // An approval is a person's decision (APR-AREQ2): no agent, the
             // Manager included, approves a request an agent raised.
+            // A budget approval needs a person's `spend.approve` authority
+            // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
             | InboxItemKind::ApprovalRequest
+            | InboxItemKind::BudgetApprovalRequired
             | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
@@ -830,6 +846,30 @@ impl ManagerItemEvaluator {
         // evaluation scheduler, "What the Manager is shown").
         let mut context = DecisionContext::with_curve(String::new(), self.curve);
         context.spec_root = None;
+        // The Manager turn is a dispatch into the session's campaign, admitted
+        // against every spend cap of its hierarchy before the Manager is asked
+        // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1). A refused
+        // turn defers the item: nothing is asked or delivered, and a top-up
+        // lets a later evaluation run. An admitted turn's context carries the
+        // campaign's soft spend warning (item 2).
+        let admitter = crate::spend_dispatch::ManagerTurnAdmitter::new(
+            self.state.clone(),
+            stored.session.clone(),
+        );
+        match ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate").await
+        {
+            Ok(warning) => context.spend_warning = warning,
+            Err(ah_manager_agent::ToolError::BudgetExhausted { detail }) => {
+                return Ok(EvaluationOutcome::Deferred(format!(
+                    "budget_exhausted: {detail}"
+                )));
+            }
+            Err(error) => {
+                return Ok(EvaluationOutcome::NotEvaluated(format!(
+                    "the spend caps could not be read: {error}"
+                )));
+            }
+        }
         let entered_ms = u64::try_from(item.entered_at.timestamp_millis()).unwrap_or_default();
         // The bias is the curve's at the elapsed schedule's time, which a
         // hold does not advance.
@@ -1174,7 +1214,9 @@ pub enum ManagerAgentUnresolved {
 /// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
 /// no agent, an agent `--agent` does not accept, or one whose CLI is not
 /// installed. An agent that resolves is still no Manager while the server
-/// does not start a Manager session for it.
+/// was not told where its Manager sessions are made from
+/// ([`ServerConfig::manager_spawn`](crate::config::ServerConfig::manager_spawn)),
+/// or its Manager could not be started.
 pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
     use ah_core::agent_selection::NoManagerAgent;
     if state.config.manager_evaluation.get().is_some() {
@@ -1205,11 +1247,18 @@ pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
         Some(Ok(choice)) => EvaluationStatusReason::new(
             "manager_session_unavailable",
             Some(choice.agent.cli_arg().to_string()),
-            format!(
-                "`manager.agent` resolves to {}, but this server does not start a Manager \
-                 session yet",
-                choice.agent.cli_arg()
-            ),
+            if let Some(why) = state.config.manager_evaluation.refusal() {
+                format!(
+                    "`manager.agent` resolves to {}, but its Manager could not be started: {why}",
+                    choice.agent.cli_arg()
+                )
+            } else {
+                format!(
+                    "`manager.agent` resolves to {}, but this server was not told where to make \
+                     its Manager sessions from",
+                    choice.agent.cli_arg()
+                )
+            },
         ),
         None => EvaluationStatusReason::new(
             "manager_session_unavailable",
@@ -1228,11 +1277,13 @@ pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
         if let Some(reason) = evaluation_status(state).reason {
-            // A configuration the operator can fix is a warning; a server
-            // that starts no Manager session for a valid agent is how every
-            // server runs until that session is wired, which no operator can
-            // act on.
-            if reason.code == "manager_session_unavailable" {
+            // A configuration the operator can fix is a warning, and so is a
+            // Manager that could not be started; a server that was not told
+            // where to make Manager sessions from is how every daemon runs
+            // until that is wired, which no operator can act on.
+            if reason.code == "manager_session_unavailable"
+                && state.config.manager_evaluation.refusal().is_none()
+            {
                 tracing::info!(
                     code = %reason.code,
                     agent = reason.agent.as_deref().unwrap_or(""),

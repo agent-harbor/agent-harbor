@@ -68,14 +68,18 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   `data.errorKind`) and the latency breakdown (`telemetry.py`; below); and
   `warmup`, the warm-up turn's outcome (its text, stop reason, error and
   `limit`).
-- A turn the provider refused for its usage limit (`usage_limit()`:
-  claude-agent-acp's `errorKind` `rate_limit`, or Claude Code's "You've hit
-  your … limit · resets …" notice in place of the reply): for the warm-up,
-  `warmup.limit` holds it with the reset time the provider gave, and the log
-  says so; for a request, its trace keeps the text, the error and the
-  `error_kind` that `usage_limit()` reads. The brain still serves (in a live
-  conversation the notice is what the user should hear); the brain bench
-  stops on it (`../latency/README.md`).
+- A turn the provider refused (`turn_refusal()`), for its usage limit
+  (`usage_limit()`: claude-agent-acp's `errorKind` `rate_limit`, or Claude
+  Code's "You've hit your … limit · resets …" notice in place of the reply)
+  or for the account itself (`account_refusal()`: `errorKind`
+  `authentication_failed`, `oauth_org_not_allowed` or `billing_error`, or
+  the notice "Your organization has disabled Claude subscription access for
+  Claude Code …"): for the warm-up, `warmup.limit` holds it, with its
+  `kind` (`usage_limit` or `account`) and the reset time the provider gave
+  for a limit, and the log says so; for a request, its trace keeps the
+  text, the error and the `error_kind` that `turn_refusal()` reads. The
+  brain still serves (in a live conversation the notice is what the user
+  should hear); the brain bench stops on it (`../latency/README.md`).
 
 Behaviour:
 
@@ -164,10 +168,43 @@ for `llm-proxy` macbook-2012 and its backends gpu-server-001 and m3. They
 are printed and written to `--json` under `before.servers` and
 `after.servers`; VMP-M2's baseline needs them.
 
-## Why not `ah acp server`
+## The route through `ah acp server` (`--ah-acp-server`)
 
-Agent Harbor's ACP gateway (`ah acp server`) currently launches Claude only,
-needs a non-standard `session/new` with a prompt, takes `session/prompt` as a
-plain string and starts a full sandboxed task (seconds), so this prototype
-speaks ACP to the adapter directly, as `ah_agents::acp_session::AcpAgentSession`
-does inside Agent Harbor.
+By default the brain speaks ACP to its agent's adapter directly, as
+`ah_agents::acp_session::AcpAgentSession` does inside Agent Harbor.
+`./run.sh --ah-acp-server` (the brain bench's `--brain-ah-acp-server`) puts
+Agent Harbor in between, so that Agent Harbor selects the account before it
+starts the adapter (agent-harbor `specs/ACP.md`, "Credentials"). `AH_BIN`
+names the `ah` to use (default: `ah` on PATH) and `AH_ACP_ADAPTER` the
+adapter (default: `claude-code-acp`).
+
+On this route `run.sh` gives `brain.py`
+`--agent-command "ah-acp-agent.sh <ah> <adapter>"`. `brain.py` starts that
+script as its agent, and the script:
+
+1. starts `ah agent access-point` on a socket in a fresh private directory
+   (`--acp-uds <socket>`), with `--acp-standard-agents false`,
+   `--fs-snapshots disable` and `--acp-agent-cmd <adapter>`;
+2. relays the brain's ACP to it through
+   `ah acp server --endpoint <socket> --daemonize disabled` (no daemon);
+3. stops the access point and removes the directory when the relay ends,
+   when it is told to stop, or when the brain that started it is gone.
+
+The access point has to be started by the brain, not before it.
+`ah acp server --endpoint` only relays standard input and output to the
+socket, and nothing of its environment reaches the adapter. The access point
+spawns the adapter, and so Claude Code, with its own environment: it removes
+only Agent Harbor's control-plane variables and, when it supplies the
+selected account's token, the other spellings of the Anthropic credential.
+Started by the brain's agent command, it inherits the environment `brain.py`
+gives its agent; with `--trace` that holds Claude Code's OpenTelemetry export
+to the brain's own receiver. Until 2026-11-14 `run.sh` started the access
+point before `brain.py`, and Claude Code then exported nothing on this route.
+Each brain has its own access point, so one brain's Claude Code reports only
+to that brain's receiver.
+
+Nothing is left running however the brain ends. The access point dies at
+once on `SIGTERM` or `SIGKILL` and does not signal its adapter, which runs in
+a process group of its own. The adapter ends itself when its standard input
+closes, which happens when the access point dies; claude-agent-acp then
+disposes of its Claude Code session and exits.

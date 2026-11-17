@@ -54,6 +54,7 @@ for platform in darwin linux; do
   if ! nix eval --impure --json --expr "
     import (builtins.getEnv \"HM_EVAL_REPO\" + \"/tests/nix-home-manager-module/eval.nix\") {
       lib = (builtins.getFlake \"nixpkgs\").lib;
+      formats = (builtins.getFlake \"nixpkgs\").legacyPackages.\${builtins.currentSystem}.formats;
       isLinux = $is_linux;
       package = builtins.getEnv \"HM_EVAL_PKG\";
       nixStoreBin = builtins.getEnv \"HM_EVAL_NIX_STORE\";

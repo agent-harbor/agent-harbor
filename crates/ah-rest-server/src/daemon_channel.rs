@@ -40,7 +40,7 @@ use ah_connectivity::control_messages::{
 };
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
-    SessionFileDiffQuery, SessionFileQuery,
+    SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
 };
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
@@ -147,6 +147,26 @@ pub enum DaemonChannelRequest {
         path: String,
         query: SessionFileDiffQuery,
     },
+    /// This server deleted the session; the origin deletes its own copy and
+    /// answers `{"status": 204}` once it holds none (operator decision,
+    /// 2026-11-12, `specs/Session-Activity-States.md` § How an execution
+    /// ends, decision 6). Any other answer, or none, leaves the deletion
+    /// unacknowledged, and the server sends it again on the origin's next
+    /// stream ([`crate::session_deletion::tell_the_origin`]).
+    SessionDeleted { id: String, session_id: String },
+    /// A message for the session, delivered by its origin as its own
+    /// `POST /api/v1/sessions/{id}/prompt` delivers `request` for a local
+    /// caller without a credential (specs/REST-Service/API.md § Send Prompt to
+    /// Existing Session, "A direct session"). The server always sets
+    /// `request.operation_id`, so a retry after no answer names the same
+    /// operation and the origin's journal delivers it at most once. It gets
+    /// the full [`DAEMON_ANSWER_TIMEOUT`]: a delivery may resume a dormant
+    /// session.
+    Prompt {
+        id: String,
+        session_id: String,
+        request: SessionPromptRequest,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -162,7 +182,9 @@ impl DaemonChannelRequest {
             | Self::Files { session_id, .. }
             | Self::FileMetadata { session_id, .. }
             | Self::FileContent { session_id, .. }
-            | Self::FileDiff { session_id, .. } => Some(session_id),
+            | Self::FileDiff { session_id, .. }
+            | Self::SessionDeleted { session_id, .. }
+            | Self::Prompt { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -386,6 +408,15 @@ impl DaemonChannels {
         inner.streams.get(origin).is_some_and(|slot| slot.tx.send(request).is_ok())
     }
 
+    /// The generation of `device_id`'s live reverse stream, if it has one: a
+    /// newer stream of the same origin has a larger one.
+    pub fn generation_of(&self, org_id: &str, device_id: &str) -> Option<u64> {
+        self.lock()
+            .streams
+            .get(&(org_id.to_string(), device_id.to_string()))
+            .map(|slot| slot.generation)
+    }
+
     /// Whether `device_id` of `org_id` has a live reverse stream.
     pub fn is_connected(&self, org_id: &str, device_id: &str) -> bool {
         self.lock().streams.contains_key(&(org_id.to_string(), device_id.to_string()))
@@ -462,6 +493,24 @@ impl DaemonChannels {
         self.request_json(org_id, device_id, |id| DaemonChannelRequest::Participants {
             id,
             session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver `request` to `session_id`, as its own
+    /// `POST /api/v1/sessions/{id}/prompt` would. The caller sets
+    /// `request.operation_id`.
+    pub async fn request_prompt(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Prompt {
+            id,
+            session_id: session_id.to_string(),
+            request,
         })
         .await
     }
@@ -553,14 +602,52 @@ impl DaemonChannels {
         .await
     }
 
+    /// Tell `device_id` that this server deleted its session `session_id`,
+    /// and wait for its answer: `{"status": 204}` is the acknowledgement
+    /// (`specs/REST-Service/API.md`, request kind `sessionDeleted`). Unlike
+    /// the relayed reads, a failure is not logged here: nothing answers
+    /// `503` for it, and the caller logs what it does about it.
+    pub async fn request_session_deleted(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json_unlogged(org_id, device_id, |id| {
+            DaemonChannelRequest::SessionDeleted {
+                id,
+                session_id: session_id.to_string(),
+            }
+        })
+        .await
+        .map_err(|(error, _)| error)
+    }
+
     /// Send the request `build` makes for a fresh request id down the stream
-    /// of `device_id`, and wait for its one JSON answer.
+    /// of `device_id`, and wait for its one JSON answer. A failure is logged
+    /// as `daemon_channel_request_failed`: the handler answers it `503`.
     async fn request_json(
         &self,
         org_id: &str,
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json_unlogged(org_id, device_id, build)
+            .await
+            .map_err(|(error, session_id)| {
+                log_request_failed(device_id, &session_id, &error);
+                error
+            })
+    }
+
+    /// [`Self::request_json`] without the log: a failure comes back with the
+    /// session the request was about.
+    async fn request_json_unlogged(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        build: impl FnOnce(String) -> DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, (ChannelError, String)> {
         let origin = (org_id.to_string(), device_id.to_string());
         let id = Self::new_request_id();
         let (reply, answer) = oneshot::channel();
@@ -577,19 +664,13 @@ impl DaemonChannels {
         let sent = self.send_to(&origin, request);
         if !sent {
             self.lock().pending.remove(&id);
-            let error = ChannelError::OriginUnreachable;
-            log_request_failed(device_id, &session_id, &error);
-            return Err(error);
+            return Err((ChannelError::OriginUnreachable, session_id));
         }
         let outcome = tokio::time::timeout(timeout, answer).await;
         self.lock().pending.remove(&id);
         match outcome {
             Ok(Ok(answer)) => Ok(answer),
-            _ => {
-                let error = ChannelError::NoAnswer;
-                log_request_failed(device_id, &session_id, &error);
-                Err(error)
-            }
+            _ => Err((ChannelError::NoAnswer, session_id)),
         }
     }
 

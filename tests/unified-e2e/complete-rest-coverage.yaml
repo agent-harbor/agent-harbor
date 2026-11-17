@@ -131,6 +131,20 @@ endpoints:
     scenarios: [email_new_address_hard_bounce_suppresses_resend]
   - endpoint: DELETE /api/v1/email/suppressions/{param}
     scenarios: [email_new_address_hard_bounce_suppresses_resend]
+  - endpoint: GET /api/v1/email/threads
+    scenarios: [correspondence_reply_new_until_recorded]
+  - endpoint: GET /api/v1/email/threads/{param}
+    scenarios: [correspondence_reply_cancels_follow_up]
+  - endpoint: PATCH /api/v1/email/threads/{param}
+    scenarios: [correspondence_input_is_validated_and_threads_are_scoped]
+  - endpoint: PUT /api/v1/email/threads/{param}/follow-up
+    scenarios: [correspondence_reply_cancels_follow_up]
+  - endpoint: DELETE /api/v1/email/threads/{param}/follow-up
+    scenarios: [correspondence_input_is_validated_and_threads_are_scoped]
+  - endpoint: POST /api/v1/email/threads/{param}/replies/{param}/record
+    scenarios: [correspondence_reply_new_until_recorded]
+  - endpoint: POST /api/v1/email/threads/{param}/close
+    scenarios: [correspondence_input_is_validated_and_threads_are_scoped]
   - endpoint: GET /api/v1/capability-policy
     scenarios: [capability_ceiling_caps_session_grant]
   - endpoint: PUT /api/v1/capability-policy/{param}

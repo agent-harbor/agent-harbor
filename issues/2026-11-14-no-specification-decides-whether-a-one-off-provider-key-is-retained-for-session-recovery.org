@@ -1,0 +1,102 @@
+#+TITLE: No specification decides whether a one-off provider key is retained for session recovery
+
+* Issue
+  :PROPERTIES:
+  :status: decided 2026-11-16 (option (b): the key is held in the vault as an entry associated with its session and deleted with the session; implementation is M4's and M5's)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 16b3e8f7dd6 (agents)
+  :area: specs/Agent-Session-Supervision.md (§3.1 rule 3, SS-3), crates/ah-session-supervision (=redact_launch_arguments=), crates/ah-local-db/src/session_obligations.rs (capsule validator), crates/ah-credentials/src/references.rs
+  :END:
+
+* Observed (the state M1 ships, before the vault entry of M4)
+
+  A launch can carry a provider key that no registered account owns: an explicit
+  one-off key (=--llm-api-key=, =--api-key=) or a key the launching process
+  received in its environment. The launch capsule is the only durable record of
+  how to launch the session again, and §3 allows a secret to be stored only as a
+  reference. Today the capsule handles such a key as follows:
+
+  - an option that takes a credential is removed from the recorded arguments
+    together with its value (=redact_launch_arguments=, §3.1 rule 1);
+  - the environment is recorded as variable names only (=environment_key_allowlist=,
+    sorted, de-duplicated, no values);
+  - no =credential-ref:= is created for it, no shadow account is registered and no
+    vault is asked to hold it;
+  - the capsule validator accepts only =secret://=, =vault://= and
+    =credential-ref:= provider references, so a plaintext key cannot enter the
+    ledger even by mistake.
+
+  The consequence is that a session launched with a one-off key records no way to
+  recover that key. A recovery that needs it finds none and reports the
+  missing-credential case of SS-3 (=BlockedRecoveryKind::CredentialUnavailable=);
+  the obligation stays open and the owner can supply the key again. No code path
+  writes the key anywhere, and nothing refuses such a launch.
+
+* Expected
+
+  The operator decided on 2026-11-16 (option (b), shaped by the operator): a
+  one-off key is held in the vault as an entry associated with its session and
+  deleted automatically when the session is cleaned up.
+  =specs/Agent-Session-Supervision.md= §3.1 rule 3 states it. The launch capsule
+  records the variable name and a =vault://= reference, never the value; recovery
+  reads the entry through the reference; when the entry is gone recovery reports
+  the missing-credential cause of SS-3 (pending M5 entry
+  =test_session_supervision_one_off_key_recovery_reports_missing_credential=). M1
+  ships the variable-name-only capsule; the vault entry and its deletion are the
+  M4 entry =test_session_supervision_one_off_key_is_held_in_the_vault_with_its_session=.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/executor/tests/managed_launch.rs=,
+    =test_session_supervision_rest_capsule_never_holds_secret_values=: a secret
+    planted in the executor environment overrides and the request's provider key
+    reach the launched process and appear in no durable supervision column; only
+    the key names are recorded.
+  - =crates/ah-session-supervision/tests/session_supervision_m1.rs=,
+    =test_session_supervision_local_launch_persists_capsule_before_spawn=: a
+    planted credential option is redacted from the capsule.
+  - Run on 2026-11-14 (see the M1 verification entries of
+    =milestones/Agent-Session-Supervision.milestones.org=).
+
+  That a recovery reports =CredentialUnavailable= is read from the specification
+  and the blocked-recovery type; no recovery pass exists yet to run it (M5, pending
+  entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=).
+
+* Decision
+
+  Of the three options, the operator chose (b) on 2026-11-16 with these terms: the
+  key lives in the vault, is associated with its session, and is deleted
+  automatically when the session is cleaned up. The other two are not taken: (a)
+  (variable name only; a session started with a one-off key waits in
+  =recovery_blocked= until the owner supplies the key again) and (c) (refuse a
+  one-off key for any launch that needs recovery). On 2026-11-17 the operator added: a launch
+  with a one-off key is refused when the vault is locked, and retaining the key
+  needs its own permit that an organisation can switch off; with the permit off
+  the launch proceeds without retention and warns that the session cannot recover
+  unattended (2026-11-17).
+
+* Agent-authored amendments approved by the operator
+
+  These amendments and the migration pair were authored by agents while
+  implementing M1 of =milestones/Agent-Session-Supervision.milestones.org=. The
+  operator approved them as written on 2026-11-16. The plan's M1 Outstanding Tasks
+  list is the list of record; it says what the specification now says and why.
+
+  - SS-6 (=4e2c2600844=); §3.1 rules 1 to 6 (=c8c607caf6c=, =2248712b71e=).
+  - SS-1 workspace-first paragraph, §3.1 rule 4, rule 7 and rule 8, the §3 payload
+    sentence, and the =specs/REST-Service/API.md= Stop / Cancel paragraph
+    (=1ab2b2ebe3a=).
+  - §3.1 rule 7 ledger lookup of the allocator (=53e7bade102=, code =4a5c5402ebb=).
+  - §3.1 rule 3: replaced by the operator's decision above (2026-11-16).
+  - Migration pair =20261114001000_session_obligation_provisional_capsule=, SQLite
+    and PostgreSQL (=730e4951737=, plan commit =16b3e8f7dd6=).
+
+* Related
+
+  - =specs/Agent-Session-Supervision.md= §3.1 rule 3, SS-3.
+  - =milestones/Agent-Session-Supervision.milestones.org= M1 Implementation
+    Details (Credentials) and Outstanding Tasks; M5 owns the recovery that meets
+    the missing credential.
+  - =issues/2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=
+    concerns a different path (a proxy relaying a client's own key) and is not
+    this one.

@@ -172,6 +172,18 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // Status-Row-And-Cost-Meter M12d (WPAR-AREQ4): the launch dialog's Account
+        // row per agent and the web account picker, driven against the real SSR
+        // task entry card with the picker endpoint doubled via the mock control API
+        // and the launch body read back from the mock's request log.
+        '**/status-row-parity-launch-account.spec.ts',
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WPAR-AREQ2): the cost, spending-rate and
+        // context chips and popups of the task details page, over the mock's real usage-summary
+        // routes with usage records pushed into a seeded session.
+        '**/status-row-parity-cost-context.spec.ts',
+        // Status-Row-And-Cost-Meter M12b (WPAR-AREQ2): the context popup's breakdown rows, with the
+        // endpoint's answers and refusals served by the mock control API and the asks counted.
+        '**/status-row-parity-context-breakdown.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
@@ -309,6 +321,12 @@ export default defineConfig({
         // `page.route`. Mirrors the CFG5 backend handlers in
         // platform/crates/ah-platform-api/src/org_config_handlers.rs.
         '**/org-config-editor.spec.ts',
+        // Public-Telemetry-Badges M5: Settings → Public Badge — save the badge
+        // configuration, see the dark/light previews load from the WebUI's own
+        // origin, copy the README snippet and hide an organization, driven
+        // against the real SSR /settings route with a stateful settings + SVG
+        // double installed via `page.route`.
+        '**/telemetry-badge-settings.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

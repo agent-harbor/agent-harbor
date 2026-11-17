@@ -50,10 +50,7 @@
 //!     ObservedEventKind::ToolExecution {
 //!         tool_name: "read_file".to_string(),
 //!         args: serde_json::json!({"path": "src/main.rs"}),
-//!         result: ToolResult {
-//!             content: "fn main() {}".to_string(),
-//!             is_error: false,
-//!         },
+//!         result: ToolResult::success("fn main() {}"),
 //!         duration_ms: 15,
 //!     },
 //!     0,
@@ -257,7 +254,7 @@ impl ObservedEvent {
     ///     ObservedEventKind::ToolExecution {
     ///         tool_name: "read_file".to_string(),
     ///         args: serde_json::json!({"path": "test.txt"}),
-    ///         result: ToolResult { content: "hello".to_string(), is_error: false },
+    ///         result: ToolResult::success("hello"),
     ///         duration_ms: 10,
     ///     },
     ///     0,
@@ -630,16 +627,43 @@ impl ObservedEventKind {
 /// Result of a tool execution.
 ///
 /// Captures both the output content and whether the execution resulted
-/// in an error condition.
+/// in an error condition, or, for a call whose result was never recorded,
+/// that there is no result ([`ToolResult::is_no_result`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResult {
     /// The content returned by the tool (output text or error message)
     pub content: String,
     /// Whether the tool execution resulted in an error
     pub is_error: bool,
+    /// The reserved "no result" marker: the call was made and its result
+    /// never arrived (the recording ended, or the turn was interrupted,
+    /// before it). Such a call is dangling. It is neither a success nor a
+    /// failure of the tool, so `content` is empty and means nothing; a
+    /// consumer that does not know the marker sees an error, never a
+    /// success. Each session writer handles it as the target agent's
+    /// declared dangling-tool-call handling says
+    /// (`specs/Fleet-Session-Archive.md` §5, "Read";
+    /// `specs/Agent-Session-Supervision.md` §7.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_result: bool,
 }
 
 impl ToolResult {
+    /// The reserved "no result" marker of a dangling call: no content,
+    /// flagged as an error so that it never reads as a success.
+    pub fn no_result() -> Self {
+        Self {
+            content: String::new(),
+            is_error: true,
+            no_result: true,
+        }
+    }
+
+    /// Whether this is the "no result" marker of a dangling call.
+    pub fn is_no_result(&self) -> bool {
+        self.no_result
+    }
+
     /// Create a successful tool result.
     ///
     /// # Arguments
@@ -649,6 +673,7 @@ impl ToolResult {
         Self {
             content: content.into(),
             is_error: false,
+            no_result: false,
         }
     }
 
@@ -661,6 +686,7 @@ impl ToolResult {
         Self {
             content: error.into(),
             is_error: true,
+            no_result: false,
         }
     }
 }
@@ -1120,10 +1146,7 @@ mod tests {
         let tool_exec = ObservedEventKind::ToolExecution {
             tool_name: "bash".to_string(),
             args: serde_json::json!({"command": "ls -la", "timeout": 30}),
-            result: ToolResult {
-                content: "file1.txt\nfile2.txt".to_string(),
-                is_error: false,
-            },
+            result: ToolResult::success("file1.txt\nfile2.txt"),
             duration_ms: 150,
         };
         let json = serde_json::to_string(&tool_exec).expect("Failed to serialize ToolExecution");

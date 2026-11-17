@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -275,6 +275,14 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
     // (see `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES` and
     // `discover_platform_pgcrypto_mutation_targets`). The product's `ah-migrate`
     // library keeps only unit tests, none of which open a database.
+    PgcryptoMutationTarget {
+        // FSA12: the chat history's sync state under the request login. Its
+        // one fixture prepares a database with `run_migration`.
+        source: "crates/ah-rest-server/tests/chat_history_sync_state_tenant_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "chat_history_sync_state_tenant_pg"],
+        nextest_target: "ah-rest-server::chat_history_sync_state_tenant_pg",
+    },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
         package: "ah-rest-server",
@@ -452,7 +460,7 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     ")$/)"
 );
 const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
-const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
+const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
 const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon|zero_terminal_size";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
@@ -718,6 +726,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/pty_input_integration_tests.rs",
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
+        // The live recorder's leader in every spelling, written to a real
+        // `openpty` pair and read by crossterm (LRK-AREQ2).
+        path: "crates/ah-tui/tests/live_recorder_leader_decoding.rs",
         filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {

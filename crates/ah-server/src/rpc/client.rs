@@ -220,6 +220,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::DesktopRequestGrant(r) => r.request_id,
                 ControlResponse::GetFleetEnrollments(r) => r.request_id,
                 ControlResponse::QueueWrite(r) => r.request_id,
+                ControlResponse::MintBrowserSession(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -942,6 +943,35 @@ pub async fn queue_write_on_stream(
     }
 }
 
+/// What looking for the running local daemon found
+/// ([`connect_running_daemon`]).
+pub enum RunningDaemon {
+    /// No daemon runs: its PID file is missing or unreadable, or names a
+    /// process that is gone.
+    NotRunning,
+    /// The PID file names a live daemon, but its control socket did not take
+    /// the connection; the reason in words.
+    Unreachable(String),
+    /// A control stream to the running daemon.
+    Connected(BoxedIpcStream),
+}
+
+/// Connect to the control socket of the daemon the PID file at `pid_file`
+/// describes (`ah_server::paths::resolve_active_pid_file_path` for this
+/// process's daemon). Never starts a daemon: a reader of the daemon's state
+/// must not bring up the thing it reports on. The caller bounds the time the
+/// connection and what it asks take.
+pub async fn connect_running_daemon(pid_file: &std::path::Path) -> RunningDaemon {
+    let control_sock = match crate::pidfile::read_pid_file_opt(pid_file) {
+        Ok(Some(pid)) if crate::pidfile::is_pid_alive(pid.pid) => pid.control_sock,
+        _ => return RunningDaemon::NotRunning,
+    };
+    match ah_ipc::connect(&control_sock).await {
+        Ok(stream) => RunningDaemon::Connected(stream),
+        Err(error) => RunningDaemon::Unreachable(error.to_string()),
+    }
+}
+
 /// Federated-Remote-Daemon M1: ask a running daemon, on an already-connected
 /// control stream, for the state of its persistent upstream connections (one
 /// row per enabled `[servers.<name>]` entry). A daemon without a connection
@@ -1512,6 +1542,81 @@ pub async fn request_session_capability_on_stream(
         other => Err(format!(
             "unexpected reply to MintSessionCapability: {other:?}"
         )),
+    }
+}
+
+/// A direct launch's browser session, as [`request_browser_session_on_stream`]
+/// returns it. `Debug` never renders the environment, which holds the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserSessionGrant {
+    /// The session's id (the launch's own, or the one the daemon chose).
+    pub session_id: String,
+    /// The agent's environment entries (`AH_SESSION_TOKEN`,
+    /// `AH_DAEMON_SESSION_URL`, `AH_DATA_SOURCE_GRANT`, `AH_SESSION_ID`).
+    pub env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for BrowserSessionGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserSessionGrant")
+            .field("session_id", &self.session_id)
+            .field(
+                "env",
+                &self.env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// AQ6: ask a running daemon, on an already-connected control stream, to
+/// start the browser session of a directly launched sandboxed agent that is
+/// granted `browser_profiles` (`browser-profile:<name>` sources)
+/// (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+/// sandbox"). `session_id` is the launch's own id, or empty for the daemon to
+/// choose one. The session lives while `stream` stays open: the caller holds
+/// the stream until its agent exits. The daemon answers only a peer it
+/// attests as unsandboxed; a refusal (or a daemon that predates the request)
+/// comes back as `Err`.
+pub async fn request_browser_session_on_stream(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    browser_profiles: &[String],
+    allow_network: bool,
+) -> std::result::Result<BrowserSessionGrant, String> {
+    use ah_core::control_plane_wire::MintBrowserSessionRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintBrowserSession(MintBrowserSessionRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        browser_profiles: browser_profiles
+            .iter()
+            .map(|source| source.as_bytes().to_vec())
+            .collect(),
+        allow_network,
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write MintBrowserSession: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintBrowserSession response: {e}"))?;
+    match resp {
+        ControlResponse::MintBrowserSession(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(String::from_utf8_lossy(&r.error).into_owned());
+            }
+            let session_id = String::from_utf8(r.session_id)
+                .map_err(|_| "the daemon returned a session id that is not UTF-8".to_string())?;
+            let env: Vec<(String, String)> = serde_json::from_slice(&r.env_json)
+                .map_err(|e| format!("the daemon's session environment: {e}"))?;
+            Ok(BrowserSessionGrant { session_id, env })
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to MintBrowserSession: {other:?}")),
     }
 }
 

@@ -1062,6 +1062,45 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// `last_variant`, `null` for a collector that never parsed an answer, and
 /// the TypeScript client's type declares the field.
 /// The served windows of `account` as the pacing rule's inputs.
+/// The plan-worth listing (AL-AREQ12) over REST: the seeded Claude account on
+/// the bare tier `max` is priced as Claude Max, marked as an assumed tier,
+/// with no served usage and no measurement, so its state is the prior and its
+/// `K` the row's weekly median (775 USD). An account whose tier is unpriced
+/// (`plus`, a Codex account) has no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "plan_worth");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    let listing = get_json(&http, &server.url("/plan-worth"), &auth).await;
+    log.record(format_args!("plan-worth: {listing:#}"));
+    assert!(listing["now_ms"].as_i64().is_some(), "now_ms is served");
+    let rows = listing["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter().all(|row| row["account_id"] != "codex:work-b"),
+        "a plus tier is unpriced and has no row: {listing:#}"
+    );
+    let row = rows
+        .iter()
+        .find(|row| row["account_id"] == "claude:work-a")
+        .unwrap_or_else(|| panic!("claude:work-a has a row: {listing:#}"));
+    assert_eq!(row["plan"], "claude-max");
+    assert_eq!(row["assumed_tier"], true, "a bare max is an assumed tier");
+    assert_eq!(row["model_class"], "opus");
+    assert_eq!(row["window"], "weekly");
+    assert_eq!(row["state"], "prior");
+    assert_eq!(row["plan_price_usd_month"], 100.0);
+    let k = row["k_usd"].as_f64().expect("k_usd");
+    assert!((k - 775.0).abs() < 1e-6, "the weekly median of Max: {k}");
+    let worth = row["worth_month_usd"].as_f64().expect("worth");
+    assert!((worth - 775.0 * 30.45 / 7.0).abs() < 1e-6, "{worth}");
+    assert!(row["worth_per_dollar"].as_f64().is_some());
+    let interval = row["k_interval_90_usd"].as_array().expect("interval");
+    assert!(interval[0].as_f64().unwrap() < interval[1].as_f64().unwrap());
+}
+
 fn pacing_inputs(account: &Value) -> Vec<ah_account_limits::PacingWindow<'_>> {
     account["windows"]
         .as_array()
@@ -3114,6 +3153,116 @@ async fn e2e_the_sync_pull_serves_stored_rows_changed_since_a_cursor() {
         status,
         StatusCode::UNAUTHORIZED,
         "the pull is a data endpoint"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Account standing records (Account-Onboarding.md § Synchronised, ASC2)
+// ---------------------------------------------------------------------------
+
+/// Milestone ASC2 (`specs/Account-Onboarding.md` § "Where the record lives"):
+/// `POST /account-limits/standings` is mounted on the real server, stores each
+/// posted record in the `account_standings` table by the record's merge rule
+/// (read back through a second, independent database handle, so nothing but
+/// the rows can answer, `MAS-INV29`), answers every stored record, refuses a
+/// secret-looking detail without storing anything, and is a data endpoint.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_the_hub_stores_account_standings_in_its_database() {
+    use ah_domain_types::account_standing::{
+        AccountStanding, AccountStandingRecord, AccountStandingsExchange, StandingSource,
+        StandingState,
+    };
+    use ah_local_db::AccountStandingStore;
+
+    let mut log = FailureLog::new("account_limits_api", "asc2_standings");
+    let server = start_server(Some(API_KEY)).await;
+    let record = |state: StandingState, detail: &str, since_ms: i64| AccountStandingRecord {
+        account_id: "claude:asc2-standing".to_string(),
+        standing: AccountStanding {
+            state,
+            detail: detail.to_string(),
+            since_ms,
+            source: Some(StandingSource::Operator),
+            actor: "device-a/alice".to_string(),
+        },
+    };
+    let post = |records: Vec<AccountStandingRecord>, authorization: Option<String>| {
+        let mut request = client()
+            .post(server.url("/standings"))
+            .json(&AccountStandingsExchange { records });
+        if let Some(authorization) = authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        async move { read(request.send().await.expect("post standings")).await }
+    };
+    let api_key = || Some(format!("ApiKey {API_KEY}"));
+    let stored = || async {
+        AccountStandingStore::new(server.proxy_db.pool())
+            .list(ah_local_db::DEFAULT_TENANT_ID)
+            .await
+            .expect("read the hub's rows")
+    };
+
+    let expired = record(StandingState::PaymentExpired, "card expired", 1_000);
+    let (status, body, _) = post(vec![expired.clone()], api_key()).await;
+    log.record(format_args!("first post: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: AccountStandingsExchange = serde_json::from_str(&body).expect("the answer");
+    assert_eq!(
+        answer.records,
+        vec![expired.clone()],
+        "the answer is the stored rows"
+    );
+    assert_eq!(
+        stored().await,
+        vec![expired.clone()],
+        "a row in the database"
+    );
+
+    // An equal-since active loses, a later one wins (the record's merge).
+    let (status, body, _) = post(vec![record(StandingState::Active, "", 1_000)], api_key()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored().await,
+        vec![expired.clone()],
+        "equal since keeps the non-active state"
+    );
+    let enabled = record(StandingState::Active, "", 2_000);
+    let (status, body, _) = post(vec![enabled.clone()], api_key()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored().await,
+        vec![enabled.clone()],
+        "the later since wins"
+    );
+
+    // A secret-looking detail is refused and nothing of the exchange is stored.
+    let (status, body, _) = post(
+        vec![
+            record(StandingState::Suspended, "fine", 3_000),
+            record(StandingState::Disabled, "password = hunter2now", 3_000),
+        ],
+        api_key(),
+    )
+    .await;
+    log.record(format_args!("secret post: {status} {body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        !body.contains("hunter2"),
+        "the refusal never echoes the detail"
+    );
+    assert_eq!(
+        stored().await,
+        vec![enabled],
+        "a refused exchange stores nothing"
+    );
+
+    let (status, _, _) = post(vec![expired], None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the exchange is a data endpoint"
     );
 }
 

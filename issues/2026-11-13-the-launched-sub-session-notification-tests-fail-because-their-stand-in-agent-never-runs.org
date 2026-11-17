@@ -1,0 +1,91 @@
+#+TITLE: The launched sub-session notification tests fail because their stand-in agent never runs
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-14 (no longer reproduces; cause not identified)
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor =agents= @ b8a689548 (eb7c391f1 plus a scheduled-tasks change that touches none of this), and @ d85f98a97 (seen by the NI-M7 session ni-endings), nixos-ci-bare-002
+  :area: crates/ah-cli/tests/launched_sub_session_notifications.rs; the review loop's reviewer launch (=ah review changes= → daemon → =ah claude --non-interactive=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli reaches_its_supervisor= on a clean
+  checkout, 2026-11-13 23:18: 3 of 3 fail.
+
+  #+begin_example
+  FAIL [   7.850s] ah-cli::launched_sub_session_notifications a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint
+  FAIL [   7.975s] ah-cli::launched_sub_session_notifications a_reviewer_the_runs_daemon_launched_reaches_its_supervisor
+  FAIL [ 121.552s] ah-cli::launched_sub_session_notifications a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint
+  #+end_example
+
+  The two reviewer tests (launched_sub_session_notifications.rs:1146 and
+  :1291):
+
+  #+begin_example
+  the review must reach and pass its reviewer: ExitStatus(unix_wait_status(256))
+  ...
+  Running 1 reviewer(s) with concurrency 1 via ah claude: security
+  --- security reviewer ---
+  ah claude --non-interactive --no-sandbox --home-isolation isolated
+    security: session 284f1d0a-ceea-42f8-943b-2374e3134780 in <tmp>/workspace
+
+  stderr: Error: security reviewer exited with status failed
+  agent environment:
+  <never ran>
+  ah agent issue confirmed: exit ""
+  #+end_example
+
+  The sandboxed reviewer's launch is
+  =ah claude --non-interactive --home-isolation isolated --allow-network true=
+  and fails the same way. The third test, which launches no review
+  (=ah claude= sandboxed, :598), times out:
+
+  #+begin_example
+  ah claude (sandboxed) did not finish within 120s
+  #+end_example
+
+  In every case the fixture's stand-in =claude= script
+  (=Supervised::write_fake_agent=, :304) never ran: it writes the agent
+  environment file first, and that file does not exist. So the failure is
+  in the launch before the agent: the reviewer's session is created and
+  ends =failed= within about eight seconds without executing the agent.
+  The fixture's temporary directory (and its test log) is removed when the
+  test ends, so no log of the launch survives.
+
+* Expected
+
+  Each test's premise: the reviewer (or sub-session) runs the stand-in
+  agent, which publishes =ah agent issue confirmed= to the supervisor
+  (specs/Agent-Notification-Channel.md, the launched sub-session cells).
+
+* Notes for whoever picks it up
+
+  - The host's DNS was not resolving at the time (systemd-resolved's
+    upstream timed out; =getent hosts github.com= failed). Whether the
+    launch depends on the network before executing the agent is not
+    known; ni-endings saw the same two reviewer failures earlier on
+    2026-11-13 and it is not known whether DNS was down then.
+  - To see the launch's own error, keep the fixture's directory
+    (=tempfile::tempdir()= in =Supervised::new=, :217) and read the
+    reviewer session's log under its =ah-home=.
+
+* Resolution (2026-11-14)
+
+  Re-run on =agents= @ 36b78dc126 on the same host (nixos-ci-bare-002),
+  =just test-rust-package-focused ah-cli reaches_its_supervisor=: 3 of 3 pass.
+
+  #+begin_example
+  test a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint ... ok
+  test a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint ... ok
+  test a_reviewer_the_runs_daemon_launched_reaches_its_supervisor ... ok
+  Summary [  19.242s] 3 tests run: 3 passed
+  #+end_example
+
+  The test file is unchanged since this issue was filed, and the host's DNS
+  resolves again (it did not when the failures were seen), which fits the
+  network hypothesis above without proving it: the cause was not
+  identified. If the tests fail again, start from the notes above (keep the
+  fixture's directory and read the reviewer session's log), and check DNS
+  first.

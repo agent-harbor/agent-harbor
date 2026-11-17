@@ -6,6 +6,8 @@
 import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
 import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
 import type { AgentSelection } from './ModelMultiSelect.js';
+import { accountChoiceSettings } from '../../../viewmodel/account-picker-vm.js';
+import type { LaunchAccountChoice } from './LaunchOptionsModal.js';
 
 export type DraftRepository = {
   id: string;
@@ -101,6 +103,14 @@ export const buildDraftTaskRequest = (input: {
    * empty server): the task runs on this machine.
    */
   fleet?: DraftFleetTarget;
+  /**
+   * What the launch dialog's Account rows chose for each agent of the draft
+   * (ACCP-AREQ2). An account is carried as that agent's `settings.account`, a
+   * strategy other than the default as its `settings.accountsStrategy`; a row
+   * left on the default adds neither. A choice whose agent is no longer the
+   * draft's at that position is ignored.
+   */
+  accountChoices?: LaunchAccountChoice[];
 }): CreateTaskRequest => {
   const primaryAgent = input.agents[0];
   if (!primaryAgent) {
@@ -123,12 +133,19 @@ export const buildDraftTaskRequest = (input: {
     runtime: {
       type: input.repository.mode === 'none' ? 'local' : 'devcontainer',
     },
-    agents: [
-      {
-        type: primaryAgent.type,
-        version: primaryAgent.version,
-      },
-    ],
+    agents: input.agents.map((agent, index) => {
+      const settings = accountChoiceSettings(
+        accountChoiceFor(input.accountChoices, index, agent.type),
+      );
+      return {
+        type: agent.type,
+        version: agent.version,
+        // An entry the draft launched more than once says so; one instance is
+        // the server's default and stays unsaid.
+        ...(agent.instances !== undefined && agent.instances > 1 ? { count: agent.instances } : {}),
+        ...(Object.keys(settings).length > 0 ? { settings } : {}),
+      };
+    }),
     output: {
       format: 'text',
       flavor: 'native',
@@ -153,6 +170,19 @@ export const buildDraftTaskRequest = (input: {
   }
 
   return request;
+};
+
+/**
+ * The choice of the Account row at `index`, only while that row is still for
+ * the draft's agent at that position (a pin never lands on another agent).
+ */
+const accountChoiceFor = (
+  choices: LaunchAccountChoice[] | undefined,
+  index: number,
+  agentType: string,
+): LaunchAccountChoice['choice'] => {
+  const entry = choices?.[index];
+  return entry && entry.agent === agentType ? entry.choice : null;
 };
 
 /** A launch's fleet target (see `buildDraftTaskRequest`'s `fleet`). */

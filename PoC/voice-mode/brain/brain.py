@@ -142,10 +142,59 @@ def usage_limit(text=None, error_kind=None, error_message=None):
             "message": message, "resets": resets.group("when") if resets else None}
 
 
+# An account refusal: the provider refused the turn because of the account
+# itself, not because of its usage now. Of the Claude Agent SDK's failure
+# kinds above: "authentication_failed" (the credentials are not accepted),
+# "oauth_org_not_allowed" (the account's organization has disabled Claude
+# subscription access for Claude Code) and "billing_error". Seen on
+# 2026-11-17 (m1-mini, Claude Code 2.1.272 via claude-agent-acp 0.52.0, the
+# account chosen by Agent Harbor's local account selection): the warm-up and
+# every turn failed in about half a second with errorKind
+# "oauth_org_not_allowed" and the text
+#   "Your organization has disabled Claude subscription access for Claude
+#    Code · Use an Anthropic API key instead, or ask your admin to enable
+#    access"
+# As with the usage limit, the turn's text is the provider's notice, not an
+# answer, and no retry on that account clears it; unlike it, there is no
+# reset time.
+ACCOUNT_ERROR_KINDS = {"authentication_failed", "oauth_org_not_allowed", "billing_error"}
+# The fallback without an errorKind: the organization notice above, anchored
+# at the start of the text as LIMIT_TEXT is.
+ACCOUNT_TEXT = re.compile(r"\s*(?:internal error:\s*)?your organi[sz]ation has disabled claude subscription access",
+                          re.IGNORECASE)
+
+
+def account_refusal(text=None, error_kind=None, error_message=None):
+    """The provider's refusal of the account in one turn's outcome, or None:
+    {"kind": "account", "source": "error_kind" | "text", "error_kind",
+    "message", "resets": None}; the arguments are usage_limit()'s."""
+    candidates = [t.strip() for t in (error_message, text) if isinstance(t, str) and t.strip()]
+    matched = next((t for t in candidates if ACCOUNT_TEXT.match(t)), None)
+    if error_kind not in ACCOUNT_ERROR_KINDS and matched is None:
+        return None
+    message = matched or (candidates[0] if candidates else "")
+    message = re.sub(r"^internal error:\s*", "", message, flags=re.IGNORECASE)
+    return {"kind": "account", "source": "error_kind" if error_kind in ACCOUNT_ERROR_KINDS else "text",
+            "error_kind": error_kind, "message": message, "resets": None}
+
+
+def turn_refusal(text=None, error_kind=None, error_message=None):
+    """The provider's refusal of one turn, or None: an account refusal
+    (account_refusal(), "kind" "account") or a usage-limit refusal
+    (usage_limit(), "kind" "usage_limit"). Either way the turn failed and
+    its text is a notice, not an answer. An errorKind of the account's is
+    read as that, whatever the text says."""
+    if error_kind not in ACCOUNT_ERROR_KINDS:
+        found = usage_limit(text, error_kind, error_message)
+        if found:
+            return dict(found, kind="usage_limit")
+    return account_refusal(text, error_kind, error_message)
+
+
 def turn_limit(turn, text):
-    """usage_limit() of a finished Turn whose reply text is `text`."""
+    """turn_refusal() of a finished Turn whose reply text is `text`."""
     error = turn.error or {}
-    return usage_limit(text, error.get("kind"), error.get("message"))
+    return turn_refusal(text, error.get("kind"), error.get("message"))
 
 
 class Turn:
@@ -206,6 +255,11 @@ class AcpAgent:
         self.current = None  # the Turn in flight
         self.session_id = None
         self.warmup = None  # the warm-up turn's outcome (start())
+        # Set when the agent's output has ended (_read_loop): a request still
+        # waiting then fails at once instead of after its timeout, so a brain
+        # whose agent dies while starting (ah-acp-agent.sh with no access
+        # point) exits promptly.
+        self.exited = threading.Event()
         threading.Thread(target=self._read_loop, daemon=True).start()
 
     # -- JSON-RPC plumbing ------------------------------------------------
@@ -219,8 +273,20 @@ class AcpAgent:
         reply = queue.Queue(maxsize=1)
         self.pending[request_id] = reply
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        deadline = time.time() + timeout
         try:
-            message = reply.get(timeout=timeout)
+            while True:
+                # The read loop delivers every reply before it sets `exited`,
+                # so a reply that came is in the queue by then.
+                exited = self.exited.is_set()
+                try:
+                    message = reply.get(timeout=0 if exited else min(0.5, max(0.0, deadline - time.time())))
+                    break
+                except queue.Empty:
+                    if exited:
+                        raise RuntimeError(f"{method}: the agent process exited") from None
+                    if time.time() >= deadline:
+                        raise
         finally:
             self.pending.pop(request_id, None)
         if "error" in message:
@@ -257,6 +323,7 @@ class AcpAgent:
             elif message.get("id") in self.pending:
                 self.pending[message["id"]].put(message)
         log("agent process exited")
+        self.exited.set()
         current = self.current
         if current is not None:
             self._end_turn(current, {"error": {"message": "agent process exited"}})
@@ -346,14 +413,19 @@ class AcpAgent:
         log(f"session {self.session_id} ready in {time.time() - started:.1f}s")
         turn = self.open_turn(VOICE_INSTRUCTIONS)
         warm = "".join(turn.text_chunks()).strip()
-        # Kept for GET /v1/brain/trace: a warm-up the provider refused for
-        # its usage limit means every turn of this session will be refused
-        # too (the brain bench stops on it before measuring anything).
+        # Kept for GET /v1/brain/trace: a warm-up the provider refused (for
+        # its usage limit, or the account itself: turn_refusal) means every
+        # turn of this session will be refused too (the brain bench stops on
+        # it before measuring anything).
         self.warmup = {"secs": round(time.time() - started, 3), "text": warm, "stop_reason": turn.stop_reason,
                        "error": turn.error, "limit": turn_limit(turn, warm)}
         log(f"warmed up in {time.time() - started:.1f}s: {warm[:80]!r}")
-        if self.warmup["limit"]:
-            log(f"the provider refused the warm-up for its usage limit (resets {self.warmup['limit']['resets']}): "
+        refused = self.warmup["limit"]
+        if refused and refused["kind"] == "account":
+            log(f"the provider refused the warm-up for the account ({refused['error_kind'] or 'its notice'}): "
+                "every turn of this session will be refused")
+        elif refused:
+            log(f"the provider refused the warm-up for its usage limit (resets {refused['resets']}): "
                 "every turn will be refused until then")
 
     def cancel(self):

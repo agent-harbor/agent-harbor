@@ -19,6 +19,12 @@ manager-feed-poc = []
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
 ah-account-limits = { workspace = true }
+# Department SaaS Connectors M7f (decision E): the department shield pattern
+# registry and its JSON walk (`ah_active_proxy::shield`). A session's
+# connectors' `shield_patterns` run in this proxy's request path and mint into
+# the one `PlaceholderMap` the secret engine uses (`src/request_shield.rs`).
+# Default features only: no exporter is linked.
+ah-active-proxy = { workspace = true }
 # The breakage report contract (milestone AL22): the events the limit
 # recorder hands the daemon's outbox route (`src/breakage_outbox.rs`).
 # Default features only (pure: no I/O); the outbox and the sender are the
@@ -35,12 +41,15 @@ ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
 ah-config-types = { workspace = true }
+ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
-ah-llm-cost = { workspace = true }
+# `tokenizer-data` embeds the vendored legacy Claude BPE vocabulary the
+# on-demand context breakdown counts Claude requests with (LRC-AREQ4).
+ah-llm-cost = { workspace = true, features = ["tokenizer-data"] }
 # The live usage records (LRC-AREQ1): built, read and de-duplicated.
 ah-llm-usage = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
@@ -57,6 +66,9 @@ ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-server = { workspace = true }
+# Spend circuit-breaker: the per-session turn gate the proxy admits and settles
+# turns through (`src/spend_gate.rs`).
+ah-spend-gate = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
@@ -86,6 +98,15 @@ bytes = "1"
 # SSZ encoding for binary protocol
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
+
+# Offline token counting for the on-demand context breakdown (LRC-AREQ4): OpenAI's
+# tiktoken encodings, which the crate embeds (no download at run time); the
+# legacy Claude BPE is read through the same `CoreBPE`. Version and licence are
+# recorded in `crates/ah-llm-cost/data/tokenizers/THIRD-PARTY.md`.
+rustc-hash = "2"
+tiktoken-rs = "0.12.1"
+# NFKC normalisation before the legacy Claude BPE, as `@anthropic-ai/tokenizer` does.
+unicode-normalization = { workspace = true }
 
 # Configuration
 brotli-decompressor = "5.0"
@@ -139,6 +160,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
+# The public roots of the upstream WebSocket's TLS connector, as reqwest's
+# rustls client has them (`src/mitm.rs`, `websocket_connector`). Already in the
+# lock through tokio-tungstenite's webpki-roots feature.
+webpki-roots = "0.26"
 
 # Logging and tracing
 tracing = "0.1"

@@ -134,6 +134,39 @@ pub fn sanitize_item_text(text: &str, max_width: Option<usize>) -> String {
     }
 }
 
+/// Sanitize one line of plugin text for a **terminal** surface only: strip
+/// ANSI escape sequences and control characters and collapse newlines and
+/// tabs to spaces, so the text cannot move the cursor, restyle the screen or
+/// break the row it is drawn in. Unlike [`sanitize_item_text`] it does not
+/// HTML-escape: the result is never placed in HTML, and a terminal would show
+/// the entities literally (`&amp;`).
+pub fn sanitize_terminal_text(text: &str) -> String {
+    strip_problematic_sequences(text)
+        .replace(['\n', '\t'], " ")
+        .chars()
+        // C1 controls and the Unicode line/paragraph separators move or
+        // break lines on some terminals too. The bidirectional formatting
+        // characters (embeddings, overrides, isolates and marks; UAX #9,
+        // https://www.unicode.org/reports/tr9/#Explicit_Directional_Formatting_Characters)
+        // are dropped as well: on a terminal that reorders text they could
+        // make a widget's text read differently from what is stored, or spill
+        // a reversal into the cells after it.
+        .filter(|ch| {
+            !matches!(
+                *ch,
+                '\u{80}'..='\u{9f}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
 /// Hard-clamp a string to a maximum display width **without** an ellipsis (for
 /// tiny inline surfaces like slots, where an ellipsis would waste the whole box).
 pub fn clamp_display_width(text: &str, max_width: usize) -> String {
@@ -190,6 +223,18 @@ mod tests {
         let out = sanitize_item_text(payload, None);
         assert!(is_neutralized(&out));
         assert!(!out.contains('\x1b') && !out.contains('\x07') && !out.contains('\n'));
+    }
+
+    #[test]
+    fn terminal_text_keeps_markup_characters_and_drops_controls() {
+        assert_eq!(
+            sanitize_terminal_text("\x1b[31mCI\x1b[0m <ok> & \x07done\nnow\u{9b}2J"),
+            "CI <ok> & done now2J"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\u{202e}gnp.exe\u{202c} \u{2067}ok\u{2069}\u{200f}\u{061c}"),
+            "gnp.exe ok"
+        );
     }
 
     #[test]

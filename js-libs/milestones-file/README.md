@@ -10,6 +10,21 @@ Milestone files (`.milestones.org`) are used to track progress on multi-mileston
 yarn add @agent-harbor/milestones-file
 ```
 
+## Requirements
+
+Parsing runs the [`oq`](https://github.com/agent-harbor/oq) CLI as a
+subprocess: `oq query` reads the Org structure and `oq validate` checks it
+against `ah-lib/specs/milestones-file.schema.toml`, the schema `ah lint`
+uses. The Agent Harbor dev shell (`nix develop`) puts `oq` on `PATH`.
+Elsewhere, install it on `PATH`, set `AH_OQ_BIN` to the executable, or pass
+`oqPath` in the parse options; without one, parsing throws `OqNotFoundError`.
+The schema is resolved through `AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then
+the checkout's `ah-lib/`, or taken from the `schemaPath` option.
+
+Structural errors (no `#+TITLE`, no executable milestone section, or a missing
+`* Document`/`* Introduction` unless `requireProseSections: false`) throw a
+`StatusFileParseError` whose message and `ruleId` are the schema's diagnostic.
+
 ## Usage
 
 ### Parsing a Milestone File

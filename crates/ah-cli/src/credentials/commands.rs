@@ -303,6 +303,12 @@ pub enum CredentialCommands {
     /// holder deletes it at its next sync). A login held by another device is
     /// destroyed only after a confirmation on a terminal, or with `--force`.
     Retire(RetireArgs),
+    /// Take an account out of use with a recorded reason, as `ah accounts
+    /// disable`: the standing every device and the hub read. Unlike
+    /// `retire`, it deletes no credential.
+    Disable(crate::credentials::standing_cmd::DisableArgs),
+    /// Put an account back in use, as `ah accounts enable`.
+    Enable(crate::credentials::standing_cmd::EnableArgs),
     /// Merge two accounts the operator confirms are one provider account
     /// (never done automatically): ACCOUNT's credentials move into `--into`,
     /// and its name becomes an alias of it. Refused when their identities,
@@ -1545,6 +1551,24 @@ impl CredentialsArgs {
                 )
                 .await?;
                 Ok(())
+            }
+            CredentialCommands::Disable(args) => {
+                crate::credentials::standing_cmd::run_disable(
+                    config,
+                    &credentials_config,
+                    args,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Enable(args) => {
+                crate::credentials::standing_cmd::run_enable(
+                    config,
+                    &credentials_config,
+                    args,
+                    self.json,
+                )
+                .await
             }
             CredentialCommands::Merge(MergeArgs {
                 account,
@@ -4380,6 +4404,12 @@ fn list_account_json(
             serde_json::to_value(&fields.identity_shared_with)?,
         );
         object.insert("credentials".into(), serde_json::to_value(&credentials)?);
+        // Every key of the record, `null` when it has none (spec
+        // `Account-Onboarding.md` § Shown), in place of the stored table.
+        object.insert(
+            "standing".into(),
+            crate::credentials::standing_cmd::account_standing_json(account),
+        );
     }
     Ok(value)
 }
@@ -4699,11 +4729,23 @@ async fn account_for_note(
     registry: &AccountRegistry,
     identifier: &str,
 ) -> Result<ah_credentials::Account> {
+    one_registry_account(registry, identifier, "a note").await
+}
+
+/// The one registry account `identifier` names (`<agent>:<name>`, a name or
+/// an alias), for a command that acts on `what` of an account (`a note`, `a
+/// standing`). A credential selector is refused, and a name several agents
+/// share asks for the `<agent>:` prefix.
+pub(crate) async fn one_registry_account(
+    registry: &AccountRegistry,
+    identifier: &str,
+    what: &str,
+) -> Result<ah_credentials::Account> {
     use ah_credentials::vault_account::Selector;
     let selector = Selector::parse(identifier)?;
     if selector.is_credential() {
         anyhow::bail!(
-            "`{identifier}` names a credential; a note belongs to an account \
+            "`{identifier}` names a credential; {what} belongs to an account \
              (`<agent>:<name>`)"
         );
     }
@@ -5311,7 +5353,21 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
 /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces").
 fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
-    let status = status_label(&account.status, compact);
+    // A standing other than `active` takes the status's place, so the
+    // account never reads as usable (`MAS-AREQ8` measure c): its state in
+    // the compact list, its one-line form (`payment_expired since Nov 14,
+    // by operator: card expired`) otherwise.
+    let standing = ah_credentials::standing::standing_of(account);
+    let status = if standing.is_active() {
+        status_label(&account.status, compact)
+    } else if compact {
+        standing.state.as_str().to_string()
+    } else {
+        ah_credentials::standing::describe_standing(
+            &standing,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    };
     // An account listed from the vault shows its holders on its credential
     // lines; its compatibility holder record is not a custody of this
     // device's.
@@ -5486,6 +5542,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             // Isolates the daemon database `verify` records in

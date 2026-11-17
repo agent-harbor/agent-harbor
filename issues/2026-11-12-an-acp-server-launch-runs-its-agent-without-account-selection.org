@@ -152,7 +152,7 @@
     wrapped adapter: that needs a proxy host, a hub and a CA, which only the
     Linux-only =remote_llm_proxy_e2e.rs= stands up, and it was not extended.
   - *The startup model probe* of an ACP server runs its adapter without an
-    account. =specs/ACP.md= § "Credentials" marks this "Proposed, awaiting the
-    operator's approval"; the approved text admits no exception.
+    account. Settled: =specs/ACP.md= § "Credentials" admits it as the one
+    exception, approved 2026-11-13 by Zahary Karadjov.
   - *An ACP server's session has no session row*, so its account is recorded
     in the server's log only.

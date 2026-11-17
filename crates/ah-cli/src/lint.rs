@@ -15,16 +15,27 @@
 //! - Property values (valid dates, status values, etc.)
 //! - Test verification (file paths exist, test names exist in files)
 //! - Path validation (Key Source Files paths exist)
+//!
+//! Document structure is declared in `ah-lib/specs/milestones-file.schema.toml`
+//! and evaluated by the oq engine. Manager Journal entries
+//! (`specs/Manager-Agent.md` `FM-AREQ26`) are validated against
+//! `ah-lib/specs/manager-journal.schema.toml` by the `manager-journal-entry`
+//! rule set. Both schemas resolve through ah-lib, so `--ah-lib-overlay`
+//! replaces them without a rebuild.
 
 mod parser;
 mod rules;
 pub mod status_gate;
 
+use ah_lib_loader::AhLib;
+use anyhow::Context;
 use clap::Args;
 use colored::Colorize;
 use parser::StatusFile;
+pub use rules::SPEC_CHANGES_RECORD_RULE;
 use rules::{LintError, LintResult, LintWarning};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Args)]
 pub struct LintArgs {
@@ -57,6 +68,13 @@ pub struct LintArgs {
     /// Output format
     #[arg(long, value_enum, default_value = "text")]
     pub format: LintOutputFormat,
+
+    /// Declarative-schema rule IDs whose diagnostics this run neither prints
+    /// nor counts. Not a command-line option: `ah milestone check|complete`
+    /// leave `spec-changes.record` to their own per-entry approval gate, so
+    /// one defect is not reported twice in one run.
+    #[arg(skip)]
+    pub suppressed_rules: Vec<String>,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -65,18 +83,158 @@ pub enum LintOutputFormat {
     Json,
 }
 
+/// What `ah lint` needs besides the files: where its schemas resolve from and
+/// which directories hold Manager Journal entries.
+pub struct LintContext {
+    ah_lib: AhLib,
+    /// Absolute, lexically normalised journal directories.
+    journal_dirs: Vec<PathBuf>,
+    milestones_schema: OnceLock<oq_core::Schema>,
+    journal_schema: OnceLock<oq_core::Schema>,
+}
+
+impl LintContext {
+    /// A context resolving schemas through `ah_lib` and recognising Manager
+    /// Journal entries under each of `journal_dirs` (relative to `repo_root`,
+    /// the workspace root repository, unless absolute).
+    pub fn new(repo_root: &Path, ah_lib: AhLib, journal_dirs: &[String]) -> Self {
+        let root = absolute(repo_root);
+        let mut dirs: Vec<PathBuf> =
+            journal_dirs.iter().map(|dir| normalize(&root.join(dir))).collect();
+        dirs.sort();
+        dirs.dedup();
+        Self {
+            ah_lib,
+            journal_dirs: dirs,
+            milestones_schema: OnceLock::new(),
+            journal_schema: OnceLock::new(),
+        }
+    }
+
+    /// The context of a caller with no configuration at hand: the shipped (or
+    /// packaged) ah-lib and the default `manager-journal-dir`.
+    pub fn with_defaults(repo_root: &Path) -> Self {
+        let context = ah_config_types::manager::ManagerContextConfig::default();
+        Self::new(
+            repo_root,
+            AhLib::new_quiet(None, None),
+            &[context.manager_journal_dir],
+        )
+    }
+
+    /// Which rule set a path routes through, including Manager Journal
+    /// entries, which are recognised by the configured directories rather
+    /// than by name.
+    ///
+    /// A milestones file is a milestones file wherever it sits (the same rule
+    /// [`ah_lint_kind`] applies to `issues/`); any other `.org` file inside a
+    /// journal directory is an entry, except the root `standing-state.org`.
+    pub(crate) fn kind(&self, path: &Path) -> Option<LintKind> {
+        match ah_lint_kind(path) {
+            Some(LintKind::Milestone) => Some(LintKind::Milestone),
+            _ if self.is_journal_entry(path) => Some(LintKind::ManagerJournal),
+            other => other,
+        }
+    }
+
+    fn is_journal_entry(&self, path: &Path) -> bool {
+        let path = normalize(&absolute(path));
+        self.journal_dirs.iter().any(|dir| {
+            path.strip_prefix(dir)
+                .is_ok_and(ah_domain_types::manager_journal::is_entry_path)
+        })
+    }
+
+    fn milestones_schema(&self) -> anyhow::Result<&oq_core::Schema> {
+        if let Some(schema) = self.milestones_schema.get() {
+            return Ok(schema);
+        }
+        let text = self
+            .ah_lib
+            .load_path(rules::MILESTONES_SCHEMA_ASSET)
+            .with_context(|| format!("resolving ah-lib {}", rules::MILESTONES_SCHEMA_ASSET))?;
+        let schema = rules::load_milestones_schema(&text)?;
+        Ok(self.milestones_schema.get_or_init(|| schema))
+    }
+
+    fn journal_schema(&self) -> anyhow::Result<&oq_core::Schema> {
+        use ah_domain_types::manager_journal::{SCHEMA_ASSET, load_schema};
+        if let Some(schema) = self.journal_schema.get() {
+            return Ok(schema);
+        }
+        let text = self
+            .ah_lib
+            .load_path(SCHEMA_ASSET)
+            .with_context(|| format!("resolving ah-lib {SCHEMA_ASSET}"))?;
+        let schema =
+            load_schema(&text).with_context(|| format!("invalid ah-lib {SCHEMA_ASSET}"))?;
+        Ok(self.journal_schema.get_or_init(|| schema))
+    }
+}
+
+/// The Manager Journal directories a configuration names: the context's
+/// `manager-journal-dir` and the fleet Manager's override of it, if any
+/// (`specs/Manager-Agent.md` § "Configuration").
+pub fn configured_journal_dirs(config: &crate::config::Config) -> Vec<String> {
+    let context = config.manager_agent().map(|agent| agent.context.clone()).unwrap_or_default();
+    let mut dirs = vec![context.manager_journal_dir.clone()];
+    if let Some(fleet) = config.fleet_manager() {
+        dirs.push(fleet.journal_dir(&context).to_owned());
+    }
+    dirs.dedup();
+    dirs
+}
+
+/// `path` made absolute against the current directory (lexically; the file
+/// may not exist yet when a caller asks about it).
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Resolve `.` and `..` lexically so a journal path and its directory compare
+/// component by component.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
+    run_with_context(args, repo_root, &LintContext::with_defaults(repo_root)).await
+}
+
+/// `ah lint` with the ah-lib resolution and journal directories of the
+/// caller's configuration.
+pub async fn run_with_context(
+    args: &LintArgs,
+    repo_root: &Path,
+    context: &LintContext,
+) -> anyhow::Result<()> {
     let _ = args.fix; // auto-fix is not implemented; flag accepted for compatibility
 
     let files = if args.files.is_empty() {
-        discover_lintable_files(repo_root)
+        discover_lintable_files(repo_root, context)
     } else {
         // Explicit arguments may be files or directories. Directories are
         // expanded by discovering all AH lint files beneath them.
         let mut expanded = Vec::new();
         for path in &args.files {
             if path.is_dir() {
-                discover_recursive(path, &mut expanded);
+                discover_recursive(path, &mut expanded, context);
             } else {
                 expanded.push(path.clone());
             }
@@ -86,7 +244,7 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     };
 
     // Only keep AH-specific structured files; warn about anything else.
-    let files = collect_files(&files);
+    let files = collect_files(&files, context);
 
     if files.is_empty() {
         match &args.format {
@@ -118,7 +276,12 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     // (structure) and `ah lint --status-gate` (status) as separate steps.
     if !args.status_gate {
         for file_path in &files {
-            let result = lint_file(file_path, check_tests, check_paths)?;
+            let mut result = lint_file(file_path, check_tests, check_paths, context)?;
+            let suppressed = |rule_id: &Option<String>| {
+                rule_id.as_ref().is_some_and(|id| args.suppressed_rules.contains(id))
+            };
+            result.errors.retain(|error| !suppressed(&error.rule_id));
+            result.warnings.retain(|warning| !suppressed(&warning.rule_id));
 
             if let LintOutputFormat::Text = &args.format {
                 print_result(file_path, &result);
@@ -232,6 +395,10 @@ pub(crate) enum LintKind {
     /// A `.md` under a directory named `issues/`: accepted during the migration
     /// and reported as deprecated-format.
     MarkdownIssue,
+    /// A `.org` Manager Journal entry under a configured `manager-journal-dir`
+    /// (the `manager-journal-entry` rule set). Only a [`LintContext`] knows the
+    /// directories, so [`ah_lint_kind`] never returns this.
+    ManagerJournal,
 }
 
 /// What rule set this path routes through, or `None` if the linter does not
@@ -277,24 +444,24 @@ pub(crate) fn ah_lint_kind(path: &Path) -> Option<LintKind> {
 }
 
 /// Whether the path is an AH-specific structured file the linter handles:
-/// `.status.org` (legacy), `.milestones.org`, `.plan.org`, or an issue file
-/// under `issues/`. Delegates to [`ah_lint_kind`] so this site cannot drift
-/// from discovery's.
-fn is_ah_lint_file(path: &Path) -> bool {
-    ah_lint_kind(path).is_some()
+/// `.status.org` (legacy), `.milestones.org`, `.plan.org`, an issue file
+/// under `issues/`, or a Manager Journal entry. Delegates to
+/// [`LintContext::kind`] so this site cannot drift from discovery's.
+fn is_ah_lint_file(path: &Path, context: &LintContext) -> bool {
+    context.kind(path).is_some()
 }
 
 /// Filter the candidate paths down to the AH-specific structured files,
 /// warning about any file the linter does not handle.
-fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+fn collect_files(paths: &[PathBuf], context: &LintContext) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {
-        if is_ah_lint_file(path) {
+        if is_ah_lint_file(path, context) {
             files.push(path.clone());
         } else {
             eprintln!(
-                "{}: {} is not a .milestones.org / .plan.org / .status.org file, nor an issue \
-                 file under {ISSUES_DIR}/",
+                "{}: {} is not a .milestones.org / .plan.org / .status.org file, an issue \
+                 file under {ISSUES_DIR}/, nor a Manager Journal entry",
                 "Warning".yellow(),
                 path.display()
             );
@@ -304,11 +471,36 @@ fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Lint a single AH file in-process, through the rule set its kind names.
-fn lint_file(path: &Path, check_tests: bool, check_paths: bool) -> anyhow::Result<LintResult> {
+fn lint_file(
+    path: &Path,
+    check_tests: bool,
+    check_paths: bool,
+    context: &LintContext,
+) -> anyhow::Result<LintResult> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
 
-    match ah_lint_kind(path) {
+    match context.kind(path) {
+        // `manager-journal-entry`: the entry schema, through the domain
+        // wrapper that also yields the typed entry.
+        Some(LintKind::ManagerJournal) => {
+            let report = ah_domain_types::manager_journal::validate_journal_entry(
+                &content,
+                context.journal_schema()?,
+            )
+            .with_context(|| {
+                format!(
+                    "evaluating ah-lib {} on {}",
+                    ah_domain_types::manager_journal::SCHEMA_ASSET,
+                    path.display()
+                )
+            })?;
+            let mut result = LintResult::default();
+            for diagnostic in report.validation.diagnostics {
+                result.push_schema_diagnostic(diagnostic);
+            }
+            Ok(result)
+        }
         Some(LintKind::MarkdownIssue) => {
             Ok(rules::lint_markdown_issue(&content, path, check_paths))
         }
@@ -321,7 +513,14 @@ fn lint_file(path: &Path, check_tests: bool, check_paths: bool) -> anyhow::Resul
         // got.
         _ => {
             let status_file = StatusFile::parse(&content, path)?;
-            Ok(rules::lint(&status_file, path, check_tests, check_paths))
+            rules::lint(
+                &status_file,
+                path,
+                check_tests,
+                check_paths,
+                context.milestones_schema()?,
+            )
+            .with_context(|| format!("linting {}", path.display()))
         }
     }
 }
@@ -342,7 +541,8 @@ fn lint_file(path: &Path, check_tests: bool, check_paths: bool) -> anyhow::Resul
 /// of files that genuinely fail. Returns only the messages, not the internal
 /// diagnostic types, so the rule structs stay private.
 pub fn plain_lint_errors(path: &Path) -> anyhow::Result<Vec<String>> {
-    let result = lint_file(path, false, false)?;
+    let context = LintContext::with_defaults(path.parent().unwrap_or(Path::new(".")));
+    let result = lint_file(path, false, false, &context)?;
     Ok(result
         .errors
         .into_iter()
@@ -427,35 +627,52 @@ fn print_result(path: &Path, result: &LintResult) {
 }
 
 fn print_error(error: &LintError) {
-    let line_info = error.line.map(|l| format!(":{}", l)).unwrap_or_default();
-    println!(
-        "  {} {}{}: {}",
+    print_diagnostic(
         "[ERROR]".red().bold(),
-        "Line".dimmed(),
-        line_info.dimmed(),
-        error.message
+        error.line,
+        &error.message,
+        error.rule_id.as_deref(),
     );
 }
 
 fn print_warning(warning: &LintWarning) {
-    let line_info = warning.line.map(|l| format!(":{}", l)).unwrap_or_default();
-    println!(
-        "  {} {}{}: {}",
+    print_diagnostic(
         "[WARN]".yellow().bold(),
-        "Line".dimmed(),
-        line_info.dimmed(),
-        warning.message
+        warning.line,
+        &warning.message,
+        warning.rule_id.as_deref(),
     );
 }
 
-fn discover_lintable_files(root: &Path) -> Vec<PathBuf> {
+/// One diagnostic line: `[LEVEL] Line:N: message`, followed by `[rule-id]`
+/// when a declarative schema rule reported it, so the rule an overlay must
+/// change can be read off the output.
+fn print_diagnostic(
+    level: colored::ColoredString,
+    line: Option<usize>,
+    message: &str,
+    rule_id: Option<&str>,
+) {
+    let line_info = line.map(|l| format!(":{}", l)).unwrap_or_default();
+    let rule = rule_id.map(|id| format!(" [{id}]").dimmed().to_string()).unwrap_or_default();
+    println!(
+        "  {} {}{}: {}{}",
+        level,
+        "Line".dimmed(),
+        line_info.dimmed(),
+        message,
+        rule
+    );
+}
+
+fn discover_lintable_files(root: &Path, context: &LintContext) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    discover_recursive(root, &mut files);
+    discover_recursive(root, &mut files, context);
     files.sort();
     files
 }
 
-fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
+fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>, context: &LintContext) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -468,7 +685,7 @@ fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
         // Skip common non-spec directories
         if path.is_dir() {
             if !UNWALKED_DIRS.contains(&name.as_ref()) {
-                discover_recursive(&path, files);
+                discover_recursive(&path, files, context);
             }
             continue;
         }
@@ -476,7 +693,7 @@ fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
         // Collect whatever the single-file predicate would accept. Asking the
         // same function rather than repeating its answer is what keeps the two
         // sites from disagreeing; see `ah_lint_kind`.
-        if ah_lint_kind(&path).is_some() {
+        if context.kind(&path).is_some() {
             files.push(path);
         }
     }
@@ -642,10 +859,11 @@ mod tests {
             );
         }
 
+        let context = LintContext::with_defaults(root.path());
         let discovered: BTreeSet<PathBuf> =
-            discover_lintable_files(root.path()).into_iter().collect();
+            discover_lintable_files(root.path(), &context).into_iter().collect();
         let accepted: BTreeSet<PathBuf> =
-            all.iter().filter(|path| is_ah_lint_file(path)).cloned().collect();
+            all.iter().filter(|path| is_ah_lint_file(path, &context)).cloned().collect();
 
         // The premise, asserted before the conclusion: both sites found
         // something. A pair of empty sets is equal, and that equality is
@@ -680,5 +898,64 @@ mod tests {
             decoys,
             "the two sites disagree about something other than the pruned decoys",
         );
+    }
+
+    /// Manager Journal entries route by the CONFIGURED journal directory, not
+    /// by a hard-coded `.ah/manager-journal`: a custom `manager-journal-dir`
+    /// is linted, the default one is not when it is not configured, the root
+    /// `standing-state.org` header is not an entry, and a milestones file in
+    /// the journal directory stays a milestones file. Discovery and the
+    /// single-file predicate agree, as for issues.
+    ///
+    /// @tag manager-journal
+    /// @tag ah-cli
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_journal_entries_route_by_configured_directory() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let write = |relative: &str| {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(&path, "* x\n").expect("write");
+            path
+        };
+        let custom_entry = write("coordination/journal/2026/11/2026-11-13T09-30-00Z-a.org");
+        let custom_header = write("coordination/journal/standing-state.org");
+        let milestones_in_journal = write("coordination/journal/Plan.milestones.org");
+        let default_entry = write(".ah/manager-journal/2026/11/2026-11-13T09-30-00Z-b.org");
+
+        let custom = LintContext::new(
+            root.path(),
+            AhLib::embedded(),
+            &["coordination/journal".to_owned()],
+        );
+        assert_eq!(custom.kind(&custom_entry), Some(LintKind::ManagerJournal));
+        assert_eq!(custom.kind(&custom_header), None);
+        assert_eq!(
+            custom.kind(&milestones_in_journal),
+            Some(LintKind::Milestone)
+        );
+        assert_eq!(
+            custom.kind(&default_entry),
+            None,
+            "the default dir is not configured"
+        );
+
+        let defaults = LintContext::with_defaults(root.path());
+        assert_eq!(
+            defaults.kind(&default_entry),
+            Some(LintKind::ManagerJournal)
+        );
+        assert_eq!(defaults.kind(&custom_entry), None);
+
+        let discovered = discover_lintable_files(root.path(), &custom);
+        assert_eq!(
+            discovered,
+            vec![custom_entry.clone(), milestones_in_journal.clone()]
+        );
+        for path in &discovered {
+            assert!(is_ah_lint_file(path, &custom));
+        }
     }
 }

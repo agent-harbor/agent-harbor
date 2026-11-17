@@ -1,0 +1,62 @@
+#+TITLE: The browser voice turn takes a sound played during the user's speech as the reply, and ends the turn before the real reply
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ b5947acfbe plus the held VMP-M7 Grok change, on m1-mini (macOS arm64), =browser_bench.py --service grok --chrome --host-mode m1-mini --max-load 16=, stamp =20261117-m1-browser-grok=, run =smalltalk-r1= attempt 1 (03:09:30-03:09:51)
+  :area: electron-app/src/main/browser-automation/voice/voice-browser.ts (=runVoiceTurn= stages, =reply_first_audible=), PoC/voice-mode/latency/browser_bench.py
+  :END:
+
+* Observed
+
+  The driver reported the turn =ok: true= with no problems, and the bench
+  accepted it, although its reply was not a reply to the utterance:
+
+  - stages relative to =true_speech_end=: =input_onset= -1.24 s,
+    =reply_first_audible= -1.16 s, =reply_last_audible= -1.04 s;
+  - =reply.audible_s= 0.12 s: a single short sound 0.08 s after the speech
+    started, most likely grok.com's voice-mode chime played late;
+  - the page's assistant transcript at the end of the turn was
+    "GrokThinking": the real answer had not started when the driver stopped
+    waiting for it.
+
+  =voice-browser.ts= defines =reply_first_audible= as "the first audible
+  window the page played at or after =input_onset=", so any page sound during
+  the user's speech becomes the reply, and the turn's "reply went quiet"
+  wait ends on it.
+
+  The other 9 accepted Grok runs that day had =reply_first_audible= 1.06 to
+  1.78 s after the true end, and the rerun of the same case (attempt 2) 1.08 s.
+
+* Expected
+
+  =check_browser_results.py= already requires =true_speech_end <
+  reply_first_audible= (stage order), so such a run can never pass the
+  checker; the bench should not accept it, and the driver should not call it
+  a reply. Voice-Backend-System.md ("macOS Prototype: Fake Capture Device and
+  In-Page Output Tap") measures end of speech to first audible reply, which
+  presupposes the reply follows the speech.
+
+* Done so far (the bench side, agent-harbor =agents= @ c3be721cdb)
+
+  - =browser_bench.run_reasons= rejects a run whose
+    =from_true_end.reply_first_audible= is not after the end of speech (a
+    reply exactly at the end of speech included), and =bench()= judges saved
+    runs again under the current rules, so the case is run again (tests:
+    =test_a_reply_heard_before_the_end_of_speech_is_rejected=,
+    =test_the_bench_runs_again_a_case_whose_saved_run_the_current_rules_reject=
+    in =PoC/voice-mode/latency/tests/test_check_browser_results.py=).
+
+* Still open
+
+  - The driver: count as the reply only audio at or after =true_speech_end=
+    (audio between the onset and the true end reported separately, like
+    =pre_speech_audible=), or report a problem and keep waiting for the
+    real reply instead of returning =ok=.
+
+* Evidence
+
+  - =run.json= and =driver.log= of =20261117-m1-browser-grok-grok-smalltalk-r1-a1=
+    (copied to the VMP-M7b output directory, =runs/=), and the rejected
+    attempt in =results/2026-11-17-m1-mini-browser-grok.json= (=rejected=).

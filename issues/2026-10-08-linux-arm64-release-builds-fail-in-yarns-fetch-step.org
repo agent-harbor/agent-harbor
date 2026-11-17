@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-08
-  :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04); release run 42434308640 (v0.6.17 @ e02ab8096, 2026-11-08), whose diagnostic shows OOM kills
+  :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04); release run 42434308640 (v0.6.17 @ e02ab8096, 2026-11-08), whose diagnostic shows OOM kills; fix in metacraft-labs/infra#2349 (BPP-M2k, 2026-11-15)
   :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
   :END:
 
@@ -520,3 +520,91 @@
   =metacraft-pm/issues/2026-11-12-m3-windows-arm-runner-vms-do-not-reach-ssh-in-300-s-and-eph-win-arm64-jobs-queue-for-hours.md=
   (=cc9b142=). Their packaging side is
   [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][the Windows x64 release job also builds and publishes arm64 installers]].
+
+* 2026-11-15: the fix is more guest memory (BPP-M2k, infra#2349)
+
+  The operator's decision (2026-11-12): "We need way more RAM on the guests."
+  Excessive swapping in the guests must also fail loudly, because it can
+  take the host down. That replaces the =taskPoolMode: async= candidate
+  named under "How to read the next dry run", which would not have covered
+  the =rustc= kill. Milestone BPP-M2k tracks it.
+
+  The 2026-11-08 evidence was re-read from the job log on 2026-11-15
+  (=gh api .../actions/jobs/128589866615/logs=): attempt 1's Electron arm64
+  job ends in =could not compile `ah-local-db`= with
+  =(signal: 9, SIGKILL: kill)= at 01:43:47Z. The rustc command line carries
+  =-C opt-level=3 -C panic=abort -C linker-plugin-lto -C codegen-units=1=.
+
+** Measured: what the release build needs
+
+  =cargo build --release -j4 -p ah-cli -p ah-fs-snapshots-daemon -p
+  llm-api-proxy= is the Electron arm64 job's =build-cli-linux-arm64=. It
+  was run on home-pc at =ccfb3f901d=, x86_64, on 4 CPUs (=taskset=), with a
+  fresh target directory. It used the same rustc flags as the CI log.
+  Its process tree was sampled every second. The build had not finished
+  when this was recorded (still in the final =ah= link at 03:18Z), but
+  every other crate had, and no new peak was logged after 02:37:37Z. The
+  link's 8.8 GiB is not in the sampler's log, which records only new peaks.
+
+  | What                                    | Peak RSS |
+  |-----------------------------------------+----------|
+  | Whole build, four rustc at once         | 15.7 GiB |
+  | =ah-cli= library crate alone            | 10.1 GiB |
+  | Final =ah= binary (LTO link) alone      | 8.8 GiB  |
+  | Cold Yarn fetch at 4 CPUs (2026-11-05)  | 4.0 GiB  |
+  | Guest OS, runner, nix-daemon (=free -m= used, 2026-11-08) | 0.6 GiB |
+
+  The guests had 4 GiB on 2026-11-08. infra#2274 (merged 2026-11-11, on m3
+  by 2026-11-12) raised them to 12 GiB, which is still short of the
+  15.7 GiB peak.
+
+** The infra change
+
+  metacraft-labs/infra#2349 (open):
+  - m3's Tart Linux guests go to 20 GiB, with 4 vCPUs unchanged.
+  - The =eph-linux-arm64= scale set drops from 2 to 1 runner per owner, so
+    m3 runs 3 Linux guests instead of 5.
+  - Linux's share of m3's 128 GiB stays at 60 GiB.
+
+  agent-harbor's three Linux arm64 jobs share the schelling-point-labs
+  enterprise scale set, so they will run one at a time. The swap side is
+  recorded in metacraft-pm
+  =issues/2026-11-15-m3-swaps-with-no-job-failing-and-no-alert-the-runner-memory-guard-covers-only-incus-hosts.md=:
+  - the guests have no swap device;
+  - infra#2291's swap guard covers only the incus hosts, not m3.
+
+** What remains
+
+  - Merge infra#2349 and let it deploy to m3 and high-mem-server.
+  - m3's linux-arm64 pool was starting no runners on 2026-11-15 around
+    02:05Z. That is recorded only as a witness paragraph in metacraft-pm
+    =issues/2026-11-11-m3-linux-arm64-runner-vms-get-4-gib-and-are-oom-killed.md=,
+    not as an issue of its own, and its cause is not known. That separate
+    fault must be fixed before a dry run can test the memory.
+  - A release dry run in which the three Linux arm64 jobs pass. If they still
+    fail, BPP-M2j's diagnostic names the cause.
+  - Then remove BPP-M2j's diagnostic, its contract and its ci.yml step.
+
+* 2026-11-16: dry runs 43873969697 and 43882771512 after the 20 GiB decision
+
+  Release dry run 43771904139 (agents @ 0b96a40d5) had failed the aarch64
+  portable build at evaluation (=agentharborfs-fuse-musl= and three more musl
+  packages were x86_64-only), the Electron arm64 build with =rustc= signal 9
+  on =ah_rest_server=, and the arm64 Docker build with exit 137 (the job's own
+  diagnostic: 11925 MiB, no swap, =oom_kill 1=).
+
+  - The musl packages now build for their own architecture
+    (=nix/packages.nix=, =muslRustTarget=), pinned by
+    =tests/portable-linux-aarch64-eval-test=.
+  - With =CARGO_BUILD_JOBS=1= and =--max-jobs 1 --cores 1= the Electron
+    arm64 =rustc= for =ah_rest_server= was still killed (run 43873969697): one
+    crate at the release profile's =codegen-units = 1= needs more than the
+    guest has. The arm64 jobs now also build with 16 codegen units
+    (=CARGO_PROFILE_RELEASE_CODEGEN_UNITS= in the Electron job,
+    =nix/workspace-rust-platform.nix= for the Nix builds), which let the
+    aarch64 portable job build all five packages (run 43882771512). Swap was
+    not added, per the 2026-11-15 decision. Both caps can be removed once the
+    20 GiB guests of infra#2349 are the norm; =tests/arm64_release_
+    parallelism_contract.py= pins them until then.
+  - The next failure is a different defect: the guests have no Docker (see
+    [[file:2026-11-16-the-linux-arm64-release-guests-have-no-docker-so-the-portable-verification-and-docker-image-steps-cannot-run.org][the Linux arm64 release guests have no Docker]]).

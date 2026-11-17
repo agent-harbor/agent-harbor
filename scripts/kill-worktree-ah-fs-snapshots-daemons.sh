@@ -19,8 +19,21 @@
 # clean restart in one worktree tear down every sibling worktree's daemon.
 # Restoring nine worktrees in sequence left exactly one daemon alive.
 #
-# Every pattern below is anchored on a path unique to this worktree, so a
-# sibling worktree's daemon and FUSE host are left running.
+# A pattern anchored on this worktree's paths (`pkill -f "--socket-path
+# <socket>"`) replaced it, but still killed by pattern: anything whose command
+# line held the string, launched by whoever. Now only recorded processes are
+# killed, and only while each PID still names the process that was recorded
+# (same start time; see scripts/lib/recorded-daemon-process.sh):
+#
+#   $SOCKET_PATH.launched  the daemon start-ah-fs-snapshots-daemon.sh launched,
+#                          if the stop script failed to stop it;
+#   $SOCKET_PATH.children  its descendants (FUSE host, interpose daemon), which
+#                          stop-ah-fs-snapshots-daemon.sh records before it
+#                          signals the daemon.
+#
+# A daemon or FUSE host for this worktree that no record accounts for is
+# reported, not killed, and the script exits 1 so the clean restart stops
+# before it recreates the filesystems under a process it does not own.
 
 set -euo pipefail
 
@@ -31,6 +44,7 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 # Prefer NixOS's setuid sudo wrapper over the plain store copy.
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
+source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
 
 CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 
@@ -59,23 +73,68 @@ else
   FUSE_RUNTIME_DIR="$(dirname "$SOCKET_PATH")/fuse-runtime"
 fi
 
-# Full-command-line matches. `--socket-path <path>` and `<runtime dir>/` are
-# both exact per-worktree strings; neither is a prefix of another worktree's,
-# including the no-suffix production spelling.
-PATTERNS=("--socket-path $SOCKET_PATH" "$FUSE_RUNTIME_DIR/")
+DAEMON_RECORD="$SOCKET_PATH.launched"
+CHILDREN_RECORD="$SOCKET_PATH.children"
 
+# The daemon itself, if the stop script left it running. Its descendants join
+# the children record first, so they are reaped with it.
 swept=0
-for pattern in "${PATTERNS[@]}"; do
-  # The daemon runs as root (systemd-run --system), so signalling it needs
-  # sudo. Nothing matching is the normal case: the stop script usually got
-  # there first.
-  if pids="$(pgrep -f -- "$pattern" 2>/dev/null)" && [ -n "$pids" ]; then
-    echo "Killing leftover process(es) for this worktree matching: $pattern"
-    printf '%s\n' "$pids" | sed 's/^/  pid /'
-    sudo pkill -KILL -f -- "$pattern" 2>/dev/null || true
-    swept=1
+recorded="$(ahfsd_live_record "$DAEMON_RECORD")"
+if [ -n "$recorded" ]; then
+  read -r daemon_pid daemon_started <<<"$recorded"
+  {
+    ahfsd_read_file "$CHILDREN_RECORD"
+    ahfsd_descendants "$daemon_pid"
+  } | ahfsd_write_file "$CHILDREN_RECORD" || true
+  echo "Killing the recorded daemon for this worktree (PID $daemon_pid)"
+  ahfsd_ensure_sudo_for "$daemon_pid" || true
+  ahfsd_signal KILL "$daemon_pid" "$daemon_started" || true
+  if ahfsd_wait_gone "$daemon_pid" "$daemon_started" 20; then
+    ahfsd_remove_file "$DAEMON_RECORD"
+  else
+    # Keep the record: it is what lets a rerun reach this process.
+    echo "ERROR: recorded daemon PID $daemon_pid is still running; its record is kept in $DAEMON_RECORD" >&2
+    exit 1
   fi
-done
+  swept=1
+else
+  ahfsd_remove_file "$DAEMON_RECORD"
+fi
+
+if [ -n "$(ahfsd_read_file "$CHILDREN_RECORD")" ]; then
+  echo "Killing leftover recorded child processes of this worktree's daemon:"
+  rc=0
+  ahfsd_kill_recorded_list "$CHILDREN_RECORD" || rc=$?
+  case "$rc" in
+  0) swept=1 ;;
+  1) echo "  (none still running)" ;;
+  *)
+    echo "ERROR: recorded processes survived SIGKILL; they stay in $CHILDREN_RECORD" >&2
+    exit 1
+    ;;
+  esac
+fi
+ahfsd_remove_file "$CHILDREN_RECORD"
+
+# Anything still running for this worktree was not started by a recorded
+# launch. `--socket-path <path> ` and `<runtime dir>/` are exact per-worktree
+# strings (neither is a prefix of another worktree's, including the no-suffix
+# production spelling); argv[0] is confirmed too, so a shell or editor that
+# merely mentions the path is not reported.
+unrecorded="$(
+  ahfsd_find_unrecorded "--socket-path $SOCKET_PATH " "ah-fs-snapshots-daemon"
+  ahfsd_find_unrecorded "$FUSE_RUNTIME_DIR/" "agentharborfs-fuse-host agentharborfs-daemon ah-fs-snapshots-daemon"
+)"
+if [ -n "$unrecorded" ]; then
+  {
+    echo "ERROR: daemon processes for this worktree are running that no record accounts for:"
+    printf '%s\n' "$unrecorded" | sort -u | sed 's/^/  pid /'
+    echo "Refusing to kill them: this script kills only processes a recorded launch"
+    echo "started, never by name or pattern. If they are yours, stop them yourself"
+    echo "(e.g. sudo kill <pid>) and rerun."
+  } >&2
+  exit 1
+fi
 
 if [ "$swept" -eq 0 ]; then
   echo "No leftover daemon processes for this worktree."

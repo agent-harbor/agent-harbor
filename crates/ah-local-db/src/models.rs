@@ -485,6 +485,34 @@ impl<'a> TaskStore<'a> {
         Ok(scope)
     }
 
+    /// The department key of every team-owned task of the tenant: the slug of
+    /// the task's owning team, keyed by task id.
+    ///
+    /// A department's spend caps are written `[spend.departments.<slug>]`
+    /// (`specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration")
+    /// and the spend ledger keys the department scope by that same slug, while
+    /// a task stores its team by id. One query maps every task, so a dispatch
+    /// that weighs the in-flight work of the whole organization does not look
+    /// each task's team up on its own. An org-level task is absent.
+    pub async fn department_keys(&self) -> crate::Result<HashMap<String, String>> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT CAST(k.id AS TEXT), t.slug
+            FROM tasks k
+            JOIN teams t ON CAST(t.id AS TEXT) = CAST(k.team_id AS TEXT)
+            WHERE CAST(k.org_id AS TEXT) = ? AND k.team_id IS NOT NULL
+            "#,
+        );
+        let rows = sqlx::query_as::<_, (String, String)>(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Update a task with the given parameters.
     ///
     /// Only updates the task if it belongs to the current tenant.
@@ -3319,6 +3347,15 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `paused_by_budget` holds its working tree until a budget
+                  -- approval resumes it (`specs/Spend-Circuit-Breakers.md`).
+                  'paused_by_budget',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -3356,6 +3393,15 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `paused_by_budget` holds its working tree until a budget
+                  -- approval resumes it (`specs/Spend-Circuit-Breakers.md`).
+                  'paused_by_budget',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -7906,6 +7952,43 @@ mod tests {
         assert!(!store.compare_and_set_status(&id, &observed, "completed").await.unwrap());
         assert_eq!(store.get(&id).await.unwrap().unwrap().status, "failed");
         log.record("stale terminal reconciliation did not overwrite operator outcome");
+    }
+
+    /// `department_keys` maps a team-owned task to its team's slug and leaves
+    /// an org-level task out, so a spend dispatch keys the department by the
+    /// `[spend.departments.<slug>]` name rather than by the team's id.
+    #[tokio::test]
+    async fn task_department_keys_map_team_owned_tasks_to_their_team_slug() {
+        let mut log = TestLog::new("task-department-keys");
+        let db = Database::open_in_memory().await.unwrap();
+        insert_test_task(&db, "team-task").await;
+        insert_test_task(&db, "org-task").await;
+        let tenant = TenantContext::default();
+        let team = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+        )
+        .bind(team)
+        .bind(tenant.org_id().as_str())
+        .bind("Platform Engineering")
+        .bind("platform-engineering")
+        .execute(db.pool())
+        .await
+        .expect("insert the team");
+        sqlx::query("UPDATE tasks SET team_id = ? WHERE id = ?")
+            .bind(team)
+            .bind("team-task")
+            .execute(db.pool())
+            .await
+            .expect("assign the task to the team");
+        log.record("one team-owned task and one org-level task");
+
+        let keys = TaskStore::new(db.pool(), &tenant).department_keys().await.unwrap();
+        assert_eq!(
+            keys,
+            HashMap::from([("team-task".to_string(), "platform-engineering".to_string())]),
+            "the team-owned task maps to its team's slug; the org-level task is absent"
+        );
     }
 
     #[tokio::test]
@@ -14408,9 +14491,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished', 'paused_by_budget'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -15033,9 +15120,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished', 'paused_by_budget'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -16780,6 +16871,183 @@ mod starting_point_store_tests {
             "rejected claims must leave the closure protected; log={}",
             log.display()
         );
+    }
+
+    /// SS-6 (`specs/Agent-Session-Supervision.md`): a `stopped` or an
+    /// `interrupted` session is dormant and resumable, and neither releases
+    /// its resources, so each still pins the starting point and the image
+    /// artifact its clone came from. The outcome statuses (`completed`,
+    /// `failed`, `cancelled`) and `reclaimed` still do not, or nothing would
+    /// ever be collectable.
+    ///
+    /// Real SQLite database and the real store; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for (status, pins) in [
+            ("stopped", true),
+            ("interrupted", true),
+            ("completed", false),
+            ("failed", false),
+            ("cancelled", false),
+            ("reclaimed", false),
+        ] {
+            let session_id = format!("ss6-pin-{status}");
+            let snapshot = format!("sp-ss6-{status}");
+            let artifact = format!("sp-artifact-ss6-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert the session row");
+            let mut record = sessions.get(&session_id).await.unwrap().unwrap();
+            record.status = status.to_string();
+            record.base_snapshot_id = Some(snapshot.clone());
+            record.starting_point_artifact_identity = Some(artifact.clone());
+            sessions.update(&record).await.unwrap();
+            assert_eq!(
+                sessions.starting_point_in_use(&snapshot).await.unwrap(),
+                pins,
+                "`{status}` and the starting point it holds"
+            );
+            assert_eq!(
+                sessions.starting_point_artifact_in_use(&artifact).await.unwrap(),
+                pins,
+                "`{status}` and the image artifact it holds"
+            );
+        }
+    }
+
+    /// The destructive half of the SS-6 guard: the garbage collector's atomic
+    /// tombstone claim (`claim_for_gc_if_not_in_use`) and the ZFS closure
+    /// deletion claim (`claim_zfs_closure_for_delete`) each carry their own
+    /// copy of the status list, and each must refuse a starting point that a
+    /// `stopped` or `interrupted` session still holds, leave the record
+    /// active, and take it once that session ends with an outcome.
+    ///
+    /// Real SQLite database and the real stores; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims() {
+        let log = zfs_publication_log("ss6-dormant-session-tombstone-claims");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for status in ["stopped", "interrupted"] {
+            // GC claim, by record id and by artifact identity.
+            let id = format!("sp-ss6-gc-{status}");
+            let identity = format!("sp-artifact-sha256-ss6-gc-{status}");
+            store
+                .insert(&CreateStartingPointParams {
+                    id: Some(id.clone()),
+                    kind: "clean-build".to_string(),
+                    repo_url: "https://example.invalid/ss6.git".to_string(),
+                    base_commit: format!("ss6-commit-{status}"),
+                    working_copy_patch: None,
+                    storage_json: serde_json::json!({
+                        "type": "image-artifact",
+                        "layer": 4,
+                        "provider": "oci",
+                        "reference": format!("registry.test/ss6-{status}:validated"),
+                    })
+                    .to_string(),
+                    disk_usage_bytes: 4096,
+                    creation_duration_ms: 1,
+                    artifact: Some(CreateStartingPointArtifactParams {
+                        artifact_json: serde_json::json!({"id": identity, "kind": "oci-image"})
+                            .to_string(),
+                        artifact_kind: "oci-image".to_string(),
+                        artifact_identity: identity.clone(),
+                        parent_artifact_identity: None,
+                        recipe_cache_key: Some(format!("ss6-key-{status}")),
+                        resolved_source_commit: format!("ss6-commit-{status}"),
+                        source_ref: Some("refs/heads/dev".to_string()),
+                        execution_environment_json: serde_json::json!({
+                            "kind": "devcontainer",
+                            "name": "docker",
+                        })
+                        .to_string(),
+                        architecture_json: serde_json::json!({
+                            "os": "linux",
+                            "arch": std::env::consts::ARCH,
+                        })
+                        .to_string(),
+                        provider_artifact_ref_json: serde_json::json!({
+                            "provider": "oci",
+                            "reference": format!("registry.test/ss6-{status}:validated"),
+                            "metadata": {},
+                        })
+                        .to_string(),
+                        artifact_size_bytes: 4096,
+                        artifact_build_duration_ms: 1,
+                        artifact_created_at: "2026-08-09T00:00:00Z".to_string(),
+                        artifact_last_used_at: None,
+                        artifact_use_count: 0,
+                        retention_class: "cache".to_string(),
+                    }),
+                })
+                .await
+                .unwrap();
+            let session_id = format!("session-ss6-gc-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut session = sessions.get(&session_id).await.unwrap().unwrap();
+            session.base_snapshot_id = Some(id.clone());
+            session.starting_point_artifact_identity = Some(identity.clone());
+            session.status = status.to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_none(),
+                "a `{status}` session is resumable and holds its clone, so the GC claim must \
+                 be refused; log={}",
+                log.display()
+            );
+            assert_eq!(store.get(&id).await.unwrap().unwrap().status, "active");
+            session.status = "completed".to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_some(),
+                "an outcome releases the hold, so the claim must now succeed; log={}",
+                log.display()
+            );
+
+            // ZFS closure deletion claim.
+            let (zfs_id, closure, _intent) =
+                publish_test_zfs_closure(&db, &store, &format!("ss6-{status}")).await;
+            let zfs_session = format!("session-ss6-zfs-{status}");
+            test_insert_minimal_session_row(db.pool(), &zfs_session, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut holder = sessions.get(&zfs_session).await.unwrap().unwrap();
+            holder.base_snapshot_id = Some(zfs_id.clone());
+            holder.status = status.to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_none(),
+                "a `{status}` session still holds the ZFS closure; log={}",
+                log.display()
+            );
+            assert!(
+                store.get(&zfs_id).await.unwrap().is_some(),
+                "the record stays active"
+            );
+            holder.status = "completed".to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_some(),
+                "an outcome releases the hold; log={}",
+                log.display()
+            );
+        }
     }
 
     /// The garbage collector's atomic tombstone claim refuses a starting point

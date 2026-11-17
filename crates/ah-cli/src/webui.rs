@@ -24,7 +24,6 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use tracing::{info, warn};
 
-use ah_logging::get_standard_log_path_for_component;
 use ah_server::client::EnsureDaemonOptions;
 use ah_server::pidfile::read_pid_file;
 
@@ -168,7 +167,7 @@ async fn ensure_daemon_url(
     let control_sock_path = resolve_control_socket_path(None);
 
     let exe = std::env::current_exe().context("locating current executable")?;
-    let log_file = get_standard_log_path_for_component("daemon");
+    let log_file = ah_logging::daemon_log_path();
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

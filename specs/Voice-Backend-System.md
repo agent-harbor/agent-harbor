@@ -1,7 +1,7 @@
 ---
 title: Voice Backend System
 status: Draft
-last_updated: 2026-11-03
+last_updated: 2026-11-17
 ---
 
 <!-- cspell:words ASR VAD TTS WebRTC PipeWire WASAPI BlackHole Kokoro Parakeet Nemotron sherpa onnx lessac noloop -->
@@ -51,9 +51,12 @@ defenses, and when a CAPTCHA may go to a solver service, is decided once in
 - No credential extraction from provider sites.
 - No hidden provider-internal API replay unless the provider documents it as
   supported for the user's plan.
-- No CAPTCHA solving or bot-defence handling of the voice backend's own (the
-  browser automation layer's BRW-AREQ3 applies), and no unattended bulk
-  traffic generation.
+- No CAPTCHA solving: the voice backend reports a bot challenge or CAPTCHA
+  (`challenge`) and never answers or clicks it. Its browser is an ordinary
+  end-user browser with the automation tells removed, as the browser
+  automation layer's BRW-AREQ3 and "The browser is an ordinary end-user
+  browser" below say; it has no bot-defence handling beyond that. No
+  unattended bulk traffic generation.
 - No requirement that every provider expose all three layers. Some providers are
   ASR-only, TTS-only, text-chat-only, or full voice-dialogue-only.
 
@@ -129,6 +132,19 @@ Official ASR, TTS, and realtime APIs may be supported as another backend family.
 They are useful as baselines and for teams that prefer contractual APIs, but they
 are not the primary design assumption.
 
+Measured in the voice prototypes (VMP-M8, 2026-11-16, on the operator's
+desktop under its everyday load): Gemini Live
+(`gemini-2.5-flash-native-audio-preview-09-2025`, free tier) as the live
+responder answered 12 of 12 turns, with a median of 2.28 s from the end of
+speech to the first audible reply (p90 3.68 s), against 1.45 s for the
+self-hosted speech-to-speech talker on the same desktop. Almost all of it is
+the model's own wait before its first content (1.22-1.41 s). Gemini Live
+answers only the last part of a turn the client split at a pause, so a
+client must not wait for replies to the earlier parts. OpenAI Realtime has
+not been measured.
+
+_From the voice prototypes' findings (SP6 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
 ## Web Interface Grounding
 
 The browser backend design is grounded in two evidence streams:
@@ -146,14 +162,18 @@ DOM hooks than text chat. Each browser voice backend must therefore pass a live
 capability probe against the user's authenticated profile before it can be used
 for an automated audio call or benchmark.
 
-| Service  | Current grounding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Backend stance                                                                                                                                                                                                                                                                      |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ChatGPT  | Public OpenAI help documents desktop-web voice at `chatgpt.com`, browser microphone permission, voice selection, in-chat/separate voice modes, limits, and transcript availability after the conversation. The existing adapter docs already cover text chat, model/mode selectors, file upload, deep research, and `VoiceInput`. Observed 2026-11-03 (VMP-M7): `chatgpt.com` serves a bot-challenge page to a headless Chromium that does not hide automation, and sends a headed one to `/auth/login` with the session store `ah ask`'s engine uses. | `browser-text-chat` is high priority. `browser-voice-dialogue` is feasible but must validate voice-mode selectors, transcript timing, permission prompts, and virtual microphone behavior live, in a headed browser (the challenge is never bypassed).                              |
-| Gemini   | Google help documents Gemini Live in Chrome on desktop, including microphone/speaker permissions, "Go Live", interruptions, captions, and switching to text mode. On a computer, Live is started from Chrome's own "Ask Gemini" control at the top of the browser (browser UI, not the `gemini.google.com` page). The existing Gemini adapter docs cover text chat, file upload, model/mode controls, deep research, and microphone selector assumptions.                                                                                              | `browser-text-chat` is high priority. `browser-voice-dialogue` should target Gemini in Chrome first; it is distinct from ordinary `gemini.google.com` automation, and page-level automation cannot reach browser UI, so whether the web app itself offers Live must be probed live. |
-| Grok     | xAI/X public docs describe Grok on web/mobile/X, voice input, Grok.com as the full-featured web assistant, and subscription linkage. The existing Grok adapter docs include a voice-mode button selector. Observed on a signed-in grok.com (2026-11-03, VMP-M7): "Enter voice mode" starts a spoken conversation in the page, both sides appear as chat messages, and a message typed into voice mode's text box joins the same conversation and is answered aloud and in text while voice stays on.                                                   | `browser-text-chat` is high priority. `browser-voice-dialogue` works on grok.com through the fake microphone and the in-page output tap (headless); usage-limit UI remains to be validated.                                                                                         |
-| Claude   | Anthropic public docs currently ground voice mode on mobile apps. The existing Claude web adapter docs remain relevant for text chat, artifacts, model/mode handling, and web-backed reasoning.                                                                                                                                                                                                                                                                                                                                                        | Treat Claude as `browser-text-chat` for now. Do not claim `browser-voice-dialogue` until desktop-web voice or a supported mobile automation target is confirmed.                                                                                                                    |
-| Kimi     | Official Kimi help grounds web chat, web search, thinking mode, agent mode, multimodal/file workflows, and mentions voice calls at a product level. The current evidence is not specific enough to mark desktop-web voice automation ready.                                                                                                                                                                                                                                                                                                            | Treat as `browser-text-chat` first. Add a capability probe for voice controls before enabling `browser-voice-dialogue`.                                                                                                                                                             |
-| DeepSeek | Existing adapter/docs and public product materials ground text chat. No reliable current public evidence in this pass confirms a native desktop-web voice conversation mode.                                                                                                                                                                                                                                                                                                                                                                           | Treat as `browser-text-chat` only; use local ASR/TTS around the web chat when voice entry/output is desired.                                                                                                                                                                        |
+| Service  | Current grounding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Backend stance                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ChatGPT  | Public OpenAI help documents desktop-web voice at `chatgpt.com`, browser microphone permission, voice selection, in-chat/separate voice modes, limits, and transcript availability after the conversation. The existing adapter docs already cover text chat, model/mode selectors, file upload, deep research, and `VoiceInput`. Observed 2026-11-03 (VMP-M7), before the end-user posture (2026-11-16): `chatgpt.com` served a bot-challenge page to a headless Chromium that did not hide automation, and sent a headed one to `/auth/login` with the session store `ah ask`'s engine uses. Observed 2026-11-17 (VMP-M7) in the installed Google Chrome in the end-user posture: signed in, no challenge; voice mode starts from "Start Voice" and ends with "End Voice"; the page shows no transcript during voice mode; 9 of 9 spoken turns answered, first audible reply 1.58-2.96 s (median per utterance, on the operator's desktop under its everyday load). A message typed during voice mode is accepted (checked again 2026-11-17 on the same desktop): voice mode shows a "Type" text box, with a hidden copy of it ahead of the shown one, and a question typed into it after the spoken reply was answered aloud with voice mode kept on. The page shows no transcript during voice mode, so whether the typed message joined the conversation, and what the answer said, cannot be read from the page. | `browser-text-chat` is high priority. `browser-voice-dialogue` is feasible but must validate voice-mode selectors, transcript timing, permission prompts, and virtual microphone behavior live, in the end-user posture (a bot challenge is reported, never answered or clicked).                                                                                                                                                                                                                       |
+| Gemini   | Google help documents Gemini Live in Chrome on desktop, including microphone/speaker permissions, "Go Live", interruptions, captions, and switching to text mode. On a computer, Live is started from Chrome's own "Ask Gemini" control at the top of the browser (browser UI, not the `gemini.google.com` page). The existing Gemini adapter docs cover text chat, file upload, model/mode controls, deep research, and microphone selector assumptions. Observed 2026-11-17 (VMP-M7) on a signed-in `gemini.google.com` in the installed Google Chrome, in the end-user posture: the page offers no Live or voice-conversation control, only "Dictate" (dictation into the text box).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `browser-text-chat` is high priority. `browser-voice-dialogue` should target Gemini in Chrome first; it is distinct from ordinary `gemini.google.com` automation, and page-level automation cannot reach browser UI. Probed live on 2026-11-17, the signed-in web app offers no Live control, so `browser-voice-dialogue` is not available on `gemini.google.com`; Gemini Live is reached through the official API backend ([Official API Backends](#official-api-backends)).                           |
+| Grok     | xAI/X public docs describe Grok on web/mobile/X, voice input, Grok.com as the full-featured web assistant, and subscription linkage. The existing Grok adapter docs include a voice-mode button selector. Observed on a signed-in grok.com (2026-11-03, VMP-M7): "Enter voice mode" starts a spoken conversation in the page, both sides appear as chat messages, and a message typed into voice mode's text box joins the same conversation and is answered aloud and in text while voice stays on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `browser-text-chat` is high priority. `browser-voice-dialogue` works on grok.com through the fake microphone and the in-page output tap, in the end-user posture (installed Google Chrome, offscreen window; 2026-11-17: 9 of 9 turns, first audible reply 1.08-1.64 s median per utterance, on the operator's desktop under its everyday load), and a message typed during voice mode joins the conversation (verified 2026-11-03, 2026-11-15 and 2026-11-17); usage-limit UI remains to be validated. |
+| Claude   | Anthropic public docs currently ground voice mode on mobile apps. The existing Claude web adapter docs remain relevant for text chat, artifacts, model/mode handling, and web-backed reasoning.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Treat Claude as `browser-text-chat` for now. Do not claim `browser-voice-dialogue` until desktop-web voice or a supported mobile automation target is confirmed.                                                                                                                                                                                                                                                                                                                                        |
+| Kimi     | Official Kimi help grounds web chat, web search, thinking mode, agent mode, multimodal/file workflows, and mentions voice calls at a product level. The current evidence is not specific enough to mark desktop-web voice automation ready.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Treat as `browser-text-chat` first. Add a capability probe for voice controls before enabling `browser-voice-dialogue`.                                                                                                                                                                                                                                                                                                                                                                                 |
+| DeepSeek | Existing adapter/docs and public product materials ground text chat. No reliable current public evidence in this pass confirms a native desktop-web voice conversation mode.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Treat as `browser-text-chat` only; use local ASR/TTS around the web chat when voice entry/output is desired.                                                                                                                                                                                                                                                                                                                                                                                            |
+
+_The ChatGPT, Grok and Gemini observations of 2026-11-17: from the voice prototypes' findings (SP7 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
+_The ChatGPT typed-message observation was updated on 2026-11-17 from the second check (plan VMP-M7, VMP-M11 Spec Changes); the first check had looked only at the hidden copy of the text box. A factual update: no requirement changed._
 
 The implementation must store this distinction as capability data, not as static
 assumptions. A user may have a different feature set because of geography, plan,
@@ -176,6 +196,16 @@ Browser-backed services are dialogue providers and reasoning providers; they do
 not replace the local ASR/TTS pipeline. Even when a browser voice dialogue is
 enabled, Agent Harbor should keep local ASR/TTS available for fallback,
 transcript verification, regression tests, and accessibility modes.
+
+A local speech-to-speech live responder has not been measured. The voice
+prototypes have one (LFM2.5-Audio-1.5B on MLX). Its one latency run on the
+operator's desktop was stopped after the first turn, because loading the
+model left the desktop short of memory and macOS grew its swap. Before a
+local live responder is offered, its time from the end of speech to the
+first audible reply is measured as the self-hosted and cloud paths were, on
+a host that can hold the model.
+
+_From the voice prototypes' findings (SP9 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 The detailed local backend implementation plan is tracked in
 [Voice Local Backends Milestones](../milestones/Voice-Local-Backends.milestones.md).
@@ -322,15 +352,72 @@ device on either side:
   of the browser ran input or output IO, and that the microphone label is the
   fake device's. `--mute-audio` alone is not enough: a muted Chromium still
   runs output IO on the speakers (observed on m4).
-- **Automation is not hidden.** The browser runs with Playwright's default
-  automation switches, `--enable-automation` included, so `navigator.webdriver`
-  stays true and a provider page can tell it is driven by automation. Nothing
-  hides that: no `ignoreDefaultArgs`, no `AutomationControlled` switch, no
-  user-agent override, no script that rewrites `navigator`. The tests assert
-  that the page sees `navigator.webdriver === true` and that the browser's
-  command line has `--enable-automation` and no `AutomationControlled` or
-  user-agent switch (Non-Goals: no anti-bot bypass). A page that answers with
-  a bot-challenge interstitial is reported as such and not driven further.
+- **The browser is an ordinary end-user browser** (decided 2026-11-16 by
+  Zahary Karadjov). A provider run's browser is indistinguishable from a
+  regular end-user browser, so a provider has no basis to block it. For every
+  provider run (a voice turn, the page probe, the bench), the backend's
+  `end-user` posture (`voice-browser.ts`):
+  - runs a real Chromium-family build: Playwright's full Chromium by
+    default, the installed Google Chrome with the driver's `--chrome` (the
+    install locations Playwright's `channel: 'chrome'` uses), or a given
+    executable; never `chromium-headless-shell`, which is refused. The app's
+    Electron, as `ah ask` uses it, would satisfy this policy too; the
+    prototype does not run one, because the fake capture file is a command-line
+    switch of each launch;
+  - runs it headed, in an offscreen window by default: the window is asked
+    for far off the screen and is minimized through CDP
+    (`Browser.setWindowBounds`) before any page is opened, so no page shows
+    on the operator's screen. On macOS the position is not honoured (measured
+    on m4: the first window opens on the screen, and a window moved off it is
+    clamped to the edge with 40 px showing), so there the empty window shows
+    for the moment between the browser's start and the minimize. `--headed`
+    keeps the window visible. A headed window rather than headless, because
+    headless Chromium has tells of its own (`HeadlessChrome` in the user
+    agent, `navigator.webdriver` true);
+  - launches without Playwright's `--enable-automation` and with
+    `--disable-blink-features=AutomationControlled`, so `navigator.webdriver`
+    is false, with no user-agent override (the headed build's own user agent
+    is the end-user one) and never a remote-debugging port (Playwright
+    drives it over its pipe);
+  - runs without Chromium's sandbox (Playwright's `--no-sandbox`). This is a
+    security trade-off: provider pages render in unsandboxed renderer
+    processes running as the operator, with the copied session store in
+    reach of a renderer exploit. It is accepted for now because the fake
+    microphone reads nothing from its file when the sandbox is on (measured
+    on m4: the page's microphone stayed silent), and `ah ask`'s real-Chromium
+    launch already runs this way. A fix that keeps the renderer sandbox and
+    the fake microphone is wanted
+    (`issues/2026-11-16-the-voice-browser-runs-provider-pages-without-chromiums-sandbox-because-its-fake-microphone-reads-nothing-inside-it.org`).
+    The switch is not visible to page scripts;
+  - applies the automation-tell removal `ah ask` applies, from the same code
+    (`electron-app/src/main/real-chromium.ts`): its stealth init script
+    (`navigator.webdriver` false, a plausible WebGL renderer,
+    `window.chrome.runtime`, de-duplicated `navigator.languages`) and, for
+    the offscreen window, its Page Visibility override (`document.visibilityState`
+    `visible`, `hidden` false), for parity with `ah ask`'s offscreen windows.
+    On m4 a minimized page reads `visible` even without the override, because
+    Playwright's default switches (`--disable-backgrounding-occluded-windows`,
+    `--disable-renderer-backgrounding`) keep it from being backgrounded; the
+    override is what holds where they do not;
+  - keeps `--password-store=basic` and `--use-mock-keychain`, so no Keychain
+    prompt is raised.
+
+  The tests assert this on an end-user browser against the local test page
+  and stand-in pages served by Playwright's router (never a provider site):
+  the browser process's command line, read from the process table, has no
+  `--enable-automation` and has `AutomationControlled` disabled, and the
+  page sees `navigator.webdriver === false`, `window.chrome.runtime`, and,
+  in its minimized window, `document.visibilityState === 'visible'` from the
+  override (an own property of `document`, not the native accessor on
+  `Document.prototype`). The local
+  voice-mode test page keeps Playwright's defaults (`playwright-defaults`:
+  the headless shell, `--enable-automation`), which keeps its functional tests
+  and the bench's functional run as they were measured; nothing judges the
+  browser there, and the same checks show `navigator.webdriver === true`
+  there, their negative control. One end-to-end turn on the local page runs
+  the end-user posture too. A page that answers with a bot-challenge
+  interstitial is reported as `challenge` and never answered or clicked.
+
 - **Profile and login.** A provider run uses the user's managed Agent Browser
   Profile, the same one `ah ask --browser-profile <name>` (and the ask
   configuration's `browser_profile`) uses, resolved as the product resolves
@@ -422,7 +509,12 @@ Metrics:
 - ASR word error rate and character error rate.
 - Domain term recovery rate before and after correction.
 - Wake phrase false accept / false reject rate.
-- End-of-utterance latency.
+- End-of-utterance latency: from the true end of speech (known exactly for
+  file input) to the turn end the reply follows.
+- From the true end of speech to the first audible reply (the first 20 ms
+  window above a fixed level), and to the thinking assistant's finding being
+  audible. Both are measured per run, and reports give medians with their
+  spread.
 - First-token and final-response latency.
 - TTS real-time factor, voice quality score, and intelligibility score.
 - Browser adapter reliability: login status, selector health, timeout rate,
@@ -431,6 +523,13 @@ Metrics:
 - Cost mode: local, web subscription, or metered API.
 
 Reports should be machine-readable JSON plus a compact Markdown summary.
+
+Every latency report records the load of each host on the path before and
+after every run, and says under which condition it was taken (an idle host,
+a stated everyday load, or diagnostic). Figures taken under different
+conditions are not compared without saying so.
+
+_The two latency measures and the host conditions: from the voice prototypes' findings (SP8 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 ## Test Strategy
 

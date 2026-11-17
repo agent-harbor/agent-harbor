@@ -1,0 +1,392 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Structural grammar of milestone files (`.milestones.org`, `.plan.org`,
+# legacy `.status.org`), declared once and evaluated by the oq engine
+# (https://github.com/agent-harbor/oq, docs/contract.md "Declarative schemas").
+# The normative description is ah-lib/specs/Milestones-Files.md
+# ("Supported Layouts", "Mandatory Properties", "Allowed Sections" and
+# "Milestone File Linter"). `ah lint` loads this file through ah-lib-loader, so
+# an `--ah-lib-overlay` copy of `specs/milestones-file.schema.toml` replaces it
+# without recompiling Agent Harbor.
+#
+# Conventions used below:
+# - A rule whose diagnostics depend on what was found selects one check record
+#   per candidate, `{ok, line, message}`, asserts `.ok` and reports
+#   `.message`/`.line`. A single rule may therefore emit several message forms
+#   in document order; `ah lint` prints diagnostics in exactly that order.
+# - `section($prefix)` is the first top-level heading whose title starts with
+#   the prefix, matching how the layouts name sections ("Verification (E.3)",
+#   "Milestones (Execution Index)").
+# - The executable milestone section is `* Milestones`, or `* Milestone Content`
+#   on a split detail page.
+# - Regex digit/space classes are ASCII (jq `test` uses an ASCII Perl class
+#   set); dates and milestone IDs are ASCII by definition.
+#
+# Not declared here, because they are Agent Harbor policy rather than document
+# structure: the `#+PROPERTY:` prohibition with its Markdown-example exemption,
+# Verification pointer classification and uniqueness, Verification pointer
+# resolution (`--check-tests`), and Key Source Files existence
+# (`--check-paths`). `ah lint` evaluates those around this schema.
+version = 1
+
+# Document modes, first match wins. Every rule applies to every mode unless
+# it names its modes.
+
+[[modes]]
+# A split wiki detail page: one milestone under `* Milestone Content`, with
+# page metadata in `* Split Milestone Page`, `* Milestone Page` or `* Document`.
+name = "split-detail"
+when = 'any(.children[]; .title | startswith("Milestone Content"))'
+
+[[modes]]
+# A refinement ledger written by `ah spec|research|plan refine`
+# (specs/Spec-Writing.md "The refinement ledger").
+name = "refinement-ledger"
+when = '''([.children[] | select(.title | startswith("Document"))][0].properties.generated_by // "") | IN("ah spec refine", "ah research refine", "ah plan refine")'''
+
+[[modes]]
+# An indexed wiki root: `* Milestone Index`, `* Milestone Groups`, or
+# `* Milestones` stubs that name a `:milestone_file:`.
+name = "wiki-root"
+when = '''any(.children[]; .title | startswith("Milestone Index") or startswith("Milestone Groups")) or any([.children[] | select(.title | startswith("Milestones"))][0].children[]?; .properties | has("milestone_file"))'''
+
+[[modes]]
+# A single-file inline plan.
+name = "inline"
+when = 'true'
+
+# --- Title -----------------------------------------------------------------
+
+[[rules]]
+# `#+TITLE` keywords count only before the first heading. Several are joined
+# with single spaces, as Org does.
+id = "title.missing"
+assert = '''([.children[].line][0]) as $heading | any(.keywords[]; .key == "title" and ($heading == null or .line < $heading))'''
+message = "Missing #+TITLE"
+line = "1"
+
+[[rules]]
+# A split detail page is titled by its milestone heading instead.
+id = "title.suffix"
+select = '''([.children[].line][0]) as $heading | [.keywords[] | select(.key == "title" and ($heading == null or .line < $heading))] | select(length > 0) | {title: (map(.value) | join(" ")), line: .[0].line}'''
+assert = '.title | endswith("Milestones") or endswith("Plan") or endswith("Status")'
+message = "Title should end with 'Milestones', 'Plan', or 'Status'"
+message_query = '''"Title '" + .title + "' should end with 'Milestones', 'Plan', or 'Status'"'''
+line = ".line"
+severity = "warning"
+modes = ["inline", "wiki-root", "refinement-ledger"]
+
+# --- Top-level sections ----------------------------------------------------
+
+[[rules]]
+id = "sections.required"
+select = '''. as $document | ["Document", "Introduction"][] as $name | {name: $name, present: any($document.children[]; .title | startswith($name))}'''
+assert = ".present"
+message = "Missing required section"
+message_query = '"Missing required section: * " + .name'
+line = "null"
+modes = ["inline", "wiki-root", "refinement-ledger"]
+
+[[rules]]
+id = "sections.execution"
+assert = '''any(.children[]; .title | startswith("Milestones") or startswith("Milestone Index") or startswith("Milestone Groups"))'''
+message = "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups"
+line = "null"
+modes = ["inline", "wiki-root", "refinement-ledger"]
+
+[[rules]]
+id = "sections.split-metadata"
+assert = '''any(.children[]; .title | startswith("Split Milestone Page") or startswith("Milestone Page") or startswith("Document"))'''
+message = "Missing required split-page metadata section: * Split Milestone Page"
+line = "null"
+modes = ["split-detail"]
+
+# --- * Document and * Introduction drawers ---------------------------------
+
+[[rules]]
+id = "document.properties"
+select = '''[.children[] | select(.title | startswith("Document"))][0] | select(. != null) | . as $section | ["next_steps", "last_updated", "current_milestone"][] as $key | {key: $key, line: $section.line, ok: ($section.properties | has($key))}'''
+assert = ".ok"
+message = "Document section missing a required property"
+message_query = '"Document section missing required property: :" + .key + ": "'
+line = ".line"
+
+[[rules]]
+id = "document.last-updated"
+select = '''[.children[] | select(.title | startswith("Document"))][0] | select(. != null and .properties.last_updated != null) | {value: .properties.last_updated, line: .property_lines.last_updated}'''
+assert = '.value | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")'
+message = "Invalid :last_updated: date"
+message_query = '''"Invalid date format '" + .value + "', expected YYYY-MM-DD"'''
+line = ".line"
+
+[[rules]]
+# Only the leading token is significant: "M7 (completed)" is accepted.
+id = "document.current-milestone"
+select = '''[.children[] | select(.title | startswith("Document"))][0] | select(. != null and .properties.current_milestone != null) | {value: .properties.current_milestone, line: .property_lines.current_milestone}'''
+assert = '''[.value | splits("\\s+")][0] | test("^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*$")'''
+message = "Invalid :current_milestone: ID"
+message_query = '''"Invalid milestone format '" + .value + "', expected an ID like M0, F.13, S.2, or IP-M1"'''
+line = ".line"
+
+[[rules]]
+# Optional. The campaign manager's alias, `@<alias>` (Milestones-Files.md
+# "Mandatory Properties"; Manager-Agent.md "The initiative pipeline", stage
+# Assign). Empty or absent means no manager is assigned, so only a non-empty
+# value is checked. Aliases are single ASCII tokens such as `@fm-mgr`.
+id = "document.manager"
+select = '''[.children[] | select(.title | startswith("Document"))][0] | select(. != null and (.properties.manager // "") != "") | {value: .properties.manager, line: .property_lines.manager}'''
+assert = '.value | test("^@[A-Za-z0-9][A-Za-z0-9._-]*$")'
+message = "Invalid :manager: alias"
+message_query = '''"Invalid :manager: alias '" + .value + "', expected @<alias> such as @fleet-manager or @<plan-slug>"'''
+line = ".line"
+
+[[rules]]
+id = "introduction.properties"
+select = '''[.children[] | select(.title | startswith("Introduction"))][0] | select(. != null) | . as $section | ["initiative_goals", "related_specs"][] as $key | {key: $key, line: $section.line, ok: ($section.properties | has($key))}'''
+assert = ".ok"
+message = "Introduction section missing a required property"
+message_query = '"Introduction section missing required property: :" + .key + ": "'
+line = ".line"
+
+# --- Milestones ------------------------------------------------------------
+
+[[rules]]
+# Per milestone, in document order: the `:status:` drawer value from the
+# closed vocabulary (`done` is the accepted alias of `completed`; `superseded`
+# is terminal, Milestones-Files.md "Terminal statuses"), then the required
+# `*** Deliverables` and `*** Verification` subsections. A wiki-root stub (one
+# that names a `:milestone_file:`) keeps its body on the detail page.
+id = "milestone.required"
+select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
+["planned", "in_progress", "partially_completed", "completed", "blocked", "superseded", "done"] as $statuses
+| (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[] | . as $milestone
+| ( if (.properties | has("status") | not) then
+        {ok: false, line: .line, message: ("Milestone '" + .title + "' missing :status: property")}
+      else
+        {ok: (.properties.status | IN($statuses[])), line: .property_lines.status,
+         message: ("Invalid milestone status '" + .properties.status + "', must be one of: " + ($statuses | join(", ")))}
+      end ),
+  ( select(.properties | has("milestone_file") | not) | ["Deliverables", "Verification"][] as $name
+    | {ok: any($milestone.children[]; .title == $name), line: $milestone.line,
+       message: ("Milestone '" + $milestone.title + "' missing required subsection: *** " + $name)} )'''
+assert = ".ok"
+message = "Milestone is missing required structure"
+message_query = ".message"
+line = ".line"
+
+[[rules]]
+# Per milestone, in document order: the `<ID>: <Name>` title convention, then
+# each subsection against the allowed prefixes (a parenthetical qualifier such
+# as "Verification (E.3)" is accepted by prefix).
+id = "milestone.recommended"
+select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
+["Spec Changes", "Deliverables", "Verification", "Implementation Details", "Implementation Notes", "Key Source Files", "Modules to Study", "Outstanding Tasks", "Goal", "Current Reality", "Out of scope", "References", "Notes", "Follow-up Tasks", "Deferred work", "Deferred", "Deviations", "Manual steps required", "Required Test Roots", "Supplementary verification"] as $allowed
+| (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[] | . as $milestone
+| {ok: (.title | test("^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*:\\s*.+$")), line: .line,
+   message: ("Milestone title '" + .title + "' should match an ID like 'M0: <Name>' or 'F.13: <Name>'")},
+  ( select(.properties | has("milestone_file") | not) | .children[] | .title as $title
+    | {ok: any($allowed[]; . as $prefix | $title | startswith($prefix)), line: .line,
+       message: ("Unexpected subsection '" + $title + "' in milestone '" + $milestone.title + "'")} )'''
+assert = ".ok"
+message = "Milestone does not follow the recommended structure"
+message_query = ".message"
+line = ".line"
+severity = "warning"
+
+# --- Prohibited sections (after the milestone rules) ---------------------
+
+[[rules]]
+id = "sections.prohibited"
+select = '''.children[] | .title as $title | {title: $title, line: .line, ok: all(["Overview", "Approach", "Timeline", "Dependencies", "Future Work"][]; . as $prefix | $title | startswith($prefix) | not)}'''
+assert = ".ok"
+message = "Prohibited section"
+message_query = '''"Prohibited section '" + .title + "' found - see Status-Files.md for allowed sections"'''
+line = ".line"
+
+# --- Milestone list-entry records (evaluated last) -------------------------
+#
+# Last, so that `oq validate` lists them where `ah lint` prints them: after
+# every structural rule.
+#
+# Both record rules read an entry the way Agent Harbor's Rust readers do, not
+# through oq's `fields` view: `fields` keeps only lines aligned with the
+# record's first field, splits a line at ` :: ` before `:`, and keeps the last
+# of two equal names, while the Rust readers split every line of the entry at
+# its first `:`. The rules therefore rebuild an entry from the heading's raw
+# `content` lines. An item spans from its line up to the next non-blank line
+# indented no deeper than its bullet, or up to two consecutive blank lines
+# (which end an Org list item). On the first line the bullet, counter
+# and checkbox are removed; every line is trimmed, split at its first `:`, and
+# its name trimmed and lowercased.
+
+[[rules]]
+# `*** Verification` entries (Milestones-Files.md "Milestone File Structure"
+# and "Verification Pointer Forms"), as `ah lint` has always read them: every
+# item of the first subsection titled exactly `Verification`, nested items and
+# items under its child headings included, whose lines (nested items and
+# blocks included) carry at least one recognised field. Aliases:
+# `anti_vacuity` = `vacuity_guard`, `control_arm` = `negative_control`,
+# `mutation`/`falsifier` = `falsifying_mutation`; the last line naming a field
+# wins. Per entry, in order: `test_name` is required (the remaining checks
+# need it); `description` is required; `status` is required and its leading
+# token, without trailing `,;:`, is a verb of the closed vocabulary; the
+# high-assurance properties, when present, are non-empty. One surrounding
+# pair of matching quotes is removed from `test_name` for the messages.
+# Pointer classification, uniqueness and `--check-tests` resolution stay
+# `ah lint` policy, which prints this rule's diagnostics in each entry's place
+# among them.
+id = "verification.entry"
+select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
+def item_end($h): .line as $start | .indent as $indent
+  | [$h.content[] | select(.line > $start)] as $after
+  | ([$after | to_entries[] | .value as $l | select(
+        if $l.text | test("\\S") then ($l.text | match("^[ \\t]*").length) <= $indent
+        else $after[.key + 1] as $next | $next != null and $next.line == $l.line + 1 and ($next.text | test("\\S") | not) end)
+      | $l.line][0] // infinite);
+def item_lines($h): .line as $start | item_end($h) as $end | [$h.content[] | select(.line >= $start and .line < $end)];
+def field: index(":") as $at | select($at != null) | {key: (.[:$at] | trim | ascii_downcase), value: (.[$at + 1:] | trim)};
+def unquote: if length >= 2 and (.[:1] | IN("'", "\"")) and .[:1] == .[-1:] then .[1:-1] else . end;
+{"test_name": "test_name", "file": "file", "description": "description", "status": "status",
+ "vacuity_guard": "vacuity_guard", "anti_vacuity": "vacuity_guard",
+ "negative_control": "negative_control", "control_arm": "negative_control",
+ "falsifying_mutation": "falsifying_mutation", "mutation": "falsifying_mutation", "falsifier": "falsifying_mutation",
+ "allowed_mocks": "allowed_mocks"} as $canonical
+| ["pending", "passing", "passed", "failing", "failed", "completed", "done", "delivered", "DELIVERED"] as $verbs
+| (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
+| [.children[] | select(.title == "Verification")][0] | select(. != null) | . as $verification
+| def record: {line, fields: (reduce (.lines[] | field | select($canonical[.key] != null)) as $field ({}; .[$canonical[$field.key]] = $field.value))};
+  [recurse(.children[]) | . as $h | .items[]
+   | {line, lines: [item_lines($h) | to_entries[]
+                    | if .key == 0 then .value.text | trim | sub("^([-+*]|[0-9]*[.)]) "; "") | sub("^\\[[ xX-]\\] "; "")
+                      else .value.text | trim end]}
+   | record | select(.fields | length > 0)]
+| if . != [] then . else
+    # No list item is an entry: read the body's lines as list text, up to the
+    # first line that starts with `*`, as `ah lint` does for lists Org does
+    # not parse (a list inside a literal block).
+    [$verification.content | foreach .[] as $l ({stop: false}; .stop = (.stop or ($l.text | trim | startswith("*"))); select(.stop | not) | $l)
+     | select(.text | trim != "")]
+    | reduce .[] as $l ([]; ($l.text | trim) as $text
+        | if ($text | test("^([-+*]|[0-9]*[.)]) ")) then . + [{line: $l.line, lines: [$text | sub("^([-+*]|[0-9]*[.)]) "; "") | trim]}]
+          elif length > 0 then .[-1].lines += [$text] else . end)
+    | map(record | select(.fields | length > 0))
+  end
+| sort_by(.line)[] | .line as $line | .fields
+| if has("test_name") | not then {ok: false, line: $line, message: "Verification entry missing test_name"}
+  else (.test_name | unquote) as $name
+  | ( select(has("description") | not)
+      | {ok: false, line: $line, message: ("Verification entry '" + $name + "' missing description")} ),
+    ( if has("status") | not then {ok: false, line: $line, message: ("Verification entry '" + $name + "' missing status")}
+      else
+        ( .status as $status
+          | ($status | sub("(?s)[\\s\\x{85}\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}].*$"; "") | sub("[,;:]+$"; "")) as $verb
+          | {ok: ($verb | IN($verbs[])), line: $line,
+             message: ("Invalid status '" + $status + "' for test '" + $name + "', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED")} ),
+        ( . as $entry | ["vacuity_guard", "negative_control", "falsifying_mutation", "allowed_mocks"][]
+          | select($entry[.] == "")
+          | {ok: false, line: $line, message: ("Verification entry '" + $name + "' has empty " + . + " property")} )
+      end )
+  end'''
+assert = ".ok"
+message = "Malformed Verification entry"
+message_query = ".message"
+line = ".line"
+
+[[rules]]
+# `*** Spec Changes` review records (Milestones-Files.md "Review Record"), read
+# as the per-entry approval gate of `ah milestone check|complete` and
+# `ah review milestone` reads them: every top-level item of each direct
+# subsection of a milestone whose title starts with `Spec Changes` (any case,
+# any suffix) is one record, numbered across those subsections. Its fields
+# come from its own paragraph lines; nested lists and `#+begin`…`#+end`
+# blocks contribute none, so they can never grant approval. Per record, the
+# first failure is reported: a field named twice; a missing or blank `spec`,
+# `summary`, `commits` or `approval`; an approval that is not `pending`,
+# `editorial`, `approved <date> by <who> (feedback <id>)` or
+# `approved <date> by <who> (relayed by <relay>)` after removing one pair of
+# outer quotes, where the date is ten ASCII characters `YYYY-MM-DD` naming a
+# real day of the proleptic Gregorian calendar and `who`, `id` and `relay` are
+# not blank. `pending` is a valid state and is not reported. A warning: the
+# gate, which refuses completion over the same defects in its target, stays
+# the authority, and `ah milestone check|complete` leave these diagnostics to
+# it. Only milestones whose heading is `<ID>: <Name>` carry records.
+id = "spec-changes.record"
+select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
+def item_end($h): .line as $start | .indent as $indent
+  | [$h.content[] | select(.line > $start)] as $after
+  | ([$after | to_entries[] | .value as $l | select(
+        if $l.text | test("\\S") then ($l.text | match("^[ \\t]*").length) <= $indent
+        else $after[.key + 1] as $next | $next != null and $next.line == $l.line + 1 and ($next.text | test("\\S") | not) end)
+      | $l.line][0] // infinite);
+def field: index(":") as $at | select($at != null) | {key: (.[:$at] | trim | ascii_downcase), value: (.[$at + 1:] | trim)};
+def record_lines($h): . as $item | item_end($h) as $end
+  | [$h.items[] | select(.line > $item.line and .line < $end) | [.line, item_end($h)]] as $nested
+  | [$h.content[] | select(.line >= $item.line and .line < $end) | . as $l | select(all($nested[]; $l.line < .[0] or $l.line >= .[1]))]
+  # Only paragraph lines are record text. Blocks (`#+begin`...`#+end`) and
+  # drawers (`:NAME:`...`:END:`) are skipped whole; a keyword (`#+...`), a
+  # comment (`#` alone or `# ...`), a fixed-width line (`:` alone or `: ...`)
+  # and a table row (`|...`) are single non-paragraph lines.
+  | foreach .[] as $l ({block: false, drawer: false};
+      ($l.text | trim | ascii_downcase) as $t
+      | if .block then .emit = false | .block = ($t | startswith("#+end") | not)
+        elif .drawer then .emit = false | .drawer = ($t != ":end:")
+        elif ($t | startswith("#+begin")) then .emit = false | .block = true
+        elif ($t | test("^:[a-z0-9_-]+:$")) then .emit = false | .drawer = true
+        elif ($t | test("^(#\\+|#$|# |:$|: |\\|)")) then .emit = false
+        else .emit = true end;
+      select(.emit) | $l)
+  | if .line != $item.line then .text | trim
+    # A description tag (`term :: definition`) is not record text: only the
+    # definition is, which oq reports as both the item's text and the tag's
+    # field on the item's line.
+    elif any($item.fields | to_entries[]; $item.field_lines[.key] == $item.line and .value == $item.text) then $item.text
+    # Org (and the gate's parser) also accepts a tab after the bullet.
+    else .text | trim | sub("^([-+*]|[0-9]*[.)])[ \\t]"; "") | sub("^\\[[ X-]\\] "; "") end;
+# The gate prints values with Rust's `{:?}`: `\0 \t \n \r \" \\` and
+# `\u{hex}` for characters Rust deems unprintable or grapheme-extending. The
+# ranges below cover the controls and the invisible, space-like, format and
+# common combining characters; a rarer combining mark or an unassigned or
+# private-use code point in a refused value can still print differently.
+def hex: [recurse(if . >= 16 then . / 16 | floor else empty end) | . % 16] | reverse | map("0123456789abcdef"[.:. + 1]) | join("");
+def debug_str: "\"" + (explode | map(. as $c
+    | if $c == 0 then "\\0" elif $c == 9 then "\\t" elif $c == 10 then "\\n" elif $c == 13 then "\\r"
+      elif $c == 34 then "\\\"" elif $c == 92 then "\\\\"
+      elif any([0, 31], [127, 160], [173, 173], [768, 879], [1155, 1161], [1536, 1541], [1564, 1564], [1757, 1757],
+               [1807, 1807], [5760, 5760], [6155, 6159], [6832, 6911], [7616, 7679], [8192, 8207], [8232, 8239],
+               [8287, 8303], [8400, 8447], [12288, 12288], [65024, 65039], [65056, 65071], [65279, 65279],
+               [65529, 65531], [917504, 921599]; $c >= .[0] and $c <= .[1])
+      then "\\u{" + ($c | hex) + "}"
+      else [$c] | implode end) | join("")) + "\"";
+def calendar_date: test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") and (
+    (.[0:4] | tonumber) as $y | (.[5:7] | tonumber) as $m | (.[8:10] | tonumber) as $d
+    | ($y % 4 == 0 and ($y % 100 != 0 or $y % 400 == 0)) as $leap
+    | $m >= 1 and $m <= 12 and $d >= 1
+      and $d <= [31, (if $leap then 29 else 28 end), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][$m - 1]);
+def approval_valid:
+  (if length >= 2 and ((startswith("'") and endswith("'")) or (startswith("\"") and endswith("\""))) then .[1:-1] else . end) as $value
+  | $value == "pending" or $value == "editorial"
+    or ([$value | capture("^approved (?<date>.*?) by (?<record>.*)$")
+         | (.date | calendar_date)
+           and ([.record | capture("^(?<who>.*) \\(feedback (?<ref>.*)\\)$"), capture("^(?<who>.*) \\(relayed by (?<ref>.*)\\)$")][0]
+                | . != null and (.who | trim) != "" and (.ref | trim) != "")][0] // false);
+(section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
+| select(.title | test("^\\s*([A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*\\s*:.*\\S"))
+| (.title | capture("^\\s*(?<id>[^:]*?)\\s*:").id) as $id
+| [ .children[] | select(.title | ascii_downcase | startswith("spec changes")) | . as $h
+    | .items[] | . as $item | select(all($h.items[]; .line >= $item.line or item_end($h) <= $item.line))
+    | {line, fields: [record_lines($h) | field]} ]
+| to_entries[] | .value.line as $line | .value.fields as $fields
+| ("milestone " + $id + " Spec Changes entry " + (.key + 1 | tostring)) as $context
+| [$fields | to_entries[] | . as $at | select(any($fields[:$at.key][]; .key == $at.value.key)) | .value.key] as $duplicates
+| (reduce $fields[] as $field ({}; .[$field.key] = $field.value)) as $record
+| ([["spec", "summary", "commits", "approval"][] | select(($record[.] // "") == "")][0]) as $missing
+| if $duplicates != [] then {ok: false, line: $line, message: ($context + ": duplicate fields [" + ($duplicates | map(debug_str) | join(", ")) + "]")}
+  elif $missing != null then {ok: false, line: $line, message: ($context + ": missing " + $missing)}
+  else {ok: ($record.approval | approval_valid), line: $line,
+        message: ($context + " (" + $record.spec + "): malformed spec approval " + ($record.approval | debug_str))} end'''
+assert = ".ok"
+message = "Malformed Spec Changes record"
+message_query = ".message"
+line = ".line"
+severity = "warning"

@@ -393,6 +393,7 @@ fn item(
         entered_at: now - chrono::Duration::minutes(10),
         question: None,
         cache_warmth,
+        budget: None,
         server: None,
     }
 }

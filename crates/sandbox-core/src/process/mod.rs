@@ -1752,6 +1752,25 @@ impl ProcessManager {
                 "cannot protect Agent Harbor's configuration from the sandbox: {e}"
             ))
         })?;
+        // Likewise the connector proposal directory of the daemon this launch
+        // belongs to: it must exist for `hide_agent_harbor_state` to cover
+        // it, or a workload that can write the daemon's directory could
+        // create it and plant the approver credential the daemon would then
+        // adopt (`ah_domain_types::agent_harbor_state::ensure_connector_proposals_dir`).
+        // Fail closed.
+        if let Some(daemon_dir) = prepared
+            .protected_config
+            .daemon_step_up_factors
+            .as_deref()
+            .and_then(std::path::Path::parent)
+        {
+            ah_domain_types::agent_harbor_state::ensure_connector_proposals_dir(daemon_dir)
+                .map_err(|e| {
+                    Error::Execution(format!(
+                        "cannot hide the connector proposal directory from the sandbox: {e}"
+                    ))
+                })?;
+        }
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -3025,7 +3044,20 @@ impl ProcessManager {
                 // Nothing to cover yet. A mount can only cover an existing
                 // path; the roots themselves are never hidden (they hold the
                 // daemon socket under `AH_HOME`; see
-                // `ah_domain_types::agent_harbor_state`).
+                // `ah_domain_types::agent_harbor_state`). An entry created
+                // later, while this sandbox runs, is NOT hidden from it. In
+                // general the sandbox does not create a missing entry itself,
+                // because an empty placeholder would change how its owner
+                // creates it (a key file, a database). The exceptions are the
+                // entries a workload could plant to gain authority, which
+                // `launch` creates before forking, as the caller, so they are
+                // always present here: the daemon's step-up factor file
+                // (`AgentHarborProtectedConfig::ensure_exist`) and its
+                // connector proposal directory
+                // (`ensure_connector_proposals_dir`; the directory's owner then
+                // writes the approver credential inside it, where this
+                // sandbox cannot see). Neither placeholder changes how its
+                // owner initializes it.
                 continue;
             }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {

@@ -57,6 +57,15 @@ and the gate prints one line saying what to do: the command that checks out
 the submodule cargo could not read (``git submodule update --init
 platform``), or cargo's first error line.
 
+0. A push of a branch registered with the landing queue (an active entry
+   in the record store's ``landing/agent-harbor/branches/``) lints nothing.
+   The queue lands it on ``agents`` with its own push of the merged batch,
+   and that push runs the whole-workspace lint once (scripts/land_queue.py,
+   metacraft-dev-guidelines ``policies/agents-landing-queue.md`` §1). Every
+   other push is gated as below: a direct push to ``agents``, and a push of
+   any unregistered branch. Without a readable store nothing is registered,
+   so the push is gated (fail closed).
+
 Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
 workspace, and in CI (``GITHUB_ACTIONS`` set; the dev shell exports ``CI=1``
@@ -164,6 +173,33 @@ _FUTURE_SLACK_SECONDS = 3600
 #: How many passes with the current key are tried as the base of a merge.
 MAX_CANDIDATES = 16
 CACHE_DIR_NAME = "ah-clippy-push-gate"
+#: Always gated, registered or not: the queue's own push lands here (rule 0).
+GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
+
+
+def registered_with_the_queue(destination: str) -> bool:
+    """Whether ``destination`` (``refs/heads/<branch>``) is an active landing-queue registration.
+
+    Read from the workspace's local record-store checkout, without a fetch: a
+    session registers its branch through that checkout. Anything unreadable
+    (no store, no scripts/land_queue.py, a malformed entry) answers False, so
+    the push is gated.
+    """
+
+    if not destination.startswith("refs/heads/"):
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location("land_queue", ROOT / "scripts" / "land_queue.py")
+        land_queue = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("land_queue", land_queue)  # its dataclasses resolve their module
+        spec.loader.exec_module(land_queue)
+        store_path = land_queue.find_store(Path.cwd())
+        if store_path is None:
+            return False
+        reg = land_queue.Store(store_path, land_queue.REPO).registration(destination.removeprefix("refs/heads/"))
+        return reg is not None and reg.state == "active" and reg.target == land_queue.TARGET
+    except Exception:  # noqa: BLE001 - any failure means "not registered": gate the push
+        return False
 
 #: Tree paths the hook runs that the crate selection does not count as global.
 #: Their blobs are part of the key, so a change to one (in the pushed tree or
@@ -173,6 +209,9 @@ HOOK_SCRIPTS = (
     "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
+    # Rule 0 reads the landing-queue registry through it, so it decides
+    # which pushes are linted at all.
+    "scripts/land_queue.py",
 )
 #: Lint inputs that no crate compiles: the hook configuration (the entry, its
 #: arguments, features and excluded crates) and every script the entry runs
@@ -1057,6 +1096,13 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
     if os.environ.get("GITHUB_ACTIONS"):
         _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
         return f"- {whole}"
+    destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    if destination and destination not in GATED_DESTINATIONS and registered_with_the_queue(destination):
+        _log(
+            f"{destination} is registered with the landing queue, which lints the merged batch "
+            "in its own push to agents -> nothing to lint, not recorded"
+        )
+        return "skip"
     change = pushed_change(excludes)
     if change is not None and change.selection.mode == "none":
         for reason in change.selection.reasons:
@@ -1166,6 +1212,71 @@ def _log_reach(what: str, packages: tuple[str, ...]) -> None:
 #: How long ``remote_moved`` waits for the remote to list its branch.
 _LS_REMOTE_TIMEOUT_SECONDS = 60
 _ZERO_OID = re.compile(r"^0+$")
+
+
+#: The landing queue's holds (metacraft-dev-guidelines
+#: policies/agents-landing-queue.md §3.9): refs named
+#: ``<prefix><instance>/<started>-<expires>`` in Unix seconds.
+HOLD_PREFIX = "refs/landing/hold/"
+#: A hold counts for at most this long after it started, however often it is renewed.
+HOLD_CAP_SECONDS = 30 * 60
+#: The branch the landing queue holds.
+HELD_BRANCH = "refs/heads/agents"
+
+
+def queue_hold(now: float | None = None) -> str | None:
+    """Why a direct push to ``agents`` must wait for the landing queue, or None.
+
+    While the queue gates, it keeps a hold ref on the remote, renewed every
+    minute and lapsing three minutes after its last renewal, so a queue that
+    died blocks no one; and a hold counts for at most ``HOLD_CAP_SECONDS``.
+    A live hold fails the push before anything is linted, instead of letting
+    it race the queue's gate. Only pushes to ``agents`` are held, and never
+    the holder's own (``AH_LANDING_HOLD_INSTANCE``). A remote that cannot be
+    read, or a hold ref that does not parse, holds nothing.
+    """
+
+    branch = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    remote = os.environ.get("PRE_COMMIT_REMOTE_URL") or os.environ.get("PRE_COMMIT_REMOTE_NAME")
+    if branch != HELD_BRANCH or not remote:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", remote, f"{HOLD_PREFIX}*"],
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"cannot read the landing queue's holds on {remote} -> not held")
+        return None
+    if listed.returncode != 0:
+        return None
+    now = time.time() if now is None else now
+    own = os.environ.get("AH_LANDING_HOLD_INSTANCE")
+    live: list[tuple[float, str]] = []
+    for line in listed.stdout.decode("utf-8", "replace").splitlines():
+        name = line.partition("\t")[2]
+        if not name.startswith(HOLD_PREFIX):
+            continue
+        instance, _, stamps = name.removeprefix(HOLD_PREFIX).rpartition("/")
+        stamp = re.fullmatch(r"([0-9]{1,12})-([0-9]{1,12})", stamps)
+        if stamp is None or instance == own:
+            continue
+        started, expires = stamp.groups()
+        cap = int(started) + HOLD_CAP_SECONDS
+        if now < int(expires) and now < cap:
+            live.append((cap, instance))
+    if not live:
+        return None
+    until, instance = max(live)
+    minutes = max(1, int(-(-(until - now) // 60)))
+    return (
+        f"the landing queue is landing on agents; retry in {minutes} min "
+        f"(by {time.strftime('%H:%M %Z', time.localtime(until))} at the latest).\n"
+        f"Its hold ({instance}) is released as soon as its push finishes. Nothing was linted.\n"
+        "Or push your branch to land through the queue, if it is registered."
+    )
 
 
 def remote_moved() -> str | None:
@@ -1286,7 +1397,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.action == "remote-tip":
         try:
-            reason = remote_moved()
+            reason = queue_hold()
+        except Exception as error:  # noqa: BLE001 - a hold that cannot be read holds nothing
+            _log(f"cannot read the landing queue's holds ({type(error).__name__}: {error}) -> not held")
+            reason = None
+        try:
+            reason = reason or remote_moved()
         except Exception as error:  # noqa: BLE001 - only a push known to be lost is stopped
             _log(f"cannot compare the remote's tip with the pushed range ({type(error).__name__}: {error})")
             return 0

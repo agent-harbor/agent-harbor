@@ -26,6 +26,14 @@
 //! from a header. An attempt that fails either check is refused with `403`
 //! and audited on the request, which stays as it was.
 //!
+//! The person credential (APR-AREQ6, [`require_person_credential`]). On a
+//! single-user daemon, with or without REST authentication, a decision also
+//! needs the person's UI credential and an operating-system confirmation of
+//! the person bound to the request (`crate::person_credential`): a process of
+//! the same user that reaches the loopback port with no credential, or with
+//! one but without the person's confirmation, is refused and audited like an
+//! agent.
+//!
 //! Routes:
 //! - POST /api/v1/approval-requests                    - raise a request
 //! - GET  /api/v1/approval-requests                    - list requests
@@ -35,7 +43,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::login::deliver_system_message_to_session;
-use crate::handlers::session_capabilities::{cancel_use, reserve_cover};
+use crate::handlers::session_capabilities::{CoverSet, cancel_use, reserve_covers};
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
@@ -48,12 +56,13 @@ use ah_rest_api_contract::{
     APPROVAL_CATEGORIES, ApprovalActorKind, ApprovalAuditEntry, ApprovalAuditEvent,
     ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
     ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
-    ApprovalStepKind, ApprovalVerdict, CreateApprovalRequest, LoginStatus, PendingGrant,
-    SessionEvent, WithdrawApprovalRequest,
+    ApprovalStepKind, ApprovalSurface, ApprovalVerdict, CreateApprovalRequest, LoginStatus,
+    PendingGrant, PreparedOrder, SessionEvent, WithdrawApprovalRequest,
 };
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use tracing::warn;
@@ -241,11 +250,13 @@ pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<Appr
         task_id: record.task_id.clone(),
         session_id: record.session_id.clone(),
         requested_by: document.requested_by,
+        surface: document.surface,
         created_at: record.created_at.clone(),
         completed_at: record.completed_at.clone(),
         expires_at: record.expires_at.clone(),
         decision: document.decision,
         covered_by: document.covered_by,
+        also_covered_by: document.also_covered_by,
         pending_grant: document.pending_grant,
         audit: document.audit,
     })
@@ -322,10 +333,27 @@ pub(crate) fn store_error(error: ah_local_db::Error) -> ServerError {
 // Loading with scope
 // =============================================================================
 
+/// Whether `caller` may read or act on `record`. A person may (the tenant scope
+/// of every query keeps it to their organization). An agent sees only its own:
+/// the requests of the task its token is scoped to, or, for an agent
+/// credential with no task scope (a JWT with the `agent` role), those it raised
+/// itself. A request carries the exact message, the evidence and the
+/// counterparties, so another session's must not leak to an agent, and an agent
+/// that cannot load a request cannot withdraw it or drive its surface either.
+pub(crate) fn caller_may_see(caller: &Caller, record: &LoginRequestRecord) -> bool {
+    match &caller.task_scope {
+        Some(task) => record.task_id.as_deref() == Some(task.as_str()),
+        None if caller.kind == ApprovalActorKind::Agent => {
+            record.owner.as_deref() == Some(caller.id.as_str())
+        }
+        None => true,
+    }
+}
+
 /// The approval request `raw_id`, expired on the spot if its expiry has
 /// passed (so a requester long-polling the resource sees `Expired` without
-/// waiting for the sweep). `NotFound` for another kind, another tenant, or an
-/// SDK caller's other task.
+/// waiting for the sweep). `NotFound` for another kind, another tenant, or a
+/// request the agent caller may not see ([`caller_may_see`]).
 pub(crate) async fn load_request(
     state: &AppState,
     tenant: &TenantContext,
@@ -338,10 +366,7 @@ pub(crate) async fn load_request(
         .get(id)
         .await?
         .filter(|record| record.kind == RequestKind::Approval)
-        .filter(|record| match &caller.task_scope {
-            Some(task) => record.task_id.as_deref() == Some(task.as_str()),
-            None => true,
-        })
+        .filter(|record| caller_may_see(caller, record))
         .ok_or_else(|| ServerError::NotFound(format!("Approval request '{raw_id}' not found")))?;
     // A granted step whose cancel window has run out runs now.
     let record = settle_granted_step(state, tenant, &record, &now_timestamp())
@@ -395,11 +420,15 @@ pub(crate) async fn expire_record(
         }
     };
     if updated.kind == RequestKind::Approval {
+        if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
+            retire_surface(state, tenant, &updated.id.0.to_string());
+        }
         if let Some(pending) = &pending_grant {
-            cancel_use(
+            cancel_uses(
                 state,
                 tenant,
                 &pending.grant_id,
+                &pending.also_grant_ids,
                 &updated.id.to_string(),
                 "expired",
             )
@@ -437,6 +466,19 @@ pub(crate) async fn expire_record(
 /// and names the grant in `coveredBy`; with a window it stays `Pending` with a
 /// `pendingGrant` saying when it runs, the session's inbox announces it, and a
 /// person can cancel it until then.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests",
+    request_body = CreateApprovalRequest,
+    responses(
+        (status = 200, description = "Raised: `Pending` for a person, or `Completed` (or `Pending` with `pendingGrant`) when the session's grants cover the step", body = ApprovalRequest),
+        (status = 400, description = "Invalid category, step, surface or expiry", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "The caller may not raise a request for the named session or task", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "The named session does not exist", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn create_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -450,6 +492,80 @@ pub async fn create_approval_request(
     Ok(Json(request_response(&record)?))
 }
 
+/// The session an approval request is raised for, and so whose capability
+/// grants may cover it (APR-AREQ4: a grant is the session's own).
+///
+/// An agent's request belongs to the session its token was issued to; a body
+/// naming another is ignored, and when the token carries none the body's
+/// session is accepted only if it is a session of the token's task. An agent
+/// credential with no task scope has nothing to check a session against, so it
+/// cannot name one. A person may name any session: the decision is theirs.
+/// A refused attempt is a `403`, audited, and stores and spends nothing.
+pub(crate) async fn request_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    requested: Option<&String>,
+) -> ServerResult<Option<String>> {
+    let requested = requested.filter(|id| !id.trim().is_empty());
+    let refuse = |reason: &str| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "agent_session_refused",
+            actor = %caller.id,
+            session = requested.map(String::as_str).unwrap_or(""),
+            reason,
+            "an agent named a session that is not its own"
+        );
+        ServerError::Forbidden(reason.to_string())
+    };
+    let (Some(task), Some(sdk)) = (&caller.task_scope, sdk) else {
+        if caller.kind == ApprovalActorKind::Agent && requested.is_some() {
+            return Err(refuse(
+                "an agent credential not scoped to a task cannot name a session",
+            ));
+        }
+        return Ok(requested.cloned());
+    };
+    let Some(session) = sdk.session_id.as_ref().filter(|id| !id.trim().is_empty()).or(requested)
+    else {
+        return Ok(None);
+    };
+    if !crate::sdk_auth::session_belongs_to_task(state, tenant, session, task).await? {
+        return Err(refuse("the session is not a session of this task"));
+    }
+    Ok(Some(session.clone()))
+}
+
+/// The task an approval request is raised under. An agent's request belongs to
+/// the task its token is scoped to (a body naming another is ignored). An agent
+/// credential with no task scope has no task of its own, so it cannot name one:
+/// a request tagged with another task would appear in that task's agent's list.
+/// A person may name any task. A refusal is a `403` and audited.
+pub(crate) fn request_task(
+    caller: &Caller,
+    requested: Option<&String>,
+) -> ServerResult<Option<String>> {
+    let requested = requested.filter(|id| !id.trim().is_empty());
+    match (&caller.task_scope, requested) {
+        (Some(task), _) => Ok(Some(task.clone())),
+        (None, Some(_)) if caller.kind == ApprovalActorKind::Agent => {
+            let reason = "an agent credential not scoped to a task cannot name a task";
+            tracing::warn!(
+                target: "ah_audit",
+                event = "agent_task_refused",
+                actor = %caller.id,
+                task = requested.map(String::as_str).unwrap_or(""),
+                reason,
+                "an agent named a task that is not its own"
+            );
+            Err(ServerError::Forbidden(reason.to_string()))
+        }
+        (None, requested) => Ok(requested.cloned()),
+    }
+}
+
 /// Raise an approval request for `caller` (the body of
 /// [`create_approval_request`], shared with the other server paths that take an
 /// irreversible outward step, such as the first email to a new address). Applies
@@ -461,6 +577,90 @@ pub(crate) async fn raise_approval(
     caller: &Caller,
     sdk: Option<&SdkAuthContext>,
     body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
+    // Boxed, as the raising below is: inlined, the request body it carries
+    // grows every caller's future past a test thread's stack
+    // (`granted_step_waits_cancel_window`).
+    Box::pin(raise_approval_with(
+        state,
+        tenant,
+        caller,
+        sdk,
+        body,
+        ApprovalExtras::default(),
+    ))
+    .await
+}
+
+/// What a server path that prepares a request itself adds to the document of
+/// the request it raises: never anything the requester's body supplies.
+#[derive(Debug, Default)]
+pub(crate) struct ApprovalExtras {
+    /// Categories a decider must hold besides the request's own.
+    pub also_requires: Vec<RequestCategory>,
+    /// The prepared compute order the request carries (FBAL-AREQ9).
+    pub order: Option<PreparedOrder>,
+}
+
+/// [`raise_approval`] with the document extras of a request the server
+/// prepared. A request that also requires another category is covered only
+/// when the session holds a grant for every required category, each within its
+/// limits (a lease: `pay` and `sign`); otherwise the person who holds every
+/// required category decides it.
+pub(crate) async fn raise_approval_with(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    body: CreateApprovalRequest,
+    extras: ApprovalExtras,
+) -> ServerResult<LoginRequestRecord> {
+    // An agent's request belongs to the task and session its token is scoped
+    // to; it cannot name another session and spend that session's grants.
+    let session_id = request_session(state, tenant, caller, sdk, body.session_id.as_ref()).await?;
+    let task_id = request_task(caller, body.task_id.as_ref())?;
+    // Boxed: this future is awaited from long handler chains, and the check
+    // above must not add its state to the stack of every caller's future.
+    Box::pin(raise_approval_for_session_with(
+        state, tenant, caller, session_id, task_id, body, extras,
+    ))
+    .await
+}
+
+/// [`raise_approval`] for a session the caller has already resolved with
+/// [`request_session`] and the task with [`request_task`], or that the server
+/// itself owns (a reminder raised under the session and task that own its
+/// thread): `body.session_id` and `body.task_id` are ignored.
+pub(crate) async fn raise_approval_for_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    session_id: Option<String>,
+    task_id: Option<String>,
+    body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
+    Box::pin(raise_approval_for_session_with(
+        state,
+        tenant,
+        caller,
+        session_id,
+        task_id,
+        body,
+        ApprovalExtras::default(),
+    ))
+    .await
+}
+
+/// [`raise_approval_for_session`] with the document extras of a request the
+/// server prepared ([`raise_approval_with`]).
+async fn raise_approval_for_session_with(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    session_id: Option<String>,
+    task_id: Option<String>,
+    body: CreateApprovalRequest,
+    extras: ApprovalExtras,
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
@@ -492,23 +692,26 @@ pub(crate) async fn raise_approval(
         }
     }
 
-    // An agent's request belongs to the task its token is scoped to.
-    let (task_id, session_id) = match (&caller.task_scope, sdk) {
-        (Some(task), Some(sdk)) => (
-            Some(task.clone()),
-            body.session_id.clone().or(sdk.session_id.clone()),
-        ),
-        _ => (body.task_id.clone(), body.session_id.clone()),
-    };
+    if let Some(surface) = &body.surface {
+        validate_surface(surface, &body.step)?;
+    }
 
     let document = ApprovalDocument {
         category: category.as_str().to_string(),
         step: body.step.clone(),
         evidence: body.evidence.clone(),
         requested_by: Some(caller.id.clone()),
+        surface: body.surface.clone(),
         decision: None,
         covered_by: None,
         pending_grant: None,
+        also_requires: extras
+            .also_requires
+            .iter()
+            .map(|category| category.as_str().to_string())
+            .collect(),
+        also_covered_by: Vec::new(),
+        order: extras.order.clone().map(Box::new),
         audit: vec![audit_entry(
             ApprovalAuditEvent::Raised,
             Some(caller),
@@ -529,16 +732,17 @@ pub(crate) async fn raise_approval(
         })
         .await?;
 
-    // A session's capability may cover the step; a step without a session has
-    // no grants.
+    // A session's capabilities may cover the step, when they cover every
+    // category it requires; a step without a session has no grants.
     let mut record = record;
     if let Some(session_id) = record.session_id.clone() {
         let request_id = record.id.0.to_string();
-        if let Some(covered) = reserve_cover(
+        if let Some(covered) = reserve_covers(
             state,
             tenant,
             &session_id,
             category,
+            &extras.also_requires,
             &body.step,
             &request_id,
         )
@@ -547,7 +751,80 @@ pub(crate) async fn raise_approval(
             record = apply_cover(state, tenant, &record, &covered).await.unwrap_or(record);
         }
     }
+    // The surface the person (or, for a payment a grant covered, Agent Harbor)
+    // completes the step on: provisioned by the login request's surface
+    // provider while it is needed, that is while the request waits for a
+    // person, and after a grant completed a payment whose vault fill is still
+    // to run.
+    if let Some(surface) = &body.surface {
+        let covered_payment = record.status == DbStatus::Completed
+            && surface.payment_method.is_some()
+            && approval_document(&record).is_ok_and(|d| d.covered_by.is_some());
+        if record.is_pending() || covered_payment {
+            crate::handlers::login::maybe_auto_provision_approval_surface(
+                state,
+                &record.id.0.to_string(),
+                tenant.org_id().as_str(),
+                &surface.url,
+            );
+        }
+    }
     Ok(record)
+}
+
+/// Validate the surface a request carries (APR-AREQ3, APR-AREQ5): an http(s)
+/// page, a confirmation URL that is one too, and a payment method only for a
+/// payment step that names the site the payment is made on, which the surface's
+/// page must be on, since the vault fill is bound to that site.
+fn validate_surface(surface: &ApprovalSurface, step: &ApprovalStep) -> ServerResult<()> {
+    let page = ah_approval_surface::completion::parse_web_url(&surface.url)
+        .map_err(|why| ServerError::BadRequest(format!("surface.url: {why}")))?;
+    if let ah_rest_api_contract::ApprovalCompletion::PageUrlStartsWith { url } = &surface.completion
+    {
+        ah_approval_surface::completion::parse_web_url(url)
+            .map_err(|why| ServerError::BadRequest(format!("surface.completion.url: {why}")))?;
+    }
+    let Some(method) = surface.payment_method.as_deref() else {
+        return Ok(());
+    };
+    if !ah_approval_surface::payment::valid_method_id(method) {
+        return Err(ServerError::BadRequest(format!(
+            "surface.paymentMethod '{method}' is not a valid payment method id"
+        )));
+    }
+    if step.kind != ApprovalStepKind::Payment {
+        return Err(ServerError::BadRequest(
+            "a payment method belongs to a payment step".to_string(),
+        ));
+    }
+    let site = step.site.as_deref().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ServerError::BadRequest(
+            "a payment with a payment method must name the site it is made on (step.site)"
+                .to_string(),
+        )
+    })?;
+    let authority = ah_approval_surface::PaymentAuthority::for_site(site)
+        .map_err(|why| ServerError::BadRequest(format!("step.site: {why}")))?;
+    if page.host_str().map(str::to_ascii_lowercase).as_deref() != Some(authority.host()) {
+        return Err(ServerError::BadRequest(
+            "the surface opens on another site than the payment's (step.site)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Tear down a request's surface once the request is over: its browser, its
+/// noVNC host and its registry entries. A request without a surface has
+/// nothing to tear down.
+pub(crate) fn retire_surface(state: &AppState, tenant: &TenantContext, request_id: &str) {
+    // The person's confirmations of the request end with it, and dropping the
+    // server's end of the debugging pipe ends the browser.
+    state.person_credentials.revoke(tenant.org_id().as_str(), request_id);
+    state.approval_surface_hosts.remove(request_id);
+    let request_id = request_id.to_string();
+    tokio::spawn(async move {
+        crate::handlers::login::reap_login_surface(&request_id).await;
+    });
 }
 
 /// Render a message step's text from the workspace's approved template and the
@@ -588,21 +865,26 @@ async fn render_step_from_template(
 }
 
 /// Carry out a cover reserved for `request`: a window of `0` completes it at
-/// once, a longer window announces it and sets when it runs. On failure the
-/// request stays pending for a person (the reserved use is given back).
+/// once, a longer window announces it and sets when it runs. The window is the
+/// longest of the covering grants' ([`CoverSet::window_seconds`]). On failure
+/// the request stays pending for a person (every reserved use is given back).
 async fn apply_cover(
     state: &AppState,
     tenant: &TenantContext,
     request: &LoginRequestRecord,
-    covered: &crate::handlers::session_capabilities::Covered,
+    cover: &CoverSet,
 ) -> Option<LoginRequestRecord> {
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let request_id = request.id.0.to_string();
-    let grant_note = format!(
-        "capability {:?} of grant {}",
-        covered.capability, covered.grant_id
-    );
-    let result = if covered.window_seconds == 0 {
+    let covered = &cover.primary;
+    let window_seconds = cover.window_seconds();
+    let also_grant_ids = cover.also_grant_ids();
+    let grant_note = std::iter::once(covered)
+        .chain(&cover.also)
+        .map(|c| format!("capability {:?} of grant {}", c.capability, c.grant_id))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let result = if window_seconds == 0 {
         let used = audit_entry(
             ApprovalAuditEvent::Used,
             None,
@@ -613,20 +895,26 @@ async fn apply_cover(
         let grant_id = covered.grant_id.clone();
         store
             .update_approval(request.id, |current, document| {
-                complete_on_grant(current, document, &decided_by, &grant_id, &used)
+                complete_on_grant(
+                    current,
+                    document,
+                    &decided_by,
+                    &grant_id,
+                    &also_grant_ids,
+                    &used,
+                )
             })
             .await
     } else {
         let runs_at = timestamp(
             Utc::now()
-                + chrono::Duration::seconds(
-                    i64::try_from(covered.window_seconds).unwrap_or(i64::MAX / 2),
-                ),
+                + chrono::Duration::seconds(i64::try_from(window_seconds).unwrap_or(i64::MAX / 2)),
         );
         let pending = PendingGrant {
             grant_id: covered.grant_id.clone(),
             capability: covered.capability,
             runs_at: runs_at.clone(),
+            also_grant_ids: also_grant_ids.clone(),
         };
         let announced = audit_entry(
             ApprovalAuditEvent::Announced,
@@ -649,28 +937,23 @@ async fn apply_cover(
     };
     match result {
         Ok(updated) => {
-            if covered.window_seconds > 0 {
+            if window_seconds > 0 {
                 if let (Some(session_id), Ok(document)) =
                     (updated.session_id.as_deref(), approval_document(&updated))
                 {
-                    announce_to_session(
-                        state,
-                        session_id,
-                        &updated,
-                        &document,
-                        covered.window_seconds,
-                    )
-                    .await;
+                    announce_to_session(state, session_id, &updated, &document, window_seconds)
+                        .await;
                 }
             }
             Some(updated)
         }
         Err(error) => {
             warn!(request_id = %request_id, error = %error, "a granted step could not be applied; a person must approve it");
-            cancel_use(
+            cancel_uses(
                 state,
                 tenant,
                 &covered.grant_id,
+                &also_grant_ids,
                 &request_id,
                 "could not be applied",
             )
@@ -680,13 +963,31 @@ async fn apply_cover(
     }
 }
 
-/// Complete `current` on the authority of a grant: the decision, the covering
-/// grant and the audit entry; no pending window remains.
+/// Give back the uses a granted step reserved on its grant `grant_id` and on
+/// the grants of the further categories it required (`also_grant_ids`), when
+/// the step is cancelled, rejected, expired or could not be applied.
+async fn cancel_uses(
+    state: &AppState,
+    tenant: &TenantContext,
+    grant_id: &str,
+    also_grant_ids: &[String],
+    request_id: &str,
+    detail: &str,
+) {
+    for id in std::iter::once(grant_id).chain(also_grant_ids.iter().map(String::as_str)) {
+        cancel_use(state, tenant, id, request_id, detail).await;
+    }
+}
+
+/// Complete `current` on the authority of its grants: the decision, the
+/// covering grant (and those of the further categories it required), and the
+/// audit entry; no pending window remains.
 fn complete_on_grant(
     current: &LoginRequestRecord,
     document: &mut serde_json::Value,
     decided_by: &str,
     grant_id: &str,
+    also_grant_ids: &[String],
     entry: &ApprovalAuditEntry,
 ) -> ah_local_db::Result<Option<DbStatus>> {
     if !current.is_pending() {
@@ -709,6 +1010,9 @@ fn complete_on_grant(
     };
     set_field(document, "decision", &decision)?;
     set_field(document, "coveredBy", &grant_id)?;
+    if !also_grant_ids.is_empty() {
+        set_field(document, "alsoCoveredBy", &also_grant_ids)?;
+    }
     set_field(document, "pendingGrant", &serde_json::Value::Null)?;
     push_audit(document, entry)?;
     Ok(Some(DbStatus::Completed))
@@ -751,10 +1055,24 @@ pub(crate) async fn settle_granted_step(
                     "Cannot transition: window already settled",
                 ));
             }
-            complete_on_grant(current, stored, &decided_by, &pending.grant_id, &used)
+            complete_on_grant(
+                current,
+                stored,
+                &decided_by,
+                &pending.grant_id,
+                &pending.also_grant_ids,
+                &used,
+            )
         })
         .await
         .ok()?;
+    // A surface of a payment the vault is to fill stays open for the fill; any
+    // other surface ends with the request.
+    if approval_document(&updated)
+        .is_ok_and(|d| d.surface.as_ref().is_some_and(|s| s.payment_method.is_none()))
+    {
+        retire_surface(state, tenant, &updated.id.0.to_string());
+    }
     if let (Some(session_id), Ok(document)) =
         (updated.session_id.as_deref(), approval_document(&updated))
     {
@@ -829,7 +1147,7 @@ async fn announce_to_session(
 
 /// Resume the session a request parked, with `message`. A step the server
 /// announced itself (`announced`) also records the release the inbox folds on.
-async fn release_session(
+pub(crate) async fn release_session(
     state: &AppState,
     session_id: &str,
     announced: bool,
@@ -855,6 +1173,20 @@ async fn release_session(
 // =============================================================================
 
 /// GET /api/v1/approval-requests
+#[utoipa::path(
+    get,
+    path = "/api/v1/approval-requests",
+    params(
+        ("status" = Option<String>, Query, description = "Only requests in this status"),
+        ("sessionId" = Option<String>, Query, description = "Only this session's requests")
+    ),
+    responses(
+        (status = 200, description = "The approval requests the caller may see", body = ApprovalRequestList),
+        (status = 400, description = "Unknown status filter", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn list_approval_requests(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -875,10 +1207,8 @@ pub async fn list_approval_requests(
         .await?;
     let mut items = Vec::new();
     for record in records {
-        if let Some(task) = &caller.task_scope {
-            if record.task_id.as_deref() != Some(task.as_str()) {
-                continue;
-            }
+        if !caller_may_see(&caller, &record) {
+            continue;
         }
         let record = if record.is_pending() && is_past(record.expires_at.as_deref()) {
             expire_record(&state, &tenant, &record).await.unwrap_or(record)
@@ -896,6 +1226,18 @@ pub async fn list_approval_requests(
 /// The resource a requester without a session long-polls: `Pending` until a
 /// person answers, then `Completed` with the decision, or `Expired` or
 /// `Withdrawn`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/approval-requests/{id}",
+    params(("id" = String, Path, description = "The approval request id")),
+    responses(
+        (status = 200, description = "The request, its decision once answered, and its audit trail", body = ApprovalRequest),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one of another agent's task", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn get_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -951,6 +1293,118 @@ async fn refuse(
     ServerError::Forbidden(reason.to_string())
 }
 
+/// Whether a person credential may be granted now, or only one already given
+/// is accepted ([`require_person_credential`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirmation<'a> {
+    /// Ask the operating system to confirm the person when the UI credential
+    /// holds no confirmation for the request yet; `purpose` completes the
+    /// prompt's "Confirm it is you …" (deciding, opening the page of).
+    Ask { purpose: &'a str },
+    /// Accept only a confirmation given before (the heartbeat, the remote
+    /// view, which cannot show a prompt to anyone).
+    Existing,
+}
+
+/// The longest part of a request's summary shown in the operating system's
+/// prompt.
+const PROMPT_SUMMARY_CHARS: usize = 120;
+
+/// Require the person credential of APR-AREQ6 for acting on `record`
+/// (`crate::person_credential`): on a single-user daemon, the person's UI
+/// credential on the request, holding an operating-system confirmation of the
+/// person for this request, asked for now if `confirmation` allows it. A
+/// refusal is a `403` naming APR-AREQ6; with [`Confirmation::Ask`] it is also
+/// audited on the request (the person acted on it), otherwise only in the
+/// audit log, so a viewer's retries do not grow the request's record.
+///
+/// A multi-tenant deployment has no UI credential and no person's operating
+/// system to ask; there the caller's validated credential decides as before,
+/// and the deployment does not meet APR-AREQ6 (no payment capability,
+/// `crate::person_credential::apr_areq6_status`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn require_person_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    caller: &Caller,
+    category: &str,
+    headers: &HeaderMap,
+    method: &Method,
+    confirmation: Confirmation<'_>,
+) -> ServerResult<()> {
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        return Ok(());
+    }
+    let request_id = record.id.0.to_string();
+    let org = tenant.org_id().as_str().to_string();
+    let refusal = match crate::data_auth::person_ui_credential(state, headers, method) {
+        None => {
+            "acting on an approval request needs the person credential (APR-AREQ6): a signed-in \
+                 Agent Harbor UI confirmed by the operating system; this request carried no UI \
+                 credential"
+                .to_string()
+        }
+        Some(credential) if state.person_credentials.holds(&org, &request_id, &credential) => {
+            return Ok(());
+        }
+        Some(credential) => match confirmation {
+            Confirmation::Existing => format!(
+                "acting on approval request {request_id} needs the person credential (APR-AREQ6): \
+                 the person has not confirmed it through the operating system from this UI"
+            ),
+            Confirmation::Ask { purpose } => {
+                let summary: String = approval_document(record)
+                    .map(|document| document.step.summary)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(PROMPT_SUMMARY_CHARS)
+                    .collect();
+                let reason = format!(
+                    "confirm it is you {purpose} Agent Harbor approval request {request_id}: {summary}"
+                );
+                match state
+                    .person_credentials
+                    .confirm(&org, &request_id, &credential, &reason)
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(
+                            target: "ah_audit",
+                            event = "person_confirmed",
+                            request_id = %request_id,
+                            actor = %caller.id,
+                            ui_credential = %credential.short(),
+                            "the operating system confirmed the person for an approval request"
+                        );
+                        return Ok(());
+                    }
+                    Err(refusal) => refusal.0,
+                }
+            }
+        },
+    };
+    match confirmation {
+        Confirmation::Ask { .. } => {
+            Err(refuse(state, tenant, record, caller, category, &refusal).await)
+        }
+        Confirmation::Existing => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "person_credential_refused",
+                request_id = %request_id,
+                actor = %caller.id,
+                reason = %refusal,
+                "an approval surface was refused without the person credential"
+            );
+            Err(ServerError::Forbidden(refusal))
+        }
+    }
+}
+
 /// POST /api/v1/approval-requests/{id}/decision
 ///
 /// A person holding the request's category approves it, edits a text step and
@@ -958,6 +1412,23 @@ async fn refuse(
 /// without the grant, is refused and the attempt audited; the request stays
 /// `Pending`. The decision is audited and delivered to the parked session
 /// through `Session::deliver`, which resumes it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/decision",
+    params(("id" = String, Path, description = "The approval request id")),
+    request_body = ApprovalDecisionRequest,
+    responses(
+        (status = 200, description = "Decided; the parked session resumes with the decision", body = ApprovalRequest),
+        (status = 400, description = "Malformed id, an edit of a step that is not text, or an invalid body", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent, a person without every category the request requires, or no person credential (APR-AREQ6)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
+// One parameter per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -965,6 +1436,7 @@ pub async fn decide_approval_request(
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> ServerResult<Json<ApprovalRequest>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -984,18 +1456,28 @@ pub async fn decide_approval_request(
         )
         .await);
     }
-    // Only a person holding the named grant may approve it.
-    if !caller_holds(&state, &tenant, &principal, category).await {
+    // Only a person holding the named grant, and every further one the request
+    // also requires (a lease needs legal.approve besides spend.approve), may
+    // approve it.
+    let mut required = vec![category];
+    for extra in &document.also_requires {
+        required.push(parse_category(extra)?);
+    }
+    let mut missing = None;
+    for needed in &required {
+        if !caller_holds(&state, &tenant, &principal, *needed).await {
+            missing = Some(*needed);
+            break;
+        }
+    }
+    if let Some(missing) = missing {
         return Err(refuse(
             &state,
             &tenant,
             &record,
             &caller,
             &document.category,
-            &format!(
-                "deciding this request needs the {} grant",
-                document.category
-            ),
+            &format!("deciding this request needs the {} grant", missing.as_str()),
         )
         .await);
     }
@@ -1066,6 +1548,23 @@ pub async fn decide_approval_request(
         },
     };
 
+    // Only the person decides, even on the agent's own host (APR-AREQ6): the
+    // operating system confirms them, for this request, before anything is
+    // written. Asked last, so nobody is prompted for a decision refused anyway.
+    require_person_credential(
+        &state,
+        &tenant,
+        &record,
+        &caller,
+        &document.category,
+        &headers,
+        &Method::POST,
+        Confirmation::Ask {
+            purpose: "deciding",
+        },
+    )
+    .await?;
+
     let decision = ApprovalDecisionRecord {
         outcome,
         decided_by: caller.id.clone(),
@@ -1100,18 +1599,39 @@ pub async fn decide_approval_request(
 
     // A rejected granted step never runs: its use is given back.
     if let (Some(pending), ApprovalOutcome::Rejected) = (&document.pending_grant, outcome) {
-        cancel_use(
+        cancel_uses(
             &state,
             &tenant,
             &pending.grant_id,
+            &pending.also_grant_ids,
             &updated.id.to_string(),
             "rejected",
         )
         .await;
     }
+    // The person's answer ends the surface, and their confirmation with it.
+    if document.surface.is_some() {
+        retire_surface(&state, &tenant, &updated.id.0.to_string());
+    } else {
+        state
+            .person_credentials
+            .revoke(tenant.org_id().as_str(), &updated.id.0.to_string());
+    }
+    // A reminder on a tracked email thread is the server's own message: it
+    // leaves now when approved, and the session is told so instead of being
+    // told to send it (it would be sent twice).
+    let reminder_note = crate::email_correspondence::reminder_decided(
+        &state,
+        &tenant,
+        &updated,
+        outcome,
+        reason.as_deref(),
+    )
+    .await;
     // Resume the parked session with the decision.
     if let Some(session_id) = updated.session_id.as_deref() {
-        let message = decision_message(&updated, &document, &decision);
+        let message =
+            reminder_note.unwrap_or_else(|| decision_message(&updated, &document, &decision));
         release_session(
             &state,
             session_id,
@@ -1137,6 +1657,23 @@ fn decision_message(
             decision.reason.as_deref().unwrap_or("no reason given"),
             document.step.summary
         ),
+        ApprovalOutcome::Approved if document.surface.is_some() => {
+            if document.covered_by.is_some() {
+                // A payment grant covered the step: Agent Harbor fills it, the
+                // agent only asks.
+                format!(
+                    "Approval request {id} is covered by your payment grant. Fill the payment on the prepared page with the `fill_payment` surface action (POST /api/v1/approval-requests/{id}/surface/actions); Agent Harbor fills the payment fields from the vault and you never see the details: {summary}",
+                    id = record.id,
+                    summary = document.step.summary
+                )
+            } else {
+                format!(
+                    "Approval request {id} was confirmed by a person: they completed this step on the prepared page. Do not repeat it, and do not type into its payment, identity or address fields: {summary}",
+                    id = record.id,
+                    summary = document.step.summary
+                )
+            }
+        }
         ApprovalOutcome::Approved => {
             let mut message = format!(
                 "Approval request {} was approved by a person. You may take this step: {}",
@@ -1165,6 +1702,20 @@ fn decision_message(
 /// The request becomes `Withdrawn` and is audited; a person's withdrawal also
 /// releases the parked session with a message saying the step was not
 /// approved, while the requester's own needs none.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/withdraw",
+    params(("id" = String, Path, description = "The approval request id")),
+    request_body(content = Option<WithdrawApprovalRequest>, description = "Why, optionally"),
+    responses(
+        (status = 200, description = "Withdrawn (or, for a granted step in its window, cancelled); its reserved grant uses are given back", body = ApprovalRequest),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one of another agent's task", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn withdraw_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1180,15 +1731,31 @@ pub async fn withdraw_approval_request(
         .and_then(|Json(body)| body.reason)
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty());
+    let updated = withdraw_loaded(&state, &tenant, &caller, &record, reason).await?;
+    Ok(Json(request_response(&updated)?))
+}
+
+/// Withdraw the pending approval request `record` on behalf of `caller`: the
+/// body of [`withdraw_approval_request`], shared with the server paths that
+/// withdraw a request themselves (a reminder a reply made stale). Gives back
+/// the use of a grant whose cancel window it cancels, and releases the parked
+/// session as the route does. Returns the withdrawn record.
+pub(crate) async fn withdraw_loaded(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    record: &LoginRequestRecord,
+    reason: Option<String>,
+) -> ServerResult<LoginRequestRecord> {
     // Cancelling a granted step in its window is its own audit event.
-    let pending = approval_document(&record)?.pending_grant;
+    let pending = approval_document(record)?.pending_grant;
     let event = if pending.is_some() {
         ApprovalAuditEvent::Cancelled
     } else {
         ApprovalAuditEvent::Withdrawn
     };
-    let entry = audit_entry(event, Some(&caller), None, reason);
-    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let entry = audit_entry(event, Some(caller), None, reason);
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let updated = store
         .update_approval(record.id, |current, document| {
             if !current.is_pending() {
@@ -1204,14 +1771,18 @@ pub async fn withdraw_approval_request(
         .await
         .map_err(store_error)?;
     if let Some(pending) = &pending {
-        cancel_use(
-            &state,
-            &tenant,
+        cancel_uses(
+            state,
+            tenant,
             &pending.grant_id,
+            &pending.also_grant_ids,
             &updated.id.to_string(),
             "cancelled",
         )
         .await;
+    }
+    if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
+        retire_surface(state, tenant, &updated.id.0.to_string());
     }
     if let Some(session_id) = updated.session_id.as_deref() {
         // A person's withdrawal releases the parked session; the requester's own
@@ -1224,7 +1795,7 @@ pub async fn withdraw_approval_request(
             )
         });
         release_session(
-            &state,
+            state,
             session_id,
             pending.is_some(),
             message.as_deref(),
@@ -1232,5 +1803,5 @@ pub async fn withdraw_approval_request(
         )
         .await;
     }
-    Ok(Json(request_response(&updated)?))
+    Ok(updated)
 }

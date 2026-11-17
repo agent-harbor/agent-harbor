@@ -1299,25 +1299,39 @@ pub async fn list_account_limits(
     Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Json<AccountLimitsList>> {
     let mode = read_mode(&view)?;
+    Ok(Json(read_limits_list(&state, &tenant, &query, mode).await?))
+}
+
+/// The list `GET /api/v1/account-limits` answers for `query`: on a device
+/// daemon with a hub the hub's view (or its marked fallback), otherwise this
+/// server's own store and registry. Shared with the account picker
+/// (`handlers::account_picker`), whose items are this data, so both show the
+/// same figures and the same freshness.
+pub(crate) async fn read_limits_list(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &AccountLimitsQuery,
+    mode: ReadMode,
+) -> ServerResult<AccountLimitsList> {
     let org_id = tenant.org_id().as_str();
-    let answering = answering(&state, org_id);
+    let answering = answering(state, org_id);
     if let Answering::Relay(relay) = &answering {
         let list = relay
             .reader()
-            .list(&query, mode)
+            .list(query, mode)
             .await
             .map_err(crate::account_limits::relay::read_error)?
             // This device's own synchronization, whatever the origin.
-            .map_value(|list| list.sync_status = sync_status_of(&state, org_id));
-        return Ok(Json(list.into_inner()));
+            .map_value(|list| list.sync_status = sync_status_of(state, org_id));
+        return Ok(list.into_inner());
     }
-    let accounts = read_accounts(&state, org_id).await?;
+    let accounts = read_accounts(state, org_id).await?;
     let now = now_ms();
-    let mut list = list_view(&accounts, &query, now);
-    mark_refreshing(&state, org_id, &mut list.accounts);
-    list.sync_status = sync_status_of(&state, org_id);
+    let mut list = list_view(&accounts, query, now);
+    mark_refreshing(state, org_id, &mut list.accounts);
+    list.sync_status = sync_status_of(state, org_id);
     list.view = Some(answering.own_store_view(now));
-    Ok(Json(list))
+    Ok(list)
 }
 
 #[utoipa::path(
@@ -3511,4 +3525,56 @@ mod ingest_tests {
             i64::MAX - (1i64 << 61)
         );
     }
+}
+
+/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced Claude
+/// plan of this server's accounts is worth a month in API-equivalent dollars,
+/// with the estimate's basis and interval. Reads this server's own store
+/// (`ReadMode::Local`), so the accounts, the readings and the served usage
+/// come from one place. An account whose tier is unpriced, or that has no
+/// estimate, has no row.
+pub async fn get_plan_worth(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<crate::account_limits::plan_worth::PlanWorthList>> {
+    use crate::account_limits::plan_worth;
+    let org_id = tenant.org_id().as_str();
+    let list = read_limits_list(
+        &state,
+        &tenant,
+        &AccountLimitsQuery::default(),
+        ReadMode::Local,
+    )
+    .await?;
+    let priors = ah_llm_cost::plan_priors::PlanPriors::builtin().map_err(anyhow::Error::from)?;
+    let served = plan_worth::served_requests(&state.db, org_id).await?;
+    let today = chrono::Utc::now().date_naive();
+    let mut rows = Vec::new();
+    for account in &list.accounts {
+        let Some(tier) = account.plan_tier.as_deref() else {
+            continue;
+        };
+        if account.limit_provider != "anthropic" {
+            continue;
+        }
+        let readings = plan_worth::window_readings(
+            &state.db,
+            org_id,
+            &account.account_id,
+            ah_account_limits::model::WindowKind::Weekly,
+            "",
+            5_000,
+        )
+        .await?;
+        let usage = plan_worth::engine_usage(&served, &account.account_id);
+        if let Some(row) =
+            plan_worth::plan_worth_row(&priors, &account.account_id, tier, &usage, &readings, today)
+        {
+            rows.push(row);
+        }
+    }
+    Ok(Json(plan_worth::PlanWorthList {
+        now_ms: now_ms(),
+        rows,
+    }))
 }

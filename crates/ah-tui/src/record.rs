@@ -1928,6 +1928,7 @@ mod session_metadata_tests {
             command: "echo".to_string(),
             adoption: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             direct_events: false,
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -1962,6 +1963,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            ah_version: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -3238,6 +3240,77 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
+/// The AHR spend event of one spend signal
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning` for a
+/// soft threshold (`kind == 0`) and `BudgetCircuitBreakerTripped` for a hard
+/// one (`kind == 1`), which the server answers by pausing the session
+/// (§"Graceful Pause"). An unknown kind, from a newer proxy, writes nothing.
+fn session_event_from_spend_signal(
+    data: &ah_core::expected_events_client::SpendSignalData,
+) -> Option<SessionEvent> {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match data.kind {
+        0 => Some(SessionEvent::SpendWarning(
+            ah_rest_api_contract::SessionSpendWarningEvent {
+                scope: data.scope.clone(),
+                window: data.window.clone(),
+                unit: data.unit.clone(),
+                limit: data.limit,
+                spent: data.spent,
+                soft_warn_percent: data.soft_warn_percent,
+                timestamp: data.recorded_at_ms / 1_000,
+            },
+        )),
+        1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
+            ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                &text(&data.scope),
+                &text(&data.window),
+                &text(&data.unit),
+                data.limit,
+                data.spent,
+                data.hard_limit_percent,
+                data.recorded_at_ms,
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// Keeps one `BudgetCircuitBreakerTripped` per tripped ceiling and window
+/// epoch in a session's recording (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`").
+///
+/// While the session is paused, every retry its agent makes is refused by the
+/// turn gate, and every refusal raises the breaker signal again. Only the
+/// first is a pause: the others would append the same trip to the timeline
+/// and hand the server's coordinator the same pause once per retry. The key
+/// is the ceiling (scope, window, unit and the limit in force, which an
+/// approval raises) and the start of the window the trip fell in, so a trip
+/// after an approval, or in the next calendar window, is written. Other
+/// events pass.
+#[derive(Debug, Default)]
+struct BudgetTripDedupe {
+    written: std::collections::HashSet<String>,
+}
+
+impl BudgetTripDedupe {
+    /// Whether `event` is to be written: `false` for a trip already written.
+    fn admits(&mut self, event: &SessionEvent) -> bool {
+        let SessionEvent::BudgetCircuitBreakerTripped(trip) = event else {
+            return true;
+        };
+        let pause = trip.budget_pause();
+        let window_start = ah_domain_types::spend::SpendWindowKind::parse(&pause.window)
+            .map_or(0, |window| {
+                window.window_start_ms(i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX))
+            });
+        self.written.insert(format!(
+            "{}|{}|{}|{}|{}",
+            pause.scope, pause.window, pause.unit, window_start, pause.limit_value
+        ))
+    }
+}
+
 /// The Class 1 publisher a session-silence incident is delivered through,
 /// wrapped so it can ride on [`RecordArgs`] beside the anti-halting setup.
 ///
@@ -4003,6 +4076,8 @@ fn usage_event_from_llm_api_call(
             started_at_ns: data.request_started_at_ns,
             completed_at_ns: data.received_at_ns,
             first_usage_at_ns: data.usage_facts.first_usage_at_ns,
+            // The SSZ call carries no window (LRC-AREQ1 is JSON-only): the price table stands in.
+            context_window_tokens: None,
         },
         ah_llm_usage::UsageSource::LocalProxy,
     ))
@@ -4560,14 +4635,18 @@ fn build_live_switchable_session(
         theme.clone(),
     );
     activity.set_show_task_entry(false);
-    Box::new(SwitchableSession::for_live_recording(
+    let mut session = Box::new(SwitchableSession::for_live_recording(
         native,
         activity,
         live_config,
         settings.clone(),
         theme.clone(),
         agent_display_name,
-    ))
+    ));
+    // Name the leader the way this terminal lets the operator type it
+    // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+    session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    session
 }
 
 /// Render the live viewer's active view: the agent's terminal (its row metadata
@@ -4596,6 +4675,38 @@ fn render_live_viewer(
     hold.release();
     let committed = terminal.backend_mut().flush();
     drawn.and(committed)
+}
+
+/// The shortest time between two frames of the live viewer (about 30 per
+/// second). A full-screen render costs tens of milliseconds while an agent's
+/// output arrives every few; see [`crate::frame_pacer`].
+const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Draw one live-viewer frame through the relay. While the terminal is still
+/// taking an earlier frame this one is skipped, unless `last`: the next is
+/// drawn once it drains. The `last` frame (the live view is closing, and no
+/// next one follows) is queued behind whatever the terminal has not taken
+/// yet, which [`crate::live_relay::LiveRelay::finish`] then waits for.
+fn draw_relayed_live_frame(
+    switchable: &mut SwitchableSession,
+    viewer_config: &ViewerConfig,
+    terminal: &mut LiveTerminal,
+    relay: &mut crate::live_relay::LiveRelay,
+    last: bool,
+) {
+    if !last && !relay.begin_draw() {
+        return;
+    }
+    if relay.take_full_redraw() {
+        let _ = terminal.clear();
+        // A refused frame may have carried a shape change.
+        switchable.forget_cursor_shape();
+    }
+    let hold = relay.frame_hold();
+    if let Err(e) = render_live_viewer(switchable, viewer_config, terminal, &hold) {
+        error!("Failed to render viewer: {}", e);
+        relay.frame_refused();
+    }
 }
 
 /// What the agent asks of the mouse, for the live viewer's mouse mirror and
@@ -4736,6 +4847,13 @@ pub struct RecordArgs {
     /// it a runner cannot be replaced and refuses the preparation.
     #[arg(skip)]
     pub resume_launch: Option<crate::runner_handover::ResumeLaunchFn>,
+
+    /// Says whether this launch runs in a sandbox, which an agent upgrade
+    /// cannot adopt yet (`specs/Live-Upgrades.md` § Stop and resume, step 4).
+    /// Set by the CLI with [`Self::resume_launch`]; without it a runner
+    /// cannot tell and refuses the preparation.
+    #[arg(skip)]
+    pub launch_sandbox: Option<crate::runner_handover::LaunchSandboxFn>,
 
     /// Deliver events on the task manager's socket directly, as
     /// `AH_TASK_MANAGER_DIRECT_SOCKET=1` asks. Set by `--adopt` from the old
@@ -4931,6 +5049,15 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The version line of the `ah` binary that runs this recorder, as
+    /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
+    /// `long_version_string`): the live viewer's leader-mode row and its
+    /// version popup show it (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ12). Set in process by that binary, never a flag; `None`
+    /// reads `unknown`.
+    #[arg(skip)]
+    pub ah_version: Option<String>,
 
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
@@ -5371,7 +5498,7 @@ fn daemon_spawn_args_for_recording() -> (
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("ah"));
-    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    let log_file = ah_logging::daemon_log_path();
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5952,7 +6079,8 @@ fn stop_refusal_for(
     }
 }
 
-/// Whether this process is a transient `ah-runner-*` user service.
+/// Whether this process is a transient `ah-runner-*` user service, whose
+/// successor must then be a unit of its own (`upgrade_stop::spawn_successor`).
 fn runner_is_unit_hosted() -> bool {
     std::fs::read_to_string("/proc/self/cgroup")
         .is_ok_and(|text| crate::runner_handover::unit_hosted_from_cgroup(&text))
@@ -6363,7 +6491,9 @@ fn emit_state_feed_events(
             warn!(%error, "Failed to record the session's activity state");
         }
         *agent_event_idx = agent_event_idx.saturating_add(1);
-        sink.deliver(event);
+        if !is_recording_only(&event) {
+            sink.deliver(event);
+        }
     }
 }
 
@@ -8759,7 +8889,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &crate::runner_handover::HostFacts {
             embedded_viewer: false,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -9122,7 +9251,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // The recording's control connection to the task manager, which carries
     // its terminal to the task manager's followers (the WebUI terminal panel,
-    // `/pty`) and their input back (`passthrough_control_bridge`).
+    // `/pty`) and their input back (`passthrough_control_bridge`). The stop
+    // is said when the session is handed over (see where the bridge ends).
+    let (control_bridge_stop, control_bridge_stop_rx) = tokio::sync::watch::channel(false);
     let control_bridge = match (
         args.task_manager_socket.as_ref(),
         args.session_id.as_ref(),
@@ -9140,6 +9271,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         frames: upgrade_frames_rx,
                     }
                 }),
+                stop: control_bridge_stop_rx,
             })
         }
         _ => None,
@@ -9203,6 +9335,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+    // OpenTelemetry (M7): while the session exports, the recorder samples
+    // its agent's process tree, on a thread of its own, for the session's
+    // `ah.session.cpu.utilization` and `ah.session.io.bytes`. A recording
+    // that exports nothing starts no sampler, and a remote command-exec
+    // recording (no local agent) samples nothing. Declared after
+    // `_finish_telemetry`, so on an early return it is dropped — its last
+    // window emitted — before the session span ends.
+    let passthrough_resource_sampler = passthrough_telemetry
+        .as_ref()
+        .zip(recorder.child_pid())
+        .and_then(|(telemetry, pid)| {
+            ah_recorder::resource_sampler::ResourceSampler::for_session(telemetry, pid)
+        });
 
     // OpenTelemetry (M3): the agent's commands, from the command trace,
     // become `ah.command_exec` spans (the foreground recorder's
@@ -9350,6 +9495,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         watcher_plan
             .as_ref()
             .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+        args.adoption
+            .adopted
+            .as_ref()
+            .and_then(|adopted| adopted.ledger_rebuild.as_ref()),
     )
     .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
@@ -9432,8 +9581,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         } else {
                             ah_agent_activity::Signal::TurnStarted
                         };
-                        apply_activity_and_forward(&activity, signal, awaiting_input, &hook_feed, hook_events.as_ref()).await;
-                        let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |_, _| Vec::new());
+                        apply_activity_and_forward(&activity, signal.clone(), awaiting_input, &hook_feed, hook_events.as_ref()).await;
+                        let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, _| {
+                            feed.turn_boundary(&signal);
+                            Vec::new()
+                        });
                         forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         let response = match result {
                             Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
@@ -9887,6 +10039,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
+    // The agent has exited (or was handed over): the sampler takes its last
+    // sample and emits its last window, off the runtime's threads.
+    if let Some(sampler) = passthrough_resource_sampler {
+        let _ = tokio::task::spawn_blocking(move || sampler.stop()).await;
+    }
     let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
     if !handed_over {
         // The session ends without handing over (a stop request after the
@@ -9903,13 +10060,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             context.discard_transition();
         }
     }
-    if let Some(task) = control_bridge_task {
+    if let Some(mut task) = control_bridge_task {
         if handed_over {
             // The session socket is the next runner's now: a bridge that
             // reconnected to it would forward the next runner's terminal over
-            // this runner's link.
-            task.abort();
-            let _ = task.await;
+            // this runner's link. Stop it rather than abort it, so it still
+            // ends the way a recording's end does: its forwarders stop, and
+            // its link delivers what is queued (the driver's last upgrade
+            // frames) and closes, giving up this session's recorder role.
+            // Only a bridge that overruns that is aborted.
+            let _ = control_bridge_stop.send(true);
+            if tokio::time::timeout(Duration::from_secs(10), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         } else {
             // The bridge ends with the session socket; give its link the time
             // to deliver what is queued, but never hold the recording's exit
@@ -9994,6 +10158,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
+            terminal_status_sink.as_ref(),
         )
         .await;
     }
@@ -10007,7 +10172,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
-        for event in exit_state {
+        // The recording is closed by now; what was only for it (a ledger
+        // projection, the rebuild report) goes nowhere else.
+        for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
         let event = SessionEvent::status(
@@ -11489,6 +11656,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_modifying_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_tool_result_ids = std::collections::HashSet::<String>::new();
+                // One trip event per tripped ceiling and window epoch.
+                let mut budget_trips = BudgetTripDedupe::default();
                 // Trace log for debugging snapshot correlation
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
@@ -11721,6 +11890,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
                             let _ = llm_request_event_tx
                                 .send(session_event_from_rate_limit_absorbed(&data));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
+                            if let Some(event) = session_event_from_spend_signal(&data)
+                                .filter(|event| budget_trips.admits(event))
+                            {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(data)) => {
                             if let Some(event) = llm_traffic_policy.session_event(&data) {
@@ -11976,6 +12152,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // agent-commands feed's to say.
     let agent_pid = recorder.child_pid();
     debug!(agent_pid = ?agent_pid, "Recorded process PID");
+    // OpenTelemetry (M7): while the session exports, sample the recorded
+    // process's tree (the agent and everything it runs) on a thread of its
+    // own, off this PTY loop, for `ah.session.cpu.utilization` and
+    // `ah.session.io.bytes`. Declared after `recorder_telemetry`, so on an
+    // early return it is dropped — its last window emitted — first.
+    let mut resource_sampler =
+        recorder_telemetry.as_ref().zip(agent_pid).and_then(|(telemetry, pid)| {
+            ah_recorder::resource_sampler::ResourceSampler::for_session(telemetry, pid)
+        });
 
     let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
     let write_terminal_marker_trace = |msg: &str| {
@@ -12335,7 +12520,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Always created (even in headless mode) so that TUI frame scrollback is captured
     // and can be dumped to stdout on exit for scrollable dead panes.
     let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(
-        TerminalState::new_with_scrollback(pty_rows, pty_cols, 1_000_000),
+        TerminalState::new_with_scrollback(pty_rows, pty_cols, ah_recorder::LIVE_SCROLLBACK_LINES),
     ));
     let mut activity_viewer_config: Option<ViewerConfig> = None;
 
@@ -12346,6 +12531,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let pty_input_status = recorder.input_status();
 
     // Create recording session
+    let pty_backlog = recorder.backlog();
     let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
     debug!("About to create RecordingSession");
     let mut session = RecordingSession::new(
@@ -12356,6 +12542,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         writer,
         Some(recording_terminal_state.clone()),
     );
+    session.attach_backlog(pty_backlog);
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
@@ -12367,7 +12554,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // A recorder that draws its viewer is the viewer: nothing replaces it.
             embedded_viewer: !args.headless,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let mut upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -12450,6 +12636,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         session_watcher_plan
             .as_ref()
             .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+        args.adoption
+            .adopted
+            .as_ref()
+            .and_then(|adopted| adopted.ledger_rebuild.as_ref()),
     );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
@@ -12702,7 +12892,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000, // Match the terminal state scrollback
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES, // Match the terminal state scrollback
             is_replay_mode: false,
         };
         activity_viewer_config = Some(viewer_config.clone());
@@ -12764,6 +12954,24 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        // The version item and the version popup (SVSB-AREQ12): the `ah`
+        // binary's version, this process's daemon, and the agent CLI's
+        // version the launcher probed.
+        switchable.set_version_sources(crate::view_model::version_popup::VersionSources {
+            local: args
+                .ah_version
+                .as_deref()
+                .map(crate::view_model::version_popup::LocalVersion::from_version_line),
+            daemon_pid_file: None,
+            agent_software: facts.agent_software,
+            agent_version: args.agent_version.clone(),
+        });
+        if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
+            args.session_id.as_deref(),
+            args.remote_usage.as_ref(),
+        ) {
+            switchable.set_context_source(source);
+        }
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -13053,6 +13261,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The keys of the terminal-input burst being handled, written to the
     // agent together (§4.1 "Input keeps the pieces the terminal sent").
     let mut key_burst = OperatorKeyBurst::default();
+    // Output arrives faster than a full-screen render is worth drawing: frames
+    // are drawn at most once per `LIVE_FRAME_INTERVAL`, whatever has arrived
+    // by then, and the loop spends the time between them on the next events.
+    let mut frame_pacer = crate::frame_pacer::FramePacer::new(LIVE_FRAME_INTERVAL);
     'relay: loop {
         trace!("Main loop tick start");
 
@@ -13085,7 +13297,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
         let tui_submit_due = tui_injection.submit_due();
+        // While the relay defers a frame for a terminal still taking the last
+        // one, the `drained` arm brings the loop back instead: waking it each
+        // interval would only have the frame deferred again. Once the
+        // terminal has drained, the timer runs again (the `drained` wake-up
+        // may have come before the frame fell due).
+        let frame_due_at = frame_pacer.due_at().filter(|_| {
+            !live_relay
+                .as_ref()
+                .is_some_and(|relay| relay.redraw_deferred() && relay.terminal_busy())
+        });
         tokio::select! {
+                    // A frame is owed and its interval has passed: the loop
+                    // comes back round and draws it.
+                    _ = async {
+                        match frame_due_at {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {}
                     _ = async {
                         match recording_flush_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -13372,14 +13602,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                     Event::Paste(text) => {
-                                        // The command palette's search takes a paste, and
-                                        // one after the leader is discarded
+                                        // An open status-row popup drops a paste
+                                        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ11),
+                                        // the command palette's search takes one, and one
+                                        // after the leader is discarded
                                         // (`specs/ah-agent-record.md` §6.0.5).
                                         let taken_by_leader = switchable.handle_live_paste(&text);
                                         let activity_shown = switchable.active().is_activity();
                                         let view_model = switchable.native_mut();
                                         if taken_by_leader {
-                                            debug!("Paste taken by the command palette or leader mode");
+                                            debug!("Paste taken by a status-row popup, the command palette or leader mode");
                                         } else if activity_shown {
                                             // The Agent Activity view has no composer and
                                             // keys there never reach the agent.
@@ -13491,7 +13723,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                     let viewer_config = ViewerConfig {
                                                         terminal_cols: outer_cols,
                                                         terminal_rows: outer_rows,
-                                                        scrollback: 1_000_000,
+                                                        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
                                                         is_replay_mode: false,
                                                     };
                                                     let view_model = build_session_viewer_view_model(
@@ -14188,10 +14420,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // upgrade (OD-4).
                         if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
                             if let Some(declaration) = recorded_declaration {
-                                let screen = session.visible_text();
-                                let rows: Vec<&str> = screen.lines().collect();
+                                let screen = session.visible_texts();
                                 activity.apply(ah_agent_activity::Signal::Draft(
-                                    ah_agent_activity::read_draft(declaration, &rows),
+                                    composer_reading(Some(declaration), Some(&screen)),
                                 ));
                             }
                         }
@@ -15275,25 +15506,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
+        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
+        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
+        // flags are taken (`|`, not `||`), so neither is left set.
+        needs_redraw |= viewer_setup
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
+
         if needs_redraw {
+            frame_pacer.request();
+        }
+        if frame_pacer.take_if_due(std::time::Instant::now()) {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-                // While the terminal is still taking an earlier frame, skip
-                // this one: the next is drawn once it drains.
                 if let Some(relay) = live_relay.as_mut() {
-                    if relay.begin_draw() {
-                        if relay.take_full_redraw() {
-                            let _ = terminal.clear();
-                            // A refused frame may have carried a shape change.
-                            switchable.forget_cursor_shape();
-                        }
-                        let hold = relay.frame_hold();
-                        if let Err(e) =
-                            render_live_viewer(switchable, viewer_config, terminal, &hold)
-                        {
-                            error!("Failed to render viewer: {}", e);
-                            relay.frame_refused();
-                        }
-                    }
+                    draw_relayed_live_frame(switchable, viewer_config, terminal, relay, false);
                 }
             } else if record_mode == RecordMode::Overlay {
                 // Render the overlay viewer (headless mode with overlay active).
@@ -15314,6 +15540,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                 }
             }
+            // The interval to the next frame runs from the end of this one
+            // (see `crate::frame_pacer`).
+            frame_pacer.drawn(std::time::Instant::now());
+        }
+    }
+
+    // A frame still owed when the loop ended (paced, or deferred while the
+    // terminal took an earlier one) holds the agent's last output: draw it,
+    // so the screen the session leaves behind shows everything it printed.
+    if let (Some((switchable, viewer_config, terminal)), Some(relay)) =
+        (&mut viewer_setup, live_relay.as_mut())
+    {
+        if frame_pacer.due_at().is_some() || relay.redraw_deferred() {
+            draw_relayed_live_frame(switchable, viewer_config, terminal, relay, true);
         }
     }
 
@@ -15568,6 +15808,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
     }
+    // OpenTelemetry (M7): the resource sampler's last window, before the
+    // session ends.
+    if let Some(sampler) = resource_sampler.take() {
+        let _ = tokio::task::spawn_blocking(move || sampler.stop()).await;
+    }
     // OpenTelemetry (M3): the last turn and the session span end here, with
     // the session's cumulative prevented-halts count.
     if let Some(telemetry) = recorder_telemetry.as_ref() {
@@ -15682,7 +15927,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000,
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
             is_replay_mode: true,
         });
         // Initial active view resolved from the flag (both remain reachable at
@@ -15826,6 +16071,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             if let Some(client) = held_daemon_client {
                 let _ = client.close().await;
             }
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal_status_sink.as_ref() {
+                terminal.mark_handed_over();
+            }
             context
                 .finish_stand_down(last_emitted)
                 .context("writing the final manifest of a runner that stands down")?;
@@ -15836,8 +16085,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             return Ok(());
         };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
-            .await;
+        return conclude_native_handover(
+            context,
+            plan,
+            &leftovers,
+            held_daemon_client,
+            outcome,
+            terminal_status_sink.as_ref(),
+        )
+        .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -17271,11 +17527,11 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
         };
-        let close = palette_entries(&keymap, available)
+        let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
             .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
             .expect("the palette lists close session");
-        assert_eq!(close.keys, "Ctrl+^ F10");
+        assert_eq!(close.keys, "Ctrl+6 F10");
     }
 }
 
@@ -20109,6 +20365,7 @@ mod daemon_session_client_migration_tests {
             software: "claude".into(),
             recorder: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             own_exe: None,
             rollback: false,
         };
@@ -20120,9 +20377,25 @@ mod daemon_session_client_migration_tests {
             native_session_id: "native-1".into(),
             previous_agent: None,
         };
-        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
-            .await
-            .expect_err("a failed hand-over is an error");
+        let slot = super::RecorderTerminalStatus::default();
+        let error = super::conclude_native_handover(
+            &context,
+            &plan,
+            &[],
+            Some(forwarder),
+            outcome,
+            Some(&slot),
+        )
+        .await
+        .expect_err("a failed hand-over is an error");
+        // The rollback failed too, so the session ended: the launch hosting
+        // this runner keeps the terminal status `interrupted` and is not told
+        // the session went on under another runner.
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert!(
+            !slot.handed_over(),
+            "a failed rollback leaves no hand-over mark"
+        );
         let exit = error
             .downcast_ref::<crate::runner_handover::RunnerExit>()
             .expect("it ends the runner with EX_TEMPFAIL");
@@ -20688,6 +20961,158 @@ mod fm1_recorder_fusion_tests {
 #[cfg(all(test, unix))]
 mod passthrough_otel_tests;
 
+/// OpenTelemetry M7 on the foreground recorder (`execute`, `ah agent record`
+/// without `--passthrough`): it samples its recorded process's tree as the
+/// passthrough recorder does (`passthrough_otel_tests`, which holds the
+/// shared workload).
+///
+/// The one stand-in is the in-process OTLP collector (no network, no vendor
+/// account). The recorder's dependencies are the production headless ones
+/// (`ah_cli::tui::TuiArgs::get_headless_record_dependencies` builds the same
+/// set: an in-memory catalog, the local agent catalog, the null task
+/// manager), which a headless recording does not consult; the agent is a
+/// real shell under a real PTY, its work real processes and files.
+#[cfg(all(test, target_os = "linux"))]
+mod foreground_resource_sampler_tests {
+    use super::passthrough_otel_tests::m7::{
+        WRITTEN, busy_script, cpu_points, disk_backed_dir, io_bytes, peak,
+    };
+    use super::*;
+    use ah_otel::test_support::{OtlpHttpReceiver, TestLog};
+
+    /// The foreground recorder starts its agent under the command
+    /// supervisor by re-executing its own image (`/proc/self/exe` with
+    /// `ah_proc_contain::command_supervisor::ARGUMENT`), which here is this
+    /// test binary, not `ah`. So this binary serves that re-exec the way
+    /// `ah`'s `main` does — the production supervisor, before any runtime
+    /// thread starts — and exits with its code; in every other process it
+    /// does nothing.
+    #[ctor::ctor]
+    fn serve_the_command_supervisor_re_exec() {
+        match ah_proc_contain::command_supervisor::run_if_requested() {
+            Ok(Some(exit)) => std::process::exit(exit.code),
+            Ok(None) => {}
+            Err(error) => {
+                // The supervisor's stderr is the agent's terminal; there is
+                // no logger in this pre-main hook.
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "command supervisor: {error}");
+                std::process::exit(126);
+            }
+        }
+    }
+
+    async fn headless_record_dependencies() -> TuiDependencies {
+        let db_manager = ah_core::DatabaseManager::with_path("sqlite::memory:")
+            .await
+            .expect("in-memory database");
+        let registry = ah_core::RepositoryRegistry::new(
+            db_manager.database().clone(),
+            ah_core::RepositoryRegistryConfig::default(),
+        )
+        .expect("repository registry");
+        let workspace_files: Arc<dyn ah_core::WorkspaceFilesEnumerator> =
+            Arc::new(ah_core::EmptyWorkspaceFilesEnumerator);
+        TuiDependencies {
+            workspace_terms: Arc::new(ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(
+                &workspace_files,
+            ))),
+            workspace_files,
+            workspace_workflows: Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            task_manager: crate::acp_client::NullTaskManager::new(),
+            session_launcher: None,
+            repositories_enumerator: Arc::new(ah_core::LocalRepositoriesEnumerator::new(Arc::new(
+                registry,
+            ))),
+            branches_enumerator: Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager)),
+            agents_enumerator: Arc::new(ah_core::LocalAgentCatalog::new(
+                ah_core::LocalAgentCatalogConfig {
+                    executable_paths: vec![],
+                    health_check_timeout: Duration::from_secs(5),
+                    query_third_party_apis: false,
+                    cache_ttl: Duration::from_secs(300),
+                    experimental_features: vec![],
+                },
+            )),
+            settings: crate::settings::Settings::default(),
+            tui_config: Default::default(),
+            current_repository: None,
+            experimental_features: vec![],
+            terminal_config: None,
+            account_limits: None,
+            inbox: None,
+            account_picker: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector() {
+        let mut log = TestLog::new("foreground-recorder-resource-sampler");
+        let receiver = OtlpHttpReceiver::start().await;
+        let telemetry_emitter = super::passthrough_otel_tests::emitter(&receiver);
+        let dir = disk_backed_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("out.ahr");
+        let mut args = super::session_metadata_tests::minimal_record_args();
+        args.command = "/bin/sh".to_string();
+        args.args = vec!["-c".to_string(), busy_script(dir.path())];
+        args.headless = true;
+        args.out_file = Some(out_file.clone());
+        args.otel = Some(ah_recorder::telemetry::RecorderOtelSetup {
+            emitter: telemetry_emitter.clone(),
+            attributes: ah_recorder::telemetry::SessionAttributes {
+                session_id: Some("sess-fg".into()),
+                role: Some("implementer".into()),
+                ..Default::default()
+            },
+        });
+        let deps = headless_record_dependencies().await;
+        let recording = tokio::task::spawn_blocking(move || {
+            // The recorder is !Send; it runs on a thread of its own.
+            tokio::runtime::Handle::current().block_on(execute(deps, args))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(120), recording)
+            .await
+            .expect("the recorder exits")
+            .expect("recorder thread");
+        log.record("recorder result", &result);
+        result.expect("the foreground recording succeeds");
+        assert!(
+            telemetry_emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+
+        let cpu = cpu_points(&receiver, "sess-fg");
+        let written = io_bytes(&receiver, "sess-fg", "write");
+        let read = io_bytes(&receiver, "sess-fg", "read");
+        log.record("metrics", (&cpu, &written, &read));
+        assert!(peak(&cpu) > 0.0, "{cpu:?}");
+        let written = written.expect("ah.session.io.bytes write");
+        assert!(
+            written >= WRITTEN as f64,
+            "write bytes {written} < the {WRITTEN} bytes the grandchild wrote"
+        );
+        assert!(read.is_some(), "ah.session.io.bytes read");
+
+        // Negative control: the recorded terminal output is the child's,
+        // byte for byte (the PTY turns each newline into CR LF).
+        let output: Vec<u8> = ah_recorder::AhrReader::new(&out_file)
+            .and_then(|mut reader| reader.read_all_events())
+            .expect("read the recording")
+            .into_iter()
+            .filter_map(|event| match event {
+                ah_recorder::AhrEvent::Data { data, .. } => Some(data),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        log.record("terminal output", String::from_utf8_lossy(&output));
+        assert_eq!(String::from_utf8_lossy(&output), "m7-begin\r\nm7-end\r\n");
+    }
+}
+
 #[cfg(test)]
 mod native_session_lease_tests {
     //! The native-session ownership lease degrades on contention instead of
@@ -20811,6 +21236,68 @@ struct SessionStateFeed {
     /// Whether the ledger's classes have been made known: once the watcher
     /// follows the agent's main transcript (Session-Activity-States.md T0).
     classes_observed: bool,
+    /// What to write to the recording only, before the next events the feed
+    /// emits: each applied line's ledger projection, and the rebuild's
+    /// report (Session-Activity-States.md T10).
+    to_record: Vec<SessionEvent>,
+    /// The rebuild from the recording this runner continues could not be
+    /// read: the ledger's classes stay unobservable until the followed
+    /// transcript reaches a quiescent turn end (T10). `None` once they are
+    /// known, and for a runner whose rebuild is complete or that continues
+    /// nothing.
+    incomplete_rebuild: Option<IncompleteRebuild>,
+}
+
+/// What a runner whose ledger rebuild is incomplete watches for: the first
+/// turn end, once T0 holds, at which the ledger reports every class empty
+/// from this runner's own lines alone (Session-Activity-States.md T10, the
+/// manager's answer of 2026-11-14).
+struct IncompleteRebuild {
+    /// The ledger's classes as this runner's own lines report them: every
+    /// signal the feed applies, applied to a record that observes them all
+    /// from the start. The session's record cannot answer this, since an
+    /// unobservable class turns known on the first signal that reads it.
+    own_lines: ah_agent_activity::ActivityTracker,
+    /// Set by [`SessionStateFeed::observe_followed`] when T0 holds and every
+    /// watcher event has been applied, for the step it runs in to check the
+    /// turn end against the session's record.
+    check: bool,
+}
+
+impl IncompleteRebuild {
+    fn new() -> Self {
+        Self {
+            own_lines: ah_agent_activity::ActivityTracker::new(
+                ah_agent_activity::ClaudeTaskLedger::observability(),
+            ),
+            check: false,
+        }
+    }
+
+    /// Whether the ledger reports every class empty: no tool call,
+    /// sub-agent, Monitor, background command or wakeup open, nothing queued.
+    fn quiescent(&self) -> bool {
+        let record = self.own_lines.record();
+        [
+            &record.tool_executions,
+            &record.sub_agents,
+            &record.watchers,
+            &record.background,
+            &record.schedules,
+            &record.queued_input,
+        ]
+        .iter()
+        .all(|class| class.items().is_empty())
+    }
+}
+
+/// Whether `event` is written to the recording only, and never sent to the
+/// daemon or viewers: a transcript line's ledger projection and the ledger's
+/// rebuild report (Session-Activity-States.md T10).
+fn is_recording_only(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::SessionActivityObservation(observed)
+        if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
+            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -20842,15 +21329,22 @@ const SESSION_STATE_TICK_MS: u64 = 1_000;
 impl SessionStateFeed {
     /// The feed of a launch whose watcher runs (OD-19 (c) otherwise), given
     /// the watcher's flag that says it follows the agent's main transcript.
+    ///
+    /// `rebuild` is what a runner that continues a recording read of its
+    /// ledger (Session-Activity-States.md T10): the projections are replayed
+    /// into the ledger now, before any line of this runner's watcher. A
+    /// rebuild that could not be read keeps the classes unobservable until a
+    /// quiescent turn end ([`IncompleteRebuild`]).
     fn for_launch(
         agent_software: Option<&str>,
         followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        rebuild: Option<&crate::runner_adopt::LedgerRebuild>,
     ) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
         let followed = followed.filter(|_| claude)?;
-        Some(Self {
+        let mut feed = Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
@@ -20858,7 +21352,33 @@ impl SessionStateFeed {
             last_tick_ms: 0,
             followed,
             classes_observed: false,
-        })
+            to_record: Vec::new(),
+            incomplete_rebuild: None,
+        };
+        match rebuild {
+            None => {}
+            Some(crate::runner_adopt::LedgerRebuild::Read(projections)) => {
+                for (projection, recorded_at_ms) in projections {
+                    feed.ledger.replay_projection(projection, *recorded_at_ms);
+                }
+                // The lines were the previous runner's agent's, which has
+                // exited before this runner starts its own (T6).
+                feed.ledger.process_ended();
+                info!(
+                    projections = projections.len(),
+                    "rebuilt the task ledger from the recording this runner continues"
+                );
+                feed.to_record.push(SessionEvent::session_activity_observation(
+                    ah_agent_activity::LEDGER_REBUILT_EVENT,
+                    serde_json::json!({ "projections": projections.len() }).to_string(),
+                    session_state_clock_ms(),
+                ));
+            }
+            Some(crate::runner_adopt::LedgerRebuild::Unreadable(_)) => {
+                feed.incomplete_rebuild = Some(IncompleteRebuild::new());
+            }
+        }
+        Some(feed)
     }
 
     /// The signals of one watcher event. A record that holds several content
@@ -20874,10 +21394,24 @@ impl SessionStateFeed {
         if ah_agents::ClaudeCodeSessionWatcher::is_record_written_again(event) {
             return Vec::new();
         }
-        match (&event.raw_json, event.record_part) {
-            (Some(raw), 0) => self.ledger.raw_line_signals(raw, now_ms),
-            _ => Vec::new(),
+        let (Some(raw), 0) = (&event.raw_json, event.record_part) else {
+            return Vec::new();
+        };
+        let Ok(line) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Vec::new();
+        };
+        // What the ledger reads of the line goes to the recording, so a
+        // runner that continues it can rebuild the ledger (T10).
+        if let Some(projection) = ah_agent_activity::ledger_projection(&line) {
+            self.to_record.push(SessionEvent::session_activity_observation(
+                ah_agent_activity::LEDGER_LINE_EVENT,
+                projection.to_string(),
+                now_ms,
+            ));
         }
+        let sidechain =
+            line.get("isSidechain").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        self.ledger.signals(&line, sidechain, now_ms)
     }
 
     /// The clock signal, at most once per [`SESSION_STATE_TICK_MS`].
@@ -20897,11 +21431,19 @@ impl SessionStateFeed {
     /// line read before the watcher caught up is applied after. Until then
     /// (no transcript taken, or the resumed one left in the pre-spawn
     /// baseline) they stay unobservable, never empty.
+    ///
+    /// A runner whose rebuild is incomplete (T10) makes them known only at a
+    /// quiescent turn end, which the step this runs in checks against the
+    /// session's record ([`Self::step`]); here it only arms that check.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
         if self.classes_observed
             || !drained
             || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
         {
+            return Vec::new();
+        }
+        if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+            incomplete.check = true;
             return Vec::new();
         }
         self.classes_observed = true;
@@ -20917,7 +21459,7 @@ impl SessionStateFeed {
         now_ms: u64,
     ) -> Vec<SessionEvent> {
         let update = self.publisher.observe(tracker, now_ms);
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.to_record);
         if let Some(payload) = update.payload {
             events.push(SessionEvent::session_activity_observation(
                 ah_agent_activity::STATE_EVENT,
@@ -20968,9 +21510,54 @@ impl SessionStateFeed {
     ) -> Vec<SessionEvent> {
         let now_ms = session_state_clock_ms();
         for signal in signals(self, now_ms) {
+            if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+                incomplete.own_lines.apply(signal.clone());
+                // Nothing reads them; dropped so they do not accumulate.
+                let _ = incomplete.own_lines.take_discrepancies();
+            }
+            tracker.apply(signal);
+        }
+        if let Some(signal) = self.complete_at_quiescent_turn_end(tracker) {
             tracker.apply(signal);
         }
         self.publish(tracker, now_ms)
+    }
+
+    /// A turn boundary the caller applied to the session's record itself
+    /// (the passthrough recorder's hooks), for what a runner whose rebuild
+    /// is incomplete watches: the turn's end starts the T9 bound of the
+    /// input still queued, as it does in the session's record.
+    fn turn_boundary(&mut self, signal: &ah_agent_activity::Signal) {
+        if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+            incomplete.own_lines.apply(signal.clone());
+            let _ = incomplete.own_lines.take_discrepancies();
+        }
+    }
+
+    /// The ledger's classes as known, once, for a runner whose rebuild is
+    /// incomplete (T10): when [`Self::observe_followed`] armed the check in
+    /// this step (T0 holds, every event applied), the session's turn has
+    /// ended, and this runner's own lines leave every class empty.
+    fn complete_at_quiescent_turn_end(
+        &mut self,
+        tracker: &ah_agent_activity::ActivityTracker,
+    ) -> Option<ah_agent_activity::Signal> {
+        let incomplete = self.incomplete_rebuild.as_mut()?;
+        if !std::mem::take(&mut incomplete.check)
+            || tracker.record().turn != ah_agent_activity::Turn::Ended
+            || !incomplete.quiescent()
+        {
+            return None;
+        }
+        self.incomplete_rebuild = None;
+        self.classes_observed = true;
+        info!(
+            "the ledger rebuild was incomplete; the followed transcript reached a quiescent turn \
+             end, so the ledger's classes are known from here"
+        );
+        Some(ah_agent_activity::Signal::ClassesObserved(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        ))
     }
 }
 
@@ -20981,6 +21568,7 @@ async fn forward_state_feed_events(
     emitted: Vec<SessionEvent>,
 ) {
     for event in emitted {
+        let events = events.filter(|_| !is_recording_only(&event));
         if let Err(error) = forward_passthrough_activity(feed, events, event).await {
             warn!(%error, "Failed to forward the session's activity state");
         }
@@ -21231,9 +21819,9 @@ mod activity_wiring_tests {
     #[test]
     fn the_state_feed_observes_the_ledger_classes_once_the_transcript_is_followed() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        assert!(SessionStateFeed::for_launch(Some("claude"), None).is_none());
+        assert!(SessionStateFeed::for_launch(Some("claude"), None, None).is_none());
         let followed = std::sync::Arc::new(AtomicBool::new(false));
-        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()))
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()), None)
             .expect("Claude Code with a watcher has a feed");
         let mut tracker =
             ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
@@ -21265,6 +21853,271 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
+    /// A runner that continues a recording (Session-Activity-States.md T10):
+    /// one whose rebuild could not be read does not make the ledger's classes
+    /// known once its watcher follows the transcript (only at a quiescent turn
+    /// end, tested below); one that rebuilt
+    /// reports it to the recording only, and makes them known as T0 says.
+    #[test]
+    fn a_continuing_runners_state_feed_waits_for_its_rebuild() {
+        use std::sync::atomic::AtomicBool;
+        let observes = |feed: &mut SessionStateFeed| {
+            feed.observe_followed(true)
+                .iter()
+                .any(|signal| matches!(signal, ah_agent_activity::Signal::ClassesObserved(_)))
+        };
+        let followed = std::sync::Arc::new(AtomicBool::new(true));
+
+        let unreadable = crate::runner_adopt::LedgerRebuild::Unreadable("truncated".into());
+        let mut feed =
+            SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()), Some(&unreadable))
+                .expect("a feed");
+        assert!(
+            !observes(&mut feed),
+            "an unreadable rebuild keeps the classes unobservable"
+        );
+
+        let projection = ah_agent_activity::ledger_projection(&serde_json::json!({
+            "type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Monitor", "input": {}}]}
+        }))
+        .expect("projected");
+        let read = crate::runner_adopt::LedgerRebuild::Read(vec![(projection, 1)]);
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), Some(&read))
+            .expect("a feed");
+        let tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        let emitted = feed.publish(&tracker, 2);
+        let rebuilt: Vec<&SessionEvent> = emitted
+            .iter()
+            .filter(|event| {
+                matches!(event, SessionEvent::SessionActivityObservation(o)
+                if o.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
+            })
+            .collect();
+        assert_eq!(
+            rebuilt.len(),
+            1,
+            "the rebuild is reported once: {emitted:?}"
+        );
+        assert!(is_recording_only(rebuilt[0]), "to the recording only");
+        assert!(
+            observes(&mut feed),
+            "rebuilt and followed: the classes become known"
+        );
+    }
+
+    /// A runner whose rebuild could not be read (Session-Activity-States.md
+    /// T10, the manager's answer of 2026-11-14), driven as the recorders
+    /// drive it: transcript lines and turn boundaries, then the watcher
+    /// loop's T0 check.
+    struct ContinuingRunner {
+        feed: SessionStateFeed,
+        tracker: ah_agent_activity::ActivityTracker,
+        followed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The native recorder applies a hook's boundary through the feed's
+        /// step; the passthrough one applies it to the record itself.
+        native: bool,
+    }
+
+    impl ContinuingRunner {
+        fn new(native: bool) -> Self {
+            let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let unreadable = crate::runner_adopt::LedgerRebuild::Unreadable("cut".into());
+            let feed = SessionStateFeed::for_launch(
+                Some("claude"),
+                Some(followed.clone()),
+                Some(&unreadable),
+            )
+            .expect("a feed");
+            let tracker =
+                ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+            Self {
+                feed,
+                tracker,
+                followed,
+                native,
+            }
+        }
+
+        fn line(&mut self, line: serde_json::Value) {
+            let raw = line.to_string();
+            self.feed.step(&mut self.tracker, |feed, now_ms| {
+                feed.ledger.raw_line_signals(&raw, now_ms)
+            });
+        }
+
+        /// A turn boundary as each recorder applies a hook's: the native one
+        /// as a signal of the feed's step; the passthrough one to the record,
+        /// then a step that hands the feed the boundary.
+        fn hook(&mut self, signal: ah_agent_activity::Signal) {
+            if self.native {
+                self.feed.step(&mut self.tracker, |_, _| vec![signal]);
+            } else {
+                self.tracker.apply(signal.clone());
+                self.feed.step(&mut self.tracker, |feed, _| {
+                    feed.turn_boundary(&signal);
+                    Vec::new()
+                });
+            }
+        }
+
+        /// The clock, `ahead_ms` past the session-state clock.
+        fn tick_ahead(&mut self, ahead_ms: u64) {
+            let now_ms = session_state_clock_ms() + ahead_ms;
+            self.feed.step(&mut self.tracker, |_, _| {
+                vec![ah_agent_activity::Signal::Tick { now_ms }]
+            });
+        }
+
+        fn turn_end(&mut self) {
+            self.hook(ah_agent_activity::Signal::Parked(
+                ah_agent_activity::ParkKind::TurnEnded,
+            ));
+        }
+
+        /// The watcher loop's tick: T0's check, every event applied.
+        fn check(&mut self, drained: bool) {
+            self.feed.step(&mut self.tracker, |feed, _| feed.observe_followed(drained));
+        }
+
+        /// Whether the classes the ledger alone reads are known: the two no
+        /// line of these tests touches.
+        fn known(&self) -> bool {
+            let record = self.tracker.record();
+            [&record.sub_agents, &record.schedules]
+                .iter()
+                .all(|class| matches!(class, ah_agent_activity::Observed::Known(_)))
+        }
+    }
+
+    fn monitor_started(id: &str) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_m", "name": "Monitor",
+                 "input": {"command": "tail -f build.log"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_m", "content": "started"}]},
+             "toolUseResult": {"taskId": id, "persistent": true}}),
+        ]
+    }
+
+    fn task_stopped(id: &str) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_s", "name": "TaskStop",
+                 "input": {"task_id": id}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_s", "content": "stopped"}]}}),
+        ]
+    }
+
+    /// T10 with T9: input left queued at a turn end keeps an incomplete
+    /// rebuild unobservable until the T9 bound counts it taken, which needs
+    /// the turn end to reach what the feed watches on both recorders (review
+    /// finding: the passthrough recorder's hooks did not).
+    #[test]
+    fn an_incomplete_rebuild_is_known_once_queued_input_counts_as_taken() {
+        for native in [false, true] {
+            let mut run = ContinuingRunner::new(native);
+            run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.hook(ah_agent_activity::Signal::TurnStarted);
+            run.line(serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue", "content": "and the docs"
+            }));
+            run.turn_end();
+            run.check(true);
+            assert!(
+                !run.known(),
+                "input is queued at the turn end (native: {native})"
+            );
+            run.tick_ahead(ah_agent_activity::QUEUED_INPUT_TAKEN_AFTER_STOP_MS * 2);
+            run.check(true);
+            assert!(
+                run.known(),
+                "the queued input counts as taken (T9) (native: {native}): {:?}",
+                run.tracker.record()
+            );
+        }
+    }
+
+    /// T10: an incomplete rebuild is unobservable only until the followed
+    /// transcript reaches a quiescent turn end, and known from there on. Not
+    /// before T0 holds, nor while lines wait to be applied.
+    #[test]
+    fn an_incomplete_rebuild_is_known_from_a_quiescent_turn_end() {
+        for native in [false, true] {
+            incomplete_rebuild_known_from_a_quiescent_turn_end(native);
+        }
+    }
+
+    fn incomplete_rebuild_known_from_a_quiescent_turn_end(native: bool) {
+        let mut run = ContinuingRunner::new(native);
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.turn_end();
+        run.check(true);
+        assert!(!run.known(), "the watcher follows no transcript yet (T0)");
+
+        run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+        run.check(false);
+        assert!(!run.known(), "lines are still waiting to be applied");
+
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.check(true);
+        assert!(!run.known(), "the turn runs");
+
+        run.turn_end();
+        run.check(true);
+        assert!(
+            run.known(),
+            "a turn end with nothing open makes the classes known: {:?}",
+            run.tracker.record()
+        );
+        assert_eq!(
+            run.tracker.record().sub_agents,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.check(true);
+        assert!(run.known(), "and they stay known");
+    }
+
+    /// T10: a turn end with a task the ledger read still open leaves an
+    /// incomplete rebuild unobservable; the next turn end after the task
+    /// ends makes it known.
+    #[test]
+    fn an_incomplete_rebuild_stays_unknown_at_a_turn_end_with_a_task_open() {
+        for native in [false, true] {
+            incomplete_rebuild_unknown_with_a_task_open(native);
+        }
+    }
+
+    fn incomplete_rebuild_unknown_with_a_task_open(native: bool) {
+        let mut run = ContinuingRunner::new(native);
+        run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        monitor_started("bmon1").into_iter().for_each(|line| run.line(line));
+        run.turn_end();
+        run.check(true);
+        assert!(!run.known(), "a Monitor runs at the turn end");
+
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        task_stopped("bmon1").into_iter().for_each(|line| run.line(line));
+        run.check(true);
+        assert!(!run.known(), "the turn runs");
+        run.turn_end();
+        run.check(true);
+        assert!(
+            run.known(),
+            "the Monitor ended: this turn end is quiescent: {:?}",
+            run.tracker.record()
+        );
+        assert_eq!(
+            run.tracker.record().watchers,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
     }
 
     /// A hook boundary reaches the record of an agent without the state feed
@@ -21456,5 +22309,94 @@ mod deep_research_event_tests {
                 "{missing:?}"
             );
         }
+    }
+}
+
+/// The recorder's mapping of spend signals to session events (Spend
+/// Circuit-Breakers M3, Deliverable 3): a soft-threshold signal becomes
+/// `SessionEvent::SpendWarning` with the signal's fields, and the breaker-armed
+/// signal becomes `SessionEvent::BudgetCircuitBreakerTripped` (M5).
+#[cfg(test)]
+mod spend_signal_tests {
+    use super::*;
+    use ah_core::expected_events_client::SpendSignalData;
+
+    fn signal(kind: u8) -> SpendSignalData {
+        SpendSignalData {
+            session_id: b"ses-recorder".to_vec(),
+            kind,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 240_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_999,
+        }
+    }
+
+    #[test]
+    fn a_soft_threshold_signal_maps_to_spend_warning() {
+        match session_event_from_spend_signal(&signal(0)) {
+            Some(SessionEvent::SpendWarning(event)) => {
+                assert_eq!(event.scope, b"role:implementer".to_vec());
+                assert_eq!(event.window, b"per_branch".to_vec());
+                assert_eq!(event.unit, b"usd".to_vec());
+                assert_eq!(event.limit, 300_000);
+                assert_eq!(event.spent, 240_000);
+                assert_eq!(event.soft_warn_percent, 80);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected SpendWarning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_breaker_armed_signal_maps_to_budget_circuit_breaker_tripped() {
+        let mut tripped = signal(1);
+        tripped.spent = 300_400;
+        match session_event_from_spend_signal(&tripped) {
+            Some(SessionEvent::BudgetCircuitBreakerTripped(event)) => {
+                let pause = event.budget_pause();
+                assert_eq!(pause.scope, "role:implementer");
+                assert_eq!(pause.window, "per_branch");
+                assert_eq!(pause.unit, "usd");
+                assert_eq!(pause.limit_value, 300_000);
+                assert_eq!(pause.spent_value, 300_400);
+                assert_eq!(pause.tripped_at_ms, 1_800_000_000_999);
+                // A quarter of the cap above what was spent.
+                assert_eq!(pause.suggested_top_up, 400 + 75_000);
+                assert_eq!(event.hard_limit_percent, 100);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_retry_writes_no_second_trip_for_the_same_ceiling() {
+        let mut dedupe = BudgetTripDedupe::default();
+        let trip = |limit: u64, at_ms: u64| {
+            let mut tripped = signal(1);
+            tripped.limit = limit;
+            tripped.spent = 300_400;
+            tripped.recorded_at_ms = at_ms;
+            session_event_from_spend_signal(&tripped).expect("a trip event")
+        };
+        assert!(dedupe.admits(&trip(300_000, 1_800_000_000_999)));
+        // The agent's retries are refused against the same ceiling.
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_001_999)));
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_060_000)));
+        // An approval raised the ceiling: a trip of the raised one is new.
+        assert!(dedupe.admits(&trip(400_000, 1_800_000_120_000)));
+        // Warnings are never held back.
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
+    }
+
+    #[test]
+    fn an_unknown_spend_signal_kind_writes_no_session_event() {
+        assert!(session_event_from_spend_signal(&signal(7)).is_none());
     }
 }

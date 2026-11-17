@@ -88,6 +88,14 @@ pub struct RegistryAccountMeta {
     pub created: DateTime<Utc>,
     /// The origin's account status.
     pub status: AccountStatus,
+    /// The account's standing record (`specs/Account-Onboarding.md` § The
+    /// standing record): the field that carries it between devices. Absent
+    /// in an older release's write and for an account whose standing is
+    /// `active` with no source; every site that meets two copies merges
+    /// them with [`crate::standing::merge_standing`]
+    /// ([`RegistryVaultPayload::absorb_standing`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<crate::standing::AccountStanding>,
 }
 
 /// The sealed plaintext of a registry credential vault object.
@@ -170,6 +178,7 @@ impl RegistryVaultPayload {
                 browser_profile: account.browser_profile.clone(),
                 created: account.created,
                 status: account.status.clone(),
+                standing: account.standing.clone().filter(|standing| !standing.is_default()),
             },
             credential,
             last_refresh,
@@ -258,6 +267,11 @@ impl RegistryVaultPayload {
         if !crate::vault_account::same_entry_meta(self.entry.as_ref(), other.entry.as_ref()) {
             return false;
         }
+        // The standing is the account's own, shared state (not derived), so
+        // a changed record must be sealed again, tombstone or not.
+        if self.standing() != other.standing() {
+            return false;
+        }
         if self.tombstone || other.tombstone {
             return self.tombstone == other.tombstone
                 && self.account.name == other.account.name
@@ -270,6 +284,23 @@ impl RegistryVaultPayload {
             && self.account.aliases == other.account.aliases
             && self.account.credential_kind == other.account.credential_kind
             && self.credential == other.credential
+    }
+
+    /// The standing record this envelope carries (the default, `active`
+    /// with no source, when it carries none).
+    pub fn standing(&self) -> crate::standing::AccountStanding {
+        self.account.standing.clone().unwrap_or_default()
+    }
+
+    /// Merge `other` (another copy of the account's record: the registry's,
+    /// or a concurrent envelope's) into this envelope's record with the one
+    /// merge rule ([`crate::standing::merge_standing`]). Returns whether the
+    /// record changed.
+    pub fn absorb_standing(&mut self, other: Option<&crate::standing::AccountStanding>) -> bool {
+        let merged = crate::standing::merge_standing(self.account.standing.as_ref(), other);
+        let changed = merged != self.account.standing;
+        self.account.standing = merged;
+        changed
     }
 
     /// Whether the sealed credential is a **rotating** OAuth credential: its
@@ -331,6 +362,8 @@ impl RegistryVaultPayload {
             // never part of the synced credential.
             note: None,
             note_at_ms: None,
+            // The standing is the account's, shared through the vault.
+            standing: self.account.standing.clone(),
         }
     }
 }

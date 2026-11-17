@@ -30,6 +30,34 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
 2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
 
+### Session ids
+
+ACP lets the agent choose a session's id: the `sessionId` of the
+`session/new` response is the agent's
+([Session Setup](https://agentclientprotocol.com/protocol/session-setup#creating-a-session),
+`NewSessionResponse` in the [schema](https://agentclientprotocol.com/protocol/schema#newsessionresponse)).
+An ACP server pools adapter processes and serves several clients' sessions
+from one adapter, so it gives each client a session id of its own, unique
+across the server, and keeps the adapter's id behind it:
+
+- The server answers the client's `session/new` with its own id, and offers
+  that id to the adapter in `params._meta.sessionId`. An adapter may adopt it
+  (Agent Harbor's `mock-agent` does) or choose its own (`claude-agent-acp`
+  ignores `_meta.sessionId`); both are served.
+- The server keeps, per adapter process, a two-way map from each client-facing
+  id to the id the adapter's `session/new` response returned. It learns the
+  adapter's id while reading that response, before any later message of the
+  adapter, so an update the adapter sends right after it is delivered.
+- Every message forwarded to the adapter carries the adapter's id in
+  `params.sessionId` (`session/prompt`, `session/cancel`, `session/set_mode`,
+  `session/set_model`, `session/set_config_option`, and any other
+  session-scoped method), and every message forwarded to the client carries
+  the client-facing id in `params.sessionId` or `result.sessionId`
+  (`session/update`, `session/request_permission`, `fs/*`, `terminal/*` and
+  responses). When the adapter adopted the offered id the two are equal.
+- A message the adapter sends for an id no session of that adapter maps to is
+  dropped and logged ("message for unknown session").
+
 ### Credentials
 
 Approved 2026-11-12 by Zahary Karadjov (the operator's answer to VMP-M5 Q11:
@@ -97,14 +125,14 @@ access token only, never the refresh token; an agent whose carrier is a
 projection home (`CODEX_HOME`, `GROK_HOME`) shares that home with every other
 launch of the account on the host, so a token one of them refreshes is the
 token the next reads, as for host-home launches. In remote mode the relay is the
-adapter's wrapper process, so it lives exactly as long as the pooled adapter.
+adapter's wrapper process, so it lives exactly as long as the pooled adapter. How long a pooled
+adapter lives is specified in [§ Adapter Process Lifetime](#adapter-process-lifetime).
 
-**Proposed, awaiting the operator's approval:** a server's startup model
+**Approved 2026-11-13 by Zahary Karadjov:** a server's startup model
 probe (`initialize` and `session/new` only, no prompt) consumes no quota and
-runs its adapter without an account, with the server's own environment. The
-approved text above admits no such exception; until it is decided, this is
-how the access-point loop behaves today, and it is recorded as an open point
-of `issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org`.
+runs its adapter without an account, with the server's own environment. This
+is the one exception to the rule above that selection runs before any
+third-party agent process starts.
 
 **Selection failure.** A selection that fails (a refused capture session, a
 policy that leaves no permitted account, an unreadable named account) fails
@@ -161,9 +189,160 @@ the `session/new` with the selection's error, and no adapter is started.
   [Auto-Daemonization](Auto-Daemonization.md). On idle timeout or graceful
   shutdown, the daemon also performs the ACP-specific teardown below.
 - On client disconnect or idle timeout:
-  - All sandboxed terminals/processes for the session are terminated.
+  - All sandboxed terminals/processes for the session are terminated. The
+    session's adapter process is shared and is not ended with one session;
+    it is retired when it has had no session for its idle timeout, and on
+    every stop of the server
+    ([§ Adapter Process Lifetime](#adapter-process-lifetime)).
   - `cleanup_prepared_workspace` is called with the stored `cleanup_token`.
   - UDS/WebSocket listeners are closed; stale sockets are removed on next launch.
+
+---
+
+## Adapter Process Lifetime
+
+**Approved 2026-11-15 by Zahary Karadjov.** The operator's decision, quoted:
+
+> Adapter-lifetime rule: approved, including idle retire ('approved
+> 2026-11-15 by Zahary Karadjov'):
+>
+> 1. an access point stops its adapters' process groups on any orderly stop;
+> 2. adapters end within bounded time if the access point is killed;
+> 3. an idle adapter with no sessions is retired.
+
+The values, the one scope limit and the self-exit rule marked _Approved
+2026-11-15 by Zahary Karadjov_ below were this section's own choices,
+confirmed by the operator separately; everything else is the approved rule
+made precise.
+
+An **access point** is the ACP server loop of `ah agent access-point` and of
+`ah server start` (which runs the same loop beside the unified runtime, with
+`--fleet-listen`). It owns the lifetime of every **adapter** it starts: the
+pooled agent process of [§ Credentials](#credentials) (`claude-agent-acp`,
+`codex-acp`, an ACP-capable agent named by `--acp-agent-cmd`). No adapter
+outlives its access point, and none is kept running for nothing.
+
+**The adapter's process group.** Each adapter is started as the leader of a
+process group of its own, because adapters are frequently distribution
+wrappers whose payload (Claude Code under `claude-agent-acp`) reparents away
+from the direct child. The access point keeps the group's registration with
+the adapter for the adapter's whole life. "Retiring an adapter" always means
+retiring that group, in this order: the escalation an ACP client applies to
+its agent ([REST-Service/API.md § Task-level Pause / Resume / Stop](REST-Service/API.md#task-level-pause--resume--stop),
+steps 3–4), preceded by the closing of the adapter's input and a grace for it
+(steps 1–2), because an adapter that ends on end of input disposes of its
+sessions cleanly and needs no signal:
+
+1. close the adapter's standard input (the client's goodbye);
+2. up to **2 s** (_Approved 2026-11-15 by Zahary Karadjov_) for the leader to exit on its own. An adapter
+   that ends its sessions on end of input, as `claude-agent-acp` 0.52.0 does
+   (0.5 s, measured), is not signalled at all;
+3. `SIGTERM` to the group, then up to **1 s** for the leader to exit;
+4. `SIGKILL` to the group, unconditionally, since a leader that exited may
+   have left a payload behind.
+
+A retirement therefore ends within about 3 s of its start, whether the
+adapter is busy in a tool call or a streaming response, never reads its
+closed input, or ignores `SIGTERM`. A process that leaves the adapter's group
+(`setsid`, `setpgid`) is outside this guarantee, as for an ACP client
+([Agent-Anti-Halting.md § Platform Capability Tiers](Agent-Anti-Halting.md)).
+The access point signals only groups it started: never anything found by
+name or pattern.
+
+**1. Orderly stop.** On every orderly stop the access point retires all its
+adapters, concurrently, and exits only once they are gone:
+
+- `ah agent access-point` (without `--fleet-listen`) handles `SIGTERM`,
+  `SIGINT` and `SIGHUP` (Ctrl-C on Windows): it stops accepting ACP
+  connections, retires its adapters, releases their credential projections
+  ([§ Credentials](#credentials)) and exits with status 0. A signal the
+  process inherited as ignored (`nohup`'s `SIGHUP`, a background job's
+  `SIGINT`) stays ignored.
+- `ah server start` retires its adapters as soon as `SIGTERM`, `SIGINT` or
+  `SIGHUP` arrives, while its unified runtime performs the
+  [graceful shutdown](Auto-Daemonization.md#graceful-shutdown), and again
+  (finding nothing left) after any other end of that runtime. `SIGHUP` stops
+  the server exactly as `SIGTERM` does.
+- The stop also waits for retirements that began before it outside the
+  stop (an idle retirement, the retirement of an adapter whose process
+  exited).
+- No adapter is started once the stop has begun; a session whose adapter
+  was still starting is refused and its adapter retired. That retirement
+  may finish after the access point has exited, by the adapter's group
+  watchdog (part 2), within the same bound.
+
+**2. Killed access point.** An access point killed by `SIGKILL` or a crash
+runs no code, so each adapter's group carries its own **group watchdog**: a
+small process the access point starts right after the adapter, from its own
+executable (a private re-exec, as the plugin host's reaper is), which joins
+the adapter's group. Its standard input is a pipe whose write end only the
+access point holds. When the access point dies the kernel closes that end,
+and on end of file the watchdog retires its own group (steps 2–4 above,
+signalling only its own group); it also checks once a second that its parent
+is still the access point, which bounds the detection if a copy of the pipe
+leaked into another child. Every adapter of a killed access point therefore
+ends within **4 s** of the kill (about 3 s of retirement and at most 1 s of
+detection), whether or not it reads its closed input.
+
+The watchdog is armed before the session that started the adapter is
+answered; an adapter whose watchdog cannot be started or armed is retired at
+once and its session fails. A watchdog keeps the group's ID reserved while it
+lives, so the group is signalled safely even after the leader has been
+reaped. An orderly retirement goes through the watchdog too (the access point
+closes the pipe and waits); if the watchdog does not finish within the
+bound, the access point signals the group itself.
+
+Rejected mechanisms, for the record: Linux's `PR_SET_PDEATHSIG` fires on the
+death of the _thread_ that started the child and reaches one process, not the
+group, and macOS has no equivalent; a supervisor (systemd
+`KillMode=control-group`, launchd) contains only installs that run under one,
+and an ad-hoc `ah agent access-point` has none; a ledger cleaned at the next
+start bounds the leak by the next start, not in time; and the adapter's own
+reaction to end of input is adapter-dependent, which is what this rule
+removes.
+
+**3. Idle retire.** An adapter is **idle** while it serves no session: the
+last of its sessions left (it was cleaned up as stale, or rolled back) and
+none joined since. A session counts from the moment it is assigned to the
+adapter in `session/new`. When the last session leaves, a timer starts; if
+it expires with the adapter still idle, the adapter is removed from the pool
+and retired. A session that joins during that window cancels it, and the
+window starts in full when that session leaves in turn. The decision and
+every join are serialized (the pool's spawn lock), so a session joins either
+before the decision, and keeps the adapter, or after it, and starts a fresh
+adapter for its account. The timeout is **600 s** (_Approved 2026-11-15 by Zahary Karadjov_: the value the
+pool has carried, unused, since it was written), overridable per process with
+`AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS` (whole seconds; tests use short
+windows). A session is stale after **300 s** without client activity (the
+value it has always had); stale sessions are looked for every minute, or as
+often as that timeout when it is shorter.
+`AH_ACCESS_POINT_SESSION_IDLE_TIMEOUT_SECS` overrides it as a test hook only,
+so a test can make a session leave its adapter in seconds; it is not an
+operator setting.
+
+_Approved 2026-11-15 by Zahary Karadjov:_ an adapter whose process exits on
+its own is removed from the pool, so the next session of its account starts a fresh one, and its group is retired,
+which ends whatever its exited leader left behind.
+
+**Hot upgrade.** A hot upgrade of `ah server start`
+([Auto-Daemonization.md](Auto-Daemonization.md), `--upgrade-from`) hands the
+successor the listening sockets and the PID file, not the adapters: an
+adapter's only connection is a pair of pipes to the predecessor process, which
+cannot be transferred, and its sessions end with the predecessor's ACP
+connections. The predecessor is asked to drain with `SIGTERM`, so it retires
+its adapters (an orderly stop) concurrently with its drain; the successor
+starts fresh adapters on demand. Retiring them takes at most about 3 s, well
+inside the predecessor's 15 s shutdown deadline, and if that deadline cuts the
+predecessor short its adapters' watchdogs retire them as for a killed access
+point. The successor's adapters are its own children in groups it started,
+which the predecessor never signals.
+
+**Platform scope.** The rule holds on Linux and macOS. _Approved 2026-11-15 by Zahary
+Karadjov: Windows is deferred._ Windows has no process groups and the process-group module does
+not support it: there an orderly stop or idle retirement closes the adapter's
+input only, and a killed access point's adapters are not ended. The Windows
+equivalent (a kill-on-close Job object per adapter, which would cover all
+three parts) needs the operator's decision before it is specified.
 
 ---
 

@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod access_point;
+pub(crate) mod access_point_session_ids;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
 #[cfg(unix)]
 pub mod background;
 pub mod branch;
+pub mod cloud_callbacks;
+pub mod cloud_image_task_backend;
 pub mod cloud_vm_session_launcher;
 pub mod command;
 pub mod command_dispatch_worker;

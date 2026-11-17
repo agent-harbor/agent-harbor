@@ -43,7 +43,9 @@ How it is implemented: the macOS arm of `ah agent start` calls the same
 `bind_supervisor_notify_endpoint` as the Linux arm, before it removes the
 coordinates from the environment the agent inherits; the profile allows
 connecting to exactly the endpoint's socket (as given and canonical,
-`allow_unix_socket`); `ah`, which waits for the agent as its stand-in
+`allow_unix_socket`) and denies every write in the socket's directory
+(`LauncherConfig::deny_write`, added 2026-11-14), so the agent cannot replace
+the socket with a listener of its own; `ah`, which waits for the agent as its stand-in
 (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
 agent ends.
 
@@ -379,10 +381,11 @@ agent's version-pinned capability model (see
 Some third-party agents stop on a confirmation screen of their own before a
 destructive removal, and Agent Harbor can answer one — but only under the gate
 [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) § "Auto-accepting safety
-prompts" states: the `safety-prompts` auto-answer category named explicitly, a
-veto-live session, and a filesystem sandbox that keeps the host's root and home
-read-only. When the gate is not met the prompt parks as an Input-Required
-question, and `safety.prompt.parked` is what makes that park visible.
+prompts" states: the `safety-prompts` auto-answer category on — which is its
+default — a veto-live session, and a session whose writes are confined to its
+own branch/overlay filesystem. When the gate is not met the prompt parks as an
+Input-Required question, and `safety.prompt.parked` is what makes that park
+visible.
 
 It belongs in this class, not in class 2, because it is a halt: the session has
 stopped making progress, the substrate has just established that it will not be
@@ -1124,7 +1127,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -1313,9 +1316,11 @@ own, or no capture wrapper can be built
 A session outside any proxy is not bootstrapped. That is the boundary of
 this mechanism, not unfinished work: next-turn TUI injection (M6, § "TUI
 injection") is the delivery path for sessions without a proxy. Inside a proxied session the
-bootstrap still needs the agent to offer the tool. The provider gates Claude
-Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
-off the tool is neither declared nor announced. Tool search deferring it is no
+bootstrap still needs the agent to offer the tool. Through claude-code 2.1.309
+the provider gates Claude Code's `Monitor` server-side (`tengu_amber_sentinel`,
+default off). With the gate off the tool is neither declared nor announced. From
+2.1.310 there is no gate: the tool is enabled wherever Claude Code has a shell.
+Tool search deferring it is no
 obstacle (§ "Background stream-watching tools (M9)"). An agent with no
 qualifying tool has nothing to call.
 
@@ -1916,7 +1921,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -1924,8 +1929,10 @@ the shipped bundle at the version the dev shell pins:
 | opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
 | Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
 
-Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
-off). A verified version is therefore necessary but not sufficient: the proxy
+Through 2.1.309 Claude Code's `Monitor` is gated server-side
+(`tengu_amber_sentinel`, default off); 2.1.310 removed the gate, leaving the
+tool enabled wherever Claude Code has a shell. A verified version is necessary
+but not sufficient: the proxy
 bootstraps only a request that offers the tool. When tool search is on, Claude
 Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
 the model loads it, and only its name is listed in the deferred-tool
@@ -1935,7 +1942,7 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
 proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
@@ -2120,6 +2127,20 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
   installing the hook, when no enclosing launcher handed it one, and a monitor
   endpoint for every session it sandboxes (§ "Active Proxy delivery").
+- **`ah sandbox`'s macOS arm**, under its Seatbelt approach (approach 2, the
+  default), hosts the same four endpoints for a declared session and hands
+  them down under the same names. It waits for the workload as its stand-in
+  (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so the endpoints live as long
+  as the workload. The profile admits a connect to exactly each socket and
+  carries each endpoint's directory in read-only: Seatbelt denies every write
+  under it and pins its ancestors against renaming
+  (`ah_sandbox_macos::SbplBuilder::deny_write_subpath`), so the workload can
+  connect but cannot unlink the socket and bind a listener in its place,
+  although the sockets sit under the `TMPDIR` the profile otherwise lets it
+  write. `ah agent start`'s macOS arm carries its endpoints' directories the
+  same way. The chroot approach (approach 1) binds none: its daemon `chroot`s
+  the workload away from every host socket and its profile does not hide the
+  database, so its readers keep the database route.
 
 The endpoint is dropped, closing the socket and removing its directory, when
 its host's launch returns.
@@ -2201,14 +2222,13 @@ write to the ledger from inside any sandbox. `ah agent start`'s macOS
 (Seatbelt) arm does the same: it runs the agent as its child under the profile
 (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so it binds the hook's, the
 Active Proxy note's and the session's own monitor's endpoints outside the
-profile, admits a connect to exactly each socket, and closes them when the
-agent ends; the profile hides the daemon database
+profile, admits a connect to exactly each socket, carries each socket's
+directory in read-only (§ "Who hosts it"), and closes them when the agent
+ends; the profile hides the daemon database
 (Local-Sandboxing-on-macOS.md §5.2). A launch that builds no local sandbox and
 is handed no endpoint binds none: unsandboxed, a container or VM sandbox, or
 the Windows arm. Its arm `exec`s the agent or does not outlive it. Its hook
-keeps the database route, which those configurations grant the agent, except
-`ah sandbox`'s macOS arm, which hides the database and hosts nothing
-(§ "Implementation gap").
+keeps the database route, which those configurations grant the agent.
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
 `component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
@@ -2582,7 +2602,7 @@ without a proxy (`NotificationCapability::delivery_tier(false)`):
 
 | Agent       | Verified versions                              | Tier               | Boundary the recorder observes                                                                                                                                  |
 | ----------- | ---------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | 2.1.140..=2.1.300                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
+| Claude Code | 2.1.140..=2.1.312                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
 | Codex       | 0.154.0..=0.162.1                              | `inject-mid-turn`  | none needed: the composer's submit key steers a running turn (`turn/steer`) or starts one                                                                       |
 | Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.66.0-nightly)       | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
 | Qwen Code   | 0.14.5..=0.23.4                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure` in `~/.qwen/settings.json`                                                                                           |
@@ -2835,14 +2855,12 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- `ah sandbox`'s macOS (Seatbelt) arm hosts no drain endpoint. It hides the
-  daemon database (SDS1), so the hook, the Active Proxy note and the own
-  monitor of a session it sandboxes on macOS have no route to their queue; the
-  monitor refuses with the reason (§ "The command"). `ah agent start`'s
-  Seatbelt arm hides Agent Harbor's state and hosts all three endpoints
-  (§ "The drain endpoint", "In both postures"), so an `ah <agent>` launch is
-  not affected; `ah sandbox --session-id` closes it when its macOS arm binds
-  the endpoints the Linux arm binds (`bind_sandbox_drain_endpoints`).
+- The macOS daemon-launched sandbox (approach 1, `ah sandbox`'s chroot
+  approach) hosts no drain endpoint: the root daemon `chroot`s the workload,
+  so no host socket is reachable from it. It does not hide the daemon database
+  either, so its readers keep the database route; the Seatbelt approach (the
+  default) and `ah agent start`'s macOS arm host the endpoints
+  (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

@@ -15,6 +15,9 @@
 #   ingestion service module (units, logins, front proxy, refusals)
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
+# - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
+# - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
+# - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
 
 { inputs, ... }:
 {
@@ -29,7 +32,12 @@
 
       # Individual module exports (for selective imports)
       ah-access-point = import ./nixos-modules/ah-access-point.nix;
-      ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
+      # ah-postgresql and ah-fleet-hub are exported as paths, not `import`ed
+      # functions: ah-fleet-hub imports ah-postgresql by path (its `postgresql`
+      # database profile sets that module's options), and only a path import is
+      # de-duplicated by the module system, so a host importing both exports
+      # does not declare services.agent-harbor.postgresql twice.
+      ah-postgresql = ./nixos-modules/ah-postgresql.nix;
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
       # ah-autoscaler removed (Durable-Execution-State-and-HA M7): the
       # custom CPU-threshold node autoscaler is retired. Node/VM-count
@@ -39,13 +47,18 @@
       ah-observability = import ./nixos-modules/ah-observability.nix;
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
-      ah-fleet-hub = import ./nixos-modules/ah-fleet-hub.nix;
+      ah-fleet-hub = ./nixos-modules/ah-fleet-hub.nix;
       ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
     };
 
     darwinModules = {
       agent-harbor = import ./darwin-module.nix;
       default = import ./darwin-module.nix;
+      # The per-user daemon handoff alone (services.agent-harbor.user-daemon),
+      # for hosts whose services.agent-harbor options come from another module
+      # (infra's nix-darwin fork). Do not import it together with `agent-harbor`
+      # or `default`: those already import it, and the option would be declared twice.
+      ah-user-daemon = import ./darwin-modules/ah-user-daemon.nix;
     };
 
     homeManagerModules = {
@@ -71,6 +84,16 @@
         # test-nixos-fleet-hub` runs the same test against a local build.
         pkgs.lib.optionalAttrs (self'.packages ? ah) {
           ah-fleet-hub-test = import ./nixos-modules/tests/ah-fleet-hub-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # One-Click-Cloud-Launchers M1: the hub's appliance mode booted in a
+          # VM with a real separate data volume (the evaluation counterpart is
+          # ah-fleet-hub-volume-eval-test). `just test-nixos-fleet-hub-volume`
+          # runs the same test against a local build.
+          ah-fleet-hub-volume-test = import ./nixos-modules/tests/ah-fleet-hub-volume-test.nix {
             inherit pkgs system;
             ahPackage = self'.packages.ah;
           };
@@ -102,6 +125,22 @@
           # address-free ingest log and route set, the internal operator
           # origin, and the evaluation-time refusals (BI7).
           ah-breakage-ingest-eval-test = import ./nixos-modules/tests/ah-breakage-ingest-eval-test.nix {
+            inherit pkgs system;
+          };
+
+          # Evaluation test (no VM, a stub binary): the fleet hub module is the
+          # only Agent Harbor module imported, as infra and the dotfiles import
+          # it, and it also imports cleanly beside ah-postgresql.nix.
+          ah-fleet-hub-alone-eval-test = import ./nixos-modules/tests/ah-fleet-hub-alone-eval-test.nix {
+            inherit pkgs system;
+          };
+
+          # Evaluation test (no VM, a stub binary) of the fleet hub's appliance
+          # mode: the /var/lib/ah hierarchy, RequiresMountsFor on every unit
+          # that touches the volume, the sqlite/postgresql profiles, the
+          # first-boot bootstrap token and the classic layout left untouched
+          # (One-Click-Cloud-Launchers M1).
+          ah-fleet-hub-volume-eval-test = import ./nixos-modules/tests/ah-fleet-hub-volume-eval-test.nix {
             inherit pkgs system;
           };
 

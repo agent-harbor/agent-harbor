@@ -442,11 +442,54 @@ fn render_row(
         spans.push(Span::styled(format!("  {reason}"), base));
     }
 
+    // A row wider than the dialog (an account with a long name, plan and
+    // reason) ends in an ellipsis instead of being cut mid-word.
+    let mut spans = clip_spans(spans, rect.width as usize, base);
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
     if used < rect.width as usize {
         spans.push(Span::styled(" ".repeat(rect.width as usize - used), base));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
+}
+
+/// `spans` cut to `width` columns; when something was cut, the last column is
+/// an ellipsis in `ellipsis_style`.
+fn clip_spans(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    ellipsis_style: Style,
+) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.content.width()).sum();
+    if total <= width {
+        return spans;
+    }
+    // Leave the last column for the ellipsis.
+    let keep = width.saturating_sub(1);
+    let mut clipped = Vec::new();
+    let mut used = 0;
+    for span in spans {
+        if used >= keep {
+            break;
+        }
+        let mut text = String::new();
+        for c in span.content.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if used + w > keep {
+                break;
+            }
+            text.push(c);
+            used += w;
+        }
+        let whole = text.len() == span.content.len();
+        clipped.push(Span::styled(text, span.style));
+        if !whole {
+            break;
+        }
+    }
+    if width > 0 {
+        clipped.push(Span::styled("\u{2026}", ellipsis_style));
+    }
+    clipped
 }
 
 /// The label split at the matched ranges: matched characters bold yellow (and

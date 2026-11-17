@@ -73,11 +73,20 @@ import {
   type Stats,
 } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
-import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
 import { chooseManagedSessionStore } from './browser-automation/managed-session-store';
-import { RemoteViewServer, type RemoteViewEvent } from './browser-automation/remote-view';
+import {
+  RemoteViewServer,
+  remoteViewPorts,
+  type RemoteViewEvent,
+} from './browser-automation/remote-view';
+import {
+  SANDBOX_AH_METHODS,
+  SANDBOX_BROWSER_METHODS,
+  startSandboxedScript,
+  type ScriptSandboxHandle,
+} from './browser-automation/script-sandbox';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   launchRealChromiumContext,
@@ -118,14 +127,39 @@ import {
   isUnrestrictedSitePolicy,
   loadProfileSitePolicy,
   parseSitePolicy,
+  parsePersonSignInOption,
+  personSignInSitePolicy,
+  requestSitePolicy,
   profileRootOfManagedChromiumDir,
   siteModeRefusal,
   SitePolicyError,
   sitePoliciesEqual,
   SITE_MODES_KEY,
+  explicitSiteRuleFor,
+  loadProfileSiteModes,
   type SiteModeRefusal,
   type SitePolicy,
 } from './browser-automation/site-modes';
+import {
+  pageFetchScript,
+  validatePageFetchInit,
+  type PageFetchRequest,
+} from './browser-automation/page-fetch';
+import {
+  DAEMON_PORTS_ENV,
+  namesDaemonPort,
+  parseDaemonPorts,
+  refusesDaemonPort,
+} from './browser-automation/daemon-ports';
+import {
+  EgressProxy,
+  daemonHostedSessionNetwork,
+  hostInterfaceAddresses,
+  systemResolver,
+  type EgressPolicy,
+  type EgressRefusal,
+  type SessionNetwork,
+} from './browser-automation/egress-proxy';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -546,6 +580,33 @@ export interface SessionEvalScriptRequest {
      * fails at once with HANDOFF_UNAVAILABLE when the CLI did not list it.
      */
     hostRequests?: string[];
+    /**
+     * `refused`: `browser.setInputFiles` fails with FILE_INPUT_REFUSED. The
+     * daemon's browser host for an agent session runs outside the session's
+     * sandbox, so a path its script named would be read with the daemon's
+     * rights (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+     * sandbox"). Absent: `allowed`.
+     */
+    fileInputs?: 'allowed' | 'refused';
+    /**
+     * `ah browser real-sites sign-in` only
+     * (`specs/Browser-Automation/Browser-Command.md` § The real-site suite,
+     * Consoles): while this run's `ah.requestHumanAttention` waits on the
+     * person, requests the instance's own windows send to `site` (an
+     * explicit `read-only` rule of the profile's site modes) follow `agent`,
+     * so the sign-in form the person submits through the remote view may
+     * post. Before and after the handoff, for every other request of the
+     * run, for requests no window of the instance owns and for every other
+     * instance, the profile's configured modes apply unchanged. Nothing is
+     * written to the profile: the widening lives in this run's memory only
+     * ({@link personSignInSitePolicy}).
+     *
+     * Only the sign-in's own `ah` process sends it, over the stdio link to
+     * the Electron host it launched itself; `ah browser run-script` has no
+     * flag for it, a script cannot set run options, and the durable
+     * instance host refuses an eval that carries it.
+     */
+    personSignIn?: { site: string };
   };
 }
 
@@ -555,6 +616,132 @@ interface BrowserRunArtifact {
   mime: string;
   bytes: number;
   body_base64: string;
+}
+
+/**
+ * The largest captcha image `ah.solveCaptcha` sends to the solver, as base64
+ * (about 768 KiB of image).
+ */
+const CAPTCHA_IMAGE_MAX_BASE64_CHARS = 1024 * 1024;
+
+/**
+ * The shortest `site_key` `ah.solveCaptcha` accepts. Real widget keys are 20
+ * to 40 characters; a short one would be found in a frame URL by chance.
+ */
+const CAPTCHA_SITE_KEY_MIN_CHARS = 8;
+
+/**
+ * The isolated world `ah.solveCaptcha` reads the page in, so neither page
+ * script nor the run's own `browser.evaluate` (the main world) can replace
+ * the DOM methods the probes call
+ * (https://www.electronjs.org/docs/latest/api/web-contents#contentsexecutejavascriptinisolatedworldworldid-scripts-usergesture).
+ * The DOM itself is shared, so the probes bind what goes to the solver to
+ * what the page holds, not to who put it there.
+ */
+const CAPTCHA_PROBE_WORLD_ID = 1999;
+
+/** The host of `url`, or `''` when it has none (`about:blank`). */
+export function captchaPageSite(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Whether `siteKey` is on the page: the URL of the page or of one of its
+ * frames carries it (the widget frames of the common captcha services name
+ * their key in their URL), or an attribute of an element of the top-level
+ * document has it as its whole value (a `data-site-key` attribute and the like).
+ */
+export async function captchaSiteKeyOnPage(
+  webContents: WebContents,
+  siteKey: string,
+): Promise<boolean> {
+  const frames = webContents.mainFrame?.framesInSubtree ?? [];
+  for (const url of [webContents.getURL(), ...frames.map(frame => frame.url)]) {
+    let decoded = url;
+    try {
+      decoded = decodeURIComponent(url);
+    } catch {
+      // A malformed escape: the raw URL is checked.
+    }
+    if (url.includes(siteKey) || decoded.includes(siteKey)) return true;
+  }
+  try {
+    const found = await webContents.executeJavaScriptInIsolatedWorld(CAPTCHA_PROBE_WORLD_ID, [
+      {
+        code: `((key) => {
+          let seen = 0;
+          for (const element of document.querySelectorAll('*')) {
+            if (++seen > 50000) return false;
+            for (const attribute of element.attributes) {
+              if (attribute.value === key) return true;
+            }
+          }
+          return false;
+        })(${JSON.stringify(siteKey)})`,
+      },
+    ]);
+    return found === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The image of the `<img>` or `<canvas>` element `selector` names in the
+ * top-level document, as PNG base64, read by this host (never taken from
+ * the script). A cross-origin image the page may not read, a missing or
+ * unloaded element, or an image above {@link CAPTCHA_IMAGE_MAX_BASE64_CHARS}
+ * is an `error`.
+ */
+export async function captchaImageFromPage(
+  webContents: WebContents,
+  selector: string,
+): Promise<{ data: string } | { error: string }> {
+  let read: unknown;
+  try {
+    read = await webContents.executeJavaScriptInIsolatedWorld(CAPTCHA_PROBE_WORLD_ID, [
+      {
+        code: `((selector) => {
+          let element;
+          try { element = document.querySelector(selector); } catch { return { error: 'the selector is not valid' }; }
+          if (element === null) return { error: 'no element matches the selector' };
+          let canvas;
+          if (element instanceof HTMLCanvasElement) {
+            canvas = element;
+          } else if (element instanceof HTMLImageElement) {
+            if (!element.complete || element.naturalWidth === 0) return { error: 'the image has not loaded' };
+            canvas = document.createElement('canvas');
+            canvas.width = element.naturalWidth;
+            canvas.height = element.naturalHeight;
+            canvas.getContext('2d').drawImage(element, 0, 0);
+          } else {
+            return { error: 'the element is not an img or a canvas' };
+          }
+          try {
+            return { data: canvas.toDataURL('image/png').split(',')[1] ?? '' };
+          } catch {
+            return { error: 'the page may not read the image (cross-origin)' };
+          }
+        })(${JSON.stringify(selector)})`,
+      },
+    ]);
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  if (typeof read !== 'object' || read === null) return { error: 'the page gave no image' };
+  const result = read as { data?: unknown; error?: unknown };
+  if (typeof result.error === 'string') return { error: result.error };
+  if (typeof result.data !== 'string' || result.data === '') {
+    return { error: 'the page gave no image' };
+  }
+  if (result.data.length > CAPTCHA_IMAGE_MAX_BASE64_CHARS) {
+    return { error: 'the image is too large' };
+  }
+  return { data: result.data };
 }
 
 interface BrowserRunEvent {
@@ -599,6 +786,8 @@ type BrowserErrorCode =
   | 'HANDOFF_CANCELLED'
   | 'HANDOFF_UNAVAILABLE'
   | 'INVALID_ARGUMENT'
+  | 'FILE_INPUT_REFUSED'
+  | 'NETWORK_REFUSED'
   | 'INTERNAL';
 
 /**
@@ -817,6 +1006,13 @@ interface BrowserAutomationInstance {
   /** The profile's per-site modes (BRW-AREQ3); `undefined` restricts nothing. */
   sitePolicy?: SitePolicy;
   /**
+   * Set only while a sign-in run's handoff waits on the person
+   * (`options.personSignIn` of `sessionEvalScript`): the policy for the
+   * requests this instance's own windows send in that time. Cleared when
+   * the handoff settles and again when the run ends.
+   */
+  personSignInPolicy?: SitePolicy;
+  /**
    * Refused top-level navigations (link clicks, form submissions, redirects,
    * script-driven location changes) not yet reported to the script. The next
    * `browser.*` call rejects with the first of them, or the run ends with it.
@@ -899,6 +1095,26 @@ export class AutomationRpcServer {
    * (`specs/Chat-History-Sync-State.md` §5 "One host per sweep").
    */
   private syncSessions: Map<string, Promise<ChatHistorySyncHost>> = new Map();
+  /**
+   * The daemon's listener ports, refused on every local address when the
+   * daemon hosts this browser for an agent session
+   * (`browser-automation/daemon-ports.ts`); empty otherwise.
+   */
+  private readonly daemonPorts: ReadonlySet<number> = parseDaemonPorts(
+    process.env[DAEMON_PORTS_ENV],
+  );
+  /**
+   * The agent session's network when the daemon hosts this browser for one
+   * (`browser-automation/egress-proxy.ts`), `null` otherwise: then every
+   * profile session goes through its own {@link EgressProxy}.
+   */
+  private readonly sessionNetwork: SessionNetwork | null = daemonHostedSessionNetwork(process.env);
+  /** Each profile session's egress proxy, installed once (`ensureEgressProxy`). */
+  private readonly egressProxies = new Map<Session, Promise<EgressProxy>>();
+  /** This host's DevTools port, once read (`devToolsPort`). */
+  private knownDevToolsPort: number | null = null;
+  /** The ports of the egress proxies, which no proxy admits. */
+  private readonly egressProxyPorts = new Set<number>();
   private cdpBrowser: Browser | null = null;
   private readline: Interface | null = null;
   private isShuttingDown = false;
@@ -957,6 +1173,139 @@ export class AutomationRpcServer {
       ['setupBrowserAct', params => this.runSetupCall(() => this.setupBrowsers.act(params))],
       ['setupBrowserClose', params => this.runSetupCall(() => this.setupBrowsers.close(params))],
     ]);
+
+    if (this.sessionNetwork !== null && typeof app.on === 'function') {
+      // A browser the daemon hosts for an agent session sends no WebRTC UDP
+      // of its own: only what goes through the session's proxy, which is the
+      // egress proxy (`ensureEgressProxy`), so ICE candidates cannot reach
+      // local addresses around it.
+      // https://www.electronjs.org/docs/latest/api/web-contents#contentssetwebrtciphandlingpolicypolicy
+      app.on('web-contents-created', (_event, contents) => {
+        contents.setWebRTCIPHandlingPolicy?.('disable_non_proxied_udp');
+      });
+    }
+  }
+
+  /** This host's DevTools (remote-debugging) port, once it is known. */
+  private devToolsPort(): number | null {
+    if (this.knownDevToolsPort === null) {
+      try {
+        this.knownDevToolsPort = readFreshDevToolsActivePort(
+          join(app.getPath('userData'), 'DevToolsActivePort'),
+          AUTOMATION_PROCESS_STARTED_AT_MS,
+        );
+      } catch {
+        this.knownDevToolsPort = null;
+      }
+    }
+    return this.knownDevToolsPort;
+  }
+
+  /**
+   * What the egress proxy of the profile at `profileRoot` admits
+   * (`browser-automation/egress-proxy.ts`): the session's network; local
+   * addresses only for a host an explicit `siteModes.sites` entry of the
+   * profile names with a mode other than `operator-only` (a malformed block
+   * names none: such a profile is refused anyway); never the daemon's ports,
+   * this host's DevTools port, an egress proxy or an open remote view.
+   */
+  private egressPolicy(profileRoot: string): EgressPolicy {
+    let siteModes: SitePolicy | undefined;
+    try {
+      siteModes = loadProfileSiteModes(profileRoot);
+    } catch {
+      siteModes = undefined;
+    }
+    return {
+      network: this.sessionNetwork ?? 'none',
+      allowsLocal: host => {
+        if (siteModes === undefined) return false;
+        const authority = host.includes(':') ? `[${host}]` : host;
+        const rule = explicitSiteRuleFor(siteModes, `http://${authority}/`);
+        return rule !== null && rule.mode !== 'operator-only';
+      },
+      forbiddenLocalPorts: () => {
+        const ports = new Set<number>([
+          ...this.daemonPorts,
+          ...remoteViewPorts(),
+          ...this.egressProxyPorts,
+        ]);
+        const devTools = this.devToolsPort();
+        if (devTools !== null) ports.add(devTools);
+        return ports;
+      },
+      hostAddresses: () => hostInterfaceAddresses(),
+    };
+  }
+
+  /**
+   * Route every request of `profileSession` through its own egress proxy when
+   * the daemon hosts this browser for an agent session; nothing otherwise.
+   * Awaited before the session's first window exists, so no request of an
+   * agent-driven instance leaves around it.
+   *
+   * `proxyRules` without a scheme prefix names the proxy for every URL
+   * scheme (WebSockets included); `<-loopback>` removes Chromium's implicit
+   * bypass of `localhost` and loopback literals, which would otherwise
+   * connect to this machine directly.
+   * https://www.electronjs.org/docs/latest/api/session#sessetproxyconfig
+   * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#Implicit-bypass-rules
+   */
+  private async ensureEgressProxy(profileSession: Session, profileRoot: string): Promise<void> {
+    if (this.sessionNetwork === null) return;
+    let pending = this.egressProxies.get(profileSession);
+    if (pending === undefined) {
+      pending = (async () => {
+        const proxy = new EgressProxy({
+          policy: this.egressPolicy(profileRoot),
+          resolve: systemResolver,
+          onRefused: refusal => this.recordEgressRefusal(profileSession, refusal),
+        });
+        const port = await proxy.start();
+        this.egressProxyPorts.add(port);
+        try {
+          await profileSession.setProxy({
+            mode: 'fixed_servers',
+            proxyRules: `http://127.0.0.1:${port}`,
+            proxyBypassRules: '<-loopback>',
+          });
+        } catch (error) {
+          proxy.stop();
+          this.egressProxyPorts.delete(port);
+          throw error;
+        }
+        return proxy;
+      })();
+      this.egressProxies.set(profileSession, pending);
+      pending.catch(() => this.egressProxies.delete(profileSession));
+    }
+    await pending;
+  }
+
+  /** Log a destination the egress proxy refused and add it to the runs' events. */
+  private recordEgressRefusal(profileSession: Session, refusal: EgressRefusal): void {
+    const text = `refused ${refusal.url}: ${refusal.reason}`;
+    writeProtocolSafeDiagnostic(`[ah browser network] ${text}`);
+    for (const instance of this.browserInstances.values()) {
+      if (instance.electronSession === profileSession) {
+        instance.runEventSink?.({ type: 'network_refused', url: refusal.url, text });
+      }
+    }
+  }
+
+  /**
+   * Why the egress proxy of `profileSession` would refuse `url`, or `null`
+   * (also outside a daemon-hosted host, and for `about:blank`). Checked
+   * before `browser.goto`, `browser.fetch` and a start URL, so the script
+   * learns `NETWORK_REFUSED` instead of a navigation error; the proxy
+   * decides every request anyway.
+   */
+  private async egressRefusal(profileSession: Session, url: string): Promise<string | null> {
+    if (this.sessionNetwork === null || url === 'about:blank') return null;
+    const proxy = await this.egressProxies.get(profileSession)?.catch(() => undefined);
+    if (proxy === undefined) return 'the egress proxy is not running';
+    const refusal = await proxy.check(url);
+    return refusal === null ? null : `refused ${refusal.url}: ${refusal.reason}`;
   }
 
   /**
@@ -2314,6 +2663,9 @@ export class AutomationRpcServer {
     const profileSession = usesManagedDefaultSession
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
+    // A daemon-hosted browser's network is the agent session's
+    // (`browser-automation/egress-proxy.ts`): in place before any window.
+    await this.ensureEgressProxy(profileSession, profileRoot);
     const defaultProfilePath = resolveManagedExistingDirectoryChild(
       chromiumProfilePath,
       chromiumProfilePath,
@@ -2344,6 +2696,16 @@ export class AutomationRpcServer {
     const startRefusal = siteModeRefusal(sitePolicy, startUrl, 'GET');
     if (startRefusal !== null) {
       throw siteModeRpcError(startRefusal);
+    }
+    const startNetworkRefusal = await this.egressRefusal(profileSession, startUrl);
+    if (startNetworkRefusal !== null) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `NETWORK_REFUSED: ${startNetworkRefusal}`,
+        {
+          code: 'NETWORK_REFUSED',
+        },
+      );
     }
 
     const window = new BrowserWindow({
@@ -2377,9 +2739,13 @@ export class AutomationRpcServer {
       unreportedSiteModeRefusals: [],
     };
 
-    // The gate is on the window before anything loads in it.
+    // The gates are on the window before anything loads in it.
     installSiteModeNavigationGate(instance, window.webContents);
+    if (this.sessionNetwork !== null) installDaemonHostedSchemeGate(instance, window.webContents);
     window.webContents.setWindowOpenHandler(details => {
+      if (this.sessionNetwork !== null && refuseDaemonHostedScheme(instance, details.url)) {
+        return { action: 'deny' };
+      }
       // A popup to a site the modes refuse is never created (its own
       // service worker could otherwise answer it; see
       // installSiteModeNavigationGate).
@@ -2423,6 +2789,9 @@ export class AutomationRpcServer {
             webContents: guest,
           } as BrowserWindowConstructorOptions);
           installSiteModeNavigationGate(instance, childWindow.webContents);
+          if (this.sessionNetwork !== null) {
+            installDaemonHostedSchemeGate(instance, childWindow.webContents);
+          }
           childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
           instance.childWindows.push(childWindow);
           if (guest === undefined) {
@@ -2546,6 +2915,24 @@ export class AutomationRpcServer {
       };
     }
 
+    // A sign-in run's widening is checked against this instance's own
+    // policy before anything runs: only a read-only site the profile names
+    // can be widened, and only for this run's handoffs.
+    let signInPolicy: SitePolicy | undefined;
+    if (request.options.personSignIn !== undefined) {
+      try {
+        signInPolicy = personSignInSitePolicy(
+          instance.sitePolicy,
+          request.options.personSignIn.site,
+        );
+      } catch (error) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          `options.${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
     const startedAt = Date.now();
     const events: BrowserRunEvent[] = [];
     const artifacts: BrowserRunArtifact[] = [];
@@ -2553,6 +2940,7 @@ export class AutomationRpcServer {
     const timeoutMs = request.options?.timeoutMs ?? 60000;
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
+    let sandbox: ScriptSandboxHandle | undefined;
     const runHandoffs: RunHandoffs = { views: new Set(), requestIds: new Set() };
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
@@ -2588,30 +2976,35 @@ export class AutomationRpcServer {
         recordArtifact,
         request.options?.includeBody === true,
         scriptDeadlineMs,
+        request.options?.fileInputs === 'refused',
       );
-      const runConsole = createRunConsole(pushEvent);
       const ah = this.createAhGlobal(
         instance,
         request.options.hostRequests ?? [],
         pushEvent,
         runHandoffs,
+        signInPolicy,
       );
-      const context = vm.createContext({
-        browser,
-        ah,
-        console: runConsole,
-        Buffer,
-        TextEncoder,
-        TextDecoder,
-        URL,
-        setTimeout,
-        clearTimeout,
-      });
-      const source = `"use strict"; (async () => { ${request.script}\n })()`;
+      // The script runs in a fresh sandboxed renderer process, never in this
+      // one (`browser-automation/script-sandbox.ts`): only JSON data crosses,
+      // and each call reaches one of the allowlisted methods below.
+      sandbox = startSandboxedScript(
+        {
+          script: request.script,
+          profile: browser.profile as { name: string; root: string },
+          memoryCapBytes: request.options?.memoryCapBytes,
+        },
+        {
+          call: (namespace, method, args) =>
+            namespace === 'browser'
+              ? callSandboxedBrowserMethod(browser, method, args)
+              : callSandboxedAhMethod(ah, method, args),
+          console: (level, text) => pushEvent({ type: 'console', level, text }),
+          hasHandoff: () => ah.hasHandoff(),
+        },
+      );
       const result = await Promise.race([
-        vm.runInContext(source, context, {
-          timeout: Math.min(timeoutMs, 5000),
-        }) as Promise<unknown>,
+        sandbox.result,
         new Promise<never>((_, reject) => {
           scriptWatchdog = setTimeout(
             () => reject(browserError('TIMEOUT', 'browser script timed out')),
@@ -2633,6 +3026,9 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      // The sandbox renderer goes with the run, whether it finished, threw
+      // or is still running (watchdog): nothing of the script outlives it.
+      sandbox?.dispose();
       // A handoff the script left behind (it timed out or threw while the
       // person worked) ends with the run: its view closes, and its request
       // to the CLI is rejected here (the CLI withdraws the inbox request).
@@ -2643,6 +3039,8 @@ export class AutomationRpcServer {
       );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
+      // A sign-in's widening never outlives its run, however the run ended.
+      instance.personSignInPolicy = undefined;
       if (scriptWatchdog !== undefined) {
         clearTimeout(scriptWatchdog);
       }
@@ -2691,6 +3089,16 @@ export class AutomationRpcServer {
     );
 
     if (
+      options.fileInputs !== undefined &&
+      options.fileInputs !== 'allowed' &&
+      options.fileInputs !== 'refused'
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        "options.fileInputs must be 'allowed' or 'refused'",
+      );
+    }
+    if (
       options.hostRequests !== undefined &&
       (!Array.isArray(options.hostRequests) ||
         !options.hostRequests.every(method => typeof method === 'string'))
@@ -2698,6 +3106,19 @@ export class AutomationRpcServer {
       throw new RpcError(
         JsonRpcErrorCode.InvalidParams,
         'options.hostRequests must be an array of strings',
+      );
+    }
+
+    let personSignIn: { site: string } | undefined;
+    try {
+      personSignIn = parsePersonSignInOption(
+        options.personSignIn,
+        (options.hostRequests as string[] | undefined) ?? [],
+      );
+    } catch (error) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
@@ -2711,6 +3132,8 @@ export class AutomationRpcServer {
         includeBody: (options.includeBody as boolean | undefined) ?? false,
         memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
         hostRequests: (options.hostRequests as string[] | undefined) ?? [],
+        fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
+        ...(personSignIn !== undefined ? { personSignIn } : {}),
       },
     };
   }
@@ -2748,8 +3171,18 @@ export class AutomationRpcServer {
     // never reach this layer; installSiteModeNavigationGate refuses those. Electron keeps one onBeforeRequest listener
     // per session, so this one also feeds the network log.
     // https://www.electronjs.org/docs/latest/api/web-request#webrequestonbeforerequestfilter-listener
-    const enforcedFilter = { urls: [...filter.urls, 'ws://*/*', 'wss://*/*'] };
-    instance.electronSession.webRequest.onBeforeRequest(enforcedFilter, (details, callback) => {
+    // A daemon-hosted browser decides every scheme here, so a request for
+    // anything but the web's own schemes (`file:`, `chrome:`, …) is refused
+    // (refuseDaemonHostedScheme).
+    // https://www.electronjs.org/docs/latest/api/web-request#webrequestonbeforerequestfilter-listener
+    const enforcedFilter = {
+      urls:
+        this.sessionNetwork !== null ? ['<all_urls>'] : [...filter.urls, 'ws://*/*', 'wss://*/*'],
+    };
+    const decideRequest = (
+      details: Electron.OnBeforeRequestListenerDetails,
+      callback: (response: Electron.CallbackResponse) => void,
+    ): void => {
       // Decided for the session, not for this instance: the listener is the
       // session's only one, and other instances (agent- or person-driven)
       // may share the session (sessionRequestSiteModeRefusal).
@@ -2774,6 +3207,35 @@ export class AutomationRpcServer {
         startedAt: Date.now(),
       });
       callback({});
+    };
+    instance.electronSession.webRequest.onBeforeRequest(enforcedFilter, (details, callback) => {
+      if (this.sessionNetwork !== null && !/^(?:https?|wss?):/i.test(details.url)) {
+        callback({ cancel: refuseDaemonHostedScheme(instance, details.url) });
+        return;
+      }
+      // A browser the daemon hosts for an agent session never reaches the
+      // daemon's own ports (`browser-automation/daemon-ports.ts`). Only a
+      // request naming one of them waits for the name's resolution.
+      if (!namesDaemonPort(details.url, this.daemonPorts)) {
+        decideRequest(details, callback);
+        return;
+      }
+      const session = instance.electronSession;
+      void refusesDaemonPort(details.url, this.daemonPorts, async host => {
+        const resolved = await session.resolveHost(host);
+        return resolved.endpoints.map(endpoint => endpoint.address);
+      })
+        .catch(() => true)
+        .then(refused => {
+          if (!refused) {
+            decideRequest(details, callback);
+            return;
+          }
+          const text = `refused ${details.method} ${details.url}: the daemon's own port`;
+          writeProtocolSafeDiagnostic(`[ah browser daemon-port] ${text}`);
+          instance.runEventSink?.({ type: 'daemon_port_refused', url: details.url, text });
+          callback({ cancel: true });
+        });
     });
     instance.electronSession.webRequest.onCompleted(filter, details => {
       const started = instance.pendingRequests.get(details.id.toString());
@@ -2836,7 +3298,11 @@ export class AutomationRpcServer {
         : live.find(candidate => instanceOwnsWebContents(candidate, details.webContentsId!));
     const decider = owner ?? live.filter(candidate => candidate.sitePolicy !== undefined).at(-1);
     if (decider === undefined) return null;
-    const refusal = siteModeRefusal(decider.sitePolicy, details.url, details.method);
+    const refusal = siteModeRefusal(
+      requestSitePolicy(decider, owner !== undefined),
+      details.url,
+      details.method,
+    );
     return refusal === null
       ? null
       : { owner: decider, refusal, ownsWebContents: owner !== undefined };
@@ -2875,7 +3341,8 @@ export class AutomationRpcServer {
     hostRequests: string[],
     pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
     runHandoffs: RunHandoffs,
-  ): Record<string, unknown> {
+    signInPolicy?: SitePolicy,
+  ): SandboxAhApi {
     let lastHandoffId: string | undefined;
     const requestHumanAttention = async (opts: unknown): Promise<unknown> => {
       if (!hostRequests.includes('requestHumanAttention')) {
@@ -2943,6 +3410,10 @@ export class AutomationRpcServer {
         for (const key of allowed) {
           if (options[key] !== undefined) params[key] = options[key];
         }
+        // A sign-in run (`options.personSignIn`): the person drives the
+        // page from here until the request settles, and only now may the
+        // site's sign-in form post (sessionRequestSiteModeRefusal).
+        if (signInPolicy !== undefined) instance.personSignInPolicy = signInPolicy;
         const result = (await this.sendHostRequest(requestId, 'requestHumanAttention', {
           ...params,
           handoffId,
@@ -2962,6 +3433,7 @@ export class AutomationRpcServer {
           error instanceof Error ? error.message : String(error),
         );
       } finally {
+        if (signInPolicy !== undefined) instance.personSignInPolicy = undefined;
         runHandoffs.requestIds.delete(requestId);
         view.stop();
         runHandoffs.views.delete(view);
@@ -2983,7 +3455,155 @@ export class AutomationRpcServer {
         detail: typeof detail === 'string' ? detail.slice(0, 500) : undefined,
       });
     };
-    return Object.freeze({ requestHumanAttention, reportHandoffOutcome });
+    /**
+     * `ah.solveCaptcha(opts)`: have the captcha on the page solved
+     * (`specs/Browser-Automation/Browser-Command.md` § "Solving a captcha",
+     * BRW-AREQ3). The calling `ah` decides, outside every sandbox, whether a
+     * solver provider may solve it (a provider is configured, the session
+     * holds the captcha capability, the site's mode allows it and the
+     * monthly cap is not spent) and answers with the provider's solution;
+     * otherwise, or when the calling `ah` answers no captcha requests, the
+     * page goes to the person exactly as `ah.requestHumanAttention` with
+     * kind `captcha` hands it over, and this resolves once they are done.
+     * Resolves `{ via: 'solver', solution }` or `{ via: 'person', reason }`.
+     *
+     * What reaches the solver is bound to the page, not to what the script
+     * says: the page URL is the top-level page's, a token captcha's
+     * `site_key` must appear on the page ({@link captchaSiteKeyOnPage}), an
+     * image captcha's image is read by this host from the page element the
+     * script names ({@link captchaImageFromPage}), and a solution is handed
+     * back only while the top-level page is still on the site it was asked
+     * for (`page_changed` otherwise).
+     */
+    const solveCaptcha = async (opts: unknown): Promise<unknown> => {
+      if (typeof opts !== 'object' || opts === null || Array.isArray(opts)) {
+        throw browserError('INVALID_ARGUMENT', 'ah.solveCaptcha(opts): opts must be an object');
+      }
+      const options = opts as Record<string, unknown>;
+      const type = options.type ?? 'token';
+      if (type !== 'token' && type !== 'image') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): opts.type must be 'token' or 'image'",
+        );
+      }
+      if (options.image_base64 !== undefined) {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          'ah.solveCaptcha(opts): the host reads the image from the page; pass opts.image_selector',
+        );
+      }
+      const limits: Array<[string, number, number]> = [
+        ['site_key', CAPTCHA_SITE_KEY_MIN_CHARS, 512],
+        ['action', 1, 128],
+        ['title', 0, 500],
+        ['image_selector', 1, 500],
+      ];
+      for (const [key, min, max] of limits) {
+        const value = options[key];
+        if (
+          value !== undefined &&
+          (typeof value !== 'string' || value.length < min || value.length > max)
+        ) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            `ah.solveCaptcha(opts): opts.${key} must be a string of ${min} to ${max} characters`,
+          );
+        }
+      }
+      if (type === 'token' && typeof options.site_key !== 'string') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): a 'token' captcha needs opts.site_key",
+        );
+      }
+      if (type === 'image' && typeof options.image_selector !== 'string') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): an 'image' captcha needs opts.image_selector",
+        );
+      }
+      let reason = 'solver_unavailable';
+      let message = 'the calling ah does not run captcha solvers';
+      const handToPerson = async (): Promise<unknown> => {
+        pushEvent({ type: 'captcha_handoff', text: reason });
+        await requestHumanAttention({
+          kind: 'captcha',
+          title:
+            typeof options.title === 'string' && options.title.trim() !== ''
+              ? options.title
+              : 'Solve the captcha on this page',
+          body: `No captcha solver was used: ${message}`,
+          expires_in_secs: options.expires_in_secs,
+        });
+        return { via: 'person', reason };
+      };
+      if (!hostRequests.includes('solveCaptcha')) return handToPerson();
+      const webContents = instance.window.webContents;
+      if (webContents.isDestroyed()) {
+        throw browserError('PROFILE_NOT_READY', 'the page is gone');
+      }
+      const pageUrl = webContents.getURL();
+      const askedSite = captchaPageSite(pageUrl);
+      let imageBase64: string | undefined;
+      if (type === 'token') {
+        if (!(await captchaSiteKeyOnPage(webContents, options.site_key as string))) {
+          reason = 'site_key_not_on_page';
+          message = 'the site key the script names is not on the page';
+          return handToPerson();
+        }
+      } else {
+        const image = await captchaImageFromPage(webContents, options.image_selector as string);
+        if ('error' in image) {
+          reason = 'image_not_on_page';
+          message = `the captcha image could not be read from the page: ${image.error}`;
+          return handToPerson();
+        }
+        imageBase64 = image.data;
+      }
+      this.hostRequestSeq += 1;
+      const requestId = `host-${this.hostRequestSeq}`;
+      runHandoffs.requestIds.add(requestId);
+      let answer: { solved?: unknown; solution?: unknown; reason?: unknown; message?: unknown };
+      try {
+        answer = ((await this.sendHostRequest(requestId, 'solveCaptcha', {
+          type,
+          site_key: options.site_key,
+          action: options.action,
+          image_base64: imageBase64,
+          pageUrl,
+        })) ?? {}) as typeof answer;
+      } catch (error) {
+        answer = {
+          solved: false,
+          reason: 'solver_failed',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        runHandoffs.requestIds.delete(requestId);
+      }
+      if (answer.solved === true && typeof answer.solution === 'string') {
+        // The solution is for the page it was asked for: a page that went
+        // elsewhere meanwhile gets none (the cost is already counted).
+        const nowSite = webContents.isDestroyed() ? '' : captchaPageSite(webContents.getURL());
+        if (askedSite === '' || nowSite !== askedSite) {
+          reason = 'page_changed';
+          message = 'the page left the site the captcha was solved for';
+          return handToPerson();
+        }
+        pushEvent({ type: 'captcha_solved', text: 'solver' });
+        return { via: 'solver', solution: answer.solution };
+      }
+      if (typeof answer.reason === 'string') reason = answer.reason;
+      if (typeof answer.message === 'string') message = answer.message;
+      return handToPerson();
+    };
+    return Object.freeze({
+      requestHumanAttention,
+      reportHandoffOutcome,
+      solveCaptcha,
+      hasHandoff: () => lastHandoffId !== undefined,
+    });
   }
 
   private createBrowserGlobal(
@@ -2992,6 +3612,7 @@ export class AutomationRpcServer {
     recordArtifact: (name: string, body: Buffer, mimeType?: string) => { path: string },
     includeBody: boolean,
     scriptDeadlineMs: number,
+    refuseFileInputs = false,
   ): Record<string, unknown> {
     const webContents = instance.window.webContents;
     const operationDeadline = (timeoutMs: number | undefined): number =>
@@ -3021,6 +3642,8 @@ export class AutomationRpcServer {
           const approvedUrl = validateAutomationNavigationUrl(url);
           // Checked before loadURL so a refused site receives no request at all.
           assertSiteModePermits(instance.sitePolicy, approvedUrl, 'GET');
+          const networkRefusal = await this.egressRefusal(instance.electronSession, approvedUrl);
+          if (networkRefusal !== null) throw browserError('NETWORK_REFUSED', networkRefusal);
           await this.loadBrowserWindowUrl(
             instance,
             approvedUrl,
@@ -3031,7 +3654,7 @@ export class AutomationRpcServer {
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
         } catch (error) {
-          if (isSiteModeRefusedError(error)) throw error;
+          if (isSiteModeRefusedError(error) || isNetworkRefusedError(error)) throw error;
           // A redirect into a refused site cancels the load; report the
           // refusal rather than a generic navigation failure.
           throwUnreportedSiteModeRefusal(instance);
@@ -3155,20 +3778,26 @@ export class AutomationRpcServer {
           );
         }
       },
-      fetch: async (url: string, init?: RequestInit) => {
+      fetch: async (url: string, init?: unknown) => {
         const approvedUrl = validateAutomationFetchUrl(url);
-        assertSiteModePermits(instance.sitePolicy, approvedUrl, init?.method ?? 'GET');
-        const payload = JSON.stringify({ url: approvedUrl, init: init ?? {}, includeBody });
-        const responseBodySnippet = includeBody ? 'result.body = await response.text();' : '';
-        return runInPage<unknown>(
-          `fetch(${payload}.url, ${payload}.init).then(async response => {
-            const headers = {};
-            response.headers.forEach((value, key) => { headers[key] = value; });
-            const result = { status: response.status, headers };
-            ${responseBodySnippet}
-            return result;
-          })`,
-        );
+        // The site modes are checked against the very init the page sends: a
+        // validated, null-prototype copy, handed to the page as JSON data
+        // (`browser-automation/page-fetch.ts`).
+        let request: PageFetchRequest;
+        try {
+          request = validatePageFetchInit(init);
+        } catch (error) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        for (const method of request.methods) {
+          assertSiteModePermits(instance.sitePolicy, approvedUrl, method);
+        }
+        const networkRefusal = await this.egressRefusal(instance.electronSession, approvedUrl);
+        if (networkRefusal !== null) throw browserError('NETWORK_REFUSED', networkRefusal);
+        return runInPage<unknown>(pageFetchScript(approvedUrl, request, includeBody));
       },
       network: async () => instance.network.map(entry => ({ ...entry })),
       clearNetwork: () => {
@@ -3217,6 +3846,13 @@ export class AutomationRpcServer {
         return outcome.selected;
       },
       setInputFiles: async (selector: string, paths: string | string[]) => {
+        if (refuseFileInputs) {
+          throw browserError(
+            'FILE_INPUT_REFUSED',
+            'browser.setInputFiles is not available to a run the daemon hosts for an agent ' +
+              'session: the host reads files outside the session sandbox',
+          );
+        }
         const files = await readInputFiles(Array.isArray(paths) ? paths : [paths]);
         const ok = await runInPage<boolean>(setInputFilesScript(selector, files));
         if (!ok) {
@@ -4645,6 +5281,10 @@ export class AutomationRpcServer {
     // The sync sessions' browser instances are closed with the others below.
     this.syncSessions.clear();
 
+    for (const pending of this.egressProxies.values()) {
+      void pending.then(proxy => proxy.stop()).catch(() => undefined);
+    }
+
     // Close all sessions
     const sessionIds = Array.from(this.sessions.keys());
     for (const sessionId of sessionIds) {
@@ -4782,6 +5422,44 @@ function siteModeRefusedError(
   };
   error.refusal = refusal;
   return error;
+}
+
+function isNetworkRefusedError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'NETWORK_REFUSED'
+  );
+}
+
+/**
+ * Whether a daemon-hosted browser refuses `url` for its scheme, recording the
+ * refusal when it does. Only the web's own schemes load: `http:`, `https:`,
+ * `ws:`, `wss:`, `data:`, `blob:` and the `about:blank`/`about:srcdoc`
+ * documents. `file:` would read the daemon's files outside the session's
+ * sandbox; `chrome:`, `devtools:`, `chrome-devtools:`, `view-source:` and
+ * `chrome-extension:` are the browser's own pages.
+ */
+function refuseDaemonHostedScheme(instance: BrowserAutomationInstance, url: string): boolean {
+  if (url === 'about:blank' || url === 'about:srcdoc' || url === '') return false;
+  if (/^(?:https?|wss?|data|blob):/i.test(url)) return false;
+  const text = `refused ${url.slice(0, 200)}: a daemon-hosted browser loads only web URLs`;
+  writeProtocolSafeDiagnostic(`[ah browser network] ${text}`);
+  instance.runEventSink?.({ type: 'network_refused', url: url.slice(0, 2000), text });
+  return true;
+}
+
+/** Refuse navigations of `contents` to a scheme {@link refuseDaemonHostedScheme} refuses. */
+function installDaemonHostedSchemeGate(
+  instance: BrowserAutomationInstance,
+  contents: WebContents,
+): void {
+  contents.on('will-frame-navigate', details => {
+    if (refuseDaemonHostedScheme(instance, details.url)) details.preventDefault();
+  });
+  contents.on('will-redirect', details => {
+    if (refuseDaemonHostedScheme(instance, details.url)) details.preventDefault();
+  });
 }
 
 function isSiteModeRefusedError(error: unknown): boolean {
@@ -5126,19 +5804,82 @@ function normalizeHeaders(
   return normalized;
 }
 
-function createRunConsole(pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void): Console {
-  const logger =
-    (level: string) =>
-    (...args: unknown[]) => {
-      pushEvent({ type: 'console', level, text: args.map(String).join(' ') });
+/** The `ah` global's host side, as the script sandbox calls it. */
+interface SandboxAhApi {
+  requestHumanAttention(opts: unknown): Promise<unknown>;
+  reportHandoffOutcome(completed: unknown, detail?: unknown): void;
+  solveCaptcha(opts: unknown): Promise<unknown>;
+  /** Whether a handoff's remote view started in this run. */
+  hasHandoff(): boolean;
+}
+
+/**
+ * Arguments as the sandbox sends them: JSON, where an omitted argument the
+ * script passed as `undefined` arrives as `null`. The host methods treat a
+ * missing option as `undefined`, so a top-level `null` is read as that.
+ */
+function sandboxArgs(args: unknown[]): unknown[] {
+  return args.map(arg => (arg === null ? undefined : arg));
+}
+
+/**
+ * Run one allowlisted `browser.<method>` for a sandboxed script. `artifact`
+ * bodies arrive as `{ text }` or `{ base64 }` (the sandbox has no Buffer of
+ * this realm to send).
+ */
+function callSandboxedBrowserMethod(
+  browser: Readonly<Record<string, unknown>>,
+  method: string,
+  rawArgs: unknown[],
+): unknown {
+  if (!Object.prototype.hasOwnProperty.call(SANDBOX_BROWSER_METHODS, method)) {
+    throw browserError('INVALID_ARGUMENT', `browser.${method} is not part of the script API`);
+  }
+  const member = browser[method];
+  if (typeof member !== 'function') {
+    throw browserError('INVALID_ARGUMENT', `browser.${method} is not available`);
+  }
+  const args = sandboxArgs(rawArgs);
+  if (method === 'artifact') {
+    const [name, body, mimeType] = args as [unknown, unknown, unknown];
+    const encoded = (typeof body === 'object' && body !== null ? body : {}) as {
+      text?: unknown;
+      base64?: unknown;
     };
-  return {
-    ...console,
-    log: logger('log'),
-    info: logger('info'),
-    warn: logger('warn'),
-    error: logger('error'),
-  };
+    let bytes: Buffer;
+    if (typeof encoded.base64 === 'string') bytes = Buffer.from(encoded.base64, 'base64');
+    else if (typeof encoded.text === 'string') bytes = Buffer.from(encoded.text);
+    else throw browserError('INVALID_ARGUMENT', 'browser.artifact: body must be a string or bytes');
+    return (member as (...a: unknown[]) => unknown)(
+      String(name),
+      bytes,
+      typeof mimeType === 'string' ? mimeType : undefined,
+    );
+  }
+  if (method === 'evaluate' || method === 'evaluatePopup') {
+    // The sandbox sends a function argument as its source text; only data
+    // reaches the host.
+    const valid =
+      method === 'evaluate'
+        ? args.length === 1 && typeof args[0] === 'string'
+        : (args.length === 1 && typeof args[0] === 'string') ||
+          (args.length === 2 && typeof args[0] === 'number' && typeof args[1] === 'string');
+    if (!valid) {
+      throw browserError('INVALID_ARGUMENT', `browser.${method}: malformed arguments`);
+    }
+  }
+  return (member as (...a: unknown[]) => unknown)(...args);
+}
+
+/** Run one allowlisted `ah.<method>` for a sandboxed script. */
+function callSandboxedAhMethod(ah: SandboxAhApi, method: string, rawArgs: unknown[]): unknown {
+  if (!Object.prototype.hasOwnProperty.call(SANDBOX_AH_METHODS, method)) {
+    throw browserError('INVALID_ARGUMENT', `ah.${method} is not part of the script API`);
+  }
+  const args = sandboxArgs(rawArgs);
+  if (method === 'requestHumanAttention') return ah.requestHumanAttention(args[0]);
+  if (method === 'solveCaptcha') return ah.solveCaptcha(args[0]);
+  return ah.reportHandoffOutcome(args[0], args[1]);
 }
 
 function domHtmlScript(selector?: string): string {

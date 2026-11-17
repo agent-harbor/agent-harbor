@@ -37,7 +37,9 @@ pub mod pickup_client;
 pub mod platforms;
 
 pub use adapters::*;
-pub use pickup_client::{PickupError, fetch_bootstrap_payload, parse_second_stage};
+pub use pickup_client::{
+    PickupError, fetch_bootstrap_payload, parse_second_stage, tls_leaf_pin_sha256,
+};
 pub use platforms::*;
 
 // ---------------------------------------------------------------------------
@@ -394,6 +396,25 @@ pub enum RenderError {
     /// [`PickupTicket`].
     #[error("payload exceeds size ceiling and no pickup ticket supplied")]
     OversizeNoPickupTicket,
+    /// The rendered payload is larger than the in-band limit of a platform
+    /// that does not use second-stage pickup (AWS, `Cloud-VM-Bootstrap-Wire.md
+    /// §3`), so it cannot be delivered and the launch must be refused.
+    /// `rendered_bytes` is the exact size of the rendered cloud-config
+    /// document before any base64 transport encoding.
+    #[error(
+        "{platform} bootstrap payload is {rendered_bytes} bytes rendered (cloud-config, before \
+         base64), over the {limit_bytes}-byte in-band limit; {platform} launches do not use \
+         second-stage pickup, so session credentials and other large data must travel after \
+         enrollment (Cloud-VM-Bootstrap-Wire.md §3)"
+    )]
+    InBandPayloadTooLarge {
+        /// The platform's stable identifier (`"aws"`).
+        platform: &'static str,
+        /// Size of the rendered cloud-config document, in bytes.
+        rendered_bytes: usize,
+        /// The platform's in-band limit, in bytes.
+        limit_bytes: u32,
+    },
     /// I/O failure when staging the virtio-fs share directory.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),

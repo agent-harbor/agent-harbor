@@ -23,10 +23,10 @@
  * re-renders the subtree.
  */
 
-import { ErrorBoundary, Show, type JSX } from 'solid-js';
+import { ErrorBoundary, Show, createSignal, type JSX } from 'solid-js';
 
 import { classifyAppError, describeAppError } from '~/lib/app-error-kinds';
-import { getLoginRedirectPolicy, getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
+import { getLoginRedirectPolicy, getLoginRoute, handleUnauthorized } from '~/lib/auth-redirect';
 
 const PANEL_CLASS =
   'w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm';
@@ -52,6 +52,29 @@ function UnauthenticatedState() {
         <a class={ACTION_CLASS} href={getLoginRoute()}>
           Sign in
         </a>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * Shown for a 401 while the web session is live (a single-user hub confirmed
+ * it): the hub refused this one request, so telling the operator to sign in
+ * would be wrong, and signing in again would not help. On a hub reached over
+ * plain HTTP that is a change the browser sent without its own origin
+ * (specs/Self-Hosted-Fleet.md § 3.9, "Plain-HTTP fallback").
+ */
+function RefusedState(props: { reset: () => void }) {
+  return (
+    <div class={SCREEN_CLASS}>
+      <section class={PANEL_CLASS} data-testid="app-error-refused" role="alert">
+        <h1 class="text-xl font-semibold text-heading">The hub refused this request</h1>
+        <p class="mt-3 text-sm text-secondary">
+          You are still signed in, but the hub did not accept this request from this page.
+        </p>
+        <button class={ACTION_CLASS} type="button" onClick={() => props.reset()}>
+          Try again
+        </button>
       </section>
     </div>
   );
@@ -117,14 +140,25 @@ function AppErrorFallback(props: { error: unknown; reset: () => void }) {
   // the viewer sees, not what the developer can see.
   console.error('[AppErrorBoundary] unhandled application error:', props.error);
 
+  // On a single-user hub a 401 can refuse one request while the session is
+  // live; then this is not a sign-in state (see `RefusedState`).
+  const [sessionLive, setSessionLive] = createSignal(false);
   if (kind() === 'unauthenticated') {
     // The transport normally starts this navigation. Repeat it here (the call is
-    // idempotent) so a 401 raised outside the API client still lands on sign-in.
-    redirectToLogin();
+    // idempotent) so a 401 raised outside the API client still lands on sign-in;
+    // on a single-user hub only once the session check finds it signed out.
+    void handleUnauthorized().then(setSessionLive);
   }
 
   return (
-    <Show when={kind() !== 'unauthenticated'} fallback={<UnauthenticatedState />}>
+    <Show
+      when={kind() !== 'unauthenticated'}
+      fallback={
+        <Show when={sessionLive()} fallback={<UnauthenticatedState />}>
+          <RefusedState reset={props.reset} />
+        </Show>
+      }
+    >
       <Show when={kind() !== 'stale-assets'} fallback={<StaleAssetsState />}>
         <UnknownErrorState error={props.error} reset={props.reset} />
       </Show>

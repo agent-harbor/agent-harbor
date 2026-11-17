@@ -35,6 +35,8 @@ import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
+import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import {
   SPAN_TERMINAL,
   type LinkSpan,
@@ -870,6 +872,72 @@ export function createTaskDetailsPageVM(
     });
     onCleanup(unsubscribe);
   });
+
+  // WPAR-AREQ1, WPAR-AREQ2: the cost, spending-rate and context chips of the info row. They
+  // are drawn from the session's usage-summary stream (one `summary` frame replaces the
+  // whole state; the first arrives on connect), which this page alone opens, closes when the
+  // focused session changes or the page goes, and never polls. A finished session gets its
+  // final summary and the server's `end`. Only the page on screen holds the stream. The page waits for the session's status like the
+  // live-session consumers above, so a missing session opens no stream.
+  const statusChipsVm = new StatusChipsVM(services.statusChips);
+  const [statusChipsState, setStatusChipsState] = createSignal(statusChipsVm.state);
+  const unsubscribeStatusChips = statusChipsVm.subscribe(() =>
+    setStatusChipsState(statusChipsVm.state),
+  );
+  onCleanup(() => {
+    unsubscribeStatusChips();
+    statusChipsVm.dispose();
+  });
+  createEffect(() => {
+    if (isServer) return;
+    const sessionId = focusedSessionId();
+    // Only the page on screen holds the stream: a browser keeps six connections per origin over
+    // HTTP/1.1 and the warm pages (TDP-AREQ1) would each hold one (WDASH-AREQ1, "Live activity").
+    // A page that becomes the shown one connects then, and its first frame arrives at once.
+    if (!sessionId || !focusedSessionStatus() || !active()) {
+      statusChipsVm.disconnect();
+      return;
+    }
+    statusChipsVm.connect(sessionId);
+    onCleanup(() => statusChipsVm.disconnect());
+  });
+  // WPAR-AREQ2: the context popup's endpoint rows. They are asked when the popup opens and on
+  // Refresh, never when a request completes: the stream's frames only tell the VM which main
+  // request is the latest, which marks an older answer stale.
+  const contextBreakdownVm = new ContextBreakdownVM(services.contextBreakdown);
+  const [contextBreakdownView, setContextBreakdownView] = createSignal(contextBreakdownVm.view());
+  const unsubscribeContextBreakdown = contextBreakdownVm.subscribe(() =>
+    setContextBreakdownView(contextBreakdownVm.view()),
+  );
+  onCleanup(unsubscribeContextBreakdown);
+  createEffect(() => {
+    contextBreakdownVm.setSession(focusedSessionId() ?? null);
+  });
+  createEffect(() => {
+    // Read after the session effect above, which clears the latest request of an earlier session.
+    focusedSessionId();
+    contextBreakdownVm.setLatestRequestId(statusChipsState().summary?.context?.requestId ?? null);
+  });
+  /** Reads `read` so that the caller re-runs when the VM's state changes. */
+  const trackStatusChips =
+    <T>(read: () => T): (() => T) =>
+    () => {
+      statusChipsState();
+      return read();
+    };
+  const statusChips = {
+    state: statusChipsState,
+    chips: trackStatusChips(() => statusChipsVm.chips),
+    costPopup: trackStatusChips(() => statusChipsVm.costPopup),
+    contextPopup: trackStatusChips(() => statusChipsVm.contextPopup),
+    setShowRealCost: (value: boolean) => statusChipsVm.setShowRealCost(value),
+  };
+  const contextBreakdown = {
+    view: contextBreakdownView,
+    open: () => contextBreakdownVm.open(),
+    refresh: () => contextBreakdownVm.refresh(),
+    tick: () => contextBreakdownVm.tick(),
+  };
 
   // The LLM traffic button's availability check goes through the page's services like every
   // other read, so the fake services answer it and nothing reaches the network (WTA-AREQ5).
@@ -2372,6 +2440,8 @@ export function createTaskDetailsPageVM(
     startingPointImageGcStatus,
     startingPointMaintenanceStatus,
     startingPointSummary,
+    statusChips,
+    contextBreakdown,
     statusFilter,
     sudoApprovals,
     suggestions,

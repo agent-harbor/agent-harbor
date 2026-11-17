@@ -334,22 +334,37 @@ table below is the machine-checked inventory for package manifests.
 
 Every distributable artifact is composed from these components:
 
-| Component                         | Description                                 | Platforms             | Notes                                                                      |
-| --------------------------------- | ------------------------------------------- | --------------------- | -------------------------------------------------------------------------- |
-| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                  |
-| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI      |
-| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime              |
-| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions |
-| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                   |
-| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS  |
-| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)    |
-| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension            |
-| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app    |
-| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                       |
-| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                    |
-| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts             |
-| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)      |
-| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                |
+| Component                         | Description                                 | Platforms             | Notes                                                                        |
+| --------------------------------- | ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------- |
+| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                    |
+| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI        |
+| `oq`                              | Org query/schema CLI                        | All                   | Bundled with `ah` in every package (operator decision 2026-11-15); see below |
+| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime                |
+| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions   |
+| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                     |
+| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS    |
+| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)      |
+| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension              |
+| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app      |
+| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                         |
+| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                      |
+| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts               |
+| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)        |
+| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                  |
+
+`oq` (`github.com/agent-harbor/oq`) is the Org-document query and schema CLI
+that Agent Harbor's TypeScript workflows and loops run to read milestone plans
+and Manager Journal entries ([Milestones-Files.md § Declarative Org-Document
+Schema & oq](../ah-lib/specs/Milestones-Files.md#declarative-org-document-schema--oq-ah-libspecsmilestones-fileschematoml)).
+Every package builds it from the revision `Cargo.lock` pins for `oq-core` and
+installs it in the directory of the `ah` executable (`cli/` in the app
+bundles and installers, `bin/` elsewhere): Nix from `nix/packages.nix`
+(`oq`, and `oq-portable`, a static musl build, for the native Linux packages,
+the portable tarballs and the Electron Linux payload), and the cargo-built
+Electron payloads through `scripts/build-oq-from-cargo-lock.py`, which reads the
+pin from `Cargo.lock`. `ah` names the bundled file in `AH_OQ_BIN` for the
+processes it starts, so it need not be on `PATH`; no package adds an `oq`
+launcher to `/usr/bin`.
 
 ---
 
@@ -379,6 +394,19 @@ Build contract:
   no git-tracked bundle the flake builds the CSR bundle itself and embeds that
   (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
   job, which has no embed step.
+- The amd64 Docker image is built in the Linux packages job, after that job's
+  embed and after its Nix-bundler `agent-harbor` packages, and reaches the
+  Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
+  pushes and verifies the image, and builds nothing with Nix. The image's
+  `ah` (`ah-binary` in `nix/packages.nix`) is then the same derivation as the
+  bundler packages' `ah`, so assembling the image compiles no second CLI. An
+  embed run in another job builds a bundle that is not byte-identical, and so
+  a different `ah` derivation: in v0.6.17 the Docker job's own embed led to an
+  `ah` that its ephemeral runner never finished compiling within the job's
+  time limit. The release workflow holds only the pull credential of the
+  binary cache, so the cache cannot carry the CLI from one job to the other.
+  The arm64 image is still built in its own job, after an embed there,
+  because no aarch64 job builds its `ah`.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
@@ -570,6 +598,14 @@ Installers and package post-install hooks activate a new version as follows:
    `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
+
+**System-managed hosts.** A system activation runs as root and cannot perform
+step 4 for a user's daemon. On such hosts the system integration arranges for
+step 4 to run as each user, in the user's own session, and never runs it as
+root: NixOS through `system.userActivationScripts` (run per user by
+`switch-to-configuration`), nix-darwin through a run-once LaunchAgent that
+nix-darwin loads in the primary user's GUI session when the package changes.
+Details are in `specs/Daemon-Hot-Upgrades.md`, "Nix".
 
 Cleanup is a separate operation. It removes only activation directories with no
 live references and an age greater than the configured retention window. Manual
@@ -896,6 +932,7 @@ use the system dynamic linker. Distributed as `.tar.gz` — extract anywhere and
 agent-harbor-portable-<version>-x86_64-linux.tar.gz
   agent-harbor-portable-x86_64-linux/
     bin/ah
+    bin/oq                       # bundled oq (static musl), beside ah
     bin/agentharborfs-fuse
     bin/agentharborfs-daemon
     bin/ah-fs-snapshots-daemon
@@ -1050,6 +1087,7 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         ah                           # CLI binary (with embedded webui)
         ah-fs-snapshots-daemon       # Privileged sandbox daemon (required)
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
+        oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         codex                        # AI coding agent
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
@@ -1186,7 +1224,7 @@ sandbox:
 | Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                                                                                                                                    |
 | Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists. `scripts/check-electron-app-payload.py` then checks the output against `electron-app/bundle-files.json` (every preload and renderer the main process loads), here and again on the finished bundle before signing; the DMG script runs the same check before electron-builder ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) DAPP-AREQ1). |
 | `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                                                                                        |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim and the flake's `oq` (the `oq-core` revision `Cargo.lock` pins). [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                        |
 | `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input).                                                                                                           |
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
@@ -2477,6 +2515,7 @@ the chosen installation directory, with the Electron app's auxiliary files in
       llm-api-proxy.exe               # LLM API proxy
       agentharborfs-winfsp-host.exe         # AgentHarborFS WinFsp adapter host
       ah_sandbox_interpose_shim.dll   # Sandbox interpose DLL (cdylib)
+      oq.exe                          # Org query/schema CLI (named in AH_OQ_BIN by ah.exe)
     voice-models/                     # Bundled voice runtime — see §Voice
       whisper/
         ggml-base.bin                 # Offline Whisper STT model (~141 MB)
@@ -2500,6 +2539,7 @@ the Windows activation store:
       llm-api-proxy.exe
       agentharborfs-winfsp-host.exe
       ah_sandbox_interpose_shim.dll
+      oq.exe
     voice-models\
       whisper\
       piper\
@@ -2668,6 +2708,7 @@ force-close active runner processes.
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |
 | `Justfile` `build-cli-windows-x64`                                              | Builds `ah.exe` with `--features ah-cli/voice`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `oq-core` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                   |
 | `Justfile` `provision-voice-models-windows`                                     | Downloads and checksum-verifies the bundled voice runtime into `resources/voice-models/`                                                  |
 | `scripts/provision-voice-local-models.py` (`windows-package` profile)           | Pinned URLs/checksums for the bundled Whisper model and Piper runtime/voice                                                               |
 | `crates/ah-voice/src/bundled.rs`                                                | Resolves bundled voice assets relative to `ah.exe` at runtime                                                                             |
@@ -2908,6 +2949,139 @@ A Nix output that a release recipe copies stays rooted until the copy has finish
 (`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
 garbage collection, and an output with no root does not survive one.
 
+### The AppImage runtime and the electron-builder toolset
+
+> **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
+> This is the build half of design D in
+> [Agent-Harbor-GUI.md § Our own AppImage runtime](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d),
+> which holds the facts (D1 to D10) this rests on. Implemented 2026-11-16
+> (BPP-M2i deliverable 5); the macOS and Windows verification in a release
+> dry run (deliverable 6) is pending. Amended during implementation: how the
+> recipes get the toolset (approved 2026-11-16 by Zahary Karadjov), the build
+> details of the runtime, and the Windows variables (BPP-M2i Spec Changes). Amended 2026-11-16 by the
+> operator's decision (Zahary Karadjov): the runtime's source carries a
+> second fix, for the extract-and-run cleanup, with its own test and upstream
+> pull request.
+
+The Linux AppImage is built by electron-builder 26.18.1 with
+`toolsets.appimage: "1.0.3"`. electron-builder takes the whole toolset from
+the directory named by `APPIMAGE_TOOLS_PATH` (D3). That directory is a Nix
+output, so the runtime at the start of every AppImage is one we built from a
+pinned source.
+
+**The runtime** (`nix/appimage-runtime.nix`, flake packages
+`appimage-runtime-x86_64` and `appimage-runtime-aarch64`). The source is the
+commit of our fork of AppImage/type2-runtime that carries the two fixes of
+the GUI spec's change 3 (the teardown fix and the extract-and-run cleanup
+fix), each a commit with its regression test, fetched with a fixed hash. The derivation follows upstream's
+`scripts/common/install-dependencies.sh`, `src/runtime/Makefile` and
+`scripts/build-runtime.sh` (D7), restated in Nix; upstream's scripts are not
+run, because they download over the network. It builds:
+
+- libfuse 3.15.0 (upstream's tarball and SHA-256
+  `70589cfd…2ca0`), with upstream's `patches/libfuse/mount.c.diff`, as a static
+  library;
+- squashfuse 0.5.2 (SHA-256 `db0238c5…43d3`, as upstream pins it),
+  statically;
+- the runtime against those and nixpkgs' `pkgsStatic` zstd, zlib and
+  mimalloc, with musl, as a static PIE with upstream's `data_sections.ld`. It
+  is compiled with clang, as upstream's Makefile sets: its `-Wall -Werror`
+  holds with clang, and GCC 15 rejects `runtime.c` (`-Wformat-overflow`). The
+  build compares the Makefile's `CFLAGS` and `LIBS` lines with the ones it
+  restates and fails when upstream changes them. No `RUNPATH` is written (a
+  static PIE loads nothing). The binary is then stripped, its debug
+  information is kept as the `debug` output, and `AI\x02` is written at
+  offset 8.
+
+The `version` file, which `--appimage-version` prints, is the fork's commit
+URL. Each architecture is built natively on its own host, and with
+`pkgsCross.aarch64-multiplatform-musl` or `pkgsCross.musl64` on the other
+(libfuse's configure-time test program then runs under the emulator, as
+nixpkgs' fuse3 does), so either host can build both images. The same
+derivation built from the upstream commit under the fork's is
+`passthru.unpatched`, the negative control of the runtime teardown test and
+of the extract-and-run cleanup test. Upstream builds with Alpine's packages of zstd, zlib and
+mimalloc, so our binary is not byte-identical to upstream's even without the
+patch; it is reproducible from its own inputs.
+
+**The toolset** (`appimage-toolset`): the layout electron-builder reads for a
+toolset other than `0.0.0` (D3):
+
+| Path                                    | Content                                                                                                         |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `mksquashfs`                            | nixpkgs `squashfsTools` (4.7.5, gzip and zstd), for the build host                                              |
+| `desktop-file-validate`                 | nixpkgs `desktop-file-utils`; electron-builder only checks that it exists                                       |
+| `runtimes/runtime-x64`, `runtime-arm64` | Our runtime, both architectures                                                                                 |
+| `lib/x64`, `lib/arm64`                  | Copied unchanged from electron-builder-binaries `appimage@1.0.3` (fetched with its SHA-256 `84021a78…7665`, D4) |
+| `agent-harbor-toolset.json`             | The manifest: each runtime's SHA-256, the fork commit, the source hashes and the `appimage@1.0.3` asset hash    |
+
+**How electron-builder gets it.** The Linux AppImage recipes
+(`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset's store
+path. They depend on `just build-appimage-toolset`, which builds it with
+`nix build .#appimage-toolset`, keeps it as a GC root at
+`.result/appimage-toolset` and runs the toolset check on it. (Approved
+2026-11-16 by Zahary Karadjov. The earlier approved text had the Nix dev
+shell build and root it. That would put a cross build
+and a GitHub fetch in front of every entry into the shell, by every Linux CI
+job and developer, for what only the Electron Linux recipes use.) They no
+longer set
+`USE_SYSTEM_MKSQUASHFS` or `USE_SYSTEM_7ZA`, which electron-builder 26 does
+not read (D5). They keep `USE_SYSTEM_FPM`, and they set
+`ELECTRON_BUILDER_7ZIP_PATH` to nixpkgs' 7-Zip should a Linux target need
+one. `beforePack.cjs` (through `build-resources/appimage-toolset.cjs`)
+refuses a Linux build without `APPIMAGE_TOOLS_PATH`, with a relative one,
+with a directory that is not our toolset, with a toolset whose runtime does
+not match its manifest, or with a `toolsets.appimage` other than `"1.0.3"`.
+After electron-builder, the recipe compares the image's first bytes with the
+runtime for its architecture (`scripts/appimage-toolset.py verify-release`),
+and a mismatch fails the build.
+
+**Verification.** The flake's `checks` build both runtimes and the toolset.
+For each runtime they check a static PIE with no `PT_INTERP`, no `DT_NEEDED`
+and no `RUNPATH`, the right ELF machine, the magic bytes, the `.appimage`
+and `.static` markers, the four zero-filled sections of D7 at their sizes,
+and the version string: `--appimage-version` is run for the host's
+architecture, and the other's binary must contain the fork's commit URL
+(`scripts/appimage-toolset.py verify-toolset`, also run by
+`tests/appimage_toolset_test.py`). `nix build --rebuild`
+must reproduce each runtime bit for bit. No release signature exists for our
+binary. Its provenance is the fixed-hash fork commit and inputs, recorded in
+the manifest. electron-builder embeds no update information or signature
+into the image (D7). The behavioural tests are the runtime teardown test, the
+extract-and-run cleanup test and the Incus run of
+[the GUI spec's design D](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d).
+
+**Other platforms.** electron-builder 26 is one version for every target, so
+the macOS DMG and pkg and the Windows NSIS and MSI are built by it too (D5).
+On Windows, `scripts/materialize-electron-builder-cache.sh` and the
+`electron-builder-*` catalog packages in `repro.nim` no longer matched the
+cache layout. The script is replaced by
+`scripts/electron-builder-windows-toolsets.sh`, which the
+`build-electron-windows-*` recipes run electron-builder through. It sets the
+variables electron-builder 26 reads to the realized prefixes
+(`REPRO_PREFIX_*`): `ELECTRON_BUILDER_NSIS_DIR` to `electron-builder-nsis`
+(`Bin/makensis.exe`, run with `NSISDIR`, and `elevate.exe`),
+`ELECTRON_BUILDER_NSIS_RESOURCES_DIR` to `electron-builder-nsis-resources`
+(`plugins/`), and `SIGNTOOL_PATH` to `windows-10/x64/signtool.exe` of
+`electron-builder-win-code-sign`, the one the default `winCodeSign` toolset
+picks. A prefix that lacks that file fails the build; an unset one is
+reported, and electron-builder downloads that toolset and checks its
+built-in SHA-256, as 25 did with an empty cache.
+`ELECTRON_BUILDER_WINDOWS_KITS_PATH` is not set: 26.18.1 reads it only for
+AppX and for a non-default `winCodeSign` toolset. WiX has no variable in
+26.18.1 (`MsiTarget.js` calls `getBinFromUrl("wix-4.0.0.5512.2", …)`), so
+the MSI target downloads it into `ELECTRON_BUILDER_CACHE` and checks it
+against its built-in SHA-256; the `wix` package stays declared. The release
+dry run of BPP-M2i settles the mapping (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
+lines of `electron-builder.yml` it restates are unchanged.
+
+**Exit.** When upstream releases both fixes and our runtime teardown test and
+extract-and-run cleanup test pass against the release binary,
+`nix/appimage-runtime.nix` is replaced by
+that binary, fetched with a fixed hash and checked against upstream's GPG
+signature (`signing-pubkey.asc`). The toolset, the `beforePack.cjs` check and
+the post-build check stay, so the runtime keeps a known source.
+
 ## Key Source Files
 
 | File                                                          | Purpose                                                                      |
@@ -2915,6 +3089,11 @@ garbage collection, and an output with no root does not survive one.
 | `electron-app/electron-builder.yml`                           | Electron packaging config (macOS, Linux, Windows targets)                    |
 | `electron-app/build-resources/afterPack.cjs`                  | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
+| `electron-app/build-resources/appimage-toolset.cjs`           | beforePack's refusal of a Linux build without our AppImage toolset           |
+| `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
+| `upstream-patches/type2-runtime-*/`                           | The runtime's two fixes, prepared as upstream pull requests (`SERIES.md`)    |
+| `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
+| `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |

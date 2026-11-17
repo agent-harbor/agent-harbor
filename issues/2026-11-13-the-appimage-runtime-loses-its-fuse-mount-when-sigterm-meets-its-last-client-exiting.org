@@ -1,0 +1,170 @@
+#+TITLE: The AppImage runtime loses its FUSE mount when SIGTERM meets its last client exiting
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: the runtime electron-builder 25.1.8 puts in the x64 AppImage 0.6.17 (AppImageKit type-2 runtime, libfuse2 2.9.9 through dlopen, fusermount from fuse3 3.14), Ubuntu 24.04 in an unprivileged Incus container on home-pc
+  :area: upstream: AppImageKit and AppImage/type2-runtime (=src/runtime/runtime.c=), through electron-builder's AppImage target; ours: the consequences in specs/Agent-Harbor-GUI.md fact A19
+  :upstream: not filed. The fix was first committed on the fork agent-harbor/type2-runtime as a7e83f37388f29967bf4ffc9a212c829741982bf (branch ignore-termination-signals-during-teardown, on upstream main fedfad5). Since 2026-11-16 it is the signed-off commit a5a04ad5d0ee044b643d90af01455c3afeacc946 on fedfad5, with its regression test tests/test-teardown-signals.py, the first commit of the pinned branch agent-harbor-runtime (54e022d9a6a5). The pull request is prepared as the bundle upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/ (metacraft-dev-guidelines policies/preparing-prs-for-internal-review.md; verify and dry run pass) and waits for a named reviewer's approval; nothing is opened upstream
+  :END:
+
+* Summary (for upstream)
+
+  When the runtime's FUSE daemon receives SIGTERM at about the moment the
+  last process holding its keepalive pipe exits, the daemon can die before
+  it unmounts. The mount is then left in =/proc/mounts= with no server:
+  =stat= on it fails with "Transport endpoint is not connected" until
+  someone runs =fusermount -u=. A service manager causes this by itself:
+  systemd's default =KillMode=control-group= sends SIGTERM to the
+  application and to the FUSE daemon together.
+
+* Minimal reproduction
+
+  No systemd and no application code. Run as an ordinary user on a host
+  with FUSE 2, with any type-2 AppImage (here a 274 MB Electron image):
+
+  #+begin_src sh
+  img=./Some.AppImage
+  "$img" --appimage-mount > mnt.txt &      # the client: holds the keepalive read end
+  client=$!
+  until [ -s mnt.txt ]; do sleep 0.05; done
+  mnt=$(head -n1 mnt.txt)
+  daemon=<pid of the other process whose /proc/<pid>/exe is the image>
+  kill -TERM "$client" "$daemon"           # together, as KillMode=control-group does
+  sleep 0.5
+  stat "$mnt"                              # often: Transport endpoint is not connected
+  #+end_src
+
+  Results, 2026-11-13 (the loop is =bpp-runtime-repro= in the BPP-M2i
+  scratchpad, =repro.sh=):
+  - SIGTERM to the client alone: 0 dead mounts in 30 rounds;
+  - SIGTERM to the daemon alone: 0 in 40;
+  - SIGTERM to both together: 16 in 40.
+
+* Cause, in the source
+
+  Line numbers are in the files fetched on 2026-11-12: AppImageKit's
+  =runtime.c=, sha256 c987e8b2c6973916ce424739b39e3d2e7166f5f0dde4a8f976a71da6157a5d96,
+  and type2-runtime's =src/runtime/runtime.c=, sha256
+  e90a7685e1e11cd422bbc9cc0032c975ef9ca998e3c3708050c1c5134286f618.
+
+  1. =write_pipe_thread= (type2-runtime 593-606, AppImageKit 138-152) writes
+     to the keepalive pipe until the write fails, then
+     =kill(fuse_pid, SIGTERM)= (type2-runtime 602, AppImageKit 148). The
+     daemon thus sends itself SIGTERM when its last client exits.
+  2. =fusefs_main= (type2-runtime 1000-1125) runs =fuse_session_loop= with
+     libfuse's handlers installed (1103-1110). After the loop ends it calls
+     =fuse_remove_signal_handlers= (1112) and only then =sqfs_ll_unmount=
+     (1116). Removing the handlers restores the default action of SIGTERM
+     (terminate) and of SIGPIPE (terminate; libfuse had ignored it).
+     AppImageKit's runtime calls the same =fusefs_main= of its squashfuse
+     (=runtime.c= 872).
+  3. So in the window between 2's handler removal and the unmount, either of
+     two things kills the daemon before it unmounts: the second SIGTERM of
+     the pair (one from the service manager, one from itself), or the
+     keepalive thread's next =write= to the pipe whose readers are gone,
+     which now raises SIGPIPE. The keepalive thread is still running then,
+     because it only stops after its write fails.
+
+  =strace -f= of the daemon over eight logouts of a systemd-managed session
+  (the unit stopped while healthy, KillMode=control-group): six ended with
+  =fusermount -u -z= and =exited with 0=. One was =killed by SIGPIPE=
+  before any =umount2= and left a dead mount. One was killed by SIGTERM
+  just after its unmount. Over earlier logouts in which Tier 1 exited first,
+  the dead mounts came from a daemon that got its own SIGTERM, then
+  =rt_sigaction(SIGTERM, SIG_DFL)=, then SIGTERM from the user manager
+  (=si_pid= of =systemd --user=), and was =killed by SIGTERM= with no
+  =umount2=.
+
+* Expected
+
+  A FUSE daemon that has been asked to stop unmounts before it exits,
+  however many termination requests arrive. For example, it can unmount
+  before removing its handlers, keep SIGTERM and SIGPIPE ignored during
+  teardown, or stop the keepalive thread before teardown.
+
+* Upstream state (verified 2026-11-14)
+
+  Checked by the bg-packaging driver session on 2026-11-14; nothing has been
+  filed upstream.
+  - electron-builder 25.1.8, which this repository builds with, ships the
+    legacy AppImageKit runtime.
+  - The maintained runtime is AppImage/type2-runtime. electron-builder reaches
+    it through its appimage toolset (electron-builder#8686;
+    electron-builder-binaries =appimage@1.2.0= is type2-runtime 20251108).
+    Using it here means upgrading electron-builder's appimage toolset.
+  - Related type2-runtime items: #99 and #153 are open and unfixed. The
+    =auto_unmount= change, #93, was merged and then reverted in #134. #138
+    and #154 are open; #154 reworks the keepalive thread's EPIPE path, the
+    path of cause 1 above.
+
+* Next steps (2026-11-15)
+
+  The operator (Zahary Karadjov) chose on 2026-11-15 to fix the runtime
+  ourselves, ship it, and submit the fix upstream as a pull request (design D).
+  Proposed fix, for type2-runtime =main= (=fedfad5=): in =fusefs_main=, as soon
+  as =fuse_session_loop= returns and before =fuse_remove_signal_handlers=, set
+  SIGHUP, SIGINT, SIGTERM and SIGPIPE to SIG_IGN, and keep them ignored until
+  the daemon exits. They are ignored rather than blocked, because SIGPIPE from
+  the keepalive thread is delivered to that thread. Libfuse's handlers are not
+  kept through the unmount, because =sqfs_ll_unmount= destroys the session they
+  refer to. A draft applies unchanged to =main=, =20251108=, #154 (=9dc5b93=)
+  and #138 (=38a08cc=), whose changes are outside =fusefs_main=. The pull
+  request will carry this file's reproduction and the before/after counts of
+  a runtime teardown test that sends SIGTERM storms. #99 may be the same race.
+  Nothing is created on GitHub before the operator approves the fork, the
+  commit and the PR text (specs/Agent-Harbor-GUI.md, "Our own AppImage
+  runtime (design D)", "The upstream pull request"; the spec was approved
+  2026-11-16 by Zahary Karadjov, with the fork at
+  agent-harbor/type2-runtime, but not the pull request itself).
+
+* The fix, and what it measured (2026-11-16)
+
+  The proposed fix above is committed, alone, on the fork
+  agent-harbor/type2-runtime, branch
+  =ignore-termination-signals-during-teardown=: commit
+  =a7e83f37388f29967bf4ffc9a212c829741982bf= on upstream =main= =fedfad5=,
+  with a neutral message in AppImage terms. Our runtime is built from that
+  commit in =nix/appimage-runtime.nix= (BPP-M2i), and the same derivation
+  built from =fedfad5= is the negative control.
+
+  The runtime teardown test (=tests/appimage_runtime_teardown_test.py=,
+  =just test-appimage-runtime-teardown=; home-pc, x86_64, Linux 6.12, NixOS's
+  setuid =fusermount3=) builds a minimal image from each runtime and runs 200
+  rounds of each kind: SIGTERM to the client and the daemon together
+  (=both=); the same followed by SIGTERM to the daemon every millisecond
+  until it exits (=storm=); and the client exiting by itself 0 to 30 ms
+  after such a storm begins (=client-exit=, the SIGPIPE path). Dead mounts:
+
+  | kind        | fedfad5 (unpatched) | a7e83f3 (the fix) |
+  |-------------+---------------------+-------------------|
+  | both        | 23 / 200            | 0 / 200           |
+  | storm       | 137 / 200           | 0 / 200           |
+  | client-exit | 23 / 200            | 0 / 200           |
+
+  An earlier run, with the same change applied from a patch file, gave 42,
+  136 and 51 unpatched, and 0, 0 and 0 with the change.
+
+* The upstream submission (2026-11-16)
+
+  Prepared, not submitted: the bundle
+  upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/
+  (operator decision of 2026-11-16, Zahary Karadjov; process:
+  metacraft-dev-guidelines policies/preparing-prs-for-internal-review.md).
+  Its series is one signed-off commit on upstream =main= =fedfad5=
+  (a5a04ad5d0ee on the fork): the =runtime.c= change above, unchanged, and
+  =tests/test-teardown-signals.py=, a standalone stdlib Python port of the
+  runtime teardown test in upstream's tree. =verify.sh= runs that test, 100
+  rounds of each kind: fedfad5 built without the change 14, 53 and 22 dead
+  mounts; upstream's 20251108 release binary (=dd6cebe=) 17, 76 and 5; with
+  the change 0, 0 and 0. A bash port of the test reproduced nothing (its
+  second signal arrived before the handlers were removed or after
+  =fusermount= was forked), so the upstream test is Python; the bundle's
+  NOTES.md records why. =submit-prepared-pr --verify --against-head= and the
+  dry run pass. A named reviewer approves it before anything is opened.
+
+* What remains on our side
+
+  See issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org:
+  the options for the Background Process unit, and what each costs.

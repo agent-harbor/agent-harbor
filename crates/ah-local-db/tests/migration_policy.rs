@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "03a03c7aa23f73bf1bb4176ac5d9cf898981408adf24a8d40c26cfb19f29c130da93acc7f90e0f3b7e8dcc4d112e2636";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "9da31bbb38545fef904fbb3521b32a65ac378e080bc6f5b0b9a06a78122a287fe480e039beb6a788dc2ebe992c2b887b";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -505,7 +505,7 @@ fn back_dated_additions<'a>(baseline: &[&str], added: &[&'a str]) -> Vec<(&'a st
 /// compares against. Unset, it is [`DEFAULT_AGENTS_BASELINE_REF`].
 const AGENTS_BASELINE_REF_ENV: &str = "AH_MIGRATION_BASELINE_REF";
 /// The `agents` branch: where migrations land first, and where a back-dated
-/// one landed unnoticed (`issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`).
+/// one landed unnoticed (`20261107000500_spend_ledger`; guarded since b963761df1e).
 const DEFAULT_AGENTS_BASELINE_REF: &str = "origin/agents";
 /// The manifest, as the reference history has it.
 const MIGRATION_CHECKSUM_MANIFEST_PATH: &str =

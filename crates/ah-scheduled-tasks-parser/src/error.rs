@@ -111,6 +111,12 @@ pub enum ScheduleError {
         /// The cap it exceeds.
         cap: u32,
     },
+
+    /// A one-shot (`at`) schedule that cannot be created: its instant is not
+    /// in the future, lies beyond the horizon, or it carries jitter (a
+    /// one-shot fires at its instant, not near it).
+    #[error("invalid one-shot schedule: {0}")]
+    InvalidAt(String),
 }
 
 impl ScheduleError {
@@ -121,6 +127,7 @@ impl ScheduleError {
             ScheduleError::UnknownTimezone(_) => "UnknownTimezone",
             ScheduleError::Exhausted => "Exhausted",
             ScheduleError::JitterTooLarge { .. } => "JitterTooLarge",
+            ScheduleError::InvalidAt(_) => "InvalidAt",
         }
     }
 }

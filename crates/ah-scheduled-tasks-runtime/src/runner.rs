@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
+    ConcurrencyPolicy, MisfirePolicy, RunState, ScheduleTrigger, ScheduledTask, ScheduledTaskRun,
     ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::dialect::portable;
@@ -949,6 +949,14 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         match store.resume_held_task(&task.org_id, &task.id, paused_until, next, now).await {
             Ok(true) => {
                 info!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, "resumed at paused_until");
+                // A one-shot whose instant passed during the hold has no fire
+                // left (a hold is not caught up): it is finished, not an
+                // enabled task that never fires.
+                if next.is_none() && matches!(task.schedule.trigger, ScheduleTrigger::At { .. }) {
+                    if let Err(e) = store.complete_one_shot(&task.org_id, &task.id, now).await {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to complete a one-shot whose instant passed during its hold");
+                    }
+                }
                 true
             }
             Ok(false) => false,

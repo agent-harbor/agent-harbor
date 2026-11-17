@@ -10,8 +10,10 @@
 //! supplies a small frame for either surface (web HTML / TUI ANSI); the host
 //! **clamps** it to the location's max size and **sanitizes** its content.
 
-use crate::messages::{BoxSize, SlotFrameParams};
-use crate::sanitize::{clamp_display_width, sanitize_item_text};
+use crate::messages::{BoxSize, PluginManifest, SlotFrameParams, SlotUpsertParams};
+use crate::sanitize::{clamp_display_width, sanitize_item_text, sanitize_terminal_text};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 /// The host-managed inline locations a slot may target.
@@ -127,6 +129,204 @@ pub fn place_slot(params: &SlotFrameParams) -> Option<PlacedSlot> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// The `session-viewer.status-bar` location (protocol 1.1, `slot/upsert`).
+// ---------------------------------------------------------------------------
+
+/// The slot location of a session viewer status row widget
+/// (`specs/Plugin-Framework.md` § Extension Points, `slot`;
+/// `specs/Session-Viewer-Status-Bar.md` § Contributed widgets). Its content
+/// arrives as `slot/upsert`, not as a frame.
+pub const STATUS_BAR_SLOT_LOCATION: &str = "session-viewer.status-bar";
+
+/// The most `slot/upsert` updates of one plugin the host applies in any one
+/// second; it drops the rest (§ Contributed widgets).
+pub const SLOT_UPDATES_PER_SECOND: usize = 4;
+
+/// The titles a plugin's manifest gives its panels: each
+/// `contributes.panels[]` entry's `title`, sanitized as the host sanitizes
+/// all plugin text for a terminal, by panel id. A panel with no title, or one
+/// that sanitizes to nothing, is absent, and the viewer titles its popup with
+/// the panel's id (`specs/Session-Viewer-Status-Bar.md` § Contributed
+/// widgets).
+pub fn declared_panel_titles(manifest: &PluginManifest) -> BTreeMap<String, String> {
+    manifest
+        .extra
+        .get("contributes")
+        .and_then(|contributes| contributes.get("panels"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|panel| {
+            let id = panel.get("id")?.as_str()?;
+            let title = sanitize_terminal_text(panel.get("title")?.as_str()?);
+            (!title.trim().is_empty()).then(|| (id.to_string(), title.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The status row widgets a plugin's manifest declares: the ids of its
+/// `contributes.slots[]` whose `location` is [`STATUS_BAR_SLOT_LOCATION`], in
+/// manifest order. Entries of other locations, and malformed entries, are
+/// not status row widgets.
+pub fn declared_status_bar_widgets(manifest: &PluginManifest) -> Vec<String> {
+    manifest
+        .extra
+        .get("contributes")
+        .and_then(|contributes| contributes.get("slots"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| {
+            serde_json::from_value::<crate::messages::SlotContribution>(slot.clone()).ok()
+        })
+        .filter(|slot| slot.location == STATUS_BAR_SLOT_LOCATION)
+        .map(|slot| slot.id)
+        .collect()
+}
+
+/// The status row name of a slot contribution, `<plugin-id>.<slot-id>`, from
+/// its `contributionId`, `<plugin-id>:<slot-id>`. `None` when the id has no
+/// `:` or an empty half.
+pub fn status_bar_widget_name(contribution_id: &str) -> Option<String> {
+    let (plugin, slot) = contribution_id.split_once(':')?;
+    (!plugin.is_empty() && !slot.is_empty()).then(|| format!("{plugin}.{slot}"))
+}
+
+/// The theme role of a form (`specs/TUI-Color-Theme.md`). An absent or
+/// unknown role is [`ThemeRole::Text`]: a newer plugin's role never breaks an
+/// older host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeRole {
+    #[default]
+    Text,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ThemeRole {
+    /// The role a form's `style` names.
+    pub fn parse(style: Option<&str>) -> Self {
+        match style {
+            Some("muted") => Self::Muted,
+            Some("accent") => Self::Accent,
+            Some("success") => Self::Success,
+            Some("warning") => Self::Warning,
+            Some("error") => Self::Error,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// What a click on a contributed widget does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusWidgetAction {
+    /// Open the plugin's `panel` contribution with this id as a popup above
+    /// the widget.
+    Panel(String),
+    /// Run the plugin's input command with this name.
+    Command(String),
+    /// Open this `http`/`https` link.
+    Link(String),
+}
+
+impl StatusWidgetAction {
+    /// The action of an upsert's `action`; `None` for no action, an unknown
+    /// kind, a missing target, or a link that is not `http`/`https` (a plugin
+    /// cannot make the viewer open a local file or a custom scheme).
+    pub fn from_wire(action: &crate::messages::SlotAction) -> Option<Self> {
+        let target = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        match action.kind.as_str() {
+            "panel" => target(&action.panel).map(Self::Panel),
+            "command" => target(&action.command).map(Self::Command),
+            "link" => target(&action.href)
+                .filter(|href| href.starts_with("https://") || href.starts_with("http://"))
+                .map(Self::Link),
+            _ => None,
+        }
+    }
+}
+
+/// A status row widget as the host keeps it after a `slot/upsert`:
+/// sanitized forms, widest first, with their roles; whether it is shown; and
+/// its action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarWidget {
+    /// `<plugin-id>.<slot-id>`.
+    pub name: String,
+    /// The plugin's id.
+    pub plugin: String,
+    pub visible: bool,
+    /// Each form's sanitized text and role; forms that sanitize to nothing
+    /// are dropped.
+    pub forms: Vec<(String, ThemeRole)>,
+    pub action: Option<StatusWidgetAction>,
+}
+
+impl StatusBarWidget {
+    /// The widget an upsert describes, sanitized as the host sanitizes all
+    /// plugin text for a terminal ([`sanitize_terminal_text`]); `None` for a
+    /// malformed `contributionId`.
+    pub fn from_upsert(params: &SlotUpsertParams) -> Option<Self> {
+        let name = status_bar_widget_name(&params.contribution_id)?;
+        let plugin = params.contribution_id.split(':').next()?.to_string();
+        let forms = params
+            .forms
+            .iter()
+            .map(|form| {
+                (
+                    sanitize_terminal_text(&form.text).trim().to_string(),
+                    ThemeRole::parse(form.style.as_deref()),
+                )
+            })
+            .filter(|(text, _)| !text.is_empty())
+            .collect();
+        Some(Self {
+            name,
+            plugin,
+            visible: params.visible,
+            forms,
+            action: params.action.as_ref().and_then(StatusWidgetAction::from_wire),
+        })
+    }
+}
+
+/// The per-plugin update cap: at most [`SLOT_UPDATES_PER_SECOND`] updates in
+/// any one-second window are admitted; the rest are dropped (not queued, so a
+/// flooding plugin can never make the row lag behind it).
+#[derive(Debug, Clone, Default)]
+pub struct SlotUpdateCap {
+    admitted: VecDeque<Instant>,
+}
+
+impl SlotUpdateCap {
+    /// Whether an update arriving at `now` is admitted, recording it if so.
+    pub fn admit(&mut self, now: Instant) -> bool {
+        let window = Duration::from_secs(1);
+        while self
+            .admitted
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= window)
+        {
+            self.admitted.pop_front();
+        }
+        if self.admitted.len() >= SLOT_UPDATES_PER_SECOND {
+            return false;
+        }
+        self.admitted.push_back(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +357,112 @@ mod tests {
         assert!(placed.clamped);
         assert_eq!(placed.box_size, BoxSize::new(3, 1));
         assert!(placed.within_limit());
+    }
+
+    #[test]
+    fn the_update_cap_admits_four_per_second_and_drops_the_rest() {
+        let mut cap = SlotUpdateCap::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let admitted: Vec<bool> = [0, 10, 20, 30, 40, 990, 1000, 1005, 1500]
+            .into_iter()
+            .map(|ms| cap.admit(at(ms)))
+            .collect();
+        // Four in the first second; the fifth and sixth are dropped; at 1000
+        // ms the first has left the window, at 1005 nothing else has, and by
+        // 1500 the window holds only 1000.
+        assert_eq!(
+            admitted,
+            [true, true, true, true, false, false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn an_upsert_is_sanitized_and_its_link_must_be_http() {
+        use crate::messages::{SlotAction, SlotForm};
+        let form = |text: &str, style: Option<&str>| SlotForm {
+            text: text.to_string(),
+            style: style.map(str::to_string),
+            extra: Default::default(),
+        };
+        let action = |kind: &str, href: &str| SlotAction {
+            kind: kind.to_string(),
+            panel: Some("detail".to_string()),
+            command: None,
+            href: Some(href.to_string()),
+            extra: Default::default(),
+        };
+        let mut params = SlotUpsertParams {
+            contribution_id: "repo-stats:ci".to_string(),
+            viewer: None,
+            visible: true,
+            forms: vec![
+                form("\x1b[2JCI \x1b[31mgreen\x07 <b>", Some("success")),
+                form("\x1b[0m", None),
+                form("CI", Some("sparkle")),
+            ],
+            action: Some(action("link", "file:///etc/passwd")),
+            extra: Default::default(),
+        };
+        let widget = StatusBarWidget::from_upsert(&params).expect("well-formed id");
+        assert_eq!(widget.name, "repo-stats.ci");
+        assert_eq!(widget.plugin, "repo-stats");
+        assert_eq!(
+            widget.forms,
+            vec![
+                ("CI green <b>".to_string(), ThemeRole::Success),
+                ("CI".to_string(), ThemeRole::Text),
+            ]
+        );
+        assert_eq!(widget.action, None, "a file link is refused");
+        params.action = Some(action("link", "https://ci.example/run/1"));
+        assert_eq!(
+            StatusBarWidget::from_upsert(&params).unwrap().action,
+            Some(StatusWidgetAction::Link(
+                "https://ci.example/run/1".to_string()
+            ))
+        );
+        params.action = Some(action("panel", ""));
+        assert_eq!(
+            StatusBarWidget::from_upsert(&params).unwrap().action,
+            Some(StatusWidgetAction::Panel("detail".to_string()))
+        );
+        params.contribution_id = "no-colon".to_string();
+        assert!(StatusBarWidget::from_upsert(&params).is_none());
+    }
+
+    #[test]
+    fn a_manifest_declares_its_status_bar_widgets_by_location() {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id": "repo-stats",
+            "version": "1.0.0",
+            "contributes": { "slots": [
+                { "id": "ci", "location": "session-viewer.status-bar" },
+                { "id": "badge", "location": "task-card-badge" },
+                { "id": "broken" },
+                { "id": "prs", "location": "session-viewer.status-bar" },
+            ]},
+        }))
+        .unwrap();
+        assert_eq!(declared_status_bar_widgets(&manifest), ["ci", "prs"]);
+    }
+
+    #[test]
+    fn a_manifest_titles_its_panels() {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id": "ci-status",
+            "version": "1.0.0",
+            "contributes": { "panels": [
+                { "id": "ci-detail", "title": "CI \u{1b}[31mruns\u{7}" },
+                { "id": "untitled" },
+                { "id": "blank", "title": "  " },
+                { "title": "no id" },
+            ]},
+        }))
+        .unwrap();
+        let titles = declared_panel_titles(&manifest);
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert_eq!(titles["ci-detail"], "CI runs", "sanitized");
     }
 
     #[test]

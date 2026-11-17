@@ -4,10 +4,14 @@
 //! Request handlers
 
 pub mod account_limits;
+pub mod account_picker;
+pub mod account_standings;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
+pub mod badges;
 pub mod bindings;
+pub mod bootstrap_token;
 pub mod branches;
 pub mod breakage_reports;
 pub mod capabilities;
@@ -23,12 +27,16 @@ pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
+pub mod connector_catalog;
+pub mod context_breakdown;
 pub mod context_files;
 pub mod history;
 pub mod screen_activity;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
+pub mod approval_surfaces;
 pub mod approvals;
+pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
 pub mod delegated_agent_inbound;
@@ -42,6 +50,7 @@ pub mod editor_support;
 pub mod email_oauth;
 pub mod email_outbound;
 pub mod email_relay;
+pub mod email_threads;
 pub mod execution_profiles;
 pub mod executor_enrollment;
 pub mod executor_features;
@@ -74,6 +83,7 @@ pub mod onboard;
 pub mod openapi;
 pub mod platform;
 pub mod projects;
+pub mod proposals;
 pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;
@@ -108,6 +118,7 @@ pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod telemetry_otel;
+pub mod usage_summary;
 pub mod user;
 pub mod vault_enrollments;
 pub mod vault_objects;

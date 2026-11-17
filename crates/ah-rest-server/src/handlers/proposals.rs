@@ -1,0 +1,1389 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Write-gated tool proposals: the Connector Tool Gateway's server half and the
+//! approval endpoints (`specs/Department-SaaS-Connectors.md` §"Read-Only Default
+//! vs. Write-Gated Tool Policies", milestone M3).
+//!
+//! - `POST /api/v1/proposals` holds a write-gated call
+//!   ([`ah_extensions::proposal::hold_write_gated_call`]) for a live session
+//!   this server knows, in the workspace it recorded for that session (the
+//!   caller names no workspace; `session_workspace`): it re-evaluates the
+//!   connector's `[connector_policy]` itself (the request only names the
+//!   connector and the tool), writes the Markdown artifact, records the proposal
+//!   in the server's database ([`crate::proposal_store`]), and publishes a
+//!   `DraftApproval` notification to the escalation chain. The external API is
+//!   not called.
+//! - `GET /api/v1/proposals` and `GET /api/v1/proposals/{id}` read the
+//!   proposal store.
+//! - `POST /api/v1/proposals/{id}/approve` and `…/reject` decide it. Approval
+//!   is authorized against the org context
+//!   ([`ah_extensions::proposal::authorize_decision`]) and then performs the held
+//!   call **once**, through the shared operation executor's integration-effect
+//!   path ([`crate::operation_effects`], `specs/Graph-Workflows.md` GW2): the
+//!   effect is sent to the integration action the operator registered under the
+//!   tool's name, with the proposal id as its idempotency key, and recovered
+//!   after a lost answer only as the registration allows. Every transition
+//!   (the decision, each execution claim, each outcome) is a compare-and-swap
+//!   in the proposal store, and every claim and outcome is in its effect log.
+//!   The receipt is then appended to the proposal artifact.
+//!
+//! # Where the call runs
+//!
+//! The action is looked up by **tool name** in `[operations.integration-actions]`
+//! (`"stripe.refunds.create"`), so a proposal can only reach an endpoint the
+//! operator registered for that tool; a payload cannot choose its target or its
+//! credential (the executor's own rule). The request body is the MCP
+//! JSON-RPC `tools/call` of the held call, so a registration pointing at a
+//! connector's streamable-HTTP MCP endpoint is all the wiring a connector
+//! needs. Like integration operations, this runs only on a single-operator
+//! server: the registry holds the operator's credentials
+//! (`crate::handlers::operations::performs_integrations`).
+//!
+//! # Who may decide
+//!
+//! The authenticated principal is mapped to an org person through the merged
+//! org configuration of the proposal's workspace (`ah_user_ids`); a person in
+//! the category's escalation chain or holding its grant may decide, and
+//! approving a spend needs an envelope that covers it. An unauthenticated caller
+//! on the single-user default tenant is the local owner, as for session sharing
+//! (`crate::grantee_resolver`), **but only when it presents the approver
+//! credential** ([`APPROVER_HEADER`]): the write gate exists to stop the
+//! requesting agent from performing the effect itself, and the agent reaches
+//! this API unauthenticated, so deciding as the local owner needs a secret in the
+//! sandbox-hidden connector proposal directory that the agent does not hold. An
+//! approval over the caller's envelope is refused (`403`) and escalated: the
+//! next chain level that covers the amount is notified and the attempt is
+//! recorded on the proposal.
+
+use std::path::{Path as FsPath, PathBuf};
+
+use ah_extensions::builtin::InstalledWithBuiltins;
+use ah_extensions::proposal::{
+    self, Approver, ApproverCredentialDir, CredentialDirError, DecisionError, DraftApprovalNotice,
+    ExecutionClaimError, ExecutionReceipt, ExecutionState, HoldContext, HoldRequest,
+    NoticeRecipient, ProposalError, ProposalRecord, Verdict, artifact,
+};
+use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
+use ah_org_context::OrgContext;
+use ah_rest_api_contract::{
+    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
+    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
+    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
+};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Json;
+use chrono::Utc;
+use serde_json::{Value, json};
+
+use crate::ServerResult;
+use crate::config::DeploymentMode;
+use crate::error::ServerError;
+use crate::middleware::tenant::RequestPrincipal;
+use crate::operation_effects::{self, LookupOutcome, SendOutcome};
+use crate::operation_registry::RegisteredIntegrationAction;
+use crate::proposal_store::{ProposalStore, ProposalStoreError};
+use crate::state::AppState;
+
+/// How many sends a proposal's effect may take under one idempotency key
+/// (GW2's bound for recovering an ambiguous effect).
+const MAX_SEND_ATTEMPTS: u32 = 3;
+
+/// The subject recorded for an unauthenticated caller on the single-user
+/// default tenant.
+const LOCAL_OWNER_SUBJECT: &str = "owner";
+
+/// The request header carrying the approver credential of the local owner.
+pub const APPROVER_HEADER: &str = "x-ah-proposal-approver";
+
+/// The file, in the connector proposal directory, holding the approver
+/// credential.
+pub use ah_extensions::proposal::credential::APPROVER_TOKEN_FILE;
+
+/// The connector proposal directory of a daemon whose database is
+/// `daemon_db_path`: the directory beside it, holding the approver credential,
+/// that every sandbox hides (`ah_domain_types::agent_harbor_state`).
+pub fn proposal_dir_beside(daemon_db_path: &FsPath) -> PathBuf {
+    daemon_db_path.with_file_name("connector-proposals")
+}
+
+/// Where the connector proposal directory lives when nothing configures it:
+/// beside the daemon database, as the daemon itself places it, else under the
+/// Agent Harbor home.
+pub fn default_proposal_dir() -> Option<PathBuf> {
+    ah_local_db::Database::default_daemon_path()
+        .ok()
+        .map(|db| proposal_dir_beside(&db))
+        .or_else(|| ah_core::ah_base_config_dir().map(|dir| dir.join("connector-proposals")))
+}
+
+/// Create the connector proposal directory at `dir` and the approver
+/// credential in it, owner-only, when either is missing.
+///
+/// The directory's owner calls this **before any sandboxed session can
+/// start**: the daemon at startup (and every server whose configuration names
+/// the directory, when it is built), and every launcher before it builds any
+/// sandbox, with or without a connector (`ah_cli::sandbox::create_sandbox`;
+/// also a launch that puts a connector behind the gateway). A sandbox hides
+/// only the state paths that exist when it starts, so a directory first
+/// created by a request (which the requesting agent itself can make) would be
+/// visible to that agent together with the credential in it. Request handling
+/// therefore never creates either ([`ApproverCredentialDir::open`],
+/// [`read_approver_token`]).
+pub fn initialize_approver_credential(dir: &FsPath) -> Result<(), CredentialDirError> {
+    ApproverCredentialDir::initialize(dir).map(|_| ())
+}
+
+/// [`initialize_approver_credential`] for a server whose configuration names
+/// the connector proposal directory (and that is not multi-tenant, where
+/// proposals do not exist). Called when the server is built, before it serves
+/// a request; a failure is logged, and proposal requests then fail closed on
+/// the missing directory.
+pub fn initialize_configured_approver_credential(config: &crate::config::ServerConfig) {
+    if config.deployment_mode == DeploymentMode::MultiTenant {
+        return;
+    }
+    let Some(dir) = &config.connector_proposals_dir else {
+        return;
+    };
+    if let Err(error) = initialize_approver_credential(dir) {
+        tracing::error!(
+            %error,
+            "the connector proposal directory could not be initialized; connector proposals are \
+             unavailable until it is fixed"
+        );
+    }
+}
+
+/// The approver credential in the connector proposal directory `dir`, if its
+/// owner created one. Only reads: a missing directory or credential is
+/// `None`, never created. This is what `ah proposals approve|reject` presents
+/// to this machine's daemon.
+pub fn read_approver_token(dir: &FsPath) -> Result<Option<String>, CredentialDirError> {
+    ApproverCredentialDir::open(dir)?.approver_token()
+}
+
+/// Compare two secrets without stopping at the first differing byte.
+fn secrets_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Whether `headers` carry the approver credential in `directory`. Only reads
+/// the credential: a request never creates it
+/// ([`initialize_approver_credential`] does, before any session exists), so
+/// with none on disk nothing a caller presents matches.
+fn presents_approver_token(headers: &HeaderMap, directory: &ApproverCredentialDir) -> bool {
+    let Some(presented) = headers.get(APPROVER_HEADER).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    match directory.approver_token() {
+        Ok(Some(expected)) => secrets_equal(presented.trim().as_bytes(), expected.as_bytes()),
+        Ok(None) => {
+            tracing::warn!(
+                directory = %directory.dir().display(),
+                "the proposal approver credential does not exist (the daemon creates it at \
+                 startup); a decision without signing in is refused"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "the proposal approver credential is unavailable");
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plumbing
+// ---------------------------------------------------------------------------
+
+/// Proposals are a single-operator feature: the integration actions they run
+/// are the operator's own, with the operator's credentials
+/// ([`crate::handlers::operations`]).
+fn ensure_supported(state: &AppState) -> ServerResult<()> {
+    if state.config.deployment_mode == DeploymentMode::MultiTenant {
+        return Err(ServerError::NotFound(
+            "connector proposals are not available on a multi-tenant server: the integration \
+             actions they run are the operator's own"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The connector proposal directory: the configured one, else
+/// `connector-proposals/` beside the daemon database or under the Agent
+/// Harbor home.
+fn proposal_dir(state: &AppState) -> ServerResult<PathBuf> {
+    state
+        .config
+        .connector_proposals_dir
+        .clone()
+        .or_else(default_proposal_dir)
+        .ok_or_else(|| {
+            ServerError::Internal(
+                "no directory is configured for the connector proposal approver credential and \
+                 the Agent Harbor home cannot be resolved"
+                    .to_string(),
+            )
+        })
+}
+
+/// The connector proposal directory, which its owner must have initialized:
+/// a request never creates it, so a missing or unsafe one fails closed.
+fn open_credential_dir(state: &AppState) -> ServerResult<ApproverCredentialDir> {
+    ApproverCredentialDir::open(proposal_dir(state)?)
+        .map_err(|error| ServerError::Internal(error.to_string()))
+}
+
+/// Whether `headers` carry this server's local approver credential: the
+/// request comes from the local owner's own tools outside a sandbox, not from
+/// an agent (module docs of `ah_extensions::proposal::credential`). A spend
+/// approval by the unauthenticated local owner is told apart from an agent's
+/// the same way (`crate::budget_approval`). `false` when the header is absent
+/// or the directory cannot be opened.
+pub(crate) async fn request_presents_local_approver(state: &AppState, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(APPROVER_HEADER) {
+        return false;
+    }
+    let Ok(directory) = open_credential_dir(state) else {
+        return false;
+    };
+    let headers = headers.clone();
+    blocking(move || presents_approver_token(&headers, &directory))
+        .await
+        .unwrap_or(false)
+}
+
+/// The proposals of the caller's organization.
+fn proposal_store(state: &AppState, tenant: &TenantContext) -> ProposalStore {
+    ProposalStore::new(&state.db, tenant.org_id().as_str())
+}
+
+fn store_error(error: ProposalStoreError) -> ServerError {
+    match error {
+        ProposalStoreError::InvalidId(id) => {
+            ServerError::BadRequest(format!("'{id}' is not a proposal id"))
+        }
+        ProposalStoreError::NotFound(id) => ServerError::NotFound(format!("proposal {id}")),
+        ProposalStoreError::Exists(id) => {
+            ServerError::Conflict(format!("proposal {id} already exists"))
+        }
+        other => ServerError::Internal(other.to_string()),
+    }
+}
+
+/// Run blocking filesystem work off the async runtime.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> ServerResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| ServerError::Internal(format!("proposal task failed: {err}")))
+}
+
+/// The workspace's org context. No `[org]` sections is a solo workspace
+/// ([`ah_org_context::solo`]); a malformed configuration is an error the caller
+/// refuses on (fail closed), never an unrestricted context.
+async fn org_context(
+    state: &AppState,
+    tenant: &TenantContext,
+    workspace_root: &FsPath,
+) -> ServerResult<OrgContext> {
+    match crate::config::resolve_session_org_context(
+        &state.db,
+        tenant.org_id().as_str(),
+        Some(workspace_root),
+    )
+    .await
+    {
+        Ok(Some(org)) => Ok(org),
+        Ok(None) => Ok(ah_org_context::solo()),
+        // The reason stays in the server log: the configuration is the
+        // workspace owner's, and the caller (on `POST /api/v1/proposals`, the
+        // requesting agent) is told only that it was refused.
+        Err(err) => {
+            tracing::warn!(
+                workspace = %workspace_root.display(),
+                error = %err,
+                "the organization context of a proposal's workspace could not be resolved; \
+                 refusing rather than treating the workspace as unrestricted"
+            );
+            Err(ServerError::Forbidden(
+                "the organization context of the proposal's workspace could not be resolved \
+                 (the server log says why); refusing rather than treating the workspace as \
+                 unrestricted"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// Who is calling, and the org context their decision is checked against.
+///
+/// An authenticated principal maps to the org person whose `ah_user_ids` lists
+/// its subject. An unauthenticated caller on the single-user default tenant is
+/// the local owner and holds every grant (as in `crate::grantee_resolver`), so
+/// the context is the unrestricted one.
+fn approver_for(
+    principal: &RequestPrincipal,
+    tenant: &TenantContext,
+    org: OrgContext,
+    holds_approver_token: bool,
+) -> ServerResult<(Approver, OrgContext)> {
+    Ok(match &principal.0 {
+        Some(claims) => {
+            let person = org.person_for_account(&claims.sub).map(str::to_string);
+            (
+                Approver {
+                    subject: claims.sub.clone(),
+                    person,
+                },
+                org,
+            )
+        }
+        None if tenant.org_id().as_str() == DEFAULT_TENANT_ID => {
+            // The requesting agent reaches this API unauthenticated too, so
+            // being unauthenticated is not enough to be the owner: the
+            // credential only the owner's own tools can read is.
+            if !holds_approver_token {
+                return Err(ServerError::Forbidden(format!(
+                    "deciding a proposal without signing in needs the local approver credential \
+                     (the `{APPROVER_HEADER}` header, which `ah proposals approve|reject` reads \
+                     from {APPROVER_TOKEN_FILE} in the connector proposal directory); a sandboxed \
+                     agent does not hold it, so it cannot approve its own proposal"
+                )));
+            }
+            (
+                Approver {
+                    subject: LOCAL_OWNER_SUBJECT.to_string(),
+                    person: None,
+                },
+                ah_org_context::solo(),
+            )
+        }
+        // A real tenant with no principal: bound to nobody, so it decides
+        // nothing in a restricted org.
+        None => (
+            Approver {
+                subject: "anonymous".to_string(),
+                person: None,
+            },
+            org,
+        ),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/// Publish the `DraftApproval` notices of a proposal. Best-effort in the way
+/// every notification here is: the proposal is durable and listable whether or
+/// not an alert could be pushed, so a missing router (the OSS default with no
+/// notification store) or a failed publish is logged, not an error.
+///
+/// Returns how many notices were published.
+async fn publish_notices(
+    state: &AppState,
+    tenant: &TenantContext,
+    notices: Vec<DraftApprovalNotice>,
+) -> usize {
+    use ah_notification_routing::{
+        ContentFormat, NewNotification, NotificationKind, NotificationPayload,
+        NotificationRecipient, NotificationSource, Trust, Urgency,
+    };
+    if notices.is_empty() {
+        return 0;
+    }
+    let org_id = tenant.org_id().as_str().to_string();
+    let Some(router) = crate::notification_routes::in_process_router(state, &org_id) else {
+        tracing::info!(
+            count = notices.len(),
+            "no notification store is wired: connector proposal approvals are listable but not \
+             pushed"
+        );
+        return 0;
+    };
+    let mut published = 0;
+    for notice in notices {
+        let recipient = match notice.recipient {
+            NoticeRecipient::User(id) => NotificationRecipient::User(id),
+            NoticeRecipient::Role(role) => NotificationRecipient::Role {
+                org_id: org_id.clone(),
+                role,
+            },
+        };
+        let notification = NewNotification {
+            recipient,
+            kind: NotificationKind::DraftApproval,
+            urgency: Urgency::Medium,
+            source: NotificationSource::Infrastructure {
+                component: "connector-tool-gateway".to_string(),
+            },
+            // The proposal's payload is whatever the agent put in the call.
+            trust: Trust::External,
+            payload: NotificationPayload {
+                title: notice.title,
+                body: Some(notice.body),
+                body_format: ContentFormat::Text,
+                attachments: Vec::new(),
+                extras: notice.extras,
+            },
+            // Decisions arrive through `ah proposals` and the approve/reject
+            // endpoints, not as a notification response.
+            expect_response: false,
+            response_schema: None,
+            expires_at: None,
+            correlation_id: Some(notice.correlation_id),
+            idempotency_key: Some(notice.idempotency_key),
+        };
+        match router.publish(notification).await {
+            Ok(_) => published += 1,
+            Err(err) => tracing::warn!(error = %err, "failed to publish a proposal DraftApproval"),
+        }
+    }
+    published
+}
+
+// ---------------------------------------------------------------------------
+// Wire mapping
+// ---------------------------------------------------------------------------
+
+fn wire_receipt(receipt: &ExecutionReceipt) -> ProposalExecutionReceipt {
+    ProposalExecutionReceipt {
+        outcome: receipt.outcome.clone(),
+        idempotency_key: receipt.idempotency_key.clone(),
+        status: receipt.status,
+        response: receipt.response.clone(),
+        at: receipt.at.clone(),
+        attempts: receipt.attempts,
+    }
+}
+
+fn wire_execution(state: &ExecutionState) -> ProposalExecution {
+    let (name, receipt, retryable, reason) = match state {
+        ExecutionState::NotStarted => ("not_started", None, None, None),
+        ExecutionState::Executing { .. } => ("executing", None, None, None),
+        ExecutionState::Executed { receipt } => {
+            ("executed", Some(wire_receipt(receipt)), None, None)
+        }
+        ExecutionState::Failed { receipt, retryable } => (
+            "failed",
+            Some(wire_receipt(receipt)),
+            Some(*retryable),
+            None,
+        ),
+        ExecutionState::Ambiguous { reason, .. } => ("ambiguous", None, None, Some(reason.clone())),
+    };
+    ProposalExecution {
+        state: name.to_string(),
+        receipt,
+        retryable,
+        reason,
+    }
+}
+
+/// The wire view of a proposal record: everything but the workspace's absolute
+/// path.
+pub(crate) fn to_wire(record: &ProposalRecord) -> Proposal {
+    let outcome = match record.routing.outcome {
+        proposal::RoutingOutcome::Unrestricted => "unrestricted",
+        proposal::RoutingOutcome::Routed => "routed",
+        proposal::RoutingOutcome::EnvelopeExhausted => "envelope_exhausted",
+        proposal::RoutingOutcome::NoApprover => "no_approver",
+    };
+    Proposal {
+        id: record.id.clone(),
+        extension: record.extension.clone(),
+        department: record.department.clone(),
+        tool: record.tool.clone(),
+        approval_category: record.approval_category.clone(),
+        arguments: record.arguments.clone(),
+        amount_usd: record.amount_usd,
+        session_id: record.session_id.clone(),
+        artifact_path: record.artifact_path.clone(),
+        summary: record.summary.clone(),
+        supporting_documents: record.supporting_documents.clone(),
+        created_at: record.created_at.clone(),
+        routing: ProposalRouting {
+            category: record.routing.category.clone(),
+            amount_usd: record.routing.amount_usd,
+            chain: record.routing.chain.clone(),
+            levels: record
+                .routing
+                .levels
+                .iter()
+                .map(|level| ProposalRoutedLevel {
+                    role: level.role.clone(),
+                    people: level.people.clone(),
+                    covering: level.covering.clone(),
+                    role_covers: level.role_covers,
+                })
+                .collect(),
+            notify_level: record.routing.notify_level,
+            outcome: outcome.to_string(),
+        },
+        status: match record.status {
+            proposal::ProposalStatus::Pending => ProposalStatus::Pending,
+            proposal::ProposalStatus::Approved => ProposalStatus::Approved,
+            proposal::ProposalStatus::Rejected => ProposalStatus::Rejected,
+        },
+        decision: record.decision.as_ref().map(|decision| ProposalDecisionInfo {
+            subject: decision.subject.clone(),
+            person: decision.person.clone(),
+            at: decision.at.clone(),
+            note: decision.note.clone(),
+        }),
+        escalations: record
+            .escalations
+            .iter()
+            .map(|escalation| ProposalEscalation {
+                from_subject: escalation.from_subject.clone(),
+                from_person: escalation.from_person.clone(),
+                to_role: escalation.to_role.clone(),
+                at: escalation.at.clone(),
+            })
+            .collect(),
+        execution: wire_execution(&record.execution),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/proposals — the gateway
+// ---------------------------------------------------------------------------
+
+/// Whether `name` is an Extension name (a slug), before it is used to look up a
+/// directory.
+fn is_extension_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// The `[connector_policy]` of the installed (or built-in) connector `name`.
+///
+/// The policy comes from the server's own Extension store, never from the
+/// request: the three tiers are the consent boundary, and a caller must not be
+/// able to describe its own.
+fn connector_policy(name: &str) -> ServerResult<ah_extensions::ConnectorPolicy> {
+    if !is_extension_name(name) {
+        return Err(ServerError::BadRequest(format!(
+            "'{name}' is not an Extension name"
+        )));
+    }
+    let store =
+        InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots());
+    let manifest = store
+        .layered()
+        .manifest(name)
+        .map_err(|err| ServerError::UnprocessableEntity(format!("Extension '{name}': {err:#}")))?
+        .ok_or_else(|| ServerError::NotFound(format!("Extension '{name}' is not installed")))?;
+    if !manifest.has_category(ah_extensions::SAAS_CONNECTOR_CATEGORY) {
+        return Err(ServerError::UnprocessableEntity(format!(
+            "Extension '{name}' is not a saas-connector, so it has no tool policy"
+        )));
+    }
+    manifest.connector_policy.ok_or_else(|| {
+        ServerError::UnprocessableEntity(format!(
+            "Extension '{name}' declares no [connector_policy]"
+        ))
+    })
+}
+
+/// The workspace of the live session `session_id`, as this server recorded it:
+/// where a proposal that session makes is held (operator decision B,
+/// `specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
+/// workspace").
+///
+/// Refused, and nothing is written, when the id is blank (`400`), the server
+/// knows no such session in the caller's tenant (`403`), the session has ended
+/// (`403`), or its record names no workspace that is an existing absolute
+/// directory (`422`). The answers name only the session id the caller sent,
+/// never a path: a caller learns nothing about the filesystem from them.
+async fn session_workspace(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> ServerResult<PathBuf> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(ServerError::BadRequest(
+            "session_id is required: a proposal is held for the session that made it".to_string(),
+        ));
+    }
+    // The session store's projection, not the raw `sessions.workspace_path`
+    // column: for a daemon task it carries the workspace the executor
+    // provisioned (`runtime_config.workspace.mountPath`), the directory the
+    // agent actually runs in, which the column does not record.
+    let session = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            tenant.org_id().as_ref(),
+            state.config.deployment_mode == DeploymentMode::SingleUser,
+        )
+        .await?
+        .ok_or_else(|| {
+            ServerError::Forbidden(format!(
+                "session '{session_id}' is not a session this server knows; a proposal is held \
+                 only for a known session"
+            ))
+        })?;
+    if session.session.status.is_terminal() {
+        return Err(ServerError::Forbidden(format!(
+            "session '{session_id}' has ended; a proposal is held only for a live session"
+        )));
+    }
+    // A session that recorded no workspace is projected with the placeholder
+    // mount path `/tmp/workspace` (`models.rs`, as the executor also treats it):
+    // that is no workspace, not a directory to write into.
+    const PLACEHOLDER_MOUNT_PATH: &str = "/tmp/workspace";
+    let mount_path = session.session.workspace.mount_path.trim();
+    let workspace = PathBuf::from(mount_path);
+    if mount_path == PLACEHOLDER_MOUNT_PATH || !workspace.is_absolute() || !workspace.is_dir() {
+        return Err(ServerError::UnprocessableEntity(format!(
+            "session '{session_id}' has no workspace directory recorded; nowhere to hold the \
+             proposal"
+        )));
+    }
+    Ok(workspace)
+}
+
+fn proposal_error(error: ProposalError) -> ServerError {
+    match error {
+        ProposalError::NotWriteGated { .. } => ServerError::UnprocessableEntity(error.to_string()),
+        ProposalError::InvalidArguments(_)
+        | ProposalError::Amount(_)
+        | ProposalError::UnsafePath(_) => ServerError::BadRequest(error.to_string()),
+        ProposalError::Artifact(_) => ServerError::Internal(error.to_string()),
+    }
+}
+
+/// Hold a write-gated tool call as an approval proposal.
+#[utoipa::path(
+    post,
+    path = "/api/v1/proposals",
+    request_body = CreateProposalRequest,
+    responses(
+        (status = 201, description = "The call was held; the external API was not called", body = CreateProposalResponse),
+        (status = 400, description = "No session_id, invalid arguments, a missing or malformed amount, or an unsafe path"),
+        (status = 403, description = "The session is unknown to this server or has ended"),
+        (status = 404, description = "No such connector, or the server is multi-tenant"),
+        (status = 422, description = "The tool is not a write-gated tool of the connector, the session records no workspace, or its organization configuration does not resolve"),
+        (status = 500, description = "The proposal could not be recorded")
+    ),
+    tag = "proposals"
+)]
+pub async fn create_proposal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Json(request): Json<CreateProposalRequest>,
+) -> ServerResult<(StatusCode, Json<CreateProposalResponse>)> {
+    ensure_supported(&state)?;
+    // Operator decision B: the proposal belongs to the session that made it,
+    // and its workspace (hence its artifact's directory and the org context
+    // that routes it) is the one the server recorded for that session. A
+    // caller cannot name a workspace.
+    let workspace = session_workspace(&state, &tenant_ctx, &request.session_id).await?;
+    let policy = connector_policy(&request.extension)?;
+    let org = org_context(&state, &tenant_ctx, &workspace).await.map_err(|err| match err {
+        ServerError::Forbidden(message) => ServerError::UnprocessableEntity(message),
+        other => other,
+    })?;
+    // Fail closed when the owner never initialized the directory of the
+    // approver credential: nobody could decide the proposal as the owner, and
+    // the server's state is not what it must be.
+    open_credential_dir(&state)?;
+
+    let extension = request.extension.clone();
+    let held = blocking(move || {
+        proposal::hold_write_gated_call(
+            HoldRequest {
+                extension: &extension,
+                policy: &policy,
+                tool: &request.tool,
+                arguments: request.arguments,
+                session_id: Some(request.session_id.trim()),
+                supporting_documents: request.supporting_documents,
+                workspace_root: &workspace,
+            },
+            &HoldContext {
+                org: &org,
+                now: Utc::now(),
+            },
+        )
+    })
+    .await?
+    .map_err(proposal_error)?;
+    // Recorded before anyone is told or the agent is answered; a proposal
+    // that cannot be recorded is abandoned, its artifact removed.
+    if let Err(error) = proposal_store(&state, &tenant_ctx).insert(&held.record).await {
+        let abandoned = held.clone();
+        blocking(move || abandoned.abandon()).await?;
+        tracing::error!(
+            proposal_id = %held.record.id,
+            %error,
+            "a held proposal could not be recorded; its artifact was removed"
+        );
+        return Err(store_error(error));
+    }
+
+    let published = publish_notices(&state, &tenant_ctx, held.notices.clone()).await;
+    tracing::info!(
+        proposal_id = %held.record.id,
+        tool = %held.record.tool,
+        category = %held.record.approval_category,
+        notified = published,
+        "held a write-gated tool call as an approval proposal"
+    );
+    let answer = held.agent_answer();
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateProposalResponse {
+            status: "proposal_queued".to_string(),
+            proposal_id: held.record.id.clone(),
+            artifact_path: held.record.artifact_path.clone(),
+            approval_category: answer["approval_category"].as_str().unwrap_or_default().to_string(),
+            proposal: to_wire(&held.record),
+        }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// GET
+// ---------------------------------------------------------------------------
+
+/// Filters of `GET /api/v1/proposals`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ProposalListQuery {
+    /// Only proposals of this department (`finance`).
+    pub department: Option<String>,
+    /// Only proposals in this state: `pending`, `approved` or `rejected`.
+    pub status: Option<String>,
+}
+
+/// List write-gated tool proposals, oldest first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/proposals",
+    params(ProposalListQuery),
+    responses(
+        (status = 200, description = "The matching proposals", body = ProposalListResponse),
+        (status = 400, description = "An unknown status filter")
+    ),
+    tag = "proposals"
+)]
+pub async fn list_proposals(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<ProposalListQuery>,
+) -> ServerResult<Json<ProposalListResponse>> {
+    ensure_supported(&state)?;
+    let status = match query.status.as_deref() {
+        None => None,
+        Some(token) => Some(proposal::ProposalStatus::parse(token).ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "unknown status '{token}': expected pending, approved or rejected"
+            ))
+        })?),
+    };
+    let entries = proposal_store(&state, &tenant_ctx)
+        .list(status, query.department.as_deref())
+        .await
+        .map_err(store_error)?;
+    let proposals = entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok(record) => Some(record),
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping an unreadable stored proposal");
+                None
+            }
+        })
+        .map(|record| to_wire(&record))
+        .collect();
+    Ok(Json(ProposalListResponse { proposals }))
+}
+
+/// One proposal.
+#[utoipa::path(
+    get,
+    path = "/api/v1/proposals/{id}",
+    params(("id" = String, Path, description = "The proposal id (`prop_<ULID>`)")),
+    responses(
+        (status = 200, description = "The proposal", body = Proposal),
+        (status = 400, description = "Not a proposal id"),
+        (status = 404, description = "No such proposal")
+    ),
+    tag = "proposals"
+)]
+pub async fn get_proposal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<Proposal>> {
+    ensure_supported(&state)?;
+    let record = proposal_store(&state, &tenant_ctx).get(&id).await.map_err(store_error)?;
+    Ok(Json(to_wire(&record)))
+}
+
+// ---------------------------------------------------------------------------
+// Deciding
+// ---------------------------------------------------------------------------
+
+/// What the locked transition of a decision did.
+enum Claim {
+    /// A pending proposal was approved; its effect is claimed.
+    Approved(ProposalRecord),
+    /// A pending proposal was rejected.
+    Rejected(ProposalRecord),
+    /// An approved proposal's unfinished effect was claimed again; `prior` is
+    /// what it was before the claim (whether an earlier attempt may have
+    /// reached the receiver).
+    Resumed {
+        record: ProposalRecord,
+        prior: ExecutionState,
+    },
+    /// The caller may not approve this amount: the attempt was recorded and
+    /// escalated.
+    Escalated {
+        error: DecisionError,
+        record: ProposalRecord,
+        notices: Vec<DraftApprovalNotice>,
+        escalation_index: Option<usize>,
+    },
+}
+
+/// A refusal of the locked transition.
+enum Refusal {
+    Decision(DecisionError),
+    Claim(ExecutionClaimError),
+}
+
+impl From<Refusal> for ServerError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Decision(error @ DecisionError::AlreadyDecided { .. }) => {
+                ServerError::Conflict(error.to_string())
+            }
+            Refusal::Decision(error) => ServerError::Forbidden(error.to_string()),
+            Refusal::Claim(error) => ServerError::Conflict(error.to_string()),
+        }
+    }
+}
+
+/// The integration action registered for `tool`: the proposal's executor.
+fn registered_action(state: &AppState, tool: &str) -> ServerResult<RegisteredIntegrationAction> {
+    state.config.operations.integration_actions.get(tool).cloned().ok_or_else(|| {
+        ServerError::UnprocessableEntity(format!(
+            "no integration action is registered for tool '{tool}', so an approval could not \
+             run it; the operator registers it as [operations.integration-actions.\"{tool}\"]"
+        ))
+    })
+}
+
+/// The MCP `tools/call` request the held call is sent as.
+fn tool_call_body(record: &ProposalRecord) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": record.id,
+        "method": "tools/call",
+        "params": { "name": record.tool, "arguments": record.arguments },
+    })
+}
+
+/// Whether a 2xx answer reports that the tool itself failed: a JSON-RPC
+/// `error`, or an MCP result with `isError: true`. The receiver answered, so
+/// the effect is not ambiguous; it just did not happen.
+fn tool_reported_failure(body: &Value) -> bool {
+    body.get("error").is_some_and(|error| !error.is_null())
+        || body.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+}
+
+fn receipt(
+    record: &ProposalRecord,
+    outcome: &str,
+    status: Option<u16>,
+    response: Value,
+    attempts: u32,
+) -> ExecutionReceipt {
+    ExecutionReceipt {
+        outcome: outcome.to_string(),
+        idempotency_key: record.id.clone(),
+        status,
+        response,
+        at: proposal::rfc3339(Utc::now()),
+        attempts,
+    }
+}
+
+/// What to do about an effect that may have reached the receiver.
+enum Recovery {
+    /// Send again, under the same idempotency key.
+    Resend,
+    /// The question is settled (or stays open): record this.
+    Done(ExecutionState),
+}
+
+/// Decide how to proceed after an attempt whose outcome is unknown, only as
+/// the action's registration allows (`specs/Graph-Workflows.md` §"Lowering and
+/// durable execution"): re-send to an idempotent receiver (it deduplicates on
+/// the key), or look the effect up and, if it did not happen, send again;
+/// otherwise the outcome stays [`ExecutionState::Ambiguous`] and **nothing is
+/// sent**, because sending could do the effect twice.
+async fn recover(
+    record: &ProposalRecord,
+    action: &RegisteredIntegrationAction,
+    attempts: u32,
+    reason: String,
+) -> Recovery {
+    let ambiguous = |reason: String| {
+        Recovery::Done(ExecutionState::Ambiguous {
+            since: proposal::rfc3339(Utc::now()),
+            reason,
+            attempts,
+        })
+    };
+    if action.idempotent && attempts < MAX_SEND_ATTEMPTS {
+        return Recovery::Resend;
+    }
+    match operation_effects::lookup(action, &record.id, action.timeout).await {
+        Some(LookupOutcome::Performed { body }) => Recovery::Done(ExecutionState::Executed {
+            receipt: receipt(record, "effect_performed", Some(200), body, attempts),
+        }),
+        Some(LookupOutcome::NotPerformed) if attempts < MAX_SEND_ATTEMPTS => Recovery::Resend,
+        Some(LookupOutcome::NotPerformed) => ambiguous(format!(
+            "{reason}; the lookup says it was not performed, but the retries ran out"
+        )),
+        Some(LookupOutcome::Unknown(why)) => ambiguous(format!("{reason}; {why}")),
+        None => ambiguous(reason),
+    }
+}
+
+/// Whether an HTTP status is a gateway's (`502 Bad Gateway`, `503 Service
+/// Unavailable`, `504 Gateway Timeout`), which says nothing about whether the
+/// connector behind it performed the call
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-15.6>).
+fn is_gateway_failure(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+/// Send the held call and classify what came back.
+///
+/// `may_have_sent` is true when an earlier claim of this proposal may already
+/// have reached the receiver (its claim lapsed, or it ended ambiguous): the
+/// call is then **not** sent blindly but goes through [`recover`] first.
+async fn perform(
+    record: &ProposalRecord,
+    action: &RegisteredIntegrationAction,
+    mut attempts: u32,
+    may_have_sent: bool,
+) -> ExecutionState {
+    let body = tool_call_body(record);
+    if may_have_sent {
+        let reason = "an earlier attempt may have reached the receiver".to_string();
+        match recover(record, action, attempts, reason).await {
+            Recovery::Resend => {}
+            Recovery::Done(state) => return state,
+        }
+    }
+    loop {
+        match operation_effects::send(action, &body, &record.id, action.timeout).await {
+            // A gateway or proxy in front of the connector answering 502, 503
+            // or 504 does not prove the connector did not act: the request may
+            // have been forwarded before the proxy gave up. It is recovered
+            // like a lost answer, never recorded as a definite failure.
+            SendOutcome::Answered { status, .. } if is_gateway_failure(status) => {
+                let reason = format!(
+                    "the receiver answered {status}, which does not show whether the call \
+                     reached the connector"
+                );
+                match recover(record, action, attempts, reason).await {
+                    Recovery::Resend => attempts += 1,
+                    Recovery::Done(state) => return state,
+                }
+            }
+            SendOutcome::Answered {
+                status,
+                body: answer,
+            } => {
+                let response = match answer {
+                    Ok(value) => value,
+                    Err(reason) => Value::String(reason),
+                };
+                let ok = (200..300).contains(&status) && !tool_reported_failure(&response);
+                let outcome = if ok {
+                    "effect_performed"
+                } else {
+                    "execution_failed"
+                };
+                let receipt = receipt(record, outcome, Some(status), response, attempts);
+                return if ok {
+                    ExecutionState::Executed { receipt }
+                } else {
+                    ExecutionState::Failed {
+                        receipt,
+                        retryable: false,
+                    }
+                };
+            }
+            SendOutcome::NotSent(reason) => {
+                return ExecutionState::Failed {
+                    receipt: receipt(
+                        record,
+                        "dispatch_failed",
+                        None,
+                        Value::String(reason),
+                        attempts,
+                    ),
+                    retryable: true,
+                };
+            }
+            SendOutcome::Ambiguous(reason) => match recover(record, action, attempts, reason).await
+            {
+                Recovery::Resend => attempts += 1,
+                Recovery::Done(state) => return state,
+            },
+        }
+    }
+}
+
+fn require_note(verdict: Verdict, note: Option<&str>) -> ServerResult<()> {
+    if verdict == Verdict::Reject && note.is_none_or(|note| note.trim().is_empty()) {
+        return Err(ServerError::BadRequest(
+            "rejecting a proposal needs a reason (`note`)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn decide(
+    state: AppState,
+    tenant: TenantContext,
+    principal: RequestPrincipal,
+    headers: HeaderMap,
+    id: String,
+    verdict: Verdict,
+    note: Option<String>,
+) -> ServerResult<Json<Proposal>> {
+    ensure_supported(&state)?;
+    require_note(verdict, note.as_deref())?;
+    let credential_dir = open_credential_dir(&state)?;
+    let store = proposal_store(&state, &tenant);
+
+    // The record names the workspace whose org context decides who may act.
+    let known = store.get(&id).await.map_err(store_error)?;
+    let org = org_context(&state, &tenant, &known.workspace_root).await?;
+    let holds_approver_token =
+        blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
+    let (approver, org) = approver_for(&principal, &tenant, org, holds_approver_token)?;
+
+    // An approval with nothing registered to run it would approve into the
+    // void: refuse before anything is claimed.
+    // A proposal whose effect already happened is refused by the claim below
+    // (`409`), whether or not its action is still registered.
+    let needs_action = match (&known.status, &known.execution) {
+        (proposal::ProposalStatus::Pending, _) => true,
+        (proposal::ProposalStatus::Approved, ExecutionState::Executed { .. }) => false,
+        (proposal::ProposalStatus::Approved, _) => true,
+        (proposal::ProposalStatus::Rejected, _) => false,
+    };
+    let action = if verdict == Verdict::Approve && needs_action {
+        Some(registered_action(&state, &known.tool)?)
+    } else {
+        None
+    };
+    // The claim is held at least as long as this executor can take to finish.
+    let lease = action
+        .as_ref()
+        .map_or(proposal::EXECUTION_CLAIM_LEASE_SECONDS, claim_lease_seconds);
+
+    // The one compare-and-swap transition: authorize, then decide (or resume),
+    // so of two concurrent decisions exactly one is written and the other is
+    // re-applied to what it wrote (and finds the proposal decided).
+    let now = Utc::now();
+    let claim = store
+        .update(&id, |record| -> Result<Claim, Refusal> {
+            match (record.status, verdict) {
+                (proposal::ProposalStatus::Pending, _) => {
+                    match proposal::authorize_decision(&org, &approver, record, verdict) {
+                        Ok(()) => {}
+                        Err(error @ DecisionError::SpendEnvelopeExceeded { .. }) => {
+                            // Not approved: escalated, and the attempt kept.
+                            let mut escalation_index = None;
+                            let mut notices = Vec::new();
+                            if let Some((entry, escalation_notices)) =
+                                proposal::escalation_for(&org, record, &approver, &error, now)
+                            {
+                                let known = record.escalations.iter().any(|e| {
+                                    e.from_person == entry.from_person
+                                        && e.from_subject == entry.from_subject
+                                        && e.to_role == entry.to_role
+                                });
+                                if !known {
+                                    record.escalations.push(entry);
+                                    escalation_index = Some(record.escalations.len() - 1);
+                                }
+                                notices = escalation_notices;
+                            }
+                            return Ok(Claim::Escalated {
+                                error,
+                                record: record.clone(),
+                                notices,
+                                escalation_index,
+                            });
+                        }
+                        Err(error) => return Err(Refusal::Decision(error)),
+                    }
+                    record
+                        .decide(&approver, verdict, note.as_deref(), now, lease)
+                        .map_err(Refusal::Decision)?;
+                    Ok(match verdict {
+                        Verdict::Approve => Claim::Approved(record.clone()),
+                        Verdict::Reject => Claim::Rejected(record.clone()),
+                    })
+                }
+                (proposal::ProposalStatus::Approved, Verdict::Approve) => {
+                    // A retry of an unfinished effect: the same
+                    // authorization, then a new claim (refused once the
+                    // effect happened, or while another claim is live).
+                    proposal::authorize_decision(&org, &approver, record, verdict)
+                        .map_err(Refusal::Decision)?;
+                    let prior = record.execution.clone();
+                    record.begin_execution(now, lease).map_err(Refusal::Claim)?;
+                    Ok(Claim::Resumed {
+                        record: record.clone(),
+                        prior,
+                    })
+                }
+                (status, _) => Err(Refusal::Decision(DecisionError::AlreadyDecided {
+                    id: record.id.clone(),
+                    status: status.as_str(),
+                })),
+            }
+        })
+        .await
+        .map_err(store_error)?
+        .map_err(ServerError::from)?;
+
+    match claim {
+        Claim::Escalated {
+            error,
+            record,
+            notices,
+            escalation_index,
+        } => {
+            if let Some(index) = escalation_index {
+                append_to_artifact(&record, artifact::render_escalation(&record, index)).await;
+            }
+            let published = publish_notices(&state, &tenant, notices).await;
+            tracing::info!(
+                proposal_id = %record.id,
+                escalated_notices = published,
+                "an approval over the approver's spend envelope was refused and escalated"
+            );
+            Err(ServerError::Forbidden(error.to_string()))
+        }
+        Claim::Rejected(record) => {
+            if let Some(decision) = &record.decision {
+                append_to_artifact(&record, artifact::render_decision(&record, decision)).await;
+            }
+            Ok(Json(to_wire(&record)))
+        }
+        claim @ (Claim::Approved(_) | Claim::Resumed { .. }) => {
+            let (record, may_have_sent) = match claim {
+                Claim::Approved(record) => (record, false),
+                Claim::Resumed { record, prior } => (
+                    record,
+                    // A claim that lapsed or an answer that was lost may have
+                    // reached the receiver; a send that never left did not.
+                    matches!(
+                        prior,
+                        ExecutionState::Executing { .. } | ExecutionState::Ambiguous { .. }
+                    ),
+                ),
+                _ => unreachable!("matched above"),
+            };
+            let action = action.ok_or_else(|| {
+                ServerError::Internal(
+                    "an approval was claimed without a registered action".to_string(),
+                )
+            })?;
+            let (attempts, first_claim, token) = match &record.execution {
+                ExecutionState::Executing {
+                    attempts, claim, ..
+                } => (*attempts, *attempts == 1, claim.clone()),
+                _ => {
+                    return Err(ServerError::Internal(
+                        "an approval was claimed without an execution claim".to_string(),
+                    ));
+                }
+            };
+            // The effect first: the proposal store, not the workspace
+            // artifact, is authoritative, so nothing the agent can do to its
+            // artifact may delay or fail the call an approver approved.
+            let finished = perform(&record, &action, attempts, may_have_sent).await;
+            let recorded = store
+                .record_execution(&id, &token, finished.clone())
+                .await
+                .map_err(store_error)?;
+            let recorded = match recorded {
+                Ok(recorded) => recorded,
+                Err(stale) => {
+                    // This executor outlived its claim's lease and a later
+                    // approval took the effect over; what that claim records
+                    // stands. This outcome is kept, superseded, in the
+                    // claim's own effect-log entry, and logged.
+                    tracing::warn!(
+                        proposal_id = %id,
+                        outcome = ?finished,
+                        "an execution outcome arrived after its claim was taken over; it is kept \
+                         in the effect log as superseded and does not change the proposal"
+                    );
+                    return Err(ServerError::Conflict(stale.to_string()));
+                }
+            };
+            // Then the human-readable view, bounded: an artifact that cannot
+            // be appended to (replaced by a FIFO, a link, or removed) is logged.
+            let mut sections = String::new();
+            if let (true, Some(decision)) = (first_claim, &recorded.decision) {
+                // The decision section is written once, by its first claim.
+                sections.push_str(&artifact::render_decision(&recorded, decision));
+            }
+            if let Some(receipt) = recorded.receipt() {
+                sections.push_str(&artifact::render_receipt(receipt));
+            }
+            if !sections.is_empty() {
+                append_to_artifact(&recorded, sections).await;
+            }
+            Ok(Json(to_wire(&recorded)))
+        }
+    }
+}
+
+/// How long an appended section may take before the decision is answered
+/// without it.
+const ARTIFACT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The claim lease for an effect sent through `action`: the executor's
+/// worst-case time to finish ([`perform`]: up to [`MAX_SEND_ATTEMPTS`] sends,
+/// a reconciliation lookup after each, and one before the first when an
+/// earlier claim may have sent), each bounded by the action's timeout, plus a
+/// margin. A claim younger than this is never taken over.
+fn claim_lease_seconds(action: &RegisteredIntegrationAction) -> i64 {
+    const MARGIN_SECONDS: i64 = 60;
+    let per_step = i64::try_from(action.timeout.as_secs()).unwrap_or(i64::MAX / 16) + 1;
+    let steps = 2 * i64::from(MAX_SEND_ATTEMPTS) + 1;
+    per_step
+        .saturating_mul(steps)
+        .saturating_add(MARGIN_SECONDS)
+        .max(proposal::EXECUTION_CLAIM_LEASE_SECONDS)
+}
+
+/// Append a section to the proposal artifact. The proposal store is
+/// authoritative, so an artifact that cannot be appended to (the agent
+/// replaced or removed it) is logged, not an error: the decision and the
+/// effect stand. The append is
+/// bounded ([`ARTIFACT_APPEND_TIMEOUT`]): it opens without blocking on a FIFO
+/// ([`artifact::append_section`]), and a filesystem that stalls anyway cannot
+/// hold the answer back.
+async fn append_to_artifact(record: &ProposalRecord, section: String) {
+    let record = record.clone();
+    let id = record.id.clone();
+    let append = blocking(move || artifact::append_section(&record, &section));
+    match tokio::time::timeout(ARTIFACT_APPEND_TIMEOUT, append).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(proposal_id = %id, error = %err, "could not append to the proposal artifact");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(proposal_id = %id, error = %err, "appending to the proposal artifact failed");
+        }
+        Err(_) => {
+            tracing::warn!(proposal_id = %id, "appending to the proposal artifact timed out");
+        }
+    }
+}
+
+/// Approve a proposal and execute its held call, once.
+#[utoipa::path(
+    post,
+    path = "/api/v1/proposals/{id}/approve",
+    params(("id" = String, Path, description = "The proposal id (`prop_<ULID>`)")),
+    request_body = DecideProposalRequest,
+    responses(
+        (status = 200, description = "The proposal after the decision; `execution` says whether the effect ran", body = Proposal),
+        (status = 403, description = "The caller may not approve it, or the amount exceeds their spend envelope (escalated)"),
+        (status = 404, description = "No such proposal"),
+        (status = 409, description = "Already decided, executed or being executed"),
+        (status = 422, description = "No integration action is registered for the tool")
+    ),
+    tag = "proposals"
+)]
+pub async fn approve_proposal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<DecideProposalRequest>>,
+) -> ServerResult<Json<Proposal>> {
+    let note = body.and_then(|Json(body)| body.note);
+    decide(
+        state,
+        tenant_ctx,
+        principal,
+        headers,
+        id,
+        Verdict::Approve,
+        note,
+    )
+    .await
+}
+
+/// Reject a proposal; it will never run.
+#[utoipa::path(
+    post,
+    path = "/api/v1/proposals/{id}/reject",
+    params(("id" = String, Path, description = "The proposal id (`prop_<ULID>`)")),
+    request_body = DecideProposalRequest,
+    responses(
+        (status = 200, description = "The rejected proposal", body = Proposal),
+        (status = 400, description = "A rejection needs a reason"),
+        (status = 403, description = "The caller may not decide it"),
+        (status = 404, description = "No such proposal"),
+        (status = 409, description = "Already decided")
+    ),
+    tag = "proposals"
+)]
+pub async fn reject_proposal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<DecideProposalRequest>>,
+) -> ServerResult<Json<Proposal>> {
+    let note = body.and_then(|Json(body)| body.note);
+    decide(
+        state,
+        tenant_ctx,
+        principal,
+        headers,
+        id,
+        Verdict::Reject,
+        note,
+    )
+    .await
+}

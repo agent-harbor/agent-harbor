@@ -248,6 +248,21 @@ in
         '';
       };
 
+      peerAuthUsers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "ah" ];
+        description = ''
+          PostgreSQL roles that authenticate with `peer` over the local Unix
+          socket: the connecting operating-system account must have the role's
+          name, so the role needs no password and none exists to leak. Each
+          entry may connect only to the database of the same name
+          (`local <role> <role> peer`); every other local role keeps
+          `scram-sha-256`. The Agent Harbor fleet hub uses this for its own
+          account (`database.backend = "postgresql"`).
+        '';
+      };
+
       user = lib.mkOption {
         type = lib.types.str;
         default = "agent_harbor";
@@ -884,6 +899,7 @@ in
           # Local connections via Unix socket
           # Use peer auth for postgres superuser, scram-sha-256 for other users
           local   all             postgres                                peer
+          ${lib.concatMapStringsSep "\n          " (u: "local   ${u}  ${u}  peer") cfg.database.peerAuthUsers}
           local   all             all                                     scram-sha-256
 
           # IPv4 local connections

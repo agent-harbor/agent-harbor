@@ -49,7 +49,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin};
 
 /// How long one `ah` invocation may take before its process group is killed.
 const INVOCATION_BUDGET: Duration = Duration::from_secs(240);
@@ -685,7 +685,9 @@ impl Fixture {
     /// The test log's path and size, plus the daemon's log appended to it, for
     /// a failure message.
     fn log_reference(&self) -> String {
-        let daemon_log = self.root.path().join("home/.local/share/agent-harbor/daemon.log");
+        // A daemon isolated by `AH_HOME` logs inside it
+        // (`ah_logging::daemon_log_path`).
+        let daemon_log = self.ah_home.join("daemon.log");
         if let Ok(text) = std::fs::read_to_string(&daemon_log) {
             self.log_text("daemon log", &text);
         }
@@ -703,21 +705,7 @@ impl Drop for Fixture {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let pid = std::fs::read_to_string(self.ah_home.join("server.pid"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|pid| pid["pid"].as_i64());
-        if let Some(pid) = pid.filter(|pid| *pid > 1) {
-            // SAFETY: a plain signal to the daemon this fixture started.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            // SAFETY: signal 0 only probes.
-            while Instant::now() < deadline && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+        private_daemon::stop_private_daemon(&self.ah_home);
     }
 }
 

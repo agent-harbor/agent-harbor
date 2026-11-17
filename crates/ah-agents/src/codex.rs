@@ -13,7 +13,7 @@ use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -1090,6 +1090,158 @@ fn codex_notification_hook_entries(
     crate::notification_capability::hook::codex_hook_entries(launch)
 }
 
+/// Codex's provider id for the HTTP-only Responses providers Agent Harbor
+/// adds (`AH_CODEX_DISABLE_WEBSOCKETS`, a custom `--llm-api` endpoint).
+const HTTP_PROVIDER_ID: &str = "agent_harbor_openai_http";
+/// The variable the HTTP-only ChatGPT provider reads its bearer token from.
+const HTTP_PROVIDER_TOKEN_ENV: &str = "AH_CODEX_OPENAI_ACCESS_TOKEN";
+/// The variable the HTTP-only ChatGPT provider reads `ChatGPT-Account-ID` from.
+const HTTP_PROVIDER_ACCOUNT_ENV: &str = "AH_CODEX_CHATGPT_ACCOUNT_ID";
+
+/// The HTTP-only ChatGPT provider a Codex launch selects for one ChatGPT
+/// login: the `-c` overrides defining and selecting it, and the variables
+/// carrying the login's access token and account id to it.
+///
+/// The built-in `openai` provider hardwires `supports_websockets = true`
+/// and Codex rejects overriding reserved built-in provider ids. A launch can
+/// instead select a custom provider with the same Responses endpoint and
+/// bearer auth, where the default custom-provider capability leaves
+/// WebSockets disabled.
+struct ChatgptHttpProvider {
+    args: Vec<String>,
+    env: Vec<(&'static str, String)>,
+}
+
+impl ChatgptHttpProvider {
+    /// The provider for the login `auth` (a parsed `auth.json`), or `None`
+    /// when it holds no ChatGPT access token.
+    fn for_login(auth: &serde_json::Value) -> Option<Self> {
+        let (access_token, account_id) =
+            CodexAgent::auth_json_extract_access_token_and_account(auth)?;
+        let mut env = vec![(HTTP_PROVIDER_TOKEN_ENV, access_token.to_string())];
+        let env_http_headers = match account_id {
+            Some(account_id) => {
+                env.push((HTTP_PROVIDER_ACCOUNT_ENV, account_id.to_string()));
+                format!(
+                    "{{ \"ChatGPT-Account-ID\" = \"{HTTP_PROVIDER_ACCOUNT_ENV}\", \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }}"
+                )
+            }
+            None => "{ \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }".to_string(),
+        };
+        let args = vec![
+            "-c".to_string(),
+            format!(
+                "model_providers.{HTTP_PROVIDER_ID}={{ name = \"Agent Harbor ChatGPT HTTP\", base_url = \"https://chatgpt.com/backend-api/codex\", env_key = \"{HTTP_PROVIDER_TOKEN_ENV}\", wire_api = \"responses\", env_http_headers = {env_http_headers} }}"
+            ),
+            "-c".to_string(),
+            format!("model_provider=\"{HTTP_PROVIDER_ID}\""),
+        ];
+        Some(Self { args, env })
+    }
+}
+
+/// Whether `args` (a prepared Codex command's arguments) turn Codex's
+/// Responses WebSocket off: `--disable responses_websockets`.
+fn args_disable_websockets(args: &[OsString]) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets")
+}
+
+/// Whether the `-c` value `arg` defines or selects [`HTTP_PROVIDER_ID`].
+fn is_http_provider_override(arg: &OsStr) -> bool {
+    arg.to_str().is_some_and(|arg| {
+        arg.starts_with(&format!("model_providers.{HTTP_PROVIDER_ID}="))
+            || arg == format!("model_provider=\"{HTTP_PROVIDER_ID}\"")
+    })
+}
+
+/// A launch's Codex arguments and variables with its HTTP-only ChatGPT
+/// provider bound to one login ([`bind_http_provider_to_login`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundHttpProvider {
+    /// The launch's arguments, the provider's `-c` overrides among them.
+    pub args: Vec<OsString>,
+    /// The variables carrying the login's access token and account id.
+    pub env: Vec<(&'static str, String)>,
+}
+
+/// Bind a prepared Codex launch's HTTP-only ChatGPT provider to the login in
+/// `codex_home`, the configuration directory Codex will actually run with.
+///
+/// [`CodexAgent::prepare_launch`] reads the login of the configuration
+/// directory it prepares. A held login (the remote LLM proxy's placeholder,
+/// `ah-cli` `held_placeholder`) is written afterwards, into a session-scoped
+/// directory of its own, so at preparation there is either no login (no
+/// provider was added and Codex would stay on the WebSocket transport) or
+/// the device's own (whose token the provider would carry around the
+/// placeholder). This replaces any HTTP-only provider `args` carry with the
+/// one for `codex_home`'s login and returns the new arguments and the
+/// variables to set on the launch.
+///
+/// Returns `None`, changing nothing, when `args` keep the WebSocket
+/// transport, or select the HTTP provider of a custom `--llm-api` endpoint
+/// (whose login is its API key, not a ChatGPT token). Fails, so the launch is
+/// refused, when the WebSocket transport is off and `codex_home` holds no
+/// ChatGPT access token: Codex would otherwise run on the built-in provider,
+/// which speaks Responses over a WebSocket whatever `--disable` says.
+pub fn bind_http_provider_to_login(
+    args: &[OsString],
+    codex_home: &Path,
+) -> AgentResult<Option<BoundHttpProvider>> {
+    if !args_disable_websockets(args) {
+        return Ok(None);
+    }
+    let api_key_provider = args.iter().any(|arg| {
+        arg.to_str().is_some_and(|arg| {
+            arg.starts_with(&format!("model_providers.{HTTP_PROVIDER_ID}="))
+                && arg.contains("env_key = \"OPENAI_API_KEY\"")
+        })
+    });
+    if api_key_provider {
+        return Ok(None);
+    }
+    let auth_path = codex_home.join("auth.json");
+    let refused = |why: String| {
+        AgentError::ConfigurationError(format!(
+            "Codex's WebSocket transport is disabled, but its HTTP-only provider cannot be \
+             configured: {why}"
+        ))
+    };
+    let auth_json = std::fs::read_to_string(&auth_path)
+        .map_err(|error| refused(format!("{} cannot be read: {error}", auth_path.display())))?;
+    let parsed: serde_json::Value = serde_json::from_str(&auth_json)
+        .map_err(|error| refused(format!("{} is not JSON: {error}", auth_path.display())))?;
+    let provider = ChatgptHttpProvider::for_login(&parsed).ok_or_else(|| {
+        refused(format!(
+            "{} holds no ChatGPT access token",
+            auth_path.display()
+        ))
+    })?;
+    // Drop the provider bound at preparation: each override is a `-c` pair.
+    let mut kept = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "-c" && iter.peek().is_some_and(|value| is_http_provider_override(value)) {
+            iter.next();
+            continue;
+        }
+        kept.push(arg.clone());
+    }
+    // The overrides go right before `--disable responses_websockets`: that is
+    // always one of Codex's own arguments, where `-c` is accepted too, while
+    // the first arguments may be a wrapper's (the prompt-stdin launch runs
+    // Codex under `sh -c`).
+    let at = kept
+        .windows(2)
+        .position(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets")
+        .unwrap_or(0);
+    kept.splice(at..at, provider.args.into_iter().map(OsString::from));
+    Ok(Some(BoundHttpProvider {
+        args: kept,
+        env: provider.env,
+    }))
+}
+
 /// Codex CLI agent executor
 pub struct CodexAgent {
     binary_path: String,
@@ -1187,57 +1339,28 @@ impl CodexAgent {
                 return Ok(());
             }
         };
-        let Some((access_token, account_id)) =
-            Self::auth_json_extract_access_token_and_account(&parsed)
-        else {
+        let Some(provider) = ChatgptHttpProvider::for_login(&parsed) else {
             warn!(
                 auth_path = %auth_path.display(),
                 "Cannot configure Codex HTTP-only provider because auth.json has no ChatGPT access token"
             );
             return Ok(());
         };
-
-        const TOKEN_ENV: &str = "AH_CODEX_OPENAI_ACCESS_TOKEN";
-        const ACCOUNT_ENV: &str = "AH_CODEX_CHATGPT_ACCOUNT_ID";
-        const PROVIDER_ID: &str = "agent_harbor_openai_http";
-
-        cmd.env(TOKEN_ENV, access_token);
-        if let Some(account_id) = account_id {
-            cmd.env(ACCOUNT_ENV, account_id);
+        for (var, value) in &provider.env {
+            cmd.env(var, value);
         }
-
-        let env_http_headers = if account_id.is_some() {
-            format!(
-                "{{ \"ChatGPT-Account-ID\" = \"{ACCOUNT_ENV}\", \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }}"
-            )
-        } else {
-            "{ \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }".to_string()
-        };
-
-        // The built-in `openai` provider hardwires `supports_websockets = true`
-        // and Codex rejects overriding reserved built-in provider ids. A
-        // monitored smoke run can instead select a temporary custom provider
-        // with the same OpenAI Responses endpoint and bearer auth, where the
-        // default custom-provider capability leaves WebSockets disabled.
-        cmd.arg("-c");
-        cmd.arg(format!(
-            "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor ChatGPT HTTP\", base_url = \"https://chatgpt.com/backend-api/codex\", env_key = \"{TOKEN_ENV}\", wire_api = \"responses\", env_http_headers = {env_http_headers} }}"
-        ));
-        cmd.arg("-c");
-        cmd.arg(format!("model_provider=\"{PROVIDER_ID}\""));
-
+        cmd.args(&provider.args);
         Ok(())
     }
 
     fn configure_no_websocket_api_key_provider(cmd: &mut Command, api_server: &str) {
-        const PROVIDER_ID: &str = "agent_harbor_openai_http";
         cmd.arg("-c");
         cmd.arg(format!(
-            "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor OpenAI HTTP\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            "model_providers.{HTTP_PROVIDER_ID}={{ name = \"Agent Harbor OpenAI HTTP\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
             codex_toml_string_literal(api_server)
         ));
         cmd.arg("-c");
-        cmd.arg(format!("model_provider=\"{PROVIDER_ID}\""));
+        cmd.arg(format!("model_provider=\"{HTTP_PROVIDER_ID}\""));
     }
 
     /// Read the Codex auth file from a provided HOME directory.
@@ -3605,6 +3728,159 @@ mod tests {
             format!("{args:?}\nPASS\n"),
         )
         .unwrap();
+    }
+
+    /// The arguments a launch with the WebSocket transport off carries, with
+    /// `provider` (the `-c` pairs `prepare_launch` bound) before `exec`.
+    fn websocket_free_args(provider: &[&str]) -> Vec<OsString> {
+        let mut args: Vec<OsString> = provider.iter().map(OsString::from).collect();
+        for arg in [
+            "exec",
+            "--disable",
+            "responses_websockets",
+            "--disable",
+            "responses_websockets_v2",
+            "--json",
+            "hi",
+        ] {
+            args.push(arg.into());
+        }
+        args
+    }
+
+    fn write_login(dir: &Path, access_token: &str, account_id: &str) {
+        std::fs::write(
+            dir.join("auth.json"),
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": access_token,
+                    "id_token": "id",
+                    "refresh_token": "refresh",
+                    "account_id": account_id,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Issue 2026-11-14 (AH_CODEX_DISABLE_WEBSOCKETS on a held login): the
+    /// provider bound at preparation to another login is replaced by one
+    /// bound to the login of the directory Codex runs with, placed before the
+    /// subcommand, defined once.
+    #[test]
+    fn bind_http_provider_to_login_rebinds_to_the_running_login() {
+        let prepared_home = tempfile::TempDir::new().unwrap();
+        write_login(
+            prepared_home.path(),
+            "device-own-token",
+            "device-own-account",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(prepared_home.path().join("auth.json")).unwrap(),
+        )
+        .unwrap();
+        let prepared = ChatgptHttpProvider::for_login(&parsed).unwrap();
+        let prepared_args: Vec<&str> = prepared.args.iter().map(String::as_str).collect();
+        let args = websocket_free_args(&prepared_args);
+
+        let held = tempfile::TempDir::new().unwrap();
+        write_login(held.path(), "placeholder-token", "held-account");
+        let BoundHttpProvider { args: bound, env } =
+            bind_http_provider_to_login(&args, held.path()).unwrap().unwrap();
+        let bound: Vec<String> =
+            bound.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            bound
+                .iter()
+                .filter(|arg| arg.starts_with("model_providers.agent_harbor_openai_http="))
+                .count(),
+            1,
+            "{bound:?}"
+        );
+        let disable = bound.iter().position(|arg| arg == "--disable").unwrap();
+        assert_eq!(
+            &bound[..1],
+            &["exec"],
+            "the leading arguments are untouched: {bound:?}"
+        );
+        assert_eq!(
+            &bound[disable - 2..disable],
+            &["-c", "model_provider=\"agent_harbor_openai_http\""]
+        );
+        assert_eq!(
+            &bound[disable..],
+            &[
+                "--disable",
+                "responses_websockets",
+                "--disable",
+                "responses_websockets_v2",
+                "--json",
+                "hi"
+            ]
+        );
+        assert_eq!(
+            env,
+            vec![
+                (HTTP_PROVIDER_TOKEN_ENV, "placeholder-token".to_string()),
+                (HTTP_PROVIDER_ACCOUNT_ENV, "held-account".to_string()),
+            ]
+        );
+    }
+
+    /// With no login at preparation no provider was added: the binding adds it,
+    /// among Codex's own arguments, never before a wrapper's (the prompt-stdin
+    /// launch runs Codex under `sh -c <script> <codex> …`).
+    #[test]
+    fn bind_http_provider_to_login_adds_the_missing_provider() {
+        let held = tempfile::TempDir::new().unwrap();
+        write_login(held.path(), "placeholder-token", "held-account");
+        let wrapper = ["-c", "exec \"$@\"", "sh", "/bin/codex"];
+        let mut args: Vec<OsString> = wrapper.iter().map(OsString::from).collect();
+        args.extend(websocket_free_args(&[]));
+        let bound = bind_http_provider_to_login(&args, held.path()).unwrap().unwrap().args;
+        assert_eq!(
+            &bound[..wrapper.len() + 1],
+            &["-c", "exec \"$@\"", "sh", "/bin/codex", "exec"]
+        );
+        assert!(bound.windows(2).any(
+            |pair| pair[0] == "-c" && pair[1] == "model_provider=\"agent_harbor_openai_http\""
+        ));
+    }
+
+    /// Nothing to bind: the WebSocket transport is on, or the provider is a
+    /// custom `--llm-api` endpoint's, whose login is its API key.
+    #[test]
+    fn bind_http_provider_to_login_leaves_other_launches_alone() {
+        let held = tempfile::TempDir::new().unwrap();
+        write_login(held.path(), "placeholder-token", "held-account");
+        let websocket: Vec<OsString> =
+            ["exec", "--json", "hi"].iter().map(OsString::from).collect();
+        assert!(bind_http_provider_to_login(&websocket, held.path()).unwrap().is_none());
+        let api_key = websocket_free_args(&[
+            "-c",
+            "model_providers.agent_harbor_openai_http={ name = \"Agent Harbor OpenAI HTTP\", base_url = \"http://127.0.0.1:1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }",
+            "-c",
+            "model_provider=\"agent_harbor_openai_http\"",
+        ]);
+        assert!(bind_http_provider_to_login(&api_key, held.path()).unwrap().is_none());
+    }
+
+    /// The WebSocket transport is off but the running login has no ChatGPT
+    /// token: the launch is refused, saying why, instead of quietly running
+    /// Codex's built-in WebSocket provider.
+    #[test]
+    fn bind_http_provider_to_login_refuses_a_login_without_a_chatgpt_token() {
+        let held = tempfile::TempDir::new().unwrap();
+        std::fs::write(held.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+        let error = bind_http_provider_to_login(&websocket_free_args(&[]), held.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WebSocket transport is disabled"), "{error}");
+        assert!(error.contains("no ChatGPT access token"), "{error}");
+        let missing = tempfile::TempDir::new().unwrap();
+        assert!(bind_http_provider_to_login(&websocket_free_args(&[]), missing.path()).is_err());
     }
 
     /// Verifies monitored smoke launches can disable Codex WebSocket side

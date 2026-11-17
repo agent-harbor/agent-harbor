@@ -14,10 +14,14 @@ repository.workspace = true
 # The in-memory login-link plumbing (`PendingLinkStore`, `PolledLinkInbox`,
 # `RecordingInboundSource`, `InboundEmailSource`): test support only. Production
 # login mail reaches the database-backed `login_mailboxes::LoginMailboxes`.
-test-support = []
+# Also the replay reader of recorded proxy series (`replay`, milestone EWS2),
+# which reads the gzip-compressed fixture with `flate2`.
+test-support = ["dep:flate2"]
 
 [dependencies]
 ah-process-output = { workspace = true }
+# The gzip-compressed recorded fixture of the replay reader (`test-support`).
+flate2 = { workspace = true, optional = true }
 
 # Encryption & key management
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
@@ -28,6 +32,8 @@ ah-account-limits = { workspace = true }
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }
+# The unspent-limits-loss detector (LSM2) reads the hub's limit-history answer.
+ah-rest-api-contract = { workspace = true }
 # Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
 # (companion fields, dashboard URLs) are the single source of what a key needs.
 ah-subscriptions = { workspace = true }
@@ -124,7 +130,15 @@ zeroize = { version = "1.6", features = ["zeroize_derive"] }
 ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The crate's own integration tests use the in-memory test support.
 ah-credentials = { path = ".", features = ["test-support"] }
+# `tests/account_standing_record.rs` (ASC-T-5): the standing record carried
+# between two real devices of one vault by the real sync client, through an
+# in-process `axum` hub (the only fake: the hub's transport).
+ah-vault = { workspace = true }
+ah-vault-sync-client = { workspace = true }
+axum = { version = "0.7", features = ["tokio", "macros"] }
 config-core = { path = "../config-core" }
+# The replay reader's unit tests (`src/replay.rs`) build without `test-support`.
+flate2 = { workspace = true }
 proptest = "1.6"
 # CRED-AREQ10's guard tests mutate process-global env vars (NEXTEST,
 # AH_TEST_HARNESS, AH_DEV_MODE, the override sentinel); `#[serial]` keeps them
@@ -136,3 +150,15 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 tracing-subscriber = { workspace = true }
 which = { workspace = true }
 wiremock = "0.6"
+
+# Recomputes the MAS-AREQ7 baseline from the recorded fixture (milestone EWS2):
+# `cargo run -p ah-credentials --features test-support --example ews_baseline`.
+[[example]]
+name = "ews_baseline"
+required-features = ["test-support"]
+
+# The ULL backtest report over the recorded fixture (milestone LSM5, LOSS-X1):
+# `cargo run -p ah-credentials --features test-support --example ull_backtest`.
+[[example]]
+name = "ull_backtest"
+required-features = ["test-support"]

@@ -509,7 +509,18 @@ pub struct PoolConfig {
     /// enrollment's server while it is connected ([`AccountLimitsReporting`]).
     /// `None` (the default) reports nothing.
     pub account_limits: Option<AccountLimitsReporting>,
+    /// How long a connection must stay up before the next outage's reconnect
+    /// schedule starts over at its first step. A connection that ends sooner
+    /// counts as part of the same outage and the schedule keeps climbing, so a
+    /// hub that accepts every handshake and drops it again is retried every
+    /// 60 s, not every second. Production uses the schedule's cap
+    /// ([`DEFAULT_STABLE_CONNECTION`]).
+    pub stable_connection: Duration,
 }
+
+/// A connection that lived this long is a healthy one: the §6.7.1 schedule
+/// starts over after it.
+pub const DEFAULT_STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 impl PoolConfig {
     pub fn new(connector: Arc<dyn Connector>) -> Self {
@@ -520,7 +531,15 @@ impl PoolConfig {
             remint: None,
             remint_backoff: BackoffPolicy::production(),
             account_limits: None,
+            stable_connection: DEFAULT_STABLE_CONNECTION,
         }
+    }
+
+    /// Override how long a connection must live before the reconnect schedule
+    /// restarts (see [`PoolConfig::stable_connection`]).
+    pub fn with_stable_connection(mut self, stable_connection: Duration) -> Self {
+        self.stable_connection = stable_connection;
+        self
     }
 
     pub fn with_backoff(mut self, backoff: BackoffPolicy) -> Self {
@@ -1113,16 +1132,37 @@ enum ConnectionOutcome {
     /// state is the proof that any revocation episode in progress is over.
     Disconnected,
     /// The `Hello`/`HelloAck` exchange failed without the access point saying
-    /// anything about the identity — a stream error, or a rejection about this
-    /// *attempt* (wrong tenant, the gateway claim is held by another node).
+    /// anything about the SVID's liveness — a stream error, or a rejection that
+    /// a re-mint cannot fix (wrong tenant, the gateway claim is held by another
+    /// node).
     ///
-    /// A reconnect can fix it, exactly as [`ConnectionOutcome::Disconnected`]
-    /// can, but it is deliberately a distinct answer: the identity was never
-    /// accepted, so it must NOT clear the re-mint rate limit's counter. Folding
-    /// the two together let one transport hiccup between two refusals restart
-    /// the mint schedule at zero, which is precisely the unthrottled mint loop
-    /// the limit exists to prevent.
-    HandshakeFailed,
+    /// A reconnect may fix it, as it can fix [`ConnectionOutcome::Disconnected`]
+    /// (for a refusal the gateway names as persistent, only once someone
+    /// changes the configuration), but it is deliberately a distinct answer:
+    /// the identity was never accepted, so it must NOT clear the re-mint rate
+    /// limit's counter. Folding the two together let one transport hiccup
+    /// between two refusals restart the mint schedule at zero, which is
+    /// precisely the unthrottled mint loop the limit exists to prevent.
+    ///
+    /// Carries the failure, already rendered for the status surface: when the
+    /// access point closed the connection or a stream, the QUIC close code
+    /// (named when it is one of the gateway's `Hello` refusals,
+    /// Executor-Enrollment §4.2.1) and its sanitized reason
+    /// ([`ah_connectivity::quic_close::describe_error_chain`]), which is what
+    /// tells a refused identity from an overloaded or restarted hub.
+    HandshakeFailed {
+        /// The rendered failure.
+        failure: String,
+        /// The access point named a refusal that every retry of this
+        /// identity and this `Hello` meets again
+        /// ([`HelloRefusal::is_persistent`]: a tenant mismatch, an
+        /// impersonation, …). The supervisor then walks the §6.7.1 schedule
+        /// toward its cap, as it does for a connect that keeps failing,
+        /// instead of retrying at its first step forever.
+        ///
+        /// [`HelloRefusal::is_persistent`]: ah_connectivity::control_messages::HelloRefusal::is_persistent
+        persistent: bool,
+    },
     /// The server refused the identity itself (§2.4.1 long absence). Carries the
     /// refusal the peer sent, for the status surface.
     IdentityRefused(String),
@@ -1140,6 +1180,62 @@ enum RecoveryDecision {
     /// until it is resumed. This is not terminal: a resumed enrollment re-enters
     /// recovery on its next refusal.
     Paused,
+}
+
+/// The `attempt` value that picks the wait after a connection ended.
+///
+/// A connection that stayed up for `stable_after` was healthy: the outage that
+/// just began starts at the schedule's first step (`1`). One that ended sooner
+/// is the same outage continuing (a hub that accepts and then drops, or closes
+/// every Hello), so the schedule keeps climbing. Resetting to the first step
+/// regardless made such a hub cost a reconnect every second, indefinitely.
+fn next_attempt_after_connection(attempt: usize, lived: Duration, stable_after: Duration) -> usize {
+    if lived >= stable_after {
+        1
+    } else {
+        attempt.saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+mod reconnect_schedule_tests {
+    use std::time::Duration;
+
+    use super::{BackoffPolicy, next_attempt_after_connection};
+
+    const STABLE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_connection_that_stayed_up_restarts_the_schedule() {
+        assert_eq!(next_attempt_after_connection(0, STABLE, STABLE), 1);
+        assert_eq!(
+            next_attempt_after_connection(5, Duration::from_secs(3600), STABLE),
+            1
+        );
+    }
+
+    /// The incident shape: a hub that accepts and drops climbs the schedule to
+    /// its cap instead of being retried every first-step second.
+    #[test]
+    fn a_flapping_hub_climbs_the_schedule_to_its_cap() {
+        let policy = BackoffPolicy::production();
+        let mut attempt = 0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            attempt = next_attempt_after_connection(attempt, Duration::from_millis(50), STABLE);
+            waits.push(policy.delay_for_attempt(attempt));
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [1, 2, 5, 10, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn the_attempt_counter_cannot_overflow() {
+        assert_eq!(
+            next_attempt_after_connection(usize::MAX, Duration::ZERO, STABLE),
+            usize::MAX
+        );
+    }
 }
 
 /// Per-enrollment task body. Runs an unbounded
@@ -1217,7 +1313,70 @@ async fn run_enrollment_task(
             }
         }
 
-        renew_before_connect(&name, &entry).await;
+        match renew_before_connect(&name, &entry).await {
+            PreConnectRenewal::Dial => {}
+            // Identity-Lifetimes.md §2 rule 4: the server will not renew this
+            // serial, and an expired certificate is refused by the hub's TLS,
+            // so a pool that can re-mint its own identity treats the refusal
+            // as final for the serial and recovers as the `IdentityRefused`
+            // arm does, met before the dial instead of after it. A pool that
+            // cannot re-mint (an operator row) does not end the enrollment on
+            // it: the same refusal answers causes the holder can remove (a
+            // client clock outside the proof's freshness window), so it backs
+            // off like any other failed renewal of an expired SVID, below.
+            PreConnectRenewal::Refused(reason) if config.remint.is_some() => {
+                match recover_refused_identity(
+                    &name,
+                    &entry,
+                    &reason,
+                    &status,
+                    &notify_reload,
+                    &config,
+                    &mut remint_attempts,
+                )
+                .await
+                {
+                    RecoveryDecision::Reconnect(fresh) => {
+                        entry = *fresh;
+                        attempt = 0;
+                        continue;
+                    }
+                    RecoveryDecision::Terminal => return,
+                    RecoveryDecision::Paused => continue,
+                }
+            }
+            // The renewal could not run, or was refused to a pool that cannot
+            // re-mint, and the certificate has expired. The hub's TLS refuses
+            // an expired client certificate, and TLS 1.3 reports that only
+            // after the client's half of the handshake is done, so the dial
+            // would look like a dropped `Hello` and be retried at the first
+            // backoff step. Back off along the schedule instead; the next
+            // attempt renews again.
+            PreConnectRenewal::Refused(reason) | PreConnectRenewal::ExpiredUnrenewed(reason) => {
+                {
+                    let mut s = status.write().await;
+                    // A pause that landed during the renewal is the operator's
+                    // decision and outranks this task's view of the connection
+                    // (as in `recover_refused_identity`).
+                    if !matches!(s.state, RuntimeState::Paused) {
+                        s.state = RuntimeState::Lost;
+                    }
+                    s.record_error(reason);
+                    s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                }
+                // The hub spends a renewal proof under its signing second
+                // (serial, organization, `signed_at` in whole seconds) before
+                // it rotates the SVID, so a proof spent by a renewal that then
+                // failed with a 5xx makes a retry signed within the same
+                // second a replay, refused with the same `renewal_refused` a
+                // superseded serial gets. Waiting into the next second keeps a
+                // transient failure from being read as a final refusal.
+                wait_for_next_signing_second().await;
+                attempt = attempt.saturating_add(1);
+                back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
+                continue;
+            }
+        }
         match config.connector.connect(&entry).await {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
@@ -1244,6 +1403,7 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
+                let connected_at = tokio::time::Instant::now();
                 let outcome = drive_connection(
                     &name,
                     &entry,
@@ -1265,9 +1425,11 @@ async fn run_enrollment_task(
                     ConnectionOutcome::Disconnected => {
                         // The connection ended (closed by peer, or the
                         // supervisor poked us). Set `attempt` so the next
-                        // iteration applies the first step of the §6.7.1
-                        // backoff schedule rather than racing in with a
-                        // zero-delay retry.
+                        // iteration waits per the §6.7.1 schedule rather than
+                        // racing in with a zero-delay retry: its first step
+                        // after a stable connection, the next one up after a
+                        // connection that did not last (see
+                        // [`next_attempt_after_connection`]).
                         let mut s = status.write().await;
                         s.state = RuntimeState::Degraded;
                         s.stable_id = None;
@@ -1276,17 +1438,42 @@ async fn run_enrollment_task(
                         s.remint_attempts = 0;
                         drop(s);
                         remint_attempts = 0;
-                        attempt = 1;
+                        attempt = next_attempt_after_connection(
+                            attempt,
+                            connected_at.elapsed(),
+                            config.stable_connection,
+                        );
                     }
-                    ConnectionOutcome::HandshakeFailed => {
+                    ConnectionOutcome::HandshakeFailed {
+                        failure,
+                        persistent,
+                    } => {
                         // Same reconnect treatment, but the episode counter
                         // stands: nothing here says the server would accept
                         // this identity.
                         let mut s = status.write().await;
                         s.state = RuntimeState::Degraded;
                         s.stable_id = None;
+                        // Say why on the status surface (`ah login status`):
+                        // without it a hub that closes every handshake leaves
+                        // the row looking merely "degraded".
+                        s.record_error(format!("Hello/HelloAck handshake failed: {failure}"));
                         drop(s);
-                        attempt = 1;
+                        // A refusal the hub says every retry meets again (a
+                        // tenant mismatch, an impersonation) backs off along
+                        // the schedule, exactly as a connect that keeps failing
+                        // does; retrying it at the first step would hammer the
+                        // hub every second until someone changed the
+                        // configuration. A refusal about this attempt alone
+                        // retries at the first step: it is the hub answering,
+                        // not a connection that kept dropping, so the
+                        // stability window of the `Disconnected` arm does not
+                        // apply. A reload still wakes the wait early.
+                        attempt = if persistent {
+                            attempt.saturating_add(1).max(1)
+                        } else {
+                            1
+                        };
                     }
                     ConnectionOutcome::IdentityRefused(reason) => {
                         match recover_refused_identity(
@@ -1361,31 +1548,54 @@ async fn run_enrollment_task(
             }
         }
 
-        // Compute the delay for the next attempt and record it before
-        // sleeping so tests can observe the schedule. We only push a
-        // trace entry when there's actually a non-zero delay — `attempt`
-        // is reset to 0 after a successful connect, and the first
-        // iteration also has `attempt == 0`, so the no-op recovery
-        // path doesn't pollute the trace.
-        let delay = config.backoff.delay_for_attempt(attempt);
-        if !delay.is_zero() {
-            let mut s = status.write().await;
-            if s.backoff_trace.len() < 32 {
-                s.backoff_trace.push(delay);
-            }
-        }
+        back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
+    }
+}
 
-        // M5 §4: sleep the FULL-JITTERED delay (base × [0.5,1.5)) so a gateway
-        // loss does not become a thundering herd, while the un-jittered base is
-        // still recorded in `backoff_trace` for schedule assertions. The trace
-        // observes the schedule; the wire observes jitter.
-        let jittered = config.backoff.delay_for_attempt_jittered(attempt);
+/// Sleep until the wall clock's next whole second, so the next SVID renewal
+/// proof is signed at a later `signed_at` than the one just spent
+/// (`svid_renewal::RenewableIdentity::renew` signs whole seconds; the hub keys
+/// spent proofs on them, `handlers/executor_enrollment.rs`).
+async fn wait_for_next_signing_second() {
+    let into_second = chrono::Utc::now().timestamp_subsec_millis();
+    let remaining = 1_000_u64.saturating_sub(u64::from(into_second.min(999)));
+    // A few milliseconds past the boundary, so a clock read at exactly the
+    // boundary on the other side is still in the next second.
+    tokio::time::sleep(Duration::from_millis(remaining + 5)).await;
+}
 
-        // Sleep before the next attempt, but wake early on reload.
-        tokio::select! {
-            _ = tokio::time::sleep(jittered) => {}
-            _ = notify_reload.notified() => {}
+/// Wait out the reconnect schedule's delay for `attempt` (§6.7.1), waking
+/// early on a reload.
+async fn back_off_before_next_attempt(
+    config: &PoolConfig,
+    attempt: usize,
+    status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
+    notify_reload: &Arc<Notify>,
+) {
+    // Compute the delay for the next attempt and record it before
+    // sleeping so tests can observe the schedule. We only push a
+    // trace entry when there's actually a non-zero delay — `attempt`
+    // is reset to 0 after a successful connect, and the first
+    // iteration also has `attempt == 0`, so the no-op recovery
+    // path doesn't pollute the trace.
+    let delay = config.backoff.delay_for_attempt(attempt);
+    if !delay.is_zero() {
+        let mut s = status.write().await;
+        if s.backoff_trace.len() < 32 {
+            s.backoff_trace.push(delay);
         }
+    }
+
+    // M5 §4: sleep the FULL-JITTERED delay (base × [0.5,1.5)) so a gateway
+    // loss does not become a thundering herd, while the un-jittered base is
+    // still recorded in `backoff_trace` for schedule assertions. The trace
+    // observes the schedule; the wire observes jitter.
+    let jittered = config.backoff.delay_for_attempt_jittered(attempt);
+
+    // Sleep before the next attempt, but wake early on reload.
+    tokio::select! {
+        _ = tokio::time::sleep(jittered) => {}
+        _ = notify_reload.notified() => {}
     }
 }
 
@@ -1785,13 +1995,38 @@ async fn drive_connection(
             return ConnectionOutcome::IdentityRefused(reason);
         }
         Err(err) => {
+            // `%err` alone would print only the outermost context ("open bidi
+            // control stream") and drop the reason the access point gave for
+            // closing. Keep the whole chain, with the QUIC close (variant,
+            // code, sanitized peer reason) both in the text and as fields.
+            let (failure, close) = ah_connectivity::quic_close::describe_error_chain(&err);
+            // Executor-Enrollment §4.2.1: a gateway that refuses a `Hello`
+            // closes with a code naming the refusal.
+            let refusal = close
+                .as_ref()
+                .filter(|c| c.kind == "application_closed")
+                .and_then(|c| c.code)
+                .and_then(ah_connectivity::control_messages::HelloRefusal::from_close_code);
             warn!(
                 component = "ah-enrollment-pool",
                 enrollment = %name,
-                error = %err,
+                error = %failure,
+                close_kind = close.as_ref().map(|c| c.kind),
+                close_code = close.as_ref().and_then(|c| c.code),
+                close_name = close.as_ref().and_then(|c| c.code_name.as_deref()),
+                close_reason = close.as_ref().and_then(|c| c.reason.as_deref()),
                 "Hello/HelloAck handshake failed; treating as disconnect"
             );
-            return ConnectionOutcome::HandshakeFailed;
+            // The close code only names the refusal and sets the backoff. It
+            // does not reclassify the failure: an SVID-not-active close whose
+            // `HelloAck` marker was not read stays a failed handshake, as it
+            // was before the gateway named its closes. The next attempt renews
+            // an SVID that merely expired (`renew_before_connect`), which a
+            // pool without a re-mint recovery would otherwise end as terminal.
+            return ConnectionOutcome::HandshakeFailed {
+                failure,
+                persistent: refusal.is_some_and(|refusal| refusal.is_persistent()),
+            };
         }
     }
 
@@ -2093,34 +2328,95 @@ fn renewable_identity(
     )
 }
 
+/// What [`renew_before_connect`] leaves the connect attempt to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreConnectRenewal {
+    /// Dial: the SVID did not need renewing, was renewed, or is not one this
+    /// enrollment renews, or the renewal failed but the SVID is still valid.
+    Dial,
+    /// The SVID has expired and the server refused to renew it
+    /// ([`crate::server::svid_renewal::RenewalRefused`]). Never dialed with. A
+    /// pool that can re-mint treats it as final for the serial and re-mints;
+    /// one that cannot backs off and asks again, as for
+    /// [`Self::ExpiredUnrenewed`] (Identity-Lifetimes.md §2 rule 4). Carries
+    /// the reason for the status surface.
+    Refused(String),
+    /// The renewal failed for a reason a later attempt may not meet (the server
+    /// unreachable, a 5xx) and the SVID has expired, so the hub would refuse the
+    /// dial. Carries the reason for the status surface.
+    ExpiredUnrenewed(String),
+}
+
 /// Renew this enrollment's own SVID before a connect attempt when it is due or
 /// has expired (`specs/Identity-Lifetimes.md` §2; Executor-Enrollment §3.1.1).
 /// Renewal runs over REST, so a server that dropped the connection the
 /// in-connection renewal rides on cannot let the SVID lapse, and an expired one
-/// that was not revoked is renewed instead of presented and refused. A failure
-/// is logged and the attempt goes ahead: the connect reports what the server
-/// makes of the identity.
-async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) {
+/// that was not revoked is renewed instead of presented and refused.
+///
+/// A failed renewal of an SVID that is still valid is logged and the attempt
+/// goes ahead. An expired SVID whose renewal failed is not dialed with
+/// ([`PreConnectRenewal`]): the hub's TLS refuses an expired client
+/// certificate, and the server's refusal to renew it is told apart from a
+/// renewal that could not run (rule 4: "the key of an expired, superseded
+/// certificate renews nothing").
+async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnectRenewal {
     let org_id = derive_hello_identity(entry).await.org_id;
     let Some(identity) = renewable_identity(entry, &org_id) else {
-        return;
+        return PreConnectRenewal::Dial;
     };
-    match identity.renew_if_due().await {
-        Ok(Some(renewed)) => info!(
+    let err = match identity.renew_if_due().await {
+        Ok(Some(renewed)) => {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                serial = %renewed.serial_hex,
+                not_after = renewed.not_after_unix,
+                "renewed this enrollment's SVID before reconnecting"
+            );
+            return PreConnectRenewal::Dial;
+        }
+        Ok(None) => return PreConnectRenewal::Dial,
+        Err(err) => err,
+    };
+    // A still-valid SVID is dialed with whatever the renewal said: the hub
+    // accepts it until it expires, and the next attempt asks again.
+    let now = chrono::Utc::now().timestamp();
+    let not_after = match identity.not_after_unix().await {
+        Ok(not_after) if not_after <= now => not_after,
+        _ => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %format!("{err:#}"),
+                "could not renew this enrollment's SVID before reconnecting; connecting anyway"
+            );
+            return PreConnectRenewal::Dial;
+        }
+    };
+    if let Some(refused) = err.downcast_ref::<crate::server::svid_renewal::RenewalRefused>() {
+        warn!(
             component = "ah-enrollment-pool",
+            event = "executor_svid_renewal_refused",
             enrollment = %name,
-            serial = %renewed.serial_hex,
-            not_after = renewed.not_after_unix,
-            "renewed this enrollment's SVID before reconnecting"
-        ),
-        Ok(None) => {}
-        Err(err) => warn!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            error = %format!("{err:#}"),
-            "could not renew this enrollment's SVID before reconnecting; connecting anyway"
-        ),
+            serial = %refused.serial_hex,
+            error = %refused,
+            "the server refused to renew this enrollment's expired SVID; not presenting it"
+        );
+        return PreConnectRenewal::Refused(format!("SVID renewal refused: {refused}"));
     }
+    let reason = format!(
+        "the SVID expired at {} and could not be renewed: {err:#}",
+        chrono::DateTime::from_timestamp(not_after, 0)
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| not_after.to_string())
+    );
+    warn!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        error = %reason,
+        "not presenting an expired SVID; will back off and renew again"
+    );
+    PreConnectRenewal::ExpiredUnrenewed(reason)
 }
 
 /// When `identity` is next due for renewal, as a timer deadline; `None` when
@@ -2523,6 +2819,14 @@ fn operation_runner_for(
     crate::server::operation_runner::OperationRunner::for_this_process(Arc::new(registry))
 }
 
+/// How long the executor waits, after reading a refusing `HelloAck`, for the
+/// gateway to close the connection with the code that names the refusal
+/// (Executor-Enrollment §4.2.1). The gateway closes as soon as the executor
+/// acknowledges the `HelloAck`, so this is a round trip in practice; the bound
+/// only matters for a peer that never closes, and the supervisor backs off
+/// after a failed handshake anyway.
+const HUB_REFUSAL_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
@@ -2574,9 +2878,9 @@ async fn send_hello_and_await_ack(
                 }
             }
             Ok(None) => break,
-            Err(err) => {
-                anyhow::bail!("HelloAck read error: {}", err);
-            }
+            // Keep the `quinn::ReadError` in the chain rather than flattening
+            // it into text: it carries the connection's close code and reason.
+            Err(err) => return Err(anyhow::Error::new(err).context("read HelloAck reply")),
         }
     }
     if buf.is_empty() {
@@ -2598,7 +2902,17 @@ async fn send_hello_and_await_ack(
             if ah_connectivity::control_messages::hello_ack_refused_for_svid(Some(&detail)) {
                 return Ok(HelloOutcome::IdentityRefused(detail));
             }
-            anyhow::bail!("HelloAck rejected enrollment: {detail}")
+            let rejected = format!("HelloAck rejected enrollment: {detail}");
+            // A gateway closes a refused connection right after the executor
+            // has read the refusing `HelloAck`, with a close code naming the
+            // refusal (Executor-Enrollment §4.2.1). Wait for that close, briefly,
+            // and keep it in the chain: the caller's `describe_error_chain`
+            // renders and classifies it. An older gateway closes with code 0
+            // when it drops the connection, which is just as quick.
+            match tokio::time::timeout(HUB_REFUSAL_CLOSE_WAIT, conn.closed()).await {
+                Ok(close) => Err(anyhow::Error::new(close).context(rejected)),
+                Err(_) => Err(anyhow::anyhow!(rejected)),
+            }
         }
         other => anyhow::bail!(
             "expected HelloAck reply, got {:?}",
@@ -2988,11 +3302,11 @@ mod report_answer_tests {
 ///    enrollment entry (when present); otherwise the system root store
 ///    is consulted.
 ///
-/// 3. Bind a fresh `quinn::Endpoint::client(…)` (one per enrollment
-///    so connection migration covers sub-RTT blips on the same
-///    4-tuple) and dial. QUIC's built-in connection migration handles
-///    short blips transparently; this connector never has to reach
-///    for the dialed endpoint after the first `connect` returns.
+/// 3. Dial through the connector's one shared `quinn::Endpoint::client(…)`
+///    (one UDP socket for the whole process, bound on first use), with
+///    this enrollment's own client config. QUIC's built-in connection
+///    migration handles short blips transparently. The endpoint is
+///    never created per attempt: that leaked a socket per reconnect.
 ///
 /// 4. The daemon's `drive_connection` loop owns the post-handshake
 ///    work (heartbeat, AHR push (QC1), pull-RPC dispatch (M15)).
@@ -3057,19 +3371,85 @@ pub mod production_connector {
     /// [`Connector::last_error_is_revoked`].
     pub struct ProductionConnector {
         last_revoked: AtomicBool,
+        /// The one QUIC client endpoint (one UDP socket) every dial of this
+        /// connector goes through, for every enrollment and every reconnect.
+        /// Bound on first use, not in [`Self::new`], because `Endpoint::client`
+        /// needs a running Tokio runtime. A fresh endpoint per attempt, never
+        /// closed, leaked a UDP socket per reconnect until a host ran out of
+        /// ephemeral ports (issues/2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect.org).
+        endpoint: std::sync::Mutex<Option<Endpoint>>,
     }
 
     impl ProductionConnector {
         pub fn new() -> Self {
             Self {
                 last_revoked: AtomicBool::new(false),
+                endpoint: std::sync::Mutex::new(None),
             }
+        }
+
+        /// The shared client endpoint, bound on first use. A bind failure is
+        /// returned (and retried on the next attempt, under the pool's
+        /// backoff) rather than cached.
+        fn shared_endpoint(&self) -> Result<Endpoint> {
+            let mut guard = self
+                .endpoint
+                .lock()
+                .map_err(|_| anyhow::anyhow!("the QUIC client endpoint lock is poisoned"))?;
+            if let Some(endpoint) = guard.as_ref() {
+                return Ok(endpoint.clone());
+            }
+            let endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
+                .context("bind QUIC client endpoint")?;
+            *guard = Some(endpoint.clone());
+            Ok(endpoint)
         }
     }
 
     impl Default for ProductionConnector {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    impl ProductionConnector {
+        /// One QUIC dial, through the shared endpoint with this dial's own
+        /// client config (each enrollment has its own identity). The returned
+        /// connection keeps the endpoint's socket alive for as long as it lives;
+        /// a failed attempt leaves nothing behind.
+        async fn dial(
+            &self,
+            client_config: quinn::ClientConfig,
+            addr: std::net::SocketAddr,
+            server_name: &str,
+            enrollment: &str,
+        ) -> Result<quinn::Connection> {
+            let endpoint = self.shared_endpoint()?;
+            let connecting = match endpoint.connect_with(client_config, addr, server_name) {
+                Ok(connecting) => connecting,
+                Err(error) => {
+                    // An endpoint that has stopped (its driver died) or run out of
+                    // connection ids can never dial again. Forget it so the next
+                    // attempt binds a fresh socket, as every attempt did before the
+                    // endpoint was shared; the pool's backoff retries meanwhile.
+                    if matches!(
+                        error,
+                        quinn::ConnectError::EndpointStopping | quinn::ConnectError::CidsExhausted
+                    ) {
+                        if let Ok(mut slot) = self.endpoint.lock() {
+                            *slot = None;
+                        }
+                    }
+                    return Err(anyhow::Error::new(error).context("initiate QUIC connect"));
+                }
+            };
+            bounded_handshake(
+                connecting,
+                QUIC_HANDSHAKE_TIMEOUT,
+                enrollment,
+                &addr.to_string(),
+            )
+            .await
         }
     }
 
@@ -3331,30 +3711,15 @@ pub mod production_connector {
                 .with_context(|| format!("parse fleet QUIC target `{}`", dial_target))?;
             let server_name = target.host.clone();
 
-            let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
-                .context("bind QUIC client endpoint")?;
-            endpoint.set_default_client_config(client_config);
-
             let _ = ServerName::try_from(server_name.clone())
                 .context("invalid TLS ServerName from remote_server")?;
-            let connecting =
-                endpoint.connect(target.addr, &server_name).context("initiate QUIC connect")?;
-            let conn = bounded_handshake(
-                connecting,
-                QUIC_HANDSHAKE_TIMEOUT,
+            self.dial(
+                client_config,
+                target.addr,
+                &server_name,
                 entry.name.as_str(),
-                &target.addr.to_string(),
             )
-            .await?;
-
-            // The endpoint must outlive the connection. The daemon
-            // task loops here every reconnect, so leaking is bounded
-            // by the daemon's lifetime; an explicit shutdown drops
-            // them all when the task returns. A follow-up cleanup
-            // can pull the endpoint to the pool level.
-            Box::leak(Box::new(endpoint));
-
-            Ok(conn)
+            .await
         }
 
         fn last_error_is_revoked(&self) -> bool {
@@ -3849,6 +4214,151 @@ pub mod production_connector {
             "LR4: redeemed bootstrap JWT and persisted SVID"
         );
         Ok(())
+    }
+
+    /// Regression tests for the QUIC UDP-socket leak (issue
+    /// `2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect`).
+    ///
+    /// Why no mocks: the sockets are the thing under test, so these run the real
+    /// [`ProductionConnector::dial`] against a real loopback `quinn` server and
+    /// count the process's real socket file descriptors in `/proc/self/fd`. Linux
+    /// only because that is where the fd table is readable and where the incident
+    /// happened (ephemeral-UDP-port exhaustion starved DNS). Each test is its own
+    /// process under nextest, so the fd count is not disturbed by other tests.
+    #[cfg(all(test, target_os = "linux"))]
+    mod endpoint_leak_tests {
+        use std::sync::Arc;
+
+        use super::ProductionConnector;
+
+        /// Redials much larger than any slack below: a per-dial leak shows up as
+        /// roughly this many sockets.
+        const REDIALS: usize = 60;
+        /// Sockets the process may gain across all redials (one shared client
+        /// endpoint, plus slack for runtime internals).
+        const SLACK: usize = 6;
+
+        fn socket_fd_count() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(Result::ok)
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter(|t| t.to_string_lossy().starts_with("socket:"))
+                .count()
+        }
+
+        struct Pki {
+            ca_roots: rustls::RootCertStore,
+            server_cert: rustls::pki_types::CertificateDer<'static>,
+            server_key: rustls::pki_types::PrivateKeyDer<'static>,
+        }
+
+        fn pki(ca_cn: &str) -> Pki {
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params.distinguished_name.push(rcgen::DnType::CommonName, ca_cn);
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let ca = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .signed_by(&leaf_key, &ca, &ca_key)
+                .unwrap();
+            let mut ca_roots = rustls::RootCertStore::empty();
+            ca_roots.add(ca.der().clone()).unwrap();
+            Pki {
+                ca_roots,
+                server_cert: leaf.der().clone(),
+                server_key: rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der())
+                    .unwrap(),
+            }
+        }
+
+        fn client_config(roots: rustls::RootCertStore) -> quinn::ClientConfig {
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+            ))
+        }
+
+        /// A hub that completes every handshake and then drops the connection:
+        /// the flapping-hub shape that drove the incident's reconnect storm.
+        fn flapping_hub(pki: &Pki) -> (quinn::Endpoint, std::net::SocketAddr) {
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![pki.server_cert.clone()], pki.server_key.clone_key())
+                .unwrap();
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            let cfg = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+            ));
+            let server = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = server.local_addr().unwrap();
+            let accepting = server.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        conn.close(1u32.into(), b"hub flapping");
+                    }
+                }
+            });
+            (server, addr)
+        }
+
+        /// Many reconnects to a hub that accepts then drops each connection must
+        /// not grow the process's socket count with the number of reconnects.
+        #[tokio::test]
+        async fn reconnects_to_a_flapping_hub_keep_the_socket_count_bounded() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let pki = pki("Hub CA");
+            let (_hub, addr) = flapping_hub(&pki);
+            let connector = ProductionConnector::new();
+            let before = socket_fd_count();
+            for _ in 0..REDIALS {
+                let conn = connector
+                    .dial(client_config(pki.ca_roots.clone()), addr, "localhost", "t")
+                    .await
+                    .expect("the flapping hub accepts the handshake");
+                drop(conn);
+            }
+            let grown = socket_fd_count().saturating_sub(before);
+            assert!(
+                grown <= SLACK,
+                "{REDIALS} reconnects grew the process by {grown} sockets (limit {SLACK}): \
+                 each reconnect leaks its QUIC client UDP socket"
+            );
+        }
+
+        /// A hub whose certificate the daemon does not trust fails every
+        /// handshake; failed attempts must not accumulate sockets either.
+        #[tokio::test]
+        async fn failed_handshakes_keep_the_socket_count_bounded() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let hub_pki = pki("Hub CA");
+            let other_pki = pki("Some other CA");
+            let (_hub, addr) = flapping_hub(&hub_pki);
+            let connector = ProductionConnector::new();
+            let before = socket_fd_count();
+            for _ in 0..REDIALS {
+                connector
+                    .dial(
+                        client_config(other_pki.ca_roots.clone()),
+                        addr,
+                        "localhost",
+                        "t",
+                    )
+                    .await
+                    .expect_err("an untrusted hub certificate fails the handshake");
+            }
+            let grown = socket_fd_count().saturating_sub(before);
+            assert!(
+                grown <= SLACK,
+                "{REDIALS} failed dials grew the process by {grown} sockets (limit {SLACK})"
+            );
+        }
     }
 
     #[cfg(test)]

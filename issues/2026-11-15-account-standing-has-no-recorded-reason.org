@@ -1,0 +1,93 @@
+#+TITLE: An account that the provider suspended or disabled has no recorded standing, reason or source
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 313934a0ae
+  :area: crates/ah-credentials (types.rs AccountStatus, account_health.rs, limit_reset.rs), crates/llm-api-proxy (remote/selection.rs, remote/observability.rs), ah credentials status, specs/Credentials-Management.md
+  :END:
+
+* Observed
+
+  Operator, 2026-11-15: the Claude account =account-A= (a Pro plan) had its payment method
+  expire and was not renewed for a while; it was somehow marked disabled in the vault, with no
+  reason recorded. The account =account-B= is suspended now for the same
+  reason (an expired payment).
+
+  What the code records today (read from =origin/agents= @ 313934a0ae; nothing was run against a
+  live vault or provider):
+
+  - The registry's =AccountStatus= (=crates/ah-credentials/src/types.rs=) is one of =active=,
+    =inactive=, =expired=, =error=, =retired=. It carries no reason, no since-time and no source.
+    A suspended or disabled account can only be spelled =inactive= or =error=, and which one it
+    was, and why, is not stored. The spec's hard exclusion is =AccountStatus != Active=
+    (Credentials-Management.md, Multi-Account Selection Policy), so an =inactive= account is
+    excluded but nothing tells the operator or a later reader why.
+  - The proxy's account health (=account_health.rs=) is =healthy=, =suspect= or =unhealthy=
+    with a cause of =persisted= (401s persisted), =second_channel_confirmed= or
+    =organization_refused=. It is driven by 401 episodes. No cause says suspended, billing or
+    payment expired, and the one cause that comes from the provider's own words
+    (=organization_refused=) is for a different case.
+  - =classify_upstream_fault= (=limit_reset.rs=) turns a 403 whose body contains =quota=,
+    =suspended=, =disabled=, =billing= or =subscription= into =UpstreamFault::AuthFailure=, the same
+    fault as a 401. A billing or suspension answer therefore feeds the 401 episode and ends as
+    =persisted=, with the provider's words discarded.
+  - The proxy holds an unhealthy account back "like limited accounts"
+    (=remote/selection.rs=, =LimitBook::is_unhealthy=, decision Q95), so selection does not
+    treat it as a distinct, standing exclusion with its own reason.
+  - The Anthropic usage body's =disabled_reason= (=ah-account-limits/src/bodies.rs=) sits inside
+    =extra_usage= and says why extra usage is disabled; it is not the account's standing. The
+    REST picker's =AccountPickerDisabledReason= (=limited=, =policy=, =current=, =unavailable=)
+    has no standing variant, and the exporter has =ah_llm_proxy_account_health_cause= (a
+    cause label, in =remote/observability.rs=) but no standing metric.
+
+* Expected
+
+  A durable *account standing*, separate from quota and from the registry's =AccountStatus=,
+  per account: =state= (=active=, =suspended=, =payment_expired=, =disabled=,
+  =credential_revoked=, =unknown=), a =reason= code, a human-readable =detail= (secret-free), =since=
+  and =source= (the provider's usage body, a 403 fault, the second channel, the operator).
+
+  - Set automatically from those sources and by the operator (=ah accounts disable|enable=, specs/Account-Onboarding.md),
+    cleared when the provider says active again (a verification after =since=), never cleared by
+    a successful call to another endpoint.
+  - Shown in =ah credentials status= and =list= (state, reason, since), in the REST picker
+    (=disabled.reason= gains =standing=), and as one alert-free status line per non-active
+    account.
+  - Exported as =ah_llm_proxy_account_standing{agent,account,state}= (1 for the current state,
+    0 for the others), so Prometheus shows suspended accounts instead of a series that stops or
+    reads like a quota limit.
+  - A hard exclusion in selection and admission (a hard exclusion of =MAS-INV1= stage 1), not
+    confused with a quota limit (no =limited_until=, no reset time shown as "available in ..."),
+    with the reason in =selection_reason= and in the picker.
+  - Excluded from Unspent Limits Loss (an account that cannot be used has no recoverable
+    unspent quota), and from the expiry boost.
+
+* Evidence
+
+  - =account-B= (2026-11-15, read-only): the hub's =ah credentials status=
+    (run on macbook-2012) lists it as registry =active=, weekly 45% resetting in 1d1h, available
+    "now", its data "14h26m proxy (stale)". Prometheus carries its series, last weekly sample
+    2026-11-15 06:57 at 0.45 (the frozen reading), =limited= 0, and =healthy= 0 at the last sample
+    (08:42). So the suspension surfaces only as a health flag with the cause unrecorded, while the
+    status line reads as an ordinary available account.
+  - =account-A=: in neither the registry listing nor Prometheus now; its series stopped on
+    2026-11-08 after weekly utilization 1.0. The operator says it was marked disabled in the vault;
+    that mark could not be inspected (no vault read was made), so its stored form and reason are
+    unverified.
+  - Not verified: what Anthropic answers for an expired payment (the status and body of the
+    403 or other error), which decides what the automatic source can read.
+
+* Suggested direction
+
+  =MAS-AREQ8= (proposed) in Credentials-Management.md, invariant =MAS-INV30=, tests SEL-T-917 to
+  SEL-T-921, and milestone MRP16 of
+  2026-11-15-Model-Access-And-Reserve-Planning.milestones.org. The first deliverable is a read of
+  what each provider answers for a suspended or payment-expired account, taken from the proxy's
+  own recorded faults (no live probe).
+
+* Related
+
+  specs/Credentials-Management.md (hard exclusions, MAS-INV1, MAS-INV2), Remote-LLM-Proxy-Account-Selection.md
+  (health, second channel, Q95), milestones 2026-11-15-Loss-Metrics (Unspent Limits Loss).

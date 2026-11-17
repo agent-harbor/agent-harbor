@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12 and 2026-11-13)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -413,8 +413,183 @@ ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
 --min-age-minutes=30`.
 - **The push** caught up by merge, as the db2b65744f issue advises, and the
   record-store race did not occur.
-- **The queue's state.** The m1 order is done. g37 stays parked. The
-  snapshot-indicator issue (2026-11-09) has all three causes resolved
-  (06e0339e7, 8f711cee81; Codex TUI is the environment) but is still open.
-  Closing it, and whether the orphan-at-pid-1 and PTY-gate issues join
-  the queue, are the manager's calls.
+- **Then, on the manager's order (2026-11-14):**
+  - **Snapshot-indicator issue closed:** b6c123e42e.
+  - **PTY-gate issue closed:** 28c4f2aca4. It was already fixed by
+    8e58d63d66, which left the issue file behind.
+  - **Orphan-at-pid-1, fixed at the root:** a587f079bf (spec), c59aa508ce
+    (fix), 91a45bbed0 (close). The tag sweep itself looked only at pid 1's
+    children, so under any child subreaper (`systemd --user`, a container
+    init) it never found an orphan. It now takes every same-user process
+    whose environment names the session and whose parent's does not.
+  - **The orphan fix's safeguards:** the scan stops with the sweep's budget,
+    because an unbounded scan of every process's environment measured up
+    to 5 s against the 250 ms startup budget. A sweep whose lease was
+    rewritten mid-scan (a resume) signals nothing. These came from
+    measuring and from the reviewer.
+- **Linux red runs from m1:** use nixos-ci-bare-001 (the manager's choice,
+  not home-pc). Put a fresh `repro branch <path> --unstable
+--projects=agent-harbor` workspace in `~/ah/fixes/`, `git apply` the
+  diff there, and run under `systemd-run --user --wait --pipe` for the
+  subreaper case. Remove the workspace and its
+  `~/.cache/ah/cargo-target/<hash>` (named in its `.ah-checkout`)
+  afterwards.
+- **Pushing from m1 needs 42 GiB free** (the cargo disk guard), and a
+  clippy commit hook leaves the target at over 20 GB. Prune with
+  `--cap=18G --min-age-minutes=0`, which removes least-recently-used
+  units first.
+- **`--account` label issue (2026-11-14, filed by mgr-fork-poc), fixed:**
+  141650eed3, pushed as e7138669cd. A label `<agent>:<name>` (what
+  `ah accounts list` prints) now names exactly that agent's account in
+  every path:
+  - the launchers check it and keep it, and send only the bare name to a
+    capture session;
+  - `ah agent start` narrows the lookup to it;
+  - placed sessions check it and project that account;
+  - `ah review` checks it in `resolve()`, before the detach decision.
+
+  Another agent's label is refused before any side effect, saying why. The
+  hub's capture-session refusal now carries its reason, cleaned of control characters. It took
+  three reviewer passes, each of which found real gaps. Red and green ran on
+  m1 and on nixos-ci-bare-001 (the Linux e2e in `remote_llm_proxy_e2e`).
+
+  Left open, pre-existing: `ah review`'s policy check matches names only, so
+  a permitted account named by its alias is refused.
+
+- **m1 moved to pin 21 (repro 0.2.24)** while that fix was in flight. This
+  checkout's git hooks had been written by repro 0.2.19, so every pre-push
+  was refused as a contract mismatch, even inside `nix develop`. `repro
+hooks ensure --vcs <checkout>` re-anchored them; any other m1 checkout
+  made before the switch needs the same.
+- **A fresh `repro branch` workspace on nixos-ci-bare-001 has no `platform`
+  submodule.** Run `git submodule update --init platform` before building,
+  or cargo fails to load the workspace manifests.
+- **The queue's state.** The manager's next order is a macOS UX hunt on pin
+  21 (m1 is switched):
+  - launch each agent through `ai --ah-lite` (claude, codex, agy, cursor,
+    grok, opencode);
+  - use the Electron app's inbox Prev/Next and the status row;
+  - file each rough edge as an issue, then fix them in queue order.
+
+  It has not started; ux-hunt10 stopped at its context limit after the
+  `--account` push. g37 stays parked.
+
+Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
+
+| Item                                                                                    | Commits on `agents`                                  |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| the sessions sidebar's stale note quotes a 5xx's problem `detail` ("The server says: ") | 48aca0948d (fix), issue closed in 070fdf4c99's range |
+| the dashboard paints its shell while the task list loads (Suspense + lazy accessors)    | 4f042b9399 (fix), issue closed after it              |
+
+- **Hunt results.** `ai --ah-lite` launched claude, codex, agy, grok and
+  opencode and each ran a task. `ai` has **no cursor launcher** ("Unknown
+  agent: cursor", its list is agy amp claude codex gemini grok muse
+  opencode) although `ah cursor` exists; it lives in `~/dotfiles/bin/ai`,
+  so it is for the dotfiles owner. `ah cursor` stops at "Press any key to
+  log in..." on m1 (not logged in; left alone).
+- **Filed, not fixed.**
+  - `issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org`:
+    `GET /api/v1/tasks?limit=50` took 5 to 9 s (sessions: 69 ms) because
+    `list_tasks` projects the whole tenant history before `offset`/`limit`.
+    Measure first. It is the cause of the slow dashboard.
+  - Addendum to `2026-11-13-most-short-remote-proxy-launches-...`: a long
+    interactive remote-relay claude session (7 min, ~20 requests) also has
+    no `llm_usage` event, and the status row stays `$0.00` / `0% ctx` on
+    every agent. The row cannot tell "silent source" from zero.
+- **Not done.** The Electron app's inbox Prev/Next was not driven (only the
+  WebUI's, which has the same buttons; Next opened a task page). Cards on the
+  dashboard all read "ah claude: claude session", so sessions of one agent
+  are indistinguishable there (not filed).
+- **The WebUI chat-history routes return 503 on m1**: the macOS Keychain has
+  not been asked to approve this ah build (`ah chat-history status` in a
+  terminal, "Always Allow"). That is the operator's step; I did not run it.
+- **How to run WebUI unit tests here:** `yarn install --immutable` once
+  (30 s, inside `nix develop`), `just webui-build-libs`, then
+  `nix develop -c bash -c "cd webui/app && yarn vitest run <file>"`. macOS
+  `sed -i` needs `''`; use the Edit tool. `local-mode-shell.test.tsx` fails
+  on unchanged code.
+- **Pushes** went through `$TMPDIR/push.sh` (fetch, merge, platform
+  submodule update, push, retry) under `nix develop`; no record-store trouble
+  this time. The tmux session I used is gone.
+- **Then (same day, the manager's order):**
+  - **Tasks listing, landed:** f6c24ed0b7 (fix), ec9c39a855 (close).
+    An unfiltered `GET /api/v1/tasks` pages before projecting. Left:
+    `session_records_by_task` and `list_sessions_for_team` still read
+    every session row of the tenant (rows only, no events or recordings).
+  - **macOS clippy:** 28a82fc004 gates a Linux-only test import
+    (`context_breakdown_counting.rs`). It had refused every macOS push.
+  - **Usage-feed gap, device side, root cause found:**
+    `issues/2026-11-14-a-held-recorder-lease-that-never-names-its-agent-...`.
+    A recorder that holds the workspace's Claude lease and never names its
+    agent (here an `ah claude` running since 2026-11-13) makes
+    `other_recordings` report `unknown` forever. Every other recording of
+    the checkout then reads its own sessions as `Unmapped`, follows no
+    transcript, and gets no transcript usage, so the row shows `$0.00` and
+    `0% ctx`. The fix gives an unnamed held lease a 30 s grace
+    (`AGENTLESS_LEASE_GRACE`). **It did not land.** It is the patch
+    `~/ah-lease-grace.patch` on m1 (sha256 `e8afd48ce00d…`, against
+    28a82fc004). It adds the fix and the test
+    `test_a_lease_that_never_names_its_agent_stops_blocking_others_after_the_grace`
+    (red with the decision reverted, green with it, 13 nearby tests green).
+    Its reviewer found two safety defects to fix first:
+    1. First-seen times are keyed by path and never cleared. A later
+       recording at the same lease path, or the empty instant inside
+       `record_agent`'s truncate-then-write, is passed over without a
+       grace. Clear the entry when the lease reads unheld or named, or key
+       it by (path, inode).
+    2. After the grace, an outer recording takes the sessions of a nested
+       recording whose lease never names its agent. Before, it refused.
+       The better shape: write the recorder's own pid into the lease when
+       taking it. An unnamed lease whose recorder is not a descendant of
+       this recording's agent can then be passed over at once; one whose
+       recorder is a descendant stays `unknown`. Keep the grace only for
+       leases that name nothing.
+       Also: make the grace injectable (not `cfg!(test)`), add a negative
+       nested test and a "nothing before the grace" check, and amend
+       `specs/AHR-Event-Fusion.md` rule 3 in its own commit first (the
+       reviewer's suggested text: "...for at most 30 s after this recording
+       first sees that lease unnamed; past that, the lease is taken to belong
+       to a recording that will never name its agent ... a recording that
+       later holds the same lease gets a fresh grace"). The hub side of the gap (the proxy sent only an auxiliary
+       record) stays in the 2026-11-13 issue.
+  - **Lessons:**
+    - `just test-rust-package-focused <crate> <filter>` builds every test
+      binary of the crate and filled the disk (60 GB). Pass
+      `--test <binary>` or `--lib`.
+    - Never signal a process without walking the ppid chain from `$$`
+      first. I SIGTERMed my own `ah claude` wrapper. Report leftover
+      sessions to the manager instead.
+  - **Leftover sessions to report, not touched:** many `ah claude`
+    processes from 2026-11-07/08 and one from 2026-11-13 (it holds the
+    empty lease) still run on m1.
+- **The manager's decisions (2026-11-14):**
+  - The empty lease was the finished ux-hunt10 session (pids 79103/81458),
+    and the manager closed it. After that the lease had no holder, and a
+    fresh `ai --ah-lite claude` showed `~$0.08 • ~$4.80/h` and `5% ctx`
+    after one turn: the transcript fallback works.
+  - **Keep the lease-grace fix with both reviewer points:**
+    - clear the first-seen-unnamed time;
+    - never let an outer recording take a nested recording's sessions.
+  - An unnamed lease can still come from any session.
+  - The Nov 7 and 8 `ah claude` processes are the manager's to handle;
+    leave them alone.
+- **2026-11-15 (ux-hunt12, m1):**
+  - **Lease fix, landed** (spec 2c3d12d61e-equivalent commit "place sessions
+    past a lease that names no agent", then the fix, pushed with
+    `dd15510b26`): leases carry `recorder=<pid>` from acquire. An unnamed
+    lease of a recorder inside this recording's agent stays `unknown`; any
+    other recorder is passed over at once; a lease naming nothing gets an
+    injectable 30 s grace, cleared when the lease reads unheld or named.
+    Revert check: three positive tests red. A reviewer found no blocker; its
+    torn-read point (stale `agent=` tail) is fixed by padding the write.
+    Known, accepted: an older recorder's reader reads wrongly the new lease text
+    as "names no agent" (mixed builds only); a recorder reparented out of
+    its agent's tree reads as not nested.
+  - **`ah session cost <id>`, landed:** a bare word that is no existing file
+    resolves through `find_recording_for_session`; an unknown id says so.
+  - **Disk:** my cargo target hit 29 GB and tripped the 42 GiB free-disk
+    guard; I ran `just free-disk-space` on this checkout's own target only.
+  - **Leftover `ah claude` sessions from Nov 7/8/13** are still the
+    manager's to handle; I touched none.
+- **Next:** the queue has nothing else open. g37 stays parked; the hub side
+  of the usage-feed gap stays in the 2026-11-13 issue.

@@ -6,11 +6,39 @@
 //! This module implements the validation rules specified in
 //! `specs/Milestones-Files.md` (also applied to legacy `.status.org`
 //! and `.plan.org` files).
+//!
+//! Document structure — title, top-level sections, the `* Document` and
+//! `* Introduction` drawers, milestone status and subsections, prohibited
+//! sections — is not Rust code: it is declared in
+//! `ah-lib/specs/milestones-file.schema.toml` and evaluated by the oq engine
+//! (`oq_core`), so an `--ah-lib-overlay` can change it without a rebuild. The
+//! rules here are the Agent Harbor policy the schema does not express: the
+//! `#+PROPERTY:` prohibition with its literal-example exemption, Verification
+//! pointer classification, uniqueness and `--check-tests` resolution, Key
+//! Source Files paths (`--check-paths`) and the issue-file rule set. The
+//! fields of each Verification entry are the schema's `verification.entry`
+//! rule; its diagnostics are printed in their entry's place among the Rust
+//! Verification rules, as they were before the rule moved to the schema.
 
 use super::parser::{StatusFile, VerificationEntry};
+use anyhow::Context;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
+
+/// The ah-lib asset that declares the milestone-file structure.
+pub const MILESTONES_SCHEMA_ASSET: &str = "specs/milestones-file.schema.toml";
+
+/// The schema rule that checks the fields of each `*** Verification` entry.
+/// `ah lint` interleaves its diagnostics with the Rust Verification rules
+/// (`ah-lib/specs/Milestones-Files.md` § "Declarative Org-Document Schema &
+/// oq"), so the rule ID is part of that contract.
+pub const VERIFICATION_ENTRY_RULE: &str = "verification.entry";
+
+/// The schema rule that checks `*** Spec Changes` review records. It is a
+/// warning in `ah lint`; `ah milestone check|complete` suppress it because
+/// their per-entry approval gate reports the same defects as failures.
+pub const SPEC_CHANGES_RECORD_RULE: &str = "spec-changes.record";
 
 /// Result of linting a status file.
 #[derive(Debug, Default)]
@@ -24,6 +52,9 @@ pub struct LintResult {
 pub struct LintError {
     pub message: String,
     pub line: Option<usize>,
+    /// The declarative schema rule that reported it; `None` for rules
+    /// implemented in this module.
+    pub rule_id: Option<String>,
 }
 
 /// A lint warning (informational, doesn't cause failure).
@@ -31,6 +62,9 @@ pub struct LintError {
 pub struct LintWarning {
     pub message: String,
     pub line: Option<usize>,
+    /// The declarative schema rule that reported it; `None` for rules
+    /// implemented in this module.
+    pub rule_id: Option<String>,
 }
 
 impl LintResult {
@@ -38,6 +72,7 @@ impl LintResult {
         self.errors.push(LintError {
             message: message.into(),
             line,
+            rule_id: None,
         });
     }
 
@@ -45,52 +80,135 @@ impl LintResult {
         self.warnings.push(LintWarning {
             message: message.into(),
             line,
+            rule_id: None,
         });
+    }
+
+    /// Record one diagnostic of a declarative (oq) schema under its severity.
+    pub(crate) fn push_schema_diagnostic(&mut self, diagnostic: oq_core::Diagnostic) {
+        let oq_core::Diagnostic {
+            rule_id,
+            severity,
+            line,
+            message,
+        } = diagnostic;
+        match severity {
+            oq_core::Severity::Error => self.errors.push(LintError {
+                message,
+                line,
+                rule_id: Some(rule_id),
+            }),
+            oq_core::Severity::Warning => self.warnings.push(LintWarning {
+                message,
+                line,
+                rule_id: Some(rule_id),
+            }),
+        }
     }
 }
 
+/// Compile the milestone-file schema (the text of [`MILESTONES_SCHEMA_ASSET`]
+/// as resolved through ah-lib). A malformed schema is a configuration error.
+pub fn load_milestones_schema(schema_toml: &str) -> anyhow::Result<oq_core::Schema> {
+    oq_core::Schema::from_toml(schema_toml)
+        .with_context(|| format!("invalid ah-lib {MILESTONES_SCHEMA_ASSET}"))
+}
+
 /// Run all lint rules on a status file.
+///
+/// `Err` means the schema could not be evaluated (a configuration fault in an
+/// overlay), never that the document was judged.
 pub fn lint(
     file: &StatusFile,
     file_path: &Path,
     check_tests: bool,
     check_paths: bool,
-) -> LintResult {
+    schema: &oq_core::Schema,
+) -> anyhow::Result<LintResult> {
     let mut result = LintResult::default();
 
     // Get repository root (parent of the file's directory structure)
     let repo_root = find_repo_root(file_path);
 
-    // Rule: Must have #+TITLE
-    check_title(file, &mut result);
+    // Rules: title, required sections, Document/Introduction properties,
+    // milestone structure, list-entry records and prohibited sections
+    // (declarative schema), with the `#+PROPERTY:` prohibition reported after
+    // the title rules. The Verification entry diagnostics are held back ...
+    let mut entry_diagnostics = check_structure(file, schema, &mut result)?;
 
-    // Rule: No #+PROPERTY: syntax allowed (must use :PROPERTIES: blocks)
-    check_no_inline_properties(file, &mut result);
-
-    // Rule: Required top-level sections
-    check_required_sections(file, &mut result);
-
-    // Rule: Document section has required properties
-    check_document_properties(file, &mut result);
-
-    // Rule: Introduction section has required properties
-    check_introduction_properties(file, &mut result);
-
-    // Rule: Milestone structure
-    check_milestones(file, &mut result);
-
-    // Rule: No prohibited sections
-    check_no_prohibited_sections(file, &mut result);
-
-    // Rule: Verification entries
-    check_verification_entries(file, &mut result, check_tests, repo_root.as_deref());
+    // ... and reported here, entry by entry, with the Rust Verification rules.
+    check_verification_entries(
+        file,
+        &mut result,
+        check_tests,
+        repo_root.as_deref(),
+        &mut entry_diagnostics,
+    );
+    // An entry the schema judged that the Rust reader did not see keeps its
+    // diagnostics; they follow the Rust Verification rules.
+    entry_diagnostics.emit_rest(&mut result);
 
     // Rule: File paths exist (if check enabled)
     if check_paths {
         check_file_paths(file, &mut result, repo_root.as_deref());
     }
 
-    result
+    Ok(result)
+}
+
+/// Evaluate the declarative milestone-file schema and the `#+PROPERTY:` rule.
+///
+/// Diagnostics keep the order `ah lint` has always printed: the title rules,
+/// then the `#+PROPERTY:` prohibition, then the schema's remaining rules in
+/// declaration order (`ah-lib/specs/Milestones-Files.md` § "Declarative
+/// Org-Document Schema & oq"). The title rules are recognised by their
+/// `title.` rule-ID prefix, which is part of that section's contract.
+///
+/// The [`VERIFICATION_ENTRY_RULE`] diagnostics are returned instead of
+/// recorded: [`check_verification_entries`] prints them at their entries.
+fn check_structure(
+    file: &StatusFile,
+    schema: &oq_core::Schema,
+    result: &mut LintResult,
+) -> anyhow::Result<EntryDiagnostics> {
+    let validation = schema
+        .validate(&file.source)
+        .with_context(|| format!("evaluating ah-lib {MILESTONES_SCHEMA_ASSET}"))?;
+    let (entries, structure): (Vec<_>, Vec<_>) = validation
+        .diagnostics
+        .into_iter()
+        .partition(|diagnostic| diagnostic.rule_id == VERIFICATION_ENTRY_RULE);
+    let (title, rest): (Vec<_>, Vec<_>) = structure
+        .into_iter()
+        .partition(|diagnostic| diagnostic.rule_id.starts_with("title."));
+    title
+        .into_iter()
+        .for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    check_no_inline_properties(file, result);
+    rest.into_iter()
+        .for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    Ok(EntryDiagnostics(entries))
+}
+
+/// The schema's [`VERIFICATION_ENTRY_RULE`] diagnostics not yet printed, in
+/// schema order. Each names its entry by the entry's first line.
+struct EntryDiagnostics(Vec<oq_core::Diagnostic>);
+
+impl EntryDiagnostics {
+    /// Record, in schema order, every diagnostic of the entry at `line`.
+    fn emit_at(&mut self, line: usize, result: &mut LintResult) {
+        let (at, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.0).into_iter().partition(|d| d.line == Some(line));
+        self.0 = rest;
+        at.into_iter().for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    }
+
+    /// Record every diagnostic no Rust-read entry claimed.
+    fn emit_rest(self, result: &mut LintResult) {
+        self.0
+            .into_iter()
+            .for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    }
 }
 
 /// Run *only* the Key Source Files path-existence rule.
@@ -117,27 +235,6 @@ fn find_repo_root(file_path: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn check_title(file: &StatusFile, result: &mut LintResult) {
-    if file.title.is_none() {
-        result.error("Missing #+TITLE", Some(1));
-    } else if let Some(ref title) = file.title {
-        // `.milestones.org` titles end with "Milestones", `.plan.org` with
-        // "Plan", legacy `.status.org` with "Status". Split wiki detail
-        // pages use the milestone heading itself as the title.
-        let ok = ["Milestones", "Plan", "Status"].iter().any(|s| title.ends_with(s))
-            || is_split_detail_page(file);
-        if !ok {
-            result.warning(
-                format!(
-                    "Title '{}' should end with 'Milestones', 'Plan', or 'Status'",
-                    title
-                ),
-                file.title_line,
-            );
-        }
-    }
-}
-
 fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
     for prop in &file.inline_properties {
         result.error(
@@ -147,264 +244,6 @@ fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
             ),
             Some(prop.line),
         );
-    }
-}
-
-fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) {
-        if !has_any_section(
-            file,
-            &["Split Milestone Page", "Milestone Page", "Document"],
-        ) {
-            result.error(
-                "Missing required split-page metadata section: * Split Milestone Page",
-                None,
-            );
-        }
-        if file.find_section("Milestone Content").is_none() {
-            result.error("Missing required section: * Milestone Content", None);
-        }
-        return;
-    }
-
-    let required = ["Document", "Introduction"];
-
-    for section_name in required {
-        if file.find_section(section_name).is_none() {
-            result.error(
-                format!("Missing required section: * {}", section_name),
-                None,
-            );
-        }
-    }
-
-    if !has_any_section(file, &["Milestones", "Milestone Index", "Milestone Groups"]) {
-        result.error(
-            "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups",
-            None,
-        );
-    }
-}
-
-fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) && file.find_section("Document").is_none() {
-        return;
-    }
-
-    if let Some(doc) = file.find_section("Document") {
-        let required_props = ["next_steps", "last_updated", "current_milestone"];
-
-        for prop in required_props {
-            if !doc.properties.contains_key(prop) {
-                result.error(
-                    format!("Document section missing required property: :{}: ", prop),
-                    Some(doc.line),
-                );
-            }
-        }
-
-        // Validate last_updated format
-        if let Some(prop) = doc.properties.get("last_updated") {
-            let date_re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
-            if !date_re.is_match(&prop.value) {
-                result.error(
-                    format!("Invalid date format '{}', expected YYYY-MM-DD", prop.value),
-                    Some(prop.line),
-                );
-            }
-        }
-
-        // Validate current_milestone format. Accepts phase-letter milestone
-        // IDs (M0, F.13, S.2, A.1, E.4, M0b) with an optional workflow prefix
-        // such as `IP-M1`.
-        if let Some(prop) = doc.properties.get("current_milestone") {
-            // Only the leading token is significant; a trailing annotation
-            // such as "M7 (completed)" is allowed.
-            let token = prop.value.split_whitespace().next().unwrap_or("");
-            let milestone_re =
-                Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*$").unwrap();
-            if !milestone_re.is_match(token) {
-                result.error(
-                    format!(
-                        "Invalid milestone format '{}', expected an ID like M0, F.13, S.2, or IP-M1",
-                        prop.value
-                    ),
-                    Some(prop.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_introduction_properties(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) && file.find_section("Introduction").is_none() {
-        return;
-    }
-
-    if let Some(intro) = file.find_section("Introduction") {
-        let required_props = ["initiative_goals", "related_specs"];
-
-        for prop in required_props {
-            if !intro.properties.contains_key(prop) {
-                result.error(
-                    format!(
-                        "Introduction section missing required property: :{}: ",
-                        prop
-                    ),
-                    Some(intro.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_milestones(file: &StatusFile, result: &mut LintResult) {
-    let milestones = match executable_milestone_section(file) {
-        Some(m) => m,
-        None => return,
-    };
-
-    // Accepts phase-letter milestone IDs with an optional workflow prefix:
-    // `M0:`, `M8B:`, `F.13:`, `S.2:`, `A.1:`, `E.4:`, `M0.a1:`,
-    // `M0b:`, `IP-M1:`, etc.
-    let milestone_re =
-        Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*:\s*.+$").unwrap();
-
-    for milestone in &milestones.subsections {
-        // Check milestone title format
-        if !milestone_re.is_match(&milestone.title) {
-            result.warning(
-                format!(
-                    "Milestone title '{}' should match an ID like 'M0: <Name>' or 'F.13: <Name>'",
-                    milestone.title
-                ),
-                Some(milestone.line),
-            );
-        }
-
-        // Check required :status: property
-        if !milestone.properties.contains_key("status") {
-            result.error(
-                format!("Milestone '{}' missing :status: property", milestone.title),
-                Some(milestone.line),
-            );
-        } else if let Some(prop) = milestone.properties.get("status") {
-            // Canonical milestone statuses plus the accepted `done` alias
-            // (≡ completed). Truly ad-hoc values are rejected so files get
-            // normalized to the canonical vocabulary.
-            //
-            // `superseded` is terminal like `completed`/`blocked` — see
-            // `ah-lib/specs/Milestones-Files.md` §"Terminal statuses". It is
-            // absent from every INCOMPLETE_MILESTONE_STATUSES list in the
-            // toolchain, so it is excluded from default work selection without
-            // any further change: a retired product path must never be handed
-            // back to `ah implement`.
-            let valid_statuses = [
-                "planned",
-                "in_progress",
-                "partially_completed",
-                "completed",
-                "blocked",
-                "superseded",
-                "done",
-            ];
-            if !valid_statuses.contains(&prop.value.as_str()) {
-                result.error(
-                    format!(
-                        "Invalid milestone status '{}', must be one of: {}",
-                        prop.value,
-                        valid_statuses.join(", ")
-                    ),
-                    Some(prop.line),
-                );
-            }
-        }
-
-        if is_wiki_stub(milestone) {
-            continue;
-        }
-
-        // Check required subsections
-        let subsection_titles: HashSet<_> =
-            milestone.subsections.iter().map(|s| s.title.as_str()).collect();
-
-        let required_subsections = ["Deliverables", "Verification"];
-        for subsection in required_subsections {
-            if !subsection_titles.contains(subsection) {
-                result.error(
-                    format!(
-                        "Milestone '{}' missing required subsection: *** {}",
-                        milestone.title, subsection
-                    ),
-                    Some(milestone.line),
-                );
-            }
-        }
-
-        // Check for disallowed subsections. The spec's core set plus the
-        // additional sections in established use across milestone files
-        // (Goal/Current Reality framing, scope notes, references, etc.).
-        // Matched by prefix so parenthetical qualifiers are accepted
-        // (e.g. "Verification (E.3)", "Out of scope (later milestones)",
-        // "Deferred work (closed by S.4 follow-on)").
-        let allowed_subsection_prefixes = [
-            "Spec Changes",
-            "Deliverables",
-            "Verification",
-            "Implementation Details",
-            "Implementation Notes",
-            "Key Source Files",
-            "Modules to Study",
-            "Outstanding Tasks",
-            "Goal",
-            "Current Reality",
-            "Out of scope",
-            "References",
-            "Notes",
-            "Follow-up Tasks",
-            "Deferred work",
-            "Deferred",
-            "Deviations",
-            "Manual steps required",
-            "Required Test Roots",
-            "Supplementary verification",
-        ];
-        for subsection in &milestone.subsections {
-            let title = subsection.title.as_str();
-            if !allowed_subsection_prefixes.iter().any(|p| title.starts_with(p)) {
-                result.warning(
-                    format!(
-                        "Unexpected subsection '{}' in milestone '{}'",
-                        subsection.title, milestone.title
-                    ),
-                    Some(subsection.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
-    let prohibited = [
-        "Overview",
-        "Approach",
-        "Timeline",
-        "Dependencies",
-        "Future Work",
-    ];
-
-    for section in &file.sections {
-        for prohibited_name in prohibited {
-            if section.title.starts_with(prohibited_name) {
-                result.error(
-                    format!(
-                        "Prohibited section '{}' found - see Status-Files.md for allowed sections",
-                        section.title
-                    ),
-                    Some(section.line),
-                );
-            }
-        }
     }
 }
 
@@ -552,6 +391,10 @@ fn verification_status_token(raw: &str) -> &str {
 /// The uppercase spelling is listed literally rather than by lowercasing the
 /// token, so this stays a closed vocabulary: case-folding every verb would
 /// also admit `PASSING` and `Done`, a loosening nothing asked for.
+///
+/// The schema's `verification.entry` rule reports a verb outside this list;
+/// here the list only keeps `--check-tests` from adding a second error to an
+/// entry whose status is already invalid. The two lists must stay equal.
 fn is_valid_verification_status(token: &str) -> bool {
     matches!(
         token,
@@ -572,6 +415,7 @@ fn check_verification_entries(
     result: &mut LintResult,
     check_tests: bool,
     repo_root: Option<&Path>,
+    entry_diagnostics: &mut EntryDiagnostics,
 ) {
     let milestones = match executable_milestone_section(file) {
         Some(m) => m,
@@ -598,6 +442,7 @@ fn check_verification_entries(
                 repo_root,
                 &mut seen_unit_test_names,
                 &mut seen_commands_this_milestone,
+                entry_diagnostics,
             );
         }
     }
@@ -610,15 +455,17 @@ fn check_verification_entry(
     repo_root: Option<&Path>,
     seen_unit_test_names: &mut HashSet<String>,
     seen_commands_this_milestone: &mut HashSet<String>,
+    entry_diagnostics: &mut EntryDiagnostics,
 ) {
-    // Must have test_name
+    // The entry's fields — `test_name`, `description`, the `status` verb and
+    // the non-empty high-assurance properties — are the schema's
+    // `verification.entry` rule. Its diagnostics are printed where these
+    // checks used to print them: a missing `test_name` alone, otherwise after
+    // the uniqueness check below.
     let raw_test_name = match &entry.test_name {
         Some(name) => name,
         None => {
-            result.error(
-                "Verification entry missing test_name",
-                Some(entry.start_line),
-            );
+            entry_diagnostics.emit_at(entry.start_line, result);
             return;
         }
     };
@@ -649,87 +496,15 @@ fn check_verification_entry(
         );
     }
 
-    // Must have description
-    if entry.description.is_none() {
-        result.error(
-            format!("Verification entry '{}' missing description", test_name),
-            Some(entry.start_line),
-        );
-    }
+    entry_diagnostics.emit_at(entry.start_line, result);
 
-    // Must have status
-    let status = match &entry.status {
-        Some(s) => s,
-        None => {
-            result.error(
-                format!("Verification entry '{}' missing status", test_name),
-                Some(entry.start_line),
-            );
-            return;
-        }
+    // Without a status there is nothing to resolve (the schema reported it).
+    let Some(status) = &entry.status else {
+        return;
     };
-
-    // Validate status value. Only the leading whitespace-delimited token is
-    // significant; trailing text (a date, "; N passed, M failed" counts) is
-    // an allowed human annotation captured alongside the verb.
+    // Only the leading whitespace-delimited token is significant; trailing
+    // text (a date, "; N passed, M failed" counts) is an allowed annotation.
     let status_token = verification_status_token(status);
-    if !is_valid_verification_status(status_token) {
-        result.error(
-            format!(
-                "Invalid status '{}' for test '{}', leading verb must be one of: \
-                 pending, passing/passed, failing/failed, completed, done, \
-                 delivered/DELIVERED",
-                status, test_name,
-            ),
-            Some(entry.start_line),
-        );
-    }
-
-    // Validate optional high-assurance properties if present
-    if let Some(guard) = &entry.vacuity_guard {
-        if guard.trim().is_empty() {
-            result.error(
-                format!(
-                    "Verification entry '{}' has empty vacuity_guard property",
-                    test_name
-                ),
-                Some(entry.start_line),
-            );
-        }
-    }
-    if let Some(control) = &entry.negative_control {
-        if control.trim().is_empty() {
-            result.error(
-                format!(
-                    "Verification entry '{}' has empty negative_control property",
-                    test_name
-                ),
-                Some(entry.start_line),
-            );
-        }
-    }
-    if let Some(mutation) = &entry.falsifying_mutation {
-        if mutation.trim().is_empty() {
-            result.error(
-                format!(
-                    "Verification entry '{}' has empty falsifying_mutation property",
-                    test_name
-                ),
-                Some(entry.start_line),
-            );
-        }
-    }
-    if let Some(mocks) = &entry.allowed_mocks {
-        if mocks.trim().is_empty() {
-            result.error(
-                format!(
-                    "Verification entry '{}' has empty allowed_mocks property",
-                    test_name
-                ),
-                Some(entry.start_line),
-            );
-        }
-    }
 
     // For test pointers (spec forms 2-6) a `file` is required so the test can
     // be located. This is only enforced when test existence is being checked
@@ -1227,21 +1002,9 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
     }
 }
 
-fn is_split_detail_page(file: &StatusFile) -> bool {
-    file.find_section("Milestone Content").is_some()
-}
-
-fn has_any_section(file: &StatusFile, names: &[&str]) -> bool {
-    names.iter().any(|name| file.find_section(name).is_some())
-}
-
 fn executable_milestone_section(file: &StatusFile) -> Option<&super::parser::Section> {
     file.find_section("Milestones")
         .or_else(|| file.find_section("Milestone Content"))
-}
-
-fn is_wiki_stub(section: &super::parser::Section) -> bool {
-    section.properties.contains_key("milestone_file")
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,14 +1856,111 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// The shipped milestone-file schema, resolved the way `ah lint` resolves
+    /// it without an overlay.
+    fn shipped_schema() -> oq_core::Schema {
+        let text = ah_lib_loader::AhLib::embedded()
+            .load_path(MILESTONES_SCHEMA_ASSET)
+            .expect("the shipped milestone-file schema resolves");
+        load_milestones_schema(&text).expect("the shipped milestone-file schema compiles")
+    }
+
     fn lint_content(content: &str) -> LintResult {
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
-        lint(&file, &PathBuf::from("test.status.org"), false, false)
+        lint(
+            &file,
+            &PathBuf::from("test.status.org"),
+            false,
+            false,
+            &shipped_schema(),
+        )
+        .unwrap()
     }
 
     fn lint_content_with_tests(content: &str) -> LintResult {
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
-        lint(&file, &PathBuf::from("test.status.org"), true, false)
+        lint(
+            &file,
+            &PathBuf::from("test.status.org"),
+            true,
+            false,
+            &shipped_schema(),
+        )
+        .unwrap()
+    }
+
+    /// FM1: the schema-backed lint reproduces the pre-oq lint suite exactly.
+    ///
+    /// `legacy-diagnostics.json` was written by the hand-written rule functions
+    /// (`check_title` … `check_no_prohibited_sections`, plus the unchanged
+    /// `#+PROPERTY:` and Verification rules) before they were removed, over
+    /// inline, wiki-root, split-page and refinement-ledger fixtures, each in an
+    /// LF and a CRLF variant. Every error and warning — rule ID, line and
+    /// message — must come back in the same order from the declarative schema.
+    /// The Verification field diagnostics now carry the `verification.entry`
+    /// rule ID they moved to; `spec-changes.record`, added after the baseline,
+    /// is left out of the comparison and counted on its own.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_milestone_lint_reproduces_the_legacy_baseline() {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/milestone-lint-parity");
+        let baseline: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("legacy-diagnostics.json")).unwrap(),
+        )
+        .unwrap();
+        let schema = shipped_schema();
+        let as_json = |rule_id: &Option<String>, line: Option<usize>, message: &str| serde_json::json!({"rule_id": rule_id, "line": line, "message": message});
+        let mut checked = 0;
+        let mut diagnostics = 0;
+        let mut spec_changes = 0;
+        for (key, expected) in baseline.as_object().unwrap() {
+            let (name, variant) = key.split_once('#').unwrap_or((key.as_str(), ""));
+            let path = dir.join(name);
+            let mut content = std::fs::read_to_string(&path).unwrap();
+            if variant == "crlf" {
+                content = content.replace('\n', "\r\n");
+            }
+            let file = StatusFile::parse(&content, &path).unwrap();
+            let mut result = lint(&file, &path, false, false, &schema).unwrap();
+            let before = result.warnings.len();
+            result
+                .warnings
+                .retain(|w| w.rule_id.as_deref() != Some(SPEC_CHANGES_RECORD_RULE));
+            if before != result.warnings.len() {
+                assert!(name.starts_with("fleet-plan-snapshot"), "{key}");
+                spec_changes += before - result.warnings.len();
+            }
+            let errors: Vec<_> =
+                result.errors.iter().map(|e| as_json(&e.rule_id, e.line, &e.message)).collect();
+            let warnings: Vec<_> = result
+                .warnings
+                .iter()
+                .map(|w| as_json(&w.rule_id, w.line, &w.message))
+                .collect();
+            assert_eq!(
+                serde_json::Value::from(errors),
+                expected["errors"],
+                "{key} errors"
+            );
+            assert_eq!(
+                serde_json::Value::from(warnings),
+                expected["warnings"],
+                "{key} warnings"
+            );
+            diagnostics += result.errors.len() + result.warnings.len();
+            checked += 1;
+        }
+        // Vacuity guard: twelve fixtures in two line-ending variants, with
+        // diagnostics from every schema rule and the Rust-side rules.
+        assert_eq!(checked, 24);
+        assert_eq!(diagnostics, 104);
+        // The snapshot's 40 unstructured or incomplete records, in both
+        // line-ending variants.
+        assert_eq!(spec_changes, 80);
     }
 
     /// Verifies that linter reports missing #+TITLE error.
@@ -2315,6 +2175,58 @@ mod tests {
 "#;
         let result = lint_content(content);
         assert!(result.errors.iter().any(|e| e.message.contains("Invalid date format")));
+    }
+
+    /// The optional `* Document` `:manager:` property names the campaign
+    /// manager as `@<alias>` (`ah-lib/specs/Milestones-Files.md` "Mandatory
+    /// Properties"). One document, one mutated value per case: a well-formed
+    /// alias, an empty value and an absent key are accepted; a bare name and
+    /// a multi-token value are each rejected with exactly one
+    /// `document.manager` diagnostic on the property's line.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_document_manager_alias_is_validated() {
+        let with_manager = |line: &str| {
+            format!(
+                "#+TITLE: Test Milestones\n\n* Document\n  :PROPERTIES:\n  :next_steps: x\n  \
+                 :last_updated: 2026-11-14\n  :current_milestone: M0\n{line}  :END:\n\n\
+                 * Introduction\n  :PROPERTIES:\n  :initiative_goals: x\n  :related_specs: x\n  \
+                 :END:\n\n* Milestones\n"
+            )
+        };
+        for accepted in ["  :manager: @fm-mgr\n", "  :manager:\n", ""] {
+            let result = lint_content(&with_manager(accepted));
+            assert!(
+                result.errors.is_empty() && result.warnings.is_empty(),
+                "{accepted:?}: {:?} {:?}",
+                result.errors,
+                result.warnings
+            );
+        }
+        for (value, line) in [("fm-mgr", 8), ("@fm-mgr @other", 8)] {
+            let result = lint_content(&with_manager(&format!("  :manager: {value}\n")));
+            let found: Vec<_> = result
+                .errors
+                .iter()
+                .map(|e| (e.rule_id.as_deref(), e.line, e.message.as_str()))
+                .collect();
+            let message = format!(
+                "Invalid :manager: alias '{value}', expected @<alias> such as @fleet-manager or @<plan-slug>"
+            );
+            assert_eq!(
+                found,
+                [(Some("document.manager"), Some(line), message.as_str())],
+                "{value:?}"
+            );
+            assert!(
+                result.warnings.is_empty(),
+                "{value:?}: {:?}",
+                result.warnings
+            );
+        }
     }
 
     /// Verifies that linter rejects invalid milestone status values.
@@ -2902,7 +2814,7 @@ describe('the reviewer roster', () => {
         let lint_in_repo = |content: &str| {
             let path = repo.path().join("test.milestones.org");
             let file = StatusFile::parse(content, &path).unwrap();
-            lint(&file, &path, true, false)
+            lint(&file, &path, true, false, &shipped_schema()).unwrap()
         };
 
         let good = lint_in_repo(&doc("crates/sandbox-core/tests/egress_allowlist_e2e.rs"));
@@ -3037,7 +2949,7 @@ describe('the reviewer roster', () => {
         let lint_in_repo = |content: &str| {
             let path = repo.path().join("test.milestones.org");
             let file = StatusFile::parse(content, &path).unwrap();
-            lint(&file, &path, true, false)
+            lint(&file, &path, true, false, &shipped_schema()).unwrap()
         };
 
         for pointer in [
@@ -4436,5 +4348,270 @@ None.
             "the deprecated-format marker stays advisory, got {:?}",
             messages(&result),
         );
+    }
+
+    /// A plan whose only milestone has the given `*** Verification` body.
+    fn verification_plan(entries: &str) -> String {
+        format!(
+            "#+TITLE: Verification Records Plan\n\n* Document\n  :PROPERTIES:\n  :next_steps: Check the records\n  :last_updated: 2026-11-16\n  :current_milestone: M0\n  :END:\n\n* Introduction\n  :PROPERTIES:\n  :initiative_goals: Verification entry records\n  :related_specs: ah-lib/specs/Milestones-Files.md\n  :END:\n\n* Milestones\n\n** M0: Records\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n\n*** Deliverables\n    - [ ] Records\n\n*** Verification\n{entries}"
+        )
+    }
+
+    /// `(rule_id, line, message)` of every lint error, in output order.
+    fn error_triples(result: &LintResult) -> Vec<(Option<String>, Option<usize>, String)> {
+        result
+            .errors
+            .iter()
+            .map(|e| (e.rule_id.clone(), e.line, e.message.clone()))
+            .collect()
+    }
+
+    /// FM1: `verification.entry` (ah-lib/specs/milestones-file.schema.toml)
+    /// reports each malformed Verification entry, and `ah lint` prints its
+    /// diagnostics where the Rust rules it replaced printed them: after the
+    /// entry's Rust uniqueness error, before the next entry's diagnostics.
+    /// Rejection twin of
+    /// `test_verification_entry_schema_rule_accepts_the_entries_ah_lint_reads`.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_verification_entry_schema_rule_reports_each_defect_in_entry_order() {
+        let source = verification_plan(
+            "    - test_name: test_twice\n      description: First\n      status: pending\n\
+             \x20   - test_name: test_twice\n      description: Second\n      status: Shipped, 3 passed\n\
+             \x20   - description: No name\n      status: pending\n\
+             \x20   - test_name: 'test_quoted'\n      file: a.rs\n\
+             \x20   - test_name: test_hollow\n      description: Empty high-assurance fields\n      status: passed\n      anti_vacuity:\n      control_arm:\n      falsifier:\n      allowed_mocks:\n",
+        );
+        let schema = shipped_schema();
+        // The schema alone, as `oq validate` reports it: one rule ID, and a
+        // diagnostic per defect in entry order.
+        let entry_rule: Vec<_> = schema
+            .validate(&source)
+            .unwrap()
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.rule_id == VERIFICATION_ENTRY_RULE)
+            .map(|d| (d.line, d.message, d.severity))
+            .collect();
+        let invalid = "Invalid status 'Shipped, 3 passed' for test 'test_twice', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED";
+        let empty = |property: &str| {
+            format!("Verification entry 'test_hollow' has empty {property} property")
+        };
+        let expected = vec![
+            (Some(30), invalid.to_string()),
+            (Some(33), "Verification entry missing test_name".to_string()),
+            (
+                Some(35),
+                "Verification entry 'test_quoted' missing description".to_string(),
+            ),
+            (
+                Some(35),
+                "Verification entry 'test_quoted' missing status".to_string(),
+            ),
+            (Some(37), empty("vacuity_guard")),
+            (Some(37), empty("negative_control")),
+            (Some(37), empty("falsifying_mutation")),
+            (Some(37), empty("allowed_mocks")),
+        ];
+        assert_eq!(
+            entry_rule.iter().map(|(l, m, _)| (*l, m.clone())).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(entry_rule.iter().all(|(_, _, s)| *s == oq_core::Severity::Error));
+
+        // Through `ah lint`: the Rust duplicate error stays first at its entry.
+        let rule = Some(VERIFICATION_ENTRY_RULE.to_string());
+        let mut printed = vec![(
+            None,
+            Some(30),
+            "Duplicate test name: test_twice".to_string(),
+        )];
+        printed.extend(expected.into_iter().map(|(l, m)| (rule.clone(), l, m)));
+        assert_eq!(error_triples(&lint_content(&source)), printed);
+    }
+
+    /// FM1: positive twin. Entries `ah lint` has always accepted stay clean
+    /// under `verification.entry`: aliases, a quoted name, an annotated status,
+    /// a ` :: ` and a colon inside values, a field on a deeper-indented line,
+    /// a nested list and a list inside a literal block (read as text).
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_verification_entry_schema_rule_accepts_the_entries_ah_lint_reads() {
+        let entries = "    - test_name: \"test_quoted: a title\"\n      description: Shows `A :: B` and std::io::Error\n      status: passed 2026-11-16; 3 passed, 0 failed\n      anti_vacuity: the control arm\n      control_arm: the twin\n      mutation: drop the check\n      allowed_mocks: none\n\
+             \x20   - test_name: build-linux :: Verify the WebUI\n      description: A description-list tag on the first line\n      status: DELIVERED 2026-11-01 at platform 766bd24\n\
+             \x20   - test_name: test_nested\n      description: Has notes\n         status: done\n      - a nested note: with a colon\n\
+             \x20   - test_name: just test-rust-single some_test\n      Description: Upper-case field names count\n      Status: failing\n";
+        let source = verification_plan(entries);
+        let result = lint_content(&source);
+        assert_eq!(error_triples(&result), vec![], "{source}");
+        // Vacuity guard: the same entries with one verb broken are judged, so
+        // the clean verdict above was reached by reading them.
+        let broken = verification_plan(&entries.replace("Status: failing", "Status: flaky"));
+        assert_eq!(
+            error_triples(&lint_content(&broken)),
+            vec![(
+                Some(VERIFICATION_ENTRY_RULE.to_string()),
+                Some(41),
+                "Invalid status 'flaky' for test 'just test-rust-single some_test', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED".to_string()
+            )]
+        );
+        // A list Org does not parse (inside a literal block) is still read as
+        // list text, as the Rust reader always read it.
+        let block = verification_plan(
+            "#+begin_src yaml\ntests:\n    - test_name: t_block\n      description: in a block\n      status: SHIPPED\n#+end_src\n",
+        );
+        assert_eq!(
+            error_triples(&lint_content(&block))
+                .into_iter()
+                .map(|(r, l, _)| (r, l))
+                .collect::<Vec<_>>(),
+            vec![(Some(VERIFICATION_ENTRY_RULE.to_string()), Some(29))]
+        );
+    }
+
+    /// The per-entry checks `check_verification_entry` made before they moved
+    /// to the schema's `verification.entry` rule, kept verbatim as a frozen
+    /// test oracle (messages, order and early returns), applied to the
+    /// entries the Rust reader still parses.
+    fn legacy_verification_entry_messages(file: &StatusFile) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let Some(milestones) = executable_milestone_section(file) else {
+            return out;
+        };
+        for milestone in &milestones.subsections {
+            let Some(verification) =
+                milestone.subsections.iter().find(|s| s.title == "Verification")
+            else {
+                continue;
+            };
+            for entry in &verification.verification_entries {
+                let line = entry.start_line;
+                let Some(raw_test_name) = &entry.test_name else {
+                    out.push((line, "Verification entry missing test_name".to_string()));
+                    continue;
+                };
+                let test_name = strip_surrounding_quotes(raw_test_name);
+                if entry.description.is_none() {
+                    out.push((
+                        line,
+                        format!("Verification entry '{}' missing description", test_name),
+                    ));
+                }
+                let Some(status) = &entry.status else {
+                    out.push((
+                        line,
+                        format!("Verification entry '{}' missing status", test_name),
+                    ));
+                    continue;
+                };
+                if !is_valid_verification_status(verification_status_token(status)) {
+                    out.push((
+                        line,
+                        format!(
+                            "Invalid status '{}' for test '{}', leading verb must be one of: \
+                             pending, passing/passed, failing/failed, completed, done, \
+                             delivered/DELIVERED",
+                            status, test_name,
+                        ),
+                    ));
+                }
+                for (name, value) in [
+                    ("vacuity_guard", &entry.vacuity_guard),
+                    ("negative_control", &entry.negative_control),
+                    ("falsifying_mutation", &entry.falsifying_mutation),
+                    ("allowed_mocks", &entry.allowed_mocks),
+                ] {
+                    if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                        out.push((
+                            line,
+                            format!(
+                                "Verification entry '{}' has empty {} property",
+                                test_name, name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// FM1 review: differential of `verification.entry` against the frozen
+    /// oracle of the Rust checks it replaced, over layouts and characters the
+    /// example tests do not reach: Unicode and tab whitespace in keys and
+    /// verbs, empty and punctuated verbs, upper-case keys, every alias, last
+    /// line wins across a nested item, checkboxes and ordered bullets, blank
+    /// lines inside an item, entries under a child heading, a second
+    /// milestone, the literal-block fallback (with a property drawer and an
+    /// Org list without fields before it), and CRLF. No mocks: the real
+    /// parser and the shipped schema.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_verification_entry_schema_rule_matches_the_removed_rust_checks() {
+        let bodies = [
+            "    - test_name: t1\n      description: d\n      status: passed\u{a0}2026-11-16\n",
+            "    - test_name: t2\n      description: d\n      status: flaky\u{a0}x\n",
+            "    - test_name: t3\n      description: d\n      status: \u{3000}\n",
+            "    - test_name: t4\n      description: d\n      status:\n",
+            "    - test_name: t5\n      description: d\n      status: passed;,:\n",
+            "    - test_name: t6\n      description: d\n      status: passed:x\n",
+            "    - test_name: t7\n      description: d\n      status: DONE\n",
+            "    - test_name: t8\n      description: d\n      status: done\u{85}later\n",
+            "    - test_name: t9\n      description: d\n      status: done\u{2028}later\n",
+            "    - test_name: t10\n      description: d\n      status: done\u{b}later\n",
+            "    - test_name: t11\n      description: d\n      status: done\u{1c}later\n",
+            "    - test_name: t12\n      description: d\n      status: passed\u{200b}\n",
+            "\t- test_name: t13\n\t  status: bogus\n",
+            "    - test_name\u{a0}: t14\n      Description\t: d\n      STATUS: bogus\n",
+            "    - test_name:\n      status: pending\n",
+            "    - test_name: ''\n      status: pending\n",
+            "    - test_name: \"t'\n      status: pending\n",
+            "    - test_name: '\n      status: pending\n",
+            "    - test_name: t15\n      description: d\n      status: passed\n      anti_vacuity:\n      vacuity_guard: set\n      control_arm: x\n      negative_control:\n      falsifier: \u{3000}\n      mutation: m\n      allowed_mocks: \t\n",
+            "    - test_name: t16\n      description: d\n      status: passed\n      - test_name: t17\n        status: bogus\n        allowed_mocks:\n",
+            "    - [x] test_name: t18\n      status: bogus\n    - [X] test_name: t19\n    - [-] test_name: t20\n    1. test_name: t21\n    2) test_name: t22\n    + test_name: t23\n",
+            "    - test_name: t24\n      description: d\n\n      status: bogus\n",
+            "    - test_name: t25\n      description: d\n\n\n      status: bogus\n",
+            "    - test_name: t25b\n      description: d\n  \n\t\n      status: bogus\n    - test_name: t25c\n\n\n    - status: bogus\n",
+            "    - test_name: t26\n  status: less indented\n    - test_name: t27\n",
+            "    - description: only\n      file: f.rs\n    - plain note\n    - file: g.rs\n",
+            "    - note without fields\n**** Child heading\n     - test_name: t28\n       status: bogus\n",
+            "    - foo :: test_name: t29\n      status: pending\n    - status: done :: x\n",
+            "    :PROPERTIES:\n    :x: y\n    :END:\n#+begin_src yaml\n- test_name: t30\n  status: bogus\n1. description: d\n#+end_src\n",
+            "    - note\n#+begin_example\n- test_name: t31\n  status: bogus\n#+end_example\n",
+            "#+begin_src yaml\n* test_name: t32\n- test_name: t33\n#+end_src\n",
+        ];
+        let mut checked = 0;
+        for body in bodies {
+            let mut source = verification_plan(body);
+            source.push_str(
+                "\n** M1: Second\n   :PROPERTIES:\n   :status: planned\n   :END:\n\n*** Deliverables\n    - [ ] More\n\n*** Verification\n    - test_name: t1\n      status: maybe\n",
+            );
+            for source in [source.clone(), source.replace('\n', "\r\n")] {
+                let file = StatusFile::parse(&source, Path::new("test.status.org")).unwrap();
+                let expected = legacy_verification_entry_messages(&file);
+                let actual: Vec<_> = shipped_schema()
+                    .validate(&source)
+                    .unwrap()
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| d.rule_id == VERIFICATION_ENTRY_RULE)
+                    .map(|d| (d.line.unwrap(), d.message))
+                    .collect();
+                assert_eq!(actual, expected, "{source:?}");
+                checked += expected.len();
+            }
+        }
+        // Vacuity guard: the oracle reported something for most bodies.
+        assert!(checked > 60, "{checked}");
     }
 }

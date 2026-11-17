@@ -37,15 +37,35 @@ this file says what the proxy host feeds it and what it does with the answer.
 ([LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote))
 takes, besides `ah_session_id` and `agent`:
 
-| Field                | Meaning                                                                                                                                          |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `account`            | `--account`: an account of the proxy host's registry. Optional                                                                                   |
-| `associated_account` | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint     |
-| `llm_policy`         | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy |
+| Field                      | Meaning                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `account`                  | `--account`: an account of the proxy host's registry. Optional                                                                                                                                                                                                                                                 |
+| `associated_account`       | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint                                                                                                                                                                   |
+| `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
+| `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
-`selection_reason`: `named`, `session_affinity`, `associated_account`,
-`only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
+`selection_reason`: `named`, `session_affinity`, `native_session_affinity`,
+`associated_account`, `only_account`, `policy` or `load_fallback`. The body
+limit is 64 KiB.
+
+A request may also carry `manager_feed`, the Manager proxy-fed baseline's
+feed spec for the session
+([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)):
+the proxy's interception of the session then answers a baseline's
+journal-feed turns. Its `state_dir` names a path on the device and is
+ignored; a spec that does not validate is refused as an invalid request. A
+proxy host older than the feed stage refuses `manager_feed` as an unknown
+field. Unlike `continues_native_session` (below), the device must not open the
+session again without it: a baseline whose proxy does not answer its feed
+turns would send them to the model, so that refusal fails the launch.
+
+A proxy host older than decision Q119 refuses `continues_native_session` as
+an unknown field (`400 remote_proxy_invalid_capture_session_request`). The
+device then opens the session once more without it, logs that the proxy
+cannot keep the conversation's account, and launches on the account that
+opening selects: an older proxy costs the continuation its prompt cache, not
+its launch.
 
 🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
 `model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
@@ -95,6 +115,10 @@ In order; the first that applies wins:
    holds as limited while another permitted account is not (decision Q98:
    affinity is a preference, never a reason to start on a spent account;
    such an account then ranks with the limited ones after step 4).
+   After it, for a request that names `continues_native_session`, **the
+   proxy's conversation record** for `(agent, conversation id)`
+   ([§ Affinity](#affinity), decision Q119), under the same conditions
+   (`native_session_affinity`).
 3. **The device's `associated_account` hint**, under the same conditions.
 4. **Scored selection** over the proxy host's accounts of the agent:
    - candidates are the `active`, unencrypted accounts, filtered by the
@@ -139,7 +163,7 @@ In order; the first that applies wins:
      load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
-   (ties: preference tier, then name), reason `load_fallback`. Load never
+   (ties: preference tier, then earliest weekly reset, then name; the decision reason says when the reset decided, not on the wire), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
 
 🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
@@ -281,6 +305,32 @@ re-binds it. The binding is durable on the proxy host:
   sessions and devices. A relay that opens a new capture session after its
   old one expired, a crash-restored session and a `switch-os` continuation
   carry the same AH session id, so they land on the same account (step 2).
+- `native-session-affinity/<sha256("<agent>:<conversation id>")>.json`
+  (`0600`) records, per agent conversation, the account the capture session
+  was bound to when it last received a request naming the conversation
+  (decision Q119). The proxy reads the id from the request's own
+  conversation header: Claude Code's `X-Claude-Code-Session-Id`, Codex's
+  `thread-id` (its `session-id` when it sends no `thread-id`), on HTTP/1.1,
+  HTTP/2 and the Responses WebSocket handshake alike, as a canonical
+  lowercase UUID; a request that names none, or names something else,
+  records nothing. It is written when a capture session first receives the
+  conversation and again on its next request after the session's account
+  changed, so it follows runtime switches (a request detoured or replayed on
+  another account moves it only with the binding). The header is the
+  agent's, so the record is bounded: a capture session records at most 64
+  conversations, and a record not written for 24 hours (longer than any
+  provider prompt cache lives) is removed when the proxy opens its state
+  and at most hourly when a new record is written. Two live capture sessions
+  of one conversation on different accounts leave the record on whichever
+  wrote last. A launch whose passthrough arguments continue a
+  conversation (`--resume U`, `--resume U --fork-session`, `codex exec resume
+U`, `codex exec fork U`) is a new AH session that no AH-session record or
+  device hint names; it sends `continues_native_session: U` and lands on the
+  account that served `U` (step 2). A fork's requests name its own new
+  conversation id, so a fork of the fork follows the same account. This is
+  how a Manager host keeps a baseline and every fork of it on one account
+  without naming it: the forks follow whatever account the baseline got; a
+  launch that must use one account regardless names it with `--account`.
 - A fork child has a new session id. Its device row inherits the parent's
   `associated_account` (RAR4), which the device sends as the hint (step 3).
 - `capture-sessions/<id>/events.jsonl` (`0600`) logs `account_selected`,
@@ -1161,7 +1211,8 @@ The index of every decision is in
   `associated_account` hint, then selection. Rationale: the AH session id is
   what crash restore and `switch-os` preserve (RAR4), and the proxy's record
   follows its own switches while the device row does not; a fork has a new
-  id, which only the hint carries.
+  id, which only the hint carries. Amended by Q119: the conversation record
+  comes after the AH-session record and before the hint.
 - **Q35. The policy travels in portable form.** _Resolved:_ per governed
   repository its providers and account-token sets, plus preferred tokens,
   evaluated by the proxy host against its own accounts with the local
@@ -1316,3 +1367,35 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   re-registration covers relays already deployed, guest relays, held-login
   sessions (whose relay would refuse a new session bound to a login of
   another shape) and the in-tunnel and auth-host paths the relay cannot see.
+- **Q119. A launch that continues a native conversation keeps its
+  account.** _Resolved (2026-11-13, for RAR-AREQ6; from the issue
+  `issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org`,
+  resolved by the change that implements this decision and kept in git
+  history):_ the proxy keys a second affinity record on the agent's
+  own conversation id, read from each request's conversation header, and a
+  capture-session request that names `continues_native_session` is bound to
+  that record's account after the AH-session record and before the device's
+  hint (step 2). The device reads the id from the operator's passthrough
+  arguments; it sends nothing for a continuation that names no id
+  (`--continue`, `--resume` without an id, `--last`). A continuation the
+  proxy binds otherwise (no record yet, or the record's account limited or
+  no longer permitted) is logged by the device at `warn`, naming the
+  conversation, the account and the `selection_reason`. Rationale: a
+  passthrough `--resume` or `--fork-session` starts a new AH session, so
+  neither earlier key exists for it, and the device's own registry does not
+  hold the remote account or the conversation id of a fleet launch (on the
+  2026-11-13 fleet host none of 75 remote-mode rows had an
+  `associated_account`). The proxy host chooses every remote-mode account
+  and sees every request, so it is the one place that can tie the
+  conversation to its account across devices. The conversation record
+  outranks the device's hint because it follows the proxy's switches; a
+  device-side `associated_account` lookup by conversation id is not used.
+  The id is only a key: the record names an account the proxy host already
+  holds, re-checked against the policy and the limit book like every other
+  affinity step, so a forged or guessed id can at most choose among the
+  accounts the device token could already name. The Manager's proxy-fed
+  baseline relies on the order of the two: the proxy records a request's
+  conversation when it observes the request, before its feed stage answers
+  it, so a baseline none of whose turns reach the provider still records its
+  account, and its forks land there
+  ([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).

@@ -13,6 +13,7 @@
 //! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
 //!   the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
+//! - the connector proposal directory and its approver credential (`connector-proposals/`);
 //! - the credential vault (`credentials/vault/`), the credential registry's
 //!   key files (`credentials/keys/`) and its login acquisition directory
 //!   (`credentials/temp/`);
@@ -78,8 +79,18 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "step-up-factors.json",
 ];
 
+/// The directory, beside the daemon database, holding the approver credential
+/// of the Department SaaS connector proposals
+/// (`ah_extensions::proposal::ApproverCredentialDir`).
+pub const CONNECTOR_PROPOSALS_DIR_NAME: &str = "connector-proposals";
+
 /// Directory names inside a state root whose whole content is sensitive.
-pub const SENSITIVE_STATE_DIR_NAMES: &[&str] = &["recordings", "vault"];
+/// `connector-proposals` ([`CONNECTOR_PROPOSALS_DIR_NAME`]) holds the approver
+/// credential of the Department SaaS connector proposals
+/// (`ah_extensions::proposal::ApproverCredentialDir`): a sandboxed agent that
+/// could read it could approve its own write-gated tool call.
+pub const SENSITIVE_STATE_DIR_NAMES: &[&str] =
+    &["recordings", "vault", CONNECTOR_PROPOSALS_DIR_NAME];
 
 /// Directory names inside a credentials directory whose whole content is
 /// sensitive: the credential vault, the credential registry's key files
@@ -279,6 +290,11 @@ pub fn agent_harbor_state_roots(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
         );
+        // And its connector proposal directory (`ah_cli::daemon::runtime`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name(CONNECTOR_PROPOSALS_DIR_NAME),
+        );
         // And its step-up factors (`ah_cli::daemon::runtime`).
         push_unique(
             &mut roots.explicit_paths,
@@ -469,6 +485,38 @@ impl AgentHarborProtectedConfig {
         }
         Ok(())
     }
+}
+
+/// Create the connector proposal directory of the daemon whose state
+/// lives in `daemon_dir` ([`CONNECTOR_PROPOSALS_DIR_NAME`] beside its
+/// database), owner-only, when nothing is at that path yet, and return the
+/// path.
+///
+/// A sandbox launch calls this before the workload starts. The Linux mount
+/// backend hides only the state entries that **exist** when the sandbox
+/// starts (a mount can only cover an existing path), and this directory is
+/// where the daemon later writes the approver credential that authorizes approving
+/// a held write call (`specs/Department-SaaS-Connectors.md` § "Approval
+/// Proposals"). Were the directory missing, a workload that can write its
+/// parent could create it and plant a credential the daemon would then adopt
+/// as its own. An empty owner-only directory is exactly what the directory's
+/// owner creates first (`ApproverCredentialDir::create`), so creating it here
+/// changes nothing about how the owner initializes it; the owner adds the
+/// credential inside, where a running sandbox cannot see it.
+///
+/// An existing path is left exactly as it is (the directory's owner refuses one
+/// that is a symbolic link, not a directory, or not private).
+///
+/// # Errors
+///
+/// The directory could not be created. The caller must not start a sandbox
+/// then: the workload could create it itself.
+pub fn ensure_connector_proposals_dir(daemon_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = daemon_dir.join(CONNECTOR_PROPOSALS_DIR_NAME);
+    if std::fs::symlink_metadata(&dir).is_err() {
+        create_private_dir_all(&dir)?;
+    }
+    Ok(dir)
 }
 
 fn with_path(path: &Path, error: std::io::Error) -> std::io::Error {
@@ -1150,5 +1198,41 @@ mod tests {
             ],
             "nothing is created at the data root either"
         );
+    }
+
+    #[test]
+    fn connector_proposals_dir_is_created_owner_only_and_an_existing_one_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon_dir = dir.path().join("fresh-state-root");
+        let proposal_dir = ensure_connector_proposals_dir(&daemon_dir).expect("create");
+        assert_eq!(proposal_dir, daemon_dir.join(CONNECTOR_PROPOSALS_DIR_NAME));
+        assert!(proposal_dir.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&proposal_dir).expect("read_dir").count(),
+            0,
+            "only the directory is created: the credential is its owner's to write"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&proposal_dir).expect("stat").permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "owner-only, as the directory's owner creates it"
+            );
+        }
+        // An existing entry, whatever it is, is left exactly as it is.
+        std::fs::write(proposal_dir.join("marker"), b"kept").expect("seed");
+        ensure_connector_proposals_dir(&daemon_dir).expect("again");
+        assert_eq!(
+            std::fs::read(proposal_dir.join("marker")).expect("read"),
+            b"kept"
+        );
+        let file_root = dir.path().join("file-root");
+        std::fs::create_dir_all(&file_root).expect("mkdir");
+        std::fs::write(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME), b"not a dir").expect("seed");
+        ensure_connector_proposals_dir(&file_root).expect("left as is");
+        assert!(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME).is_file());
     }
 }

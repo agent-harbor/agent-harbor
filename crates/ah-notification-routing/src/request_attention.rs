@@ -63,6 +63,7 @@
 //!     response_schema: None,
 //!     expires_in_secs: Some(300),
 //!     visual_handoff_url: Some("https://host.example/screencast/abc".into()),
+//!     answer_by_person: false,
 //! };
 //! let recipient = NotificationRecipient::User("user-1".into());
 //! let resp = request_human_attention(router, recipient, "tenant-A".into(), opts, None).await;
@@ -135,6 +136,13 @@ pub struct RequestHumanAttentionOpts {
     /// embeds) render it as a clickable link.  Sinks that don't render
     /// it (SMS, basic webhook) ignore it.
     pub visual_handoff_url: Option<String>,
+    /// Only the person may answer: marks the notification person-answered
+    /// (`payload.extras.answer_by = "person"`, [`crate::person_answer`]) in
+    /// the insert that creates it, so an ordinary answer (an agent's
+    /// `/respond`, a store write through this crate) is refused. Set for a
+    /// browser handoff, whose `visual_handoff_url` is then the secret the
+    /// person's answer is bound to.
+    pub answer_by_person: bool,
 }
 
 /// Discriminator for the kind of attention being requested.
@@ -364,7 +372,42 @@ pub async fn request_human_attention_via_store<F>(
 where
     F: FnOnce(&crate::model::Notification) + Send,
 {
+    request_human_attention_via_store_with_extras(
+        router,
+        recipient,
+        opts,
+        serde_json::Map::new(),
+        session_ttl_guard,
+        poll_interval,
+        on_published,
+    )
+    .await
+}
+
+/// [`request_human_attention_via_store`] with `extras` added to the
+/// notification's `payload.extras` in the insert that creates it (a key the
+/// bridge writes itself, such as `visual_handoff_url` or `answer_by`, is
+/// never replaced). A browser host the daemon runs for an agent session names
+/// that session here (`crate::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY`),
+/// so the record is attributed from its first moment.
+pub async fn request_human_attention_via_store_with_extras<F>(
+    router: &crate::router::BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    opts: RequestHumanAttentionOpts,
+    extras: serde_json::Map<String, serde_json::Value>,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+    poll_interval: std::time::Duration,
+    on_published: F,
+) -> Result<crate::router::ResolvedNotification, RouterError>
+where
+    F: FnOnce(&crate::model::Notification) + Send,
+{
     let mut body = build_new_notification(&recipient, &opts);
+    if let Some(own) = body.payload.extras.as_object_mut() {
+        for (key, value) in extras {
+            own.entry(key).or_insert(value);
+        }
+    }
     body.expect_response = true;
     if body.expires_at.is_none() {
         body.expires_at = Utc::now().checked_add_signed(
@@ -404,6 +447,12 @@ pub fn build_new_notification(
         extras.insert(
             "visual_handoff_url".to_string(),
             serde_json::Value::String(url.clone()),
+        );
+    }
+    if opts.answer_by_person {
+        extras.insert(
+            crate::person_answer::ANSWER_BY_EXTRAS_KEY.to_string(),
+            serde_json::Value::String(crate::person_answer::ANSWER_BY_PERSON.to_string()),
         );
     }
     let extras = serde_json::Value::Object(extras);
@@ -556,6 +605,7 @@ pub async fn desktop_request_human_attention(
         response_schema: opts.response_schema,
         expires_in_secs: opts.expires_in_secs,
         visual_handoff_url,
+        answer_by_person: false,
     };
 
     request_human_attention(router, recipient, org_id, inner, session_ttl_guard).await
@@ -1017,6 +1067,7 @@ mod tests {
             response_schema: None,
             expires_in_secs: None,
             visual_handoff_url: Some("https://host.example/screencast/abc".to_string()),
+            answer_by_person: false,
         }
     }
 

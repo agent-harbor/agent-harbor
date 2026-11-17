@@ -139,6 +139,24 @@ pub fn session_credential_object_id(session_id: &str) -> String {
     sanitize(&raw)
 }
 
+/// The filesystem-safe vault object id of a **payment method**: the card or
+/// bank-transfer details Agent Harbor fills into a checkout for a session
+/// granted the payment capability (`specs/Interactive-Login-Requests.md`
+/// APR-AREQ5). The canonical id is `payment/{method_id}/method`, sanitized to
+/// one path component (`payment_…`), a namespace no `acct/…`, `svc/…` or
+/// `session/…` id shares. Like a session credential, a payment method is local
+/// to the device that holds it and is never recorded in the sync ledger (see
+/// [`Vault::seal_payment_method`](crate::Vault::seal_payment_method)).
+pub fn payment_method_object_id(method_id: &str) -> String {
+    let raw = format!("payment/{method_id}/method");
+    sanitize(&raw)
+}
+
+/// Prefix of a payment-method object id.
+pub const PAYMENT_METHOD_PREFIX: &str = "payment_";
+/// Suffix of a payment-method object id.
+pub const PAYMENT_METHOD_SUFFIX: &str = "_method";
+
 /// The logical (unsanitized) service-secret id used for provenance signatures
 /// (M7) and human-facing display, parallel to [`secret_id`].
 pub fn svc_secret_id(name: &str, service: &str) -> String {

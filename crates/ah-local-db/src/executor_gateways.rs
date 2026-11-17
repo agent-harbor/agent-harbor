@@ -274,6 +274,271 @@ pub async fn hosted_gateway_session_placement_is_live(
     Ok(live)
 }
 
+/// Name of the hosted gateway's compute-order listing: a SECURITY DEFINER
+/// function in `public` (owned by the platform schema-owner role, pinned
+/// `search_path`, EXECUTE granted only to the gateway login,
+/// [`hosted_executor_gateway_role`]) that returns the **approved compute
+/// orders** of the organization `p_org_id`, oldest first: for each, the
+/// request id, the instant of its approving decision and the order itself
+/// (`specs/Fleet-Balance/Compute-Remedies.md` § 7, FBAL-AREQ9; milestone AQ8).
+///
+/// The gateway verifies an order when a machine its organization enrolled
+/// after the approval connects (`ah_rest_server::compute_orders`). The orders
+/// are approval requests in `login_requests`, a forced-RLS tenant relation only
+/// the signed request role reads, and the gateway cannot sign an organization
+/// context. So the gateway holds nothing on the relation, and this listing shows it no
+/// login request, pending or undecided approval, step text, evidence or
+/// decider: only the completed, approved requests that carry an order, and of
+/// those only the order and its approval instant. The gateway names only the
+/// organization the connection's verified SVID authorizes.
+pub const HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION: &str = "compute_orders_for_enrollment";
+
+/// The listing's argument list as `pg_get_function_arguments` prints it.
+pub const HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS: &str = "p_org_id text";
+
+/// The listing's argument types alone, its identity in ACL statements.
+pub const HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES: &str = "text";
+
+/// The listing's result type as `pg_get_function_result` prints it.
+pub const HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT: &str =
+    "TABLE(request_id bigint, approved_at text, compute_order text)";
+
+/// The pinned `search_path` of both compute-order definers (`pg_catalog`
+/// first, so no object in `public` can shadow a built-in in their bodies).
+pub const HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH: &str = "pg_catalog, public";
+
+/// The listing's exact SQL body. Every predicate is part of the boundary: the
+/// owner reads `login_requests` through its own constant-true policy
+/// ([`HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY`]). A verified order is listed
+/// too, because the executors it took count as taken for every other order.
+pub const HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY: &str = "
+    SELECT request.id::bigint,
+           request.approval::jsonb #>> '{decision,decidedAt}',
+           (request.approval::jsonb -> 'order')::text
+    FROM public.login_requests AS request
+    WHERE request.org_id = p_org_id
+      AND request.kind = 'approval'
+      AND request.status = 'completed'
+      AND request.approval IS NOT NULL
+      AND request.approval::jsonb #>> '{decision,outcome}' = 'approved'
+      AND jsonb_typeof(request.approval::jsonb -> 'order') = 'object'
+    ORDER BY request.id
+";
+
+/// Name of the hosted gateway's compute-order match recorder: a SECURITY
+/// DEFINER PL/pgSQL function, hardened as
+/// [`HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION`] and executable by the
+/// gateway login alone, that records the executor `p_executor_id` on line
+/// `p_line` of the approved compute order `p_request_id` of the organization
+/// `p_org_id`, at `p_at`, and marks the order verified when every machine line
+/// then has its quantity. It returns whether it recorded the match and whether
+/// the order is now verified.
+///
+/// Whether the executor *matches* the line (operating system, architecture,
+/// cores, memory) and enrolled after the approval is decided by the gateway
+/// (`ah_rest_server::compute_orders`), which reads the enrollment instant from
+/// the issuance store itself. What the recorder enforces is what keeps a
+/// gateway from doing more than add that one machine to that one order: it
+/// writes only the order's `verification` (nothing else of the request), only
+/// of a completed, approved request of the named organization that carries
+/// an order not yet verified, only on a line that names a machine and still
+/// wants one, and only for an executor no order of the organization holds
+/// yet. The row is locked first, so two machines enrolling together cannot
+/// both take a line's last place. Before that it takes a transaction-scoped
+/// advisory lock keyed by the organization
+/// (<https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS>):
+/// the "no order holds the executor yet" check reads every order of the
+/// organization, so without it one executor recorded concurrently on two
+/// different orders (two connections of the same machine) would lock two
+/// different rows and could count on both. Each statement of a VOLATILE
+/// PL/pgSQL function takes a fresh snapshot under READ COMMITTED, so the check
+/// after the lock sees what the previous holder committed.
+pub const HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION: &str = "compute_order_record_enrollment";
+
+/// The recorder's argument list as `pg_get_function_arguments` prints it.
+pub const HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS: &str =
+    "p_org_id text, p_executor_id text, p_request_id bigint, p_line integer, p_at text";
+
+/// The recorder's argument types alone, its identity in ACL statements.
+pub const HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES: &str =
+    "text, text, bigint, integer, text";
+
+/// The recorder's result type as `pg_get_function_result` prints it.
+pub const HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT: &str =
+    "TABLE(recorded boolean, verified boolean)";
+
+/// The recorder's exact PL/pgSQL body. The shape it writes is the one
+/// `ah_rest_api_contract::OrderVerification` serializes: `matches`, each
+/// `{executorId, line, at}`, and `verifiedAt` once every machine line (a line
+/// with an `expect` object) has `quantity` matches.
+pub const HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY: &str = "
+DECLARE
+    v_approval jsonb;
+    v_order jsonb;
+    v_line jsonb;
+    v_matches jsonb;
+    v_verified boolean;
+BEGIN
+    IF p_org_id IS NULL OR p_executor_id IS NULL OR btrim(p_executor_id) = ''
+       OR p_request_id IS NULL OR p_line IS NULL OR p_line < 0 OR p_at IS NULL THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+        'compute_order_record_enrollment:' || p_org_id, 0));
+    SELECT request.approval::jsonb INTO v_approval
+      FROM public.login_requests AS request
+     WHERE request.id = p_request_id
+       AND request.org_id = p_org_id
+       AND request.kind = 'approval'
+       AND request.status = 'completed'
+       AND request.approval IS NOT NULL
+       FOR UPDATE;
+    IF v_approval IS NULL
+       OR (v_approval #>> '{decision,outcome}') IS DISTINCT FROM 'approved' THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    v_order := v_approval -> 'order';
+    IF jsonb_typeof(v_order) IS DISTINCT FROM 'object'
+       OR (v_order #>> '{verification,verifiedAt}') IS NOT NULL
+       OR jsonb_typeof(v_order -> 'lines') IS DISTINCT FROM 'array' THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    v_line := v_order -> 'lines' -> p_line;
+    IF v_line IS NULL OR jsonb_typeof(v_line -> 'expect') IS DISTINCT FROM 'object' THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    v_matches := COALESCE(v_order #> '{verification,matches}', '[]'::jsonb);
+    IF jsonb_typeof(v_matches) IS DISTINCT FROM 'array' THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    IF EXISTS (
+        SELECT 1
+          FROM public.login_requests AS other,
+               jsonb_array_elements(
+                   CASE WHEN jsonb_typeof(other.approval::jsonb #> '{order,verification,matches}') = 'array'
+                        THEN other.approval::jsonb #> '{order,verification,matches}'
+                        ELSE '[]'::jsonb END) AS taken(entry)
+         WHERE other.org_id = p_org_id
+           AND other.kind = 'approval'
+           AND other.status = 'completed'
+           AND other.approval IS NOT NULL
+           AND taken.entry ->> 'executorId' = p_executor_id) THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    IF (SELECT count(*) FROM jsonb_array_elements(v_matches) AS held(entry)
+         WHERE held.entry ->> 'line' = p_line::text)
+       >= COALESCE((v_line ->> 'quantity')::integer, 0) THEN
+        RETURN QUERY SELECT false, false;
+        RETURN;
+    END IF;
+    v_matches := v_matches || jsonb_build_array(jsonb_build_object(
+        'executorId', p_executor_id, 'line', p_line, 'at', p_at));
+    v_verified := NOT EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements(v_order -> 'lines') WITH ORDINALITY AS wanted(item, item_number)
+         WHERE jsonb_typeof(wanted.item -> 'expect') = 'object'
+           AND (SELECT count(*) FROM jsonb_array_elements(v_matches) AS held(entry)
+                 WHERE held.entry ->> 'line' = (wanted.item_number - 1)::text)
+               < COALESCE((wanted.item ->> 'quantity')::integer, 0));
+    v_order := jsonb_set(v_order, '{verification}',
+        jsonb_build_object('matches', v_matches)
+        || CASE WHEN v_verified THEN jsonb_build_object('verifiedAt', p_at)
+                ELSE '{}'::jsonb END);
+    UPDATE public.login_requests AS request
+       SET approval = jsonb_set(v_approval, '{order}', v_order)::text
+     WHERE request.id = p_request_id
+       AND request.org_id = p_org_id;
+    RETURN QUERY SELECT true, v_verified;
+END
+";
+
+/// The SELECT-only policy on `login_requests` through which the compute-order
+/// definers' owner (the platform schema-owner role) reads the requests. It
+/// never applies to the request, worker or gateway login; the definers'
+/// bodies are the boundary.
+pub const HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY: &str = "ah_owner_compute_order_enrollment";
+
+/// The UPDATE-only policy on `login_requests` through which the recorder's
+/// owner writes the order's verification. The owner's only write privilege on
+/// the relation is UPDATE of the `approval` column.
+pub const HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY: &str =
+    "ah_owner_compute_order_enrollment_update";
+
+/// An approved compute order as [`hosted_compute_orders_for_enrollment`]
+/// lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedComputeOrder {
+    /// The approval request's id.
+    pub request_id: i64,
+    /// The approving decision's instant (ISO 8601), as the request recorded it.
+    pub approved_at: Option<String>,
+    /// The order (`ah_rest_api_contract::PreparedOrder` as JSON).
+    pub order: Option<String>,
+}
+
+/// List the approved compute orders of `org_id` through
+/// [`HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION`], oldest first.
+/// PostgreSQL only, on the gateway login; a SQLite gateway reads the requests
+/// through `LoginRequestStore`.
+pub async fn hosted_compute_orders_for_enrollment(
+    pool: &AnyPool,
+    org_id: &str,
+) -> crate::Result<Vec<HostedComputeOrder>> {
+    use sqlx::Row as _;
+    let rows = sqlx::query(&format!(
+        "SELECT request_id, approved_at, compute_order \
+         FROM {HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION}($1)"
+    ))
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(HostedComputeOrder {
+                request_id: row.try_get("request_id")?,
+                approved_at: row.try_get("approved_at")?,
+                order: row.try_get("compute_order")?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+        .map_err(Into::into)
+}
+
+/// Record `executor_id` on line `line` of `org_id`'s approved compute order
+/// `request_id`, at `at`, through
+/// [`HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION`]. `None`: nothing was
+/// recorded (the order is not an approved, unverified order of that
+/// organization, the line names no machine or has its quantity, or an order
+/// already holds the executor). `Some(verified)`: recorded, and whether the
+/// order is now verified.
+pub async fn hosted_record_compute_order_enrollment(
+    pool: &AnyPool,
+    org_id: &str,
+    executor_id: &str,
+    request_id: i64,
+    line: i32,
+    at: &str,
+) -> crate::Result<Option<bool>> {
+    let (recorded, verified): (bool, bool) = sqlx::query_as(&format!(
+        "SELECT recorded, verified \
+         FROM {HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION}($1, $2, $3, $4, $5)"
+    ))
+    .bind(org_id)
+    .bind(executor_id)
+    .bind(request_id)
+    .bind(line)
+    .bind(at)
+    .fetch_one(pool)
+    .await?;
+    Ok(recorded.then_some(verified))
+}
+
 /// Every table privilege the hosted executor gateway exercises, as
 /// `(relation, privilege)`: node registration and heartbeat, connection
 /// ownership, the presented SVID's by-serial lookup, command claiming,
@@ -898,7 +1163,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
-        let rows = GatewayRows::for_connection(conn);
+        let rows = GatewayRows::for_connection(conn).await?;
         Ok(Self::query_active_for_team_on(
             conn,
             rows,
@@ -992,7 +1257,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         team_id: Option<&str>,
         now_unix: i64,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
-        let rows = GatewayRows::for_connection(conn);
+        let rows = GatewayRows::for_connection(conn).await?;
         Self::query_active_for_team_on(conn, rows, cell_id, org_id, team_id, now_unix, None, false)
             .await
     }
@@ -1137,13 +1402,29 @@ enum GatewayRows {
 }
 
 impl GatewayRows {
-    /// The resolver on PostgreSQL, the relation on SQLite.
-    fn for_connection(conn: &mut sqlx::AnyConnection) -> Self {
-        if conn_is_postgres(conn) {
+    /// The resolver where the database has one, the relation otherwise.
+    ///
+    /// The SECURITY DEFINER resolver exists only in a database prepared for the
+    /// hosted multi-tenant plane (`ah-migrate` with the platform names). A
+    /// PostgreSQL database without it is the single-owner hub's
+    /// (`Database::open_single_owner_postgres` refuses a hosted one), where the
+    /// connection's role owns `executor_gateways` and reads it directly, as on
+    /// SQLite. The probe asks the database rather than the deployment mode so
+    /// the answer can never disagree with what is installed.
+    async fn for_connection(conn: &mut sqlx::AnyConnection) -> GatewayResult<Self> {
+        if !conn_is_postgres(conn) {
+            return Ok(Self::Relation);
+        }
+        let resolver = format!("{HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION}()");
+        let installed: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
+            .bind(resolver)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(if installed {
             Self::PresenceResolver
         } else {
             Self::Relation
-        }
+        })
     }
 
     /// The FROM item the selection reads, before its `g` alias.

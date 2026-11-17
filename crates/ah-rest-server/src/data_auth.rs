@@ -7,8 +7,8 @@
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
-//! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts), and the reads of the session search
+//! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
+//! source (the credential registry's accounts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -166,6 +166,45 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
     *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
 }
 
+/// The listing of a session's browser handoffs
+/// (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
+/// person"; `crate::browser_handoffs`): `ah browser handoffs list` inside a
+/// session, which cannot open the notification store its sandbox hides.
+pub const SESSION_HANDOFFS_PATH: &str = "/api/v1/browser-handoffs";
+/// A session's browser runs: `ah browser` inside a session sends its script
+/// here and the daemon runs it in a browser host outside the session's
+/// sandbox (`crate::browser_hosts`).
+pub const SESSION_BROWSER_RUNS_PATH: &str = "/api/v1/browser-runs";
+/// A session's browser instances (`ah browser instance new|list|kill`
+/// inside a session; `crate::browser_hosts`).
+pub const SESSION_BROWSER_INSTANCES_PATH: &str = "/api/v1/browser-instances";
+
+/// A launch narrows its session's browser network below the stored request
+/// (`POST`, `crate::browser_network`).
+pub const SESSION_BROWSER_NETWORK_PATH: &str = "/api/v1/browser-network";
+
+/// Whether `path` is one of the session browser routes
+/// ([`SESSION_HANDOFFS_PATH`], [`SESSION_BROWSER_RUNS_PATH`],
+/// [`SESSION_BROWSER_INSTANCES_PATH`], [`SESSION_BROWSER_NETWORK_PATH`]) or
+/// under one. These routes take a
+/// session capability token and nothing else: they are an agent session's
+/// way to use a browser through the daemon, never the person's (the person
+/// answers a handoff in the inbox, `/api/v1/notifications/{id}/respond`, and
+/// opens its live page at `/api/v1/notifications/{id}/remote-view`).
+pub fn is_session_browser_route(path: &str) -> bool {
+    [
+        SESSION_HANDOFFS_PATH,
+        SESSION_BROWSER_RUNS_PATH,
+        SESSION_BROWSER_INSTANCES_PATH,
+        SESSION_BROWSER_NETWORK_PATH,
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -295,7 +334,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
+        // The account picker's items are the account-limits data and the
+        // registry's account names, as the picker lists them (ACCP-AREQ1).
+        ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+    ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -360,6 +404,16 @@ fn is_endpoint_approval_route(path: &str) -> bool {
     !session.is_empty() && segments.next() == Some(ENDPOINT_APPROVALS_SEGMENT)
 }
 
+/// The approval requests' tree (`/api/v1/approval-requests[/…]`), whose
+/// decision and surface routes need the person credential (APR-AREQ6).
+pub const APPROVAL_REQUESTS_PATH: &str = "/api/v1/approval-requests";
+
+/// Whether `path` is [`APPROVAL_REQUESTS_PATH`] or under it.
+pub fn is_approval_request_route(path: &str) -> bool {
+    path.strip_prefix(APPROVAL_REQUESTS_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// A UI credential's identity: the SHA-256 digest of its secret, which is the
 /// key [`UiAuth`] already stores it under. It names one GUI token or one WebUI
 /// session, so a step-up grant can be bound to exactly the credential that
@@ -377,6 +431,14 @@ impl UiCredentialId {
     /// record or a log line.
     pub fn short(&self) -> String {
         hex::encode(&self.0[..8])
+    }
+
+    /// Equality in constant time: every byte is compared whatever the first
+    /// difference, so the time taken says nothing about where two digests
+    /// differ.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let difference = self.0.iter().zip(other.0.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(difference) == 0
     }
 }
 
@@ -795,13 +857,17 @@ pub(crate) fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
 /// a web session qualifies ([`UiAuth::authenticate_browser_session`]),
 /// and only for a request the WebUI made itself: the same Fetch Metadata check
 /// the data endpoints apply ([`cookie_request_is_same_origin`]), and a request
-/// that changes state must prove `Sec-Fetch-Site: same-origin`, as
-/// [`ui_cookie_principal`] requires. With those two checks a cross-site page
-/// cannot use the cookie to change anything, which stands in for a CSRF token.
+/// that changes state must prove it is the WebUI's own: by `Sec-Fetch-Site:
+/// same-origin`, or, when the browser sent no Fetch Metadata at all, by an
+/// `Origin` that is exactly the hub's own ([`origin_is_the_hubs_own`]). With
+/// those checks a cross-site page cannot use the cookie to change anything,
+/// which stands in for a CSRF token. `peer` is the socket peer, which decides
+/// whether a trusted TLS proxy's `X-Forwarded-Proto` is believed.
 pub(crate) fn password_session_admits(
     ui_auth: &UiAuth,
     headers: &HeaderMap,
     method: &Method,
+    peer: Option<std::net::IpAddr>,
 ) -> bool {
     let Some(secret) = ui_session_cookie(headers) else {
         return false;
@@ -810,9 +876,54 @@ pub(crate) fn password_session_admits(
         return false;
     }
     let safe_method = matches!(*method, Method::GET | Method::HEAD);
-    let proven_same_origin =
-        headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
+    let proven_same_origin = match headers.get("sec-fetch-site") {
+        Some(value) => value.to_str().ok() == Some("same-origin"),
+        // Self-Hosted-Fleet § 3.9, "Plain-HTTP fallback" (the operator's
+        // decision of 2026-11-14): a browser sends Fetch Metadata only to a
+        // potentially trustworthy origin, so the hub's WebUI on plain HTTP
+        // sends none, but it does send `Origin` on every change
+        // (<https://fetch.spec.whatwg.org/#origin-header>). Removed once the
+        // hub is reached over HTTPS (SHF-AREQ1).
+        None => origin_is_the_hubs_own(
+            headers,
+            peer,
+            &ui_auth.web_sessions().config().trusted_proxies,
+        ),
+    };
     (safe_method || proven_same_origin) && ui_auth.authenticate_browser_session(secret)
+}
+
+/// Whether the request's `Origin` header is exactly the hub's own origin: the
+/// scheme it was reached over (`https` only through a trusted TLS proxy,
+/// [`crate::webui_session::request_origin`]) and its `Host` (host and port).
+/// Origins compare ASCII case-insensitively, as their scheme and host do
+/// (<https://www.rfc-editor.org/rfc/rfc6454#section-4>); browsers serialize
+/// both in lower case and leave out a default port in both headers. A missing
+/// `Origin` or `Host`, `Origin: null`, or anything else is not the hub's own.
+fn origin_is_the_hubs_own(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted_proxies: &[std::net::IpAddr],
+) -> bool {
+    let header_text = |name: header::HeaderName| {
+        headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim)
+    };
+    let (Some(origin), Some(host)) = (header_text(header::ORIGIN), header_text(header::HOST))
+    else {
+        return false;
+    };
+    // A `Host` is `host[:port]`; anything that could close the authority early
+    // and smuggle in a path, user info or another URL (or two joined values) is
+    // not one.
+    if host.is_empty() || host.contains(['/', '\\', '@', '?', '#', ' ', ',']) {
+        return false;
+    }
+    let scheme = if crate::webui_session::request_origin(peer, headers, trusted_proxies).https {
+        "https"
+    } else {
+        "http"
+    };
+    origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
 }
 
 /// Whether a cookie-carrying request came from the daemon's own origin.
@@ -851,6 +962,10 @@ async fn authorize_session_token(
         ServerError::Internal(format!("look up the token's session: {error:#}"))
     })?;
     match session {
+        // A direct launch's browser session (`crate::direct_sessions`) is
+        // live while its launcher's control connection is open; it is never
+        // a row of the session store.
+        None if state.direct_sessions.is_live(&claims.sid) => {}
         None => {
             return Err(ServerError::DataAuthRequired(
                 "the session capability token's session does not exist".to_string(),
@@ -1026,6 +1141,29 @@ fn resolve_human_ui_principal(
     }
 }
 
+/// The person's UI credential on a request, if it carries a valid one: the
+/// Electron GUI's `AhUiToken`, or the signed-in WebUI's session cookie under
+/// the same Fetch Metadata rules as the human-UI-only routes (a request that
+/// changes state must prove `Sec-Fetch-Site: same-origin`). Only a
+/// single-user daemon has these credentials; a multi-tenant deployment
+/// returns `None`. Used to admit the person's answer to a request only they
+/// may answer (`ah_notification_routing::person_answer`), which the daemon
+/// mints for attested, unsandboxed Agent Harbor processes only, so an agent
+/// in a sandbox cannot present one.
+pub(crate) fn person_ui_credential(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Option<UiCredentialId> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return None;
+    }
+    match resolve_human_ui_principal(state, headers, method) {
+        Ok(DataPrincipal::HumanUi { credential }) => Some(credential),
+        _ => None,
+    }
+}
+
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
@@ -1039,6 +1177,9 @@ pub async fn data_endpoint_auth_middleware(
     let path = req.uri().path().to_string();
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
+    }
+    if is_session_browser_route(&path) {
+        return authorize_session_browser_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
@@ -1057,6 +1198,20 @@ pub async fn data_endpoint_auth_middleware(
         }
         if is_human_ui_route(&path) {
             return authorize_human_ui_route(&state, req, next, &path).await;
+        }
+        // APR-AREQ6: deciding an approval request and opening its surface need
+        // the person's UI credential (`crate::person_credential`). A request
+        // carrying a valid one is the deployment owner's, as on the data
+        // endpoints, so on a single-user hub with REST authentication it is
+        // admitted as tenant zero instead of being refused for lacking a REST
+        // credential. Without one it goes on unmarked, and the handlers refuse
+        // what needs the person.
+        if is_approval_request_route(&path) {
+            if let Some(credential) = person_ui_credential(&state, req.headers(), req.method()) {
+                let principal = DataPrincipal::HumanUi { credential };
+                insert_single_user_context(&mut req, &principal);
+                req.extensions_mut().insert(principal);
+            }
         }
         return next.run(req).await;
     };
@@ -1376,7 +1531,7 @@ pub async fn authorize_breakage_reports_route(
 /// the tenant middleware's single-user path carries it: the credentials reads
 /// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
 /// scoping, which is by that id. It is a hint, never a credential.
-fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
+pub(crate) fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
     let owner = matches!(principal, DataPrincipal::HumanUi { .. });
     let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
     req.extensions_mut().insert(TenantContext::default());
@@ -1427,6 +1582,62 @@ async fn authorize_session_tool(
                 path = %path,
                 reason = %error,
                 "refused a session token on a chat tool"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a request to a session browser route ([`is_session_browser_route`])
+/// only with a session capability token of a live session, on a single-user
+/// daemon. The layer requires no data source: listing a session's own
+/// handoffs reads nothing else, and the browser routes check the profile's
+/// grant (`browser-profile:<name>`) themselves, because the profile is in the
+/// request body (`crate::browser_hosts`). Every other credential, and none,
+/// is refused (`401`): a UI credential has no business driving an agent's
+/// browser, and the handlers scope every call to the token's session.
+async fn authorize_session_browser_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "a session's browser runs through a single-user daemon only".to_string(),
+        ))
+    } else {
+        match presented_credential(req.headers()) {
+            Presented::SessionToken(token) => {
+                authorize_session_token(state, token, &[], true).await
+            }
+            _ => Err(ServerError::DataAuthRequired(
+                "a session's browser routes take the session's capability token \
+                 (AH_SESSION_TOKEN)"
+                    .to_string(),
+            )),
+        }
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_browser_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a request to a session browser route"
             );
             let mut response = error.into_response();
             if response.status() == StatusCode::UNAUTHORIZED {
@@ -1517,6 +1728,7 @@ pub async fn session_listener_gate(
         Presented::SessionToken(token) => {
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
+                && !is_session_browser_route(req.uri().path())
             {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
@@ -1616,6 +1828,28 @@ pub async fn ui_login(
     response
 }
 
+/// The value of [`SESSION_URL_ENV`] for the session listener at `addr`, as
+/// every launch the daemon gives a session receives it:
+/// `http://<addr>/api/v1`. A client takes the listener's root from it with
+/// [`session_listener_root`].
+pub fn session_listener_url(addr: std::net::SocketAddr) -> String {
+    format!("http://{addr}/api/v1")
+}
+
+/// The root (`http://<addr>/`, ending with `/`) of the session listener a
+/// [`SESSION_URL_ENV`] value names: the value is the listener's `…/api/v1`
+/// ([`session_listener_url`]), and a bare origin is accepted too. A client
+/// appends `api/v1/…` paths to it, so neither spelling doubles the prefix.
+pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
+    let mut url = url::Url::parse(base.trim())?;
+    let path = url.path().trim_end_matches('/').to_string();
+    let path = path.strip_suffix("/api/v1").unwrap_or(&path).to_string();
+    url.set_path(&format!("{path}/"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
 /// Mints the session capability environment of a session the executor
 /// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
 /// listener, [`SESSION_URL_ENV`].
@@ -1648,7 +1882,7 @@ impl SessionCapabilities {
     ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(|addr| format!("http://{addr}/api/v1")),
+            session_url: session_listener.map(session_listener_url),
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
         }
@@ -1849,6 +2083,32 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// The account picker's items (ACCP-AREQ1) are the account-limits data and
+    /// the registry's account names, so `GET /api/v1/account-picker` is a read
+    /// data endpoint of the `account-limits` source and nothing near it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_account_picker_is_a_read_data_endpoint_of_the_account_limits_source() {
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                data_endpoint_sources(&method, "/api/v1/account-picker"),
+                Some(ACCOUNT_LIMITS_SOURCES)
+            );
+        }
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-picker"),
+            None,
+            "the tree is read-only"
+        );
+        for path in [
+            "/api/v1/account-pickers",
+            "/account-picker",
+            "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
     }
 
     /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data
@@ -2214,5 +2474,58 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        headers
+    }
+
+    /// Self-Hosted-Fleet § 3.9, "Plain-HTTP fallback": the hub's own origin is
+    /// its `Host` with the scheme it was reached over.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_hubs_own_origin_is_its_host_with_the_scheme_it_was_reached_over() {
+        let peer: std::net::IpAddr = "10.100.0.1".parse().expect("ip");
+        let plain = |origin: &str, host: &str| {
+            origin_is_the_hubs_own(
+                &origin_headers(&[("origin", origin), ("host", host)]),
+                Some(peer),
+                &[],
+            )
+        };
+        assert!(plain("http://hub.home.arpa:39030", "hub.home.arpa:39030"));
+        assert!(plain("HTTP://Hub.Home.Arpa:39030", "hub.home.arpa:39030"));
+        assert!(plain("http://hub.home.arpa", "hub.home.arpa"));
+        assert!(!plain("http://hub.home.arpa:39031", "hub.home.arpa:39030"));
+        assert!(!plain("https://hub.home.arpa:39030", "hub.home.arpa:39030"));
+        assert!(!plain("http://evil.example", "hub.home.arpa:39030"));
+        assert!(!plain("null", "hub.home.arpa:39030"));
+        assert!(!plain("http://hub.home.arpa:39030/", "hub.home.arpa:39030"));
+        assert!(!plain("http://a@hub", "a@hub"));
+        assert!(!plain("http://hub/x", "hub/x"));
+        assert!(!origin_is_the_hubs_own(
+            &origin_headers(&[("host", "hub.home.arpa:39030")]),
+            Some(peer),
+            &[]
+        ));
+        assert!(!origin_is_the_hubs_own(
+            &origin_headers(&[("origin", "http://hub.home.arpa:39030")]),
+            Some(peer),
+            &[]
+        ));
+
+        // Behind a trusted TLS proxy the scheme is `https`; an untrusted peer's
+        // `X-Forwarded-Proto` is not believed.
+        let proxied = origin_headers(&[
+            ("origin", "https://hub.home.arpa"),
+            ("host", "hub.home.arpa"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        assert!(origin_is_the_hubs_own(&proxied, Some(peer), &[peer]));
+        assert!(!origin_is_the_hubs_own(&proxied, Some(peer), &[]));
     }
 }

@@ -1,0 +1,2129 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""The landing queue for ``agents``: merge registered branches, gate once, land.
+
+The design is metacraft-dev-guidelines ``policies/agents-landing-queue.md``.
+Section numbers below (§N) refer to it. In short:
+
+* Agent sessions push their own **registered** branch (``register``). The
+  registry lives in the workspace record store, ``.repro/records``, as
+  ``landing/<repo>/branches/<branch>.toml``.
+* One queue (``run``) collects the branches whose tip moved, checks R1–R3
+  (§2), and merges up to ``batch_max`` of them onto the ``agents`` tip, one
+  ``--no-ff`` merge per branch (§3.2).
+* It gates the result the only faithful way: as the pre-push hook of its own
+  ``git push`` of the batch tip to ``agents`` (§3.3). The hook set is the
+  repository's, unchanged. In agent-harbor that is the
+  ``scripts/hooks/clippy-push-gate.py`` rules of issue #688, which skip only
+  when a tree's lint inputs are provably unchanged. The checkout is reused,
+  so its target directory stays warm at the tip.
+* The push is never forced. It lands only if ``agents`` is still where the
+  batch was merged onto, so two queue instances can never land a tree no
+  gate saw (§3.4). A lost race is retried, not bounced.
+* A red batch is attributed by diagnostics, or landed one candidate at a
+  time (§3.5). Whatever cannot land is **bounced** to the session that wrote
+  it: a record in the store plus a message (§5).
+
+Everything durable lives either in git or in the store. The local state file
+only carries what lets a restarted queue finish or abandon the batch it had
+in flight, and the arrival order of candidates.
+
+Usage::
+
+    land_queue.py register --branch B --session HOST:WINDOW@MANAGER [--store DIR]
+    land_queue.py close --branch B [--store DIR]
+    land_queue.py status [--branch B] [--store DIR]
+    land_queue.py run --checkout DIR --store DIR [--once] [options]
+    land_queue.py pre-push-check            # from the pre-push hook (prek)
+
+The module is also a library: ``Queue`` takes a ``Config`` and has no global
+state, so tests and other tools drive it directly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+#: The branch the queue lands on, and the only push destination the
+#: whole-workspace gate still runs for on a session's host (§1).
+TARGET = "agents"
+REPO = "agent-harbor"
+
+# -- reasons a snapshot bounces (§5) -------------------------------------------
+CONFLICT = "conflict"
+RED = "red"
+GATE_TIMEOUT = "gate-timeout"
+UNPUBLISHED_PIN = "unpublished-pin"
+R1 = "R1"
+R2 = "R2"
+R3 = "R3"
+
+_ZERO_OID = re.compile(r"^0+$")
+
+
+class LandQueueError(Exception):
+    """A step that cannot go on (a git command failed, a record is malformed)."""
+
+
+# ==============================================================================
+# git
+# ==============================================================================
+
+
+def git(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    timeout: float = 120,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Runs git in ``cwd``. Raises ``LandQueueError`` on failure when ``check``."""
+
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+            input=input_text if input_text is not None else "",
+        )
+    except subprocess.TimeoutExpired as error:
+        raise LandQueueError(f"git {' '.join(args)} timed out after {timeout:.0f} s in {cwd}") from error
+    if check and result.returncode != 0:
+        raise LandQueueError(
+            f"git {' '.join(args)} failed ({result.returncode}) in {cwd}:\n{result.stderr.strip()}"
+        )
+    return result
+
+
+def git_out(cwd: Path, *args: str, timeout: float = 120) -> str:
+    return git(cwd, *args, timeout=timeout).stdout.strip()
+
+
+def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    return git(cwd, "merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
+
+
+def has_commit(cwd: Path, sha: str) -> bool:
+    return git(cwd, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
+
+
+def remote_heads(cwd: Path, remote: str, branches: Iterable[str], timeout: float = 120) -> dict[str, str]:
+    """The current tip of each named branch on ``remote`` (absent branches are left out).
+
+    ``git ls-remote`` matches a pattern against the END of a ref name, so
+    ``agents`` would also match ``refs/heads/x/agents``; only exact names count.
+    """
+
+    names = [f"refs/heads/{b}" for b in branches]
+    if not names:
+        return {}
+    listed = git(cwd, "ls-remote", "--", remote, *names, timeout=timeout).stdout
+    wanted = set(names)
+    heads: dict[str, str] = {}
+    for line in listed.splitlines():
+        sha, _, name = line.partition("\t")
+        if name in wanted:
+            heads[name.removeprefix("refs/heads/")] = sha
+    return heads
+
+
+# ==============================================================================
+# The record store (§1, §5): registry and bounce records
+# ==============================================================================
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(text: str | None) -> float | None:
+    """The epoch seconds of an ``_iso`` stamp; None for a missing or malformed one."""
+
+    if not text:
+        return None
+    try:
+        return _dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    # json.dumps produces a valid TOML basic string for any str (TOML basic
+    # strings use the same escapes), https://toml.io/en/v1.0.0#string
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def dump_toml(table: dict[str, object]) -> str:
+    """A flat TOML table (string, int and bool values), keys in order; ``None`` values omitted."""
+
+    return "".join(f"{key} = {_toml_value(value)}\n" for key, value in table.items() if value is not None)
+
+
+@dataclass
+class Registration:
+    """One registered branch (§1). ``last_landed*`` are written by the queue only."""
+
+    repo: str
+    branch: str
+    session: str
+    target: str = TARGET
+    state: str = "active"
+    registered_at: str = ""
+    registered_by: str = ""
+    last_landed_snapshot: str | None = None
+    last_landed_merge: str | None = None
+    last_landed_at: str | None = None
+
+    def to_toml(self) -> str:
+        return dump_toml({"schema": "agent-harbor.landing.branch.v1", **dataclasses.asdict(self)})
+
+    @classmethod
+    def from_toml(cls, text: str) -> "Registration":
+        data = tomllib.loads(text)
+        data.pop("schema", None)
+        known = {f.name for f in dataclasses.fields(cls)}
+        try:
+            return cls(**{k: v for k, v in data.items() if k in known})
+        except TypeError as error:
+            raise LandQueueError(f"malformed registration: {error}") from error
+
+
+#: The hold refs (§3.9): ``<prefix><instance>/<started>-<expires>``, Unix seconds.
+HOLD_PREFIX = "refs/landing/hold/"
+#: A hold push must finish well inside the hold's 3-minute lifetime.
+HOLD_PUSH_TIMEOUT_SECONDS = 30
+
+
+@dataclass
+class GateTime:
+    """How long a landed batch took to gate (§5's landing notice)."""
+
+    last: float  # the gate run of the push that landed
+    total: float  # every gate run of the batch, lost races included
+    lost: int  # pushes lost to a moved agents before it landed
+
+
+def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
+    """The notice a session gets when its snapshot lands (§5)."""
+
+    merge = m.merge[:12]
+    where = f"Its merge: {merge}" + ("." if m.merge == tip else f", below the batch tip {tip[:12]}.")
+    if gate is None:
+        timing = "Gate: not measured (the landing was recorded after a restart)."
+    elif gate.lost:
+        races = "race" if gate.lost == 1 else "races"
+        timing = f"Gate: {gate.last:.0f} s for the landing push, {gate.total:.0f} s in all after {gate.lost} lost {races}."
+    else:
+        timing = f"Gate: {gate.last:.0f} s for the landing push."
+    return "\n".join((
+        f"landing queue: {m.candidate.branch} @ {m.candidate.sha[:12]} landed on {TARGET} in {tip[:12]}.",
+        where,
+        timing,
+        f"Before your next push, merge origin/{TARGET} into your branch: the next snapshot must contain {merge} (R2).",
+    ))
+
+
+@dataclass
+class Bounce:
+    """Why a snapshot did not land (§5)."""
+
+    branch: str
+    snapshot: str
+    reason: str
+    detail: str
+    tried_against: str
+    session: str = ""
+    log: str | None = None
+    at: str = ""
+
+    def to_toml(self) -> str:
+        return dump_toml({"schema": "agent-harbor.landing.bounce.v1", **dataclasses.asdict(self)})
+
+    def message(self) -> str:
+        head = (
+            f"landing queue: {self.branch} @ {self.snapshot[:12]} did not land on {TARGET} "
+            f"(tried against {self.tried_against[:12]}): {self.reason}."
+        )
+        advice = {
+            CONFLICT: f"Merge origin/{TARGET} into your branch, resolve, and push again.",
+            R2: f"Merge origin/{TARGET} into your branch (it must contain your last landing), then push again.",
+            R3: f"Merge a recent origin/{TARGET} into your branch, then push again.",
+            R1: "Registered branches only fast-forward: do not rebase or force-push. Push a descendant.",
+            RED: "Fix the failure on your branch and push again.",
+            GATE_TIMEOUT: "The gate did not finish twice; check the log, then push again.",
+            UNPUBLISHED_PIN: "Push the submodule commit your branch pins, then push your branch again.",
+        }.get(self.reason, "")
+        return "\n".join(part for part in (head, self.detail.strip(), advice, f"Gate log: {self.log}" if self.log else "") if part)
+
+
+def _branch_file(branch: str) -> str:
+    # A branch name may contain `/`; keep it as a path so names stay readable.
+    if branch.startswith("/") or ".." in branch.split("/"):
+        raise LandQueueError(f"not a branch name: {branch!r}")
+    return f"{branch}.toml"
+
+
+class Store:
+    """The record store checkout (``.repro/records``) and its compare-and-swap writes.
+
+    Every write is fetch, apply, commit, push; a rejected push drops the local
+    commit, re-fetches and re-applies, so concurrent writers (managers
+    registering branches, the queue, reprobuild's lock publication) never
+    overwrite each other. Reads use the checkout as it is; ``refresh`` fetches.
+    """
+
+    def __init__(self, path: Path, repo: str = REPO, remote: str = "origin", attempts: int = 6) -> None:
+        self.path = path
+        self.repo = repo
+        self.remote = remote
+        self.attempts = attempts
+
+    @property
+    def root(self) -> Path:
+        return self.path / "landing" / self.repo
+
+    def branch(self) -> str:
+        return git_out(self.path, "symbolic-ref", "--short", "HEAD")
+
+    def refresh(self) -> None:
+        git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, self.branch())
+
+    def registrations(self) -> list[Registration]:
+        base = self.root / "branches"
+        if not base.is_dir():
+            return []
+        found = []
+        for path in sorted(base.rglob("*.toml")):
+            found.append(Registration.from_toml(path.read_text(encoding="utf-8")))
+        return found
+
+    def registration(self, branch: str) -> Registration | None:
+        path = self.root / "branches" / _branch_file(branch)
+        if not path.is_file():
+            return None
+        return Registration.from_toml(path.read_text(encoding="utf-8"))
+
+    def bounce_path(self, branch: str, snapshot: str) -> Path:
+        return self.root / "bounces" / branch / f"{snapshot}.toml"
+
+    def mode(self) -> str:
+        """``queue`` or ``direct`` (§4); a missing or unreadable setting is ``direct`` (fail open)."""
+
+        path = self.root / "config.toml"
+        try:
+            mode = tomllib.loads(path.read_text(encoding="utf-8")).get("mode", "direct")
+        except (OSError, tomllib.TOMLDecodeError):
+            return "direct"
+        return mode if mode in ("queue", "direct") else "direct"
+
+    def github_app(self) -> dict | None:
+        """This repository's ``[github_app]`` setting (§6): ``app_id`` and ``installation_id``, or None.
+
+        One App, many installations: each organisation installs the Agent
+        Harbor landing-queue App on the repositories whose target branch it
+        protects, and the setting names the installation covering this one.
+        """
+
+        path = self.root / "config.toml"
+        try:
+            app = tomllib.loads(path.read_text(encoding="utf-8")).get("github_app")
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+        if not isinstance(app, dict) or not app.get("app_id") or not app.get("installation_id"):
+            return None
+        return {"app_id": str(app["app_id"]), "installation_id": str(app["installation_id"])}
+
+    def write(self, apply: Callable[[], Sequence[Path]], message: str) -> None:
+        """Runs ``apply`` (which writes files and returns their paths) and publishes them by CAS."""
+
+        branch = self.branch()
+        for attempt in range(self.attempts):
+            git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, branch)
+            paths = [str(p.relative_to(self.path)) for p in apply()]
+            if not paths:
+                return
+            git(self.path, "add", "--", *paths)
+            if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                return
+            git(self.path, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
+            pushed = git(self.path, "push", "-q", "--no-verify", self.remote, f"HEAD:refs/heads/{branch}", check=False)
+            if pushed.returncode == 0:
+                return
+            # Someone else published first: drop ours and re-apply on theirs.
+            git(self.path, "reset", "-q", "--hard", "HEAD~1")
+            time.sleep(min(0.2 * 2**attempt, 5))
+        raise LandQueueError(f"could not publish to the record store after {self.attempts} attempts: {message}")
+
+    def put_registration(self, reg: Registration, message: str) -> None:
+        def apply() -> list[Path]:
+            path = self.root / "branches" / _branch_file(reg.branch)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(reg.to_toml(), encoding="utf-8")
+            return [path]
+
+        self.write(apply, message)
+
+
+# ==============================================================================
+# Session side: register, close, status, and the pre-push check (§1)
+# ==============================================================================
+
+
+def register(store: Store, branch: str, session: str, by: str, now: float | None = None) -> Registration:
+    """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields."""
+
+    existing = store.registration(branch)
+    reg = existing or Registration(repo=store.repo, branch=branch, session=session)
+    reg.session, reg.state = session, "active"
+    reg.registered_at = _iso(now if now is not None else _now())
+    reg.registered_by = by
+    store.put_registration(reg, f"landing: register {store.repo} {branch}")
+    return reg
+
+
+def close(store: Store, branch: str) -> None:
+    reg = store.registration(branch)
+    if reg is None:
+        raise LandQueueError(f"{branch} is not registered")
+    reg.state = "closed"
+    store.put_registration(reg, f"landing: close {store.repo} {branch}")
+
+
+def _default_app_key() -> Path | None:
+    """systemd's LoadCredential= directory, where the unit puts the App key from the vault."""
+
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    key = Path(directory) / "github-app.pem" if directory else None
+    return key if key and key.is_file() else None
+
+
+def _is_counter(metric: str) -> bool:
+    """A cumulative metric (``*_total``, with or without labels), kept across restarts."""
+
+    return metric.split("{", 1)[0].endswith("_total")
+
+
+def service_unit_of(cgroup: str) -> tuple[str, str] | None:
+    """The systemd unit a process runs in, and its level, from its ``/proc/<pid>/cgroup`` text.
+
+    The level is ``user`` for a unit of a user's service manager (its cgroup
+    lies under ``user@<uid>.service``) and ``system`` otherwise: the two are
+    queried differently (``systemctl --user`` against ``systemctl``), and
+    asking the wrong one says ``inactive`` for a unit that runs. ``None``
+    when the process is in no ``.service`` (a login session's scope).
+    Format: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
+    (``/proc/<pid>/cgroup``: ``0::<path>`` on the unified hierarchy).
+    """
+
+    # The unified hierarchy's line (``0::<path>``) first; on a cgroup-v1 host
+    # systemd's own named hierarchy (``<n>:name=systemd:<path>``).
+    paths: dict[str, str] = {}
+    for line in cgroup.splitlines():
+        hierarchy, _, rest = line.partition(":")
+        controllers, _, path = rest.partition(":")
+        if hierarchy == "0" and controllers == "":
+            paths.setdefault("unified", path)
+        elif controllers == "name=systemd":
+            paths.setdefault("systemd", path)
+    path = paths.get("unified") or paths.get("systemd")
+    if not path:
+        return None
+    parts = [part for part in path.split("/") if part]
+    # The innermost ``.service``: a unit that delegates its cgroup runs in a
+    # sub-cgroup of it (``…/agent-harbor-land-queue.service/payload``). A
+    # user's service manager is itself ``user@<uid>.service``, and is the
+    # unit only when nothing inside it is.
+    services = [index for index, part in enumerate(parts) if part.endswith(".service")]
+    if not services:
+        return None
+    unit = parts[services[-1]]
+    level = "user" if any(part.startswith("user@") and part.endswith(".service") for part in parts[: services[-1]]) else "system"
+    return unit, level
+
+
+def _own_service_unit() -> tuple[str, str] | None:
+    """:func:`service_unit_of` for this process; ``None`` where ``/proc`` cannot tell."""
+
+    try:
+        return service_unit_of(Path("/proc/self/cgroup").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def _died_on_this_host(holder: str | None) -> bool:
+    """Whether a lease holder named ``<host>:<pid>`` ran on this host and is no longer running.
+
+    A restarted queue need not wait out its predecessor's heartbeat (§4). The
+    pid must be gone, or belong to a process that is not a landing queue (a
+    reused pid). A holder on another host, or one that cannot be read, is
+    left to the heartbeat.
+    """
+
+    host, _, pid = (holder or "").rpartition(":")
+    if host != socket.gethostname() or not pid.isascii() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OverflowError, ValueError):
+        return False
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    try:
+        return b"land_queue" not in cmdline.read_bytes()
+    except OSError:
+        return False  # no /proc (macOS): a live pid counts as the holder
+
+
+def notice_operation_id(kind: str, snapshot: str, message: str) -> str:
+    """A notice's stable delivery id (§5.1): the same notice always has the same id.
+
+    The hub treats a repeated id with the same text as a retry, and answers
+    409 to one with different text, so the id is bound to the text itself.
+    Short prefixes keep it within the hub's 128 characters for any hash
+    length: ``landing.<kind>.<snapshot[:16]>.<sha256(text)[:24]>``.
+    """
+
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:24]
+    return f"landing.{kind}.{snapshot[:16]}.{digest}"
+
+
+def _certainly_undelivered(said: str) -> bool:
+    """Whether a failed ``ah session prompt`` certainly delivered nothing (§5.1).
+
+    True for no transport (the server's ``structured_prompt_unavailable``
+    stop reason with the delivery ``rejected``), an unknown session
+    (``HTTP 404``) and a refused connection. Anything else (a conflict, an
+    uncertain delivery, a timeout) may hide a delivery.
+    """
+
+    if ": structured_prompt_unavailable" in said and "delivery state rejected" in said:
+        return True
+    return "(HTTP 404)" in said or "Connection refused" in said
+
+
+def _same_host(qualifier: str, host: str) -> bool:
+    """Whether a handle's qualifier names ``host``: case and any domain are ignored."""
+
+    def short(name: str) -> str:
+        return name.strip().lower().split(".", 1)[0]
+
+    return bool(qualifier.strip()) and short(qualifier) == short(host)
+
+
+def _default_daemon_socket() -> Path | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(runtime) / "agentharbor" / "daemon.sock" if runtime else None
+
+
+def _same_bounce(path: Path, bounce: "Bounce") -> bool:
+    """Whether ``path`` already records ``bounce``: the same reason against the same tip (§5.2)."""
+
+    try:
+        recorded = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return recorded.get("reason") == bounce.reason and recorded.get("tried_against") == bounce.tried_against
+
+
+def find_store(start: Path) -> Path | None:
+    """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
+
+    for directory in (start, *start.parents):
+        for name in ("records", "manifests"):
+            candidate = directory / ".repro" / name
+            if (candidate / ".git").exists():
+                return candidate
+    return None
+
+
+def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
+    """Why this push must be refused (§1), or None. Fails open when the store is absent.
+
+    1. In ``queue`` mode, a push to ``agents`` from a registered branch is
+       refused: the queue lands it.
+    2. A push of a registered branch that does not fast-forward it is refused
+       (R1): the queue lands fixed snapshots, and a rewritten history would
+       re-land or drop commits.
+    """
+
+    destination = env.get("PRE_COMMIT_REMOTE_BRANCH", "")
+    pushed, previous = env.get("PRE_COMMIT_TO_REF", ""), env.get("PRE_COMMIT_FROM_REF", "")
+    if not destination.startswith("refs/heads/") or not pushed or _ZERO_OID.match(pushed):
+        return None
+    store_path = find_store(cwd)
+    if store_path is None:
+        return None
+    store = Store(store_path, repo)
+    current = git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip()
+    try:
+        mode = store.mode()
+        current_reg = store.registration(current) if current else None
+        dest_reg = store.registration(destination.removeprefix("refs/heads/"))
+    except LandQueueError:
+        return None
+    if destination == f"refs/heads/{TARGET}" and mode == "queue" and current_reg and current_reg.state == "active":
+        return (
+            f"{current} is registered with the landing queue, which is the only writer of {TARGET}.\n"
+            f"Push your branch instead (git push origin {current}); the queue merges, gates and lands it."
+        )
+    if dest_reg and dest_reg.state == "active" and previous and not _ZERO_OID.match(previous):
+        if has_commit(cwd, previous) and not is_ancestor(cwd, previous, pushed):
+            return (
+                f"{dest_reg.branch} is registered with the landing queue and only fast-forwards (rule R1):\n"
+                f"{pushed[:12]} does not descend from {previous[:12]}. Do not rebase or force-push it;\n"
+                f"merge instead (git merge origin/{TARGET}) and push a descendant."
+            )
+    return None
+
+
+# ==============================================================================
+# The queue's identity: a GitHub App (§6)
+# ==============================================================================
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class GitHubApp:
+    """Installation access tokens for the landing-queue GitHub App.
+
+    The App is owned by the agent-harbor organisation and installable by any
+    organisation; the queue holds the App's private key (from the hub's vault)
+    and authenticates as one installation per repository. A token is minted
+    from a short JWT signed with that key, lasts an hour, and is re-minted ten
+    minutes before it expires.
+
+    - JWT: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app
+    - token: https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app
+    - git over HTTPS with it: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation
+    """
+
+    def __init__(
+        self,
+        app_id: str,
+        installation_id: str,
+        key_path: Path,
+        repositories: Sequence[str] = (),
+        api: str = "https://api.github.com",
+        clock: Callable[[], float] = _now,
+        timeout: float = 30,
+    ) -> None:
+        self.app_id, self.installation_id, self.key_path = app_id, installation_id, key_path
+        self.repositories, self.api, self.clock, self.timeout = list(repositories), api.rstrip("/"), clock, timeout
+        self._token: str | None = None
+        self._expires = 0.0
+
+    def jwt(self) -> str:
+        """An RS256 JWT for the App: issued a minute in the past (clock drift), valid nine more."""
+
+        now = int(self.clock())
+        header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        payload = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app_id}, separators=(",", ":")).encode())
+        signing_input = f"{header}.{payload}".encode()
+        try:
+            signed = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
+                input=signing_input, capture_output=True, timeout=self.timeout, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise LandQueueError(f"cannot sign the GitHub App JWT: {error}") from error
+        if signed.returncode != 0:
+            raise LandQueueError(f"cannot sign the GitHub App JWT with {self.key_path}: {signed.stderr.decode(errors='replace').strip()}")
+        return f"{header}.{payload}.{_b64url(signed.stdout)}"
+
+    def token(self) -> str:
+        if self._token and self.clock() < self._expires - 600:
+            return self._token
+        body: dict[str, object] = {"permissions": {"contents": "write"}}
+        if self.repositories:
+            body["repositories"] = self.repositories  # narrowed to what the queue writes
+        request = urllib.request.Request(
+            f"{self.api}/app/installations/{self.installation_id}/access_tokens",
+            data=json.dumps(body).encode(),
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.jwt()}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            raise LandQueueError(f"GitHub refused an installation token for installation {self.installation_id}: HTTP {error.code}") from error
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise LandQueueError(f"cannot mint an installation token: {error}") from error
+        token, expires = data.get("token"), _parse_iso(data.get("expires_at"))
+        if not token or expires is None:
+            raise LandQueueError("GitHub's installation-token response had no token or expiry")
+        self._token, self._expires = token, expires
+        return token
+
+    def git_env(self, base: dict[str, str], remote_url: str) -> dict[str, str]:
+        """``base`` plus git config that sends the token to ``remote_url`` only.
+
+        Passed as GIT_CONFIG_COUNT/KEY/VALUE (git 2.31+, https://git-scm.com/docs/git-config#ENVIRONMENT),
+        not in argv or the URL, so the token is in no process listing; the
+        ``http.<url>.extraHeader`` key scopes it to this repository, so the
+        hooks' other pushes (lock records to the record store) keep the host's
+        own credentials.
+        """
+
+        if not remote_url.startswith("https://"):
+            raise LandQueueError(f"the GitHub App pushes over HTTPS; the queue checkout's remote is {remote_url}")
+        env = dict(base)
+        index = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+        basic = base64.b64encode(f"x-access-token:{self.token()}".encode()).decode()
+        env[f"GIT_CONFIG_KEY_{index}"] = f"http.{remote_url}.extraHeader"
+        env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {basic}"
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        return env
+
+
+# ==============================================================================
+# The queue (§3, §4)
+# ==============================================================================
+
+
+@dataclass
+class Config:
+    checkout: Path
+    store: Path
+    repo: str = REPO
+    remote: str = "origin"
+    target: str = TARGET
+    batch_max: int = 4
+    max_staleness: float = 24 * 3600
+    #: The branch interval (§3.8): the least time between two landings of one
+    #: branch. ``min_interval`` is the operator's setting and the floor the
+    #: queue relaxes back to; while the queue is behind it raises the interval
+    #: (to ``interval_step`` first, then doubling, up to ``interval_max``) so
+    #: each branch lands larger pieces less often, and once it has caught up
+    #: for ``adapt_period`` it halves it again.
+    min_interval: float = 0
+    interval_step: float = 15 * 60
+    interval_max: float = 4 * 3600
+    #: Behind: more than ``behind_depth`` ready candidates (default: one full
+    #: batch, ``batch_max``) or a ready candidate older than ``behind_age``.
+    #: Caught up: at most half of each.
+    behind_depth: int | None = None
+    behind_age: float = 60 * 60
+    #: At most one raise per period, and a relax only after a period caught up.
+    adapt_period: float = 15 * 60
+    poll_seconds: float = 30
+    git_timeout: float = 120
+    gate_timeout: float = 45 * 60
+    #: The lease goes stale this long after its last renewal; it is renewed at
+    #: every step and every ``lease_renew_seconds`` while a gate runs.
+    lease_stale_seconds: float = 15 * 60
+    lease_renew_seconds: float = 5 * 60
+    use_lease: bool = True
+    instance: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
+    #: The systemd unit this instance runs as and its level (``user`` or
+    #: ``system``), published with the lease so ``land-status`` names the
+    #: level to query on the gate host. ``None`` outside a unit.
+    service_unit: tuple[str, str] | None = field(default_factory=_own_service_unit)
+    state_dir: Path | None = None
+    log_dir: Path | None = None
+    metrics_path: Path | None = None
+    #: The ``ah`` command that sends bounce and landing notices (§5.1):
+    #: ``ah session prompt [--server <hub>] <handle>``. None sends none.
+    ah: list[str] | None = None
+    #: The ``ah`` server-catalog name of the fleet hub, for sessions on other hosts.
+    hub: str | None = None
+    #: This host's name, as session handles qualify it: a session whose
+    #: handle names it is told through the host's own daemon (§5.1).
+    #: Compared without case and without a domain (``_same_host``).
+    host: str = field(default_factory=socket.gethostname)
+    #: The host's daemon control socket. Only while it exists does the queue
+    #: ask ``ah daemon status`` for the daemon's REST address; it never lets
+    #: ``ah`` start a daemon inside the service (§5.1).
+    daemon_socket: Path | None = field(default_factory=lambda: _default_daemon_socket())
+    #: argv template for the tmux fallback of a session on this host only:
+    #: {host} {window} {session} {message}. Never used for another host.
+    notify: list[str] | None = None
+    #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
+    notify_timeout: float = 60
+    #: Records a lock for the checkout's HEAD (§3.4); None skips the per-merge
+    #: records below a batch tip (the tip's record comes from the push).
+    lock_command: list[str] | None = field(default_factory=lambda: ["repro", "workspace", "lock"])
+    #: Consecutive single-candidate reds with no diagnostic in the candidate's
+    #: files before the queue suspects its gate rather than the candidates.
+    suspect_after: int = 2
+    #: How long a suspected gate pauses landing before the next attempt.
+    suspect_pause_seconds: float = 10 * 60
+    clock: Callable[[], float] = _now
+    #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
+    #: pre-push hook fail direct pushes to the target fast instead of racing.
+    hold: bool = True
+    #: A hold lapses this long after its last renewal (a dead queue blocks no one).
+    hold_ttl_seconds: float = 3 * 60
+    hold_renew_seconds: float = 60
+    #: A hold counts for at most this long; the hook enforces the same cap.
+    hold_cap_seconds: float = 30 * 60
+    #: After a hold reaches its cap, no new hold for this long: direct pushers' window.
+    hold_gap_seconds: float = 10 * 60
+    #: Environment for the gate's push and the lock command (default: inherited).
+    env: dict[str, str] | None = None
+    #: The GitHub App's private key (§6). With it, and a ``[github_app]``
+    #: setting in the store, the queue's push to the target authenticates as
+    #: the App's installation; without, as the host's own git credentials.
+    app_key: Path | None = None
+    github_api: str = "https://api.github.com"
+
+    def __post_init__(self) -> None:
+        self.state_dir = self.state_dir or self.checkout.parent / ".land-queue"
+        self.log_dir = self.log_dir or self.state_dir / "logs"
+
+
+@dataclass
+class Candidate:
+    branch: str
+    sha: str
+    session: str
+    #: When it joined the queue: first seen, or when its branch interval ran
+    #: out (§3.8), whichever is later. Arrival order and lag are read from it.
+    first_seen: float
+
+    def short(self) -> str:
+        return f"{self.branch}@{self.sha[:12]}"
+
+
+@dataclass
+class GateResult:
+    status: str  # "landed" | "red" | "lost" | "timeout"
+    output: str
+    log: Path | None
+
+
+@dataclass
+class Merged:
+    candidate: Candidate
+    merge: str
+
+
+class Queue:
+    """One instance of the landing queue. ``step`` does one collect-merge-gate-land round."""
+
+    def __init__(self, config: Config) -> None:
+        self.c = config
+        self.store = Store(config.store, config.repo)
+        self.c.state_dir.mkdir(parents=True, exist_ok=True)
+        self.c.log_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.c.state_dir / "state.json"
+        self.state = self._load_state()
+        self.metrics: dict[str, float] = {
+            "landing_gate_runs_total": 0,
+            "landing_landed_total": 0,
+            "landing_lost_races_total": 0,
+            "landing_lease_reclaims_total": 0,
+            "landing_notify_failures_total": 0,
+            "landing_interval_raises_total": 0,
+            "landing_interval_relaxes_total": 0,
+            "landing_hold_active": 0,
+            "landing_holds_total": 0,
+            "landing_hold_capped_total": 0,
+        }
+        # Counters are cumulative across restarts (§4): the state file keeps them.
+        for key, value in self.state.get("counters", {}).items():
+            if _is_counter(key) and isinstance(value, (int, float)):
+                self.metrics[key] = value
+        self.hold_ref: str | None = None
+        self.hold_base = ""
+        #: The start of the current streak of holds (§3.9): holds less than a
+        #: gap apart count as one, so the cap bounds back-to-back gates too.
+        self.hold_started = 0.0
+        self.hold_released_at: float | None = None
+        self.hold_capped_at: float | None = None
+        self.leftover_holds_checked = False
+        self.deferred = 0
+        self.last_landed_at: float | None = None
+        self.last_gate_seconds: float | None = None
+        self.queue_depth = 0
+        self.oldest_candidate_age = 0.0
+        self.suspect = 0
+        self.suspect_until = 0.0
+        self.lease_sha: str | None = None
+        self.lease_refusal = ""
+        self.lease_renewed_at = float("-inf")
+        #: When this instance started, and the depth its lease last published
+        #: (``land-status`` reads both from the lease, §4).
+        self.started_at = self.c.clock()
+        self.published_depth: int | None = None
+        self.depth_measured_at: float | None = None
+        self.app: GitHubApp | None = None
+        self.log: Callable[[str], None] = lambda m: print(f"land-queue: {m}", file=sys.stderr, flush=True)
+
+    # -- local state ----------------------------------------------------------
+
+    def _load_state(self) -> dict:
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        state.setdefault("seen", {})  # branch -> {"sha", "first_seen"}
+        state.setdefault("handled", {})  # branch -> last snapshot landed, bounced or found already in agents
+        state.setdefault("timeouts", {})  # snapshot -> gate timeouts so far
+        state.setdefault("in_flight", None)
+        state.setdefault("interval", None)  # the current branch interval (§3.8); None = min_interval
+        state.setdefault("interval_changed_at", None)
+        state.setdefault("caught_up_since", None)
+        return state
+
+    def _save_state(self) -> None:
+        if hasattr(self, "metrics"):
+            self.state["counters"] = {k: v for k, v in self.metrics.items() if _is_counter(k)}
+        fd, tmp = tempfile.mkstemp(dir=self.c.state_dir, prefix=".state-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(self.state, handle, indent=1, sort_keys=True)
+        os.replace(tmp, self.state_path)
+
+    # -- small git helpers on the checkout -----------------------------------
+
+    def _git(self, *args: str, check: bool = True, timeout: float | None = None):
+        return git(self.c.checkout, *args, check=check, timeout=timeout or self.c.git_timeout)
+
+    def _out(self, *args: str) -> str:
+        return self._git(*args).stdout.strip()
+
+    def _fetch_target(self) -> str:
+        self._git("fetch", "-q", self.c.remote, f"+refs/heads/{self.c.target}:refs/remotes/{self.c.remote}/{self.c.target}")
+        return self._out("rev-parse", f"refs/remotes/{self.c.remote}/{self.c.target}")
+
+    def _remote_target(self) -> str | None:
+        return remote_heads(self.c.checkout, self.c.remote, [self.c.target], self.c.git_timeout).get(self.c.target)
+
+    def _changed_files(self, base: str, sha: str) -> set[str]:
+        """Files the candidate changed since it diverged from ``base`` (gitlinks as their path)."""
+
+        out = self._out("diff", "--name-only", "--no-renames", f"{base}...{sha}")
+        return {line for line in out.splitlines() if line}
+
+    def _gitlinks(self, commit: str) -> set[str]:
+        out = self._git("ls-tree", "-r", "-z", "--full-tree", commit).stdout
+        return {rec.partition("\t")[2] for rec in out.split("\0") if rec.startswith("160000 ")}
+
+    def _clean_checkout(self, commit: str) -> None:
+        """Puts the checkout at ``commit``, detached and clean, submodules at its pins.
+
+        No ``git clean -x``: an in-tree target directory is ignored, and is
+        what keeps the gate warm.
+        """
+
+        self._git("merge", "--abort", check=False)
+        self._git("checkout", "-q", "--detach", "--force", commit)
+        self._git("reset", "-q", "--hard", commit)
+        self._git("clean", "-q", "-fd")
+        if self._gitlinks(commit):
+            self._git("submodule", "update", "-q", "--init", timeout=max(self.c.git_timeout, 600))
+
+    # -- lease (§4) -----------------------------------------------------------
+
+    @property
+    def _lease_ref(self) -> str:
+        return f"refs/landing/{self.c.repo}/lease"
+
+    def release_lease(self) -> None:
+        """Deletes the lease when this instance stops cleanly, so a successor takes over at once (§4).
+
+        Compare-and-swap on the lease this instance last wrote: a lease another
+        instance has taken meanwhile is left alone.
+        """
+
+        if not self.c.use_lease or not self.lease_sha:
+            return
+        lease = f"--force-with-lease={self._lease_ref}:{self.lease_sha}"
+        try:
+            pushed = git(self.c.store, "push", "-q", "--no-verify", lease, "origin", f":{self._lease_ref}",
+                         check=False, timeout=self.c.git_timeout)
+        except LandQueueError as error:
+            self.log(f"could not release the lease: {error}")
+            return
+        if pushed.returncode == 0:
+            self.log("released the lease")
+        self.lease_sha = None
+
+    def acquire_lease(self) -> bool:
+        """Takes or renews the queue lease by compare-and-swap; False when another live instance holds it.
+
+        The lease only avoids duplicated work: safety rests on the
+        non-forced push to the target (§3.4). A holder is taken over only on
+        positive proof it is gone: an expired heartbeat, or, for a holder on
+        this host, its process no longer running (a restart).
+        """
+
+        if not self.c.use_lease:
+            return True
+        # Why the last call returned False, for the caller's log line: another
+        # live holder and a failed push are different things to an operator.
+        self.lease_refusal = ""
+        if self.lease_sha and self.c.clock() - self.lease_renewed_at < self.c.lease_renew_seconds:
+            return True  # renewed recently; no round trip
+        store = self.c.store
+        listed = git(store, "ls-remote", "--", "origin", self._lease_ref, timeout=self.c.git_timeout).stdout.split()
+        current = listed[0] if listed else None
+        if current is not None and current != self.lease_sha:
+            git(store, "fetch", "-q", "origin", f"+{self._lease_ref}:{self._lease_ref}", timeout=self.c.git_timeout)
+            body = git_out(store, "log", "-1", "--format=%B", current)
+            fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+            holder, beat = fields.get("holder"), float(fields.get("heartbeat", "0") or 0)
+            alive = self.c.clock() - beat < self.c.lease_stale_seconds
+            gone_here = holder != self.c.instance and _died_on_this_host(holder)
+            if holder != self.c.instance and alive and not gone_here:
+                self.lease_refusal = f"another queue instance ({holder}) holds the lease"
+                return False
+            if holder != self.c.instance:
+                self.metrics["landing_lease_reclaims_total"] += 1
+                why = "its process on this host is gone" if gone_here else f"no heartbeat for {self.c.clock() - beat:.0f} s"
+                self.log(f"taking over the lease from {holder} ({why})")
+        # The lease is a commit of the empty tree whose message carries the holder.
+        tree = git(store, "mktree", input_text="").stdout.strip()
+        message = f"landing queue lease\n\nholder={self.c.instance}\nheartbeat={self.c.clock():.0f}\n"
+        # The queue's own health, for ``land-status`` on any host (§4).
+        message += f"started={self.started_at:.0f}\ndepth={self.queue_depth}\n"
+        if self.depth_measured_at is not None:
+            message += f"depth_at={self.depth_measured_at:.0f}\n"
+        if self.c.service_unit:
+            message += f"unit={self.c.service_unit[0]}\nlevel={self.c.service_unit[1]}\n"
+        new = git(store, "commit-tree", tree, "-m", message, env={**os.environ, **_bot_identity()}).stdout.strip()
+        lease = f"--force-with-lease={self._lease_ref}:{current or ''}"
+        pushed = git(store, "push", "-q", "--no-verify", lease, "origin", f"{new}:{self._lease_ref}", check=False, timeout=self.c.git_timeout)
+        if pushed.returncode != 0:
+            self.lease_sha = None
+            detail = (pushed.stderr or "").strip().splitlines()
+            self.lease_refusal = (
+                f"could not push the lease (git push exit {pushed.returncode}"
+                + (f": {detail[-1]}" if detail else "")
+                + "); another instance may have taken it"
+            )
+            return False
+        self.lease_sha = new
+        self.lease_renewed_at = self.c.clock()
+        self.published_depth = self.queue_depth
+        return True
+
+    # -- collect (§3.1) and eligibility (§2) ---------------------------------
+
+    def collect(self, base: str) -> tuple[list[Candidate], list[Bounce]]:
+        """The eligible candidates in arrival order (at most ``batch_max``), and the snapshots to bounce."""
+
+        self.store.refresh()
+        regs = [r for r in self.store.registrations() if r.state == "active" and r.target == self.c.target]
+        heads = remote_heads(self.c.checkout, self.c.remote, [r.branch for r in regs], self.c.git_timeout)
+        now = self.c.clock()
+        eligible: list[Candidate] = []
+        bounces: list[Bounce] = []
+        deferred = 0
+        for reg in regs:
+            sha = heads.get(reg.branch)
+            if sha is None or sha in (reg.last_landed_snapshot, self.state["handled"].get(reg.branch)):
+                continue
+            if self.store.bounce_path(reg.branch, sha).exists():
+                self.state["handled"][reg.branch] = sha
+                continue
+            seen = self.state["seen"].get(reg.branch)
+            first_seen = seen["first_seen"] if seen and seen["sha"] == sha else now
+            self.state["seen"][reg.branch] = {"sha": sha, "first_seen": first_seen}
+            self._git("fetch", "-q", self.c.remote, f"+refs/heads/{reg.branch}:refs/landing/candidates/{reg.branch}")
+            if not has_commit(self.c.checkout, sha):
+                continue  # moved between ls-remote and fetch; next round
+            if is_ancestor(self.c.checkout, sha, base):
+                self.state["handled"][reg.branch] = sha  # already in agents: nothing to land
+                continue
+            cand = Candidate(reg.branch, sha, reg.session, first_seen)
+            problem = self.eligibility(reg, sha, base)
+            if problem is not None:
+                reason, detail = problem
+                bounces.append(self._bounce(cand, reason, detail, base))
+                continue
+            # The branch interval defers, it never bounces: the snapshot (or a
+            # later one) lands once the interval since the last landing is up,
+            # and it queues from then, so a deferral is not counted as lag.
+            landed_at = _parse_iso(reg.last_landed_at)
+            cand.first_seen = max(first_seen, landed_at + self.interval) if landed_at is not None else first_seen
+            if cand.first_seen > now:
+                deferred += 1
+                continue
+            eligible.append(cand)
+        eligible.sort(key=lambda c: (c.first_seen, c.branch))
+        self.queue_depth = len(eligible)
+        self.depth_measured_at = now
+        self.deferred = deferred
+        self.oldest_candidate_age = now - eligible[0].first_seen if eligible else 0.0
+        self.adapt_interval()
+        return eligible[: self.c.batch_max], bounces
+
+    # -- identity (§6) ------------------------------------------------------------
+
+    def push_env(self) -> dict[str, str] | None:
+        """The gate push's environment: the App installation's token when one is configured."""
+
+        setting = self.store.github_app()
+        if setting is None or self.c.app_key is None:
+            if setting is not None:
+                self.log("the store names a GitHub App but the queue has no --app-key: pushing with the host's credentials")
+            return self.c.env
+        if self.app is None or (self.app.app_id, self.app.installation_id) != (setting["app_id"], setting["installation_id"]):
+            self.app = GitHubApp(setting["app_id"], setting["installation_id"], self.c.app_key, [self.c.repo], self.c.github_api, self.c.clock)
+        url = self._out("remote", "get-url", self.c.remote)
+        return self.app.git_env(self.c.env if self.c.env is not None else dict(os.environ), url)
+
+    # -- the branch interval (§3.8) ----------------------------------------------
+
+    @property
+    def interval(self) -> float:
+        current = self.state.get("interval")
+        return self.c.min_interval if current is None else max(float(current), self.c.min_interval)
+
+    def adapt_interval(self) -> None:
+        """Raises the branch interval while the queue is behind, relaxes it once caught up.
+
+        Reads the depth and age ``collect`` just measured, over ready
+        candidates only: raising the interval defers candidates, and counting
+        those would make the raise look like more lag and feed itself.
+        """
+
+        now = self.c.clock()
+        depth_limit = self.c.behind_depth if self.c.behind_depth is not None else self.c.batch_max
+        behind = self.queue_depth > depth_limit or self.oldest_candidate_age > self.c.behind_age
+        caught_up = self.queue_depth <= depth_limit // 2 and self.oldest_candidate_age <= self.c.behind_age / 2
+        changed_at = self.state.get("interval_changed_at")
+        settled = changed_at is None or now - changed_at >= self.c.adapt_period
+        current = self.interval
+        if not caught_up:
+            self.state["caught_up_since"] = None
+        if behind and settled and current < self.c.interval_max:
+            raised = min(self.c.interval_max, max(current * 2, self.c.interval_step, self.c.min_interval))
+            self._set_interval(raised, now, "behind", "landing_interval_raises_total")
+        elif caught_up and current > self.c.min_interval:
+            since = self.state.get("caught_up_since")
+            if since is None:
+                self.state["caught_up_since"] = now
+            elif now - since >= self.c.adapt_period and settled:
+                relaxed = current / 2
+                if relaxed < max(self.c.interval_step, self.c.min_interval):
+                    relaxed = self.c.min_interval
+                self._set_interval(relaxed, now, "caught up", "landing_interval_relaxes_total")
+                self.state["caught_up_since"] = now
+
+    def _set_interval(self, value: float, now: float, why: str, counter: str) -> None:
+        self.log(
+            f"{why} (depth {self.queue_depth}, oldest {self.oldest_candidate_age / 60:.0f} min): "
+            f"branch interval {self.interval / 60:.0f} -> {value / 60:.0f} min"
+        )
+        self.state["interval"] = value
+        self.state["interval_changed_at"] = now
+        self.metrics[counter] += 1
+
+    def eligibility(self, reg: Registration, sha: str, base: str) -> tuple[str, str] | None:
+        """(reason, detail) when the snapshot breaks R1, R2 or R3, else None."""
+
+        previous = [p for p in (reg.last_landed_snapshot, self.state["handled"].get(reg.branch)) if p]
+        for prev in previous:
+            if has_commit(self.c.checkout, prev) and not is_ancestor(self.c.checkout, prev, sha):
+                return R1, f"{sha[:12]} does not descend from the previous snapshot {prev[:12]} (rebased or force-pushed)."
+        if reg.last_landed_merge:
+            if not has_commit(self.c.checkout, reg.last_landed_merge) or not is_ancestor(
+                self.c.checkout, reg.last_landed_merge, sha
+            ):
+                return R2, f"it does not contain {reg.last_landed_merge[:12]}, the {self.c.target} merge that landed your last snapshot."
+            return None
+        merge_base = self._git("merge-base", sha, base, check=False).stdout.strip()
+        if not merge_base:
+            return R3, f"it shares no history with {self.c.target}."
+        stamp = float(self._out("log", "-1", "--format=%ct", merge_base))
+        age = self.c.clock() - stamp
+        if age > self.c.max_staleness:
+            return R3, (
+                f"its newest {self.c.target} commit ({merge_base[:12]}) is {age / 3600:.1f} h old; "
+                f"a first landing needs one under {self.c.max_staleness / 3600:.0f} h."
+            )
+        return None
+
+    # -- merge (§3.2) -----------------------------------------------------------
+
+    def merge_batch(self, base: str, candidates: Sequence[Candidate]) -> tuple[list[Merged], list[Bounce]]:
+        """Merges ``candidates`` onto ``base`` in order; returns what merged and what bounced."""
+
+        self._clean_checkout(base)
+        merged: list[Merged] = []
+        bounces: list[Bounce] = []
+        for cand in candidates:
+            before = self._out("rev-parse", "HEAD")
+            if is_ancestor(self.c.checkout, cand.sha, before):
+                # Another instance landed it meanwhile (a merge of an ancestor
+                # would make no commit, and the batch would "land" the base).
+                self.state["handled"][cand.branch] = cand.sha
+                continue
+            message = (
+                f"Merge {cand.branch} ({cand.sha[:12]}) into {self.c.target}\n\n"
+                f"Landed by the landing queue for session {cand.session}.\n\n"
+                f"Landing-Branch: {cand.branch}\nLanding-Snapshot: {cand.sha}\n"
+            )
+            result = self._git("merge", "-q", "--no-ff", "--no-verify", "-m", message, cand.sha, check=False)
+            if result.returncode != 0:
+                conflicts = self._out("diff", "--name-only", "--diff-filter=U").splitlines()
+                self._git("merge", "--abort", check=False)
+                self._git("reset", "-q", "--hard", before)
+                detail = "Conflicting paths:\n" + "\n".join(f"  {p}" for p in conflicts) if conflicts else result.stderr.strip()
+                bounces.append(self._bounce(cand, CONFLICT, detail, base))
+                continue
+            moved = sorted(self._gitlinks("HEAD") & self._changed_files(before, "HEAD"))
+            if moved:
+                update = self._git("submodule", "update", "-q", "--init", "--", *moved, check=False, timeout=max(self.c.git_timeout, 600))
+                if update.returncode != 0:
+                    self._git("reset", "-q", "--hard", before)
+                    self._git("submodule", "update", "-q", "--init", "--", *moved, check=False, timeout=max(self.c.git_timeout, 600))
+                    bounces.append(self._bounce(cand, UNPUBLISHED_PIN, f"Cannot check out the pin of {', '.join(moved)}:\n{update.stderr.strip()}", base))
+                    continue
+            merged.append(Merged(cand, self._out("rev-parse", "HEAD")))
+        return merged, bounces
+
+    # -- gate (§3.3) and land (§3.4) -------------------------------------------
+
+    def gate_push(self, base: str, tip: str) -> GateResult:
+        """Pushes ``tip`` to the target with the real pre-push hooks: the gate and the CAS in one.
+
+        The push is not forced, so git lands it only if the target is still
+        ``base``. A refusal while the target moved is a lost race, not a red.
+        """
+
+        self.metrics["landing_gate_runs_total"] += 1
+        log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}.log"
+        started = time.monotonic()
+        env = self.push_env()
+        # The hook lets the holder's own push through its hold (§3.9).
+        env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
+        self.take_hold(base)
+        try:
+            process, timed_out = self._run_gate(tip, log, env, started)
+        finally:
+            self.release_hold()
+        self.last_gate_seconds = time.monotonic() - started
+        output = log.read_text(encoding="utf-8", errors="replace")
+        if process.returncode == 0 and not timed_out:
+            return GateResult("landed", output, log)
+        now = self._remote_target()
+        if now == tip:
+            return GateResult("landed", output, log)
+        if now != base:
+            self.metrics["landing_lost_races_total"] += 1
+            return GateResult("lost", output, log)
+        return GateResult("timeout" if timed_out else "red", output, log)
+
+    def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
+        """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
+
+        with open(log, "w", encoding="utf-8") as handle:
+            process = subprocess.Popen(
+                ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"],
+                cwd=self.c.checkout,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            timed_out = False
+            next_renew = time.monotonic() + self.c.lease_renew_seconds
+            next_hold = time.monotonic() + self.c.hold_renew_seconds
+            while process.poll() is None:
+                if time.monotonic() - started > self.c.gate_timeout:
+                    timed_out = True
+                    _kill_group(process)
+                    break
+                if time.monotonic() >= next_renew:
+                    next_renew = time.monotonic() + self.c.lease_renew_seconds
+                    try:
+                        self.acquire_lease()
+                    except LandQueueError as error:
+                        self.log(f"lease renewal failed: {error}")
+                if time.monotonic() >= next_hold:
+                    next_hold = time.monotonic() + self.c.hold_renew_seconds
+                    self.renew_hold()
+                _watchdog_ping()
+                time.sleep(0.2)
+        return process, timed_out
+
+    # -- the hold (§3.9) ---------------------------------------------------------
+
+    @property
+    def hold_instance(self) -> str:
+        """This queue's name in its hold refs: the instance's host part, as a valid ref component.
+
+        The default instance is ``<host>:<pid>``; the pid is left out so that a
+        restarted queue recognises the holds of the run before it.
+        """
+
+        return re.sub(r"[^A-Za-z0-9._-]", "-", self.c.instance.split(":")[0]) or "queue"
+
+    def _hold_ref(self, started: float, expires: float) -> str:
+        return f"{HOLD_PREFIX}{self.hold_instance}/{int(started)}-{int(expires)}"
+
+    def _push_hold_refs(self, *refspecs: str) -> bool:
+        """Creates or deletes hold refs in one atomic push, without hooks: they are not branches."""
+
+        try:
+            env = self.push_env()
+            pushed = subprocess.run(
+                ["git", "push", "--no-verify", "--atomic", "--porcelain", self.c.remote, *refspecs],
+                cwd=self.c.checkout, env=env, capture_output=True, text=True, timeout=HOLD_PUSH_TIMEOUT_SECONDS, check=False,
+            )
+        except (LandQueueError, OSError, subprocess.TimeoutExpired) as error:
+            # Best effort: the gate goes on without a hold, as before §3.9.
+            self.log(f"hold: push of {' '.join(refspecs)} failed: {error}")
+            return False
+        if pushed.returncode != 0:
+            self.log(f"hold: push of {' '.join(refspecs)} failed: {pushed.stderr.strip()[-300:]}")
+        return pushed.returncode == 0
+
+    def take_hold(self, base: str) -> None:
+        """Holds the target while a gate runs (§3.9); a failed hold only means racing as before."""
+
+        if not self.c.hold:
+            return
+        now = self.c.clock()
+        if self.hold_capped_at is not None and now < self.hold_capped_at + self.c.hold_gap_seconds:
+            self.log("hold: inside the gap after a capped hold; gating without one")
+            return
+        # A hold taken within a gap of the last one continues its streak.
+        streak = self.hold_released_at is not None and now < self.hold_released_at + self.c.hold_gap_seconds
+        started = self.hold_started if streak else now
+        if now >= started + self.c.hold_cap_seconds:
+            self._capped(now)
+            return
+        ref = self._hold_ref(started, min(now + self.c.hold_ttl_seconds, started + self.c.hold_cap_seconds))
+        if self._push_hold_refs(f"{base}:{ref}"):
+            self.hold_ref, self.hold_started, self.hold_base = ref, started, base
+            self.metrics["landing_holds_total"] += 1
+            self.metrics["landing_hold_active"] = 1
+
+    def _capped(self, now: float) -> None:
+        self.log(f"hold: its streak reached the cap of {self.c.hold_cap_seconds / 60:.0f} min; "
+                 f"no hold for {self.c.hold_gap_seconds / 60:.0f} min")
+        self.release_hold()
+        self.hold_capped_at, self.hold_released_at = now, None
+        self.metrics["landing_hold_capped_total"] += 1
+
+    def renew_hold(self) -> None:
+        """Moves the hold's expiry forward, or releases it at its cap."""
+
+        if self.hold_ref is None:
+            return
+        now = self.c.clock()
+        if now >= self.hold_started + self.c.hold_cap_seconds:
+            self._capped(now)
+            return
+        expires = min(now + self.c.hold_ttl_seconds, self.hold_started + self.c.hold_cap_seconds)
+        renewed = self._hold_ref(self.hold_started, expires)
+        if renewed == self.hold_ref:
+            return
+        if self._push_hold_refs(f"{self.hold_base}:{renewed}", f":{self.hold_ref}"):
+            self.hold_ref = renewed
+            return
+        # The push may have reached the remote before it failed here: start
+        # over from what the remote has, so later renewals do not keep failing
+        # on a ref that is gone.
+        present = self._own_holds()
+        if present is not None and self._push_hold_refs(f"{self.hold_base}:{renewed}", *(f":{r}" for r in present if r != renewed)):
+            self.hold_ref = renewed
+
+    def release_hold(self) -> None:
+        """Deletes this queue's hold; if that fails, deletes whatever holds of its name the remote has."""
+
+        if self.hold_ref is None:
+            return
+        ref, self.hold_ref = self.hold_ref, None
+        self.metrics["landing_hold_active"] = 0
+        self.hold_released_at = self.c.clock()
+        if not self._push_hold_refs(f":{ref}"):
+            present = self._own_holds()
+            if present:
+                self._push_hold_refs(*(f":{r}" for r in present))  # else it lapses at its expiry
+
+    def _own_holds(self) -> list[str] | None:
+        """The hold refs of this queue's name on the remote, or None if they cannot be listed."""
+
+        try:
+            listed = self._git("ls-remote", self.c.remote, f"{HOLD_PREFIX}{self.hold_instance}/*", check=False,
+                               timeout=HOLD_PUSH_TIMEOUT_SECONDS)
+        except LandQueueError as error:
+            self.log(f"hold: cannot list the holds: {error}")
+            return None
+        if listed.returncode != 0:
+            return None
+        refs = [line.split("\t", 1)[1] for line in listed.stdout.splitlines() if "\t" in line]
+        return [r for r in refs if r.startswith(f"{HOLD_PREFIX}{self.hold_instance}/")]
+
+    def release_leftover_holds(self) -> bool:
+        """Deletes the holds a previous run of this queue left on the remote (§3.9).
+
+        False when the remote could not be listed, so the next round tries again;
+        a leftover lapses within ``hold_ttl_seconds`` meanwhile.
+        """
+
+        if not self.c.hold:
+            return True
+        mine = self._own_holds()
+        if mine is None:
+            return False  # tried again next round
+        if mine:
+            self.log(f"hold: deleting {len(mine)} hold(s) left by a previous run")
+            self._push_hold_refs(*(f":{r}" for r in mine))
+        return True
+
+    def attribute(self, base: str, merged: Sequence[Merged], output: str) -> Merged | None:
+        """The one candidate owning every diagnostic location, if there is exactly one (§3.5)."""
+
+        locations = diagnostic_paths(output)
+        if not locations:
+            return None
+        owners_of: dict[str, set[int]] = {}
+        changed = [self._changed_files(base, m.candidate.sha) for m in merged]
+        for loc in locations:
+            owners = {i for i, files in enumerate(changed) if _owned(loc, files)}
+            owners_of[loc] = owners
+        culprits = {next(iter(o)) for o in owners_of.values() if len(o) == 1}
+        if len(culprits) == 1 and all(len(o) == 1 for o in owners_of.values()):
+            return merged[culprits.pop()]
+        return None
+
+    # -- records after a landing (§3.4, §3.6) ----------------------------------
+
+    def record_landed(self, merged: Sequence[Merged], tip: str, gate: GateTime | None = None) -> None:
+        """Records a landed batch in the registry, then tells each session (§5).
+
+        ``gate`` is None for a batch a previous run landed and this one
+        recovers (§4): its gate time was not kept.
+        """
+
+        now_iso = _iso(self.c.clock())
+        fresh: list[Merged] = []
+
+        def apply() -> list[Path]:
+            # Inside the store's compare-and-swap, re-run on every retry: a
+            # landing whose registration already names this snapshot and
+            # merge was recorded by another instance (a failover) or by the
+            # run before a restart, and is not counted or announced again (§5.2).
+            fresh.clear()
+            paths = []
+            for m in merged:
+                reg = self.store.registration(m.candidate.branch)
+                if reg is None:
+                    fresh.append(m)
+                    continue
+                if (reg.last_landed_snapshot, reg.last_landed_merge) == (m.candidate.sha, m.merge):
+                    continue
+                reg.last_landed_snapshot, reg.last_landed_merge, reg.last_landed_at = m.candidate.sha, m.merge, now_iso
+                path = self.store.root / "branches" / _branch_file(reg.branch)
+                path.write_text(reg.to_toml(), encoding="utf-8")
+                paths.append(path)
+                fresh.append(m)
+            return paths
+
+        names = ", ".join(m.candidate.short() for m in merged)
+        self.store.write(apply, f"landing: {self.c.repo} landed {names} as {tip[:12]}")
+        for m in merged:
+            self.state["handled"][m.candidate.branch] = m.candidate.sha
+        if len(fresh) < len(merged):
+            self.log(f"{tip[:12]} was already recorded for " + ", ".join(m.candidate.short() for m in merged if m not in fresh) + "; not counted or announced again")
+        self.metrics["landing_landed_total"] += len(fresh)
+        self.last_landed_at = self.c.clock()
+        self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
+        for m in fresh:
+            self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}",
+                       "landed", m.candidate.sha)
+
+    def workspace_root(self) -> Path:
+        """The reprobuild workspace that holds the queue's checkout and record store.
+
+        ``repro workspace lock`` reads ``.repro/workspace-state.toml`` from its
+        working directory and does not search upward, so it runs here, not in
+        the checkout. The store is ``<workspace>/.repro/records``.
+        """
+
+        store = Path(self.c.store)
+        return store.parent.parent if store.parent.name == ".repro" else self.c.checkout.parent
+
+    def _lock_merges(self, merges: Sequence[str], tip: str) -> None:
+        """A lock record for each merge below the batch tip (the push recorded the tip).
+
+        Checking a merge out rewrites the files that differ from the tip; their
+        mtimes are put back afterwards, since their content is the tip's again,
+        so the target directory stays warm (cargo compares mtimes).
+        """
+
+        if not merges or not self.c.lock_command:
+            return
+        for merge in merges:
+            differing = self._out("diff", "--name-only", "--no-renames", merge, tip).splitlines()
+            stamps = {}
+            for rel in differing:
+                path = self.c.checkout / rel
+                if path.is_file() and not path.is_symlink():
+                    stat = path.stat()
+                    stamps[path] = (stat.st_atime_ns, stat.st_mtime_ns)
+            try:
+                self._git("checkout", "-q", "--detach", merge)
+                locked = subprocess.run(
+                    self.c.lock_command, cwd=self.workspace_root(), env=self.c.env, capture_output=True, text=True, timeout=600, check=False
+                )
+                if locked.returncode != 0:
+                    self.log(f"lock record for {merge[:12]} failed: {locked.stderr.strip()[-400:]}")
+            finally:
+                self._git("checkout", "-q", "--detach", tip)
+                for path, (atime, mtime) in stamps.items():
+                    if path.is_file():
+                        os.utime(path, ns=(atime, mtime))
+
+    # -- bounces (§5) -----------------------------------------------------------
+
+    def _bounce(self, cand: Candidate, reason: str, detail: str, against: str, log: Path | None = None) -> Bounce:
+        return Bounce(
+            branch=cand.branch,
+            snapshot=cand.sha,
+            reason=reason,
+            detail=detail,
+            tried_against=against,
+            session=cand.session,
+            log=str(log) if log else None,
+            at=_iso(self.c.clock()),
+        )
+
+    def publish_bounces(self, bounces: Sequence[Bounce]) -> None:
+        if not bounces:
+            return
+
+        fresh: list[Bounce] = []
+
+        def apply() -> list[Path]:
+            # Inside the store's compare-and-swap, re-run on every retry: a
+            # bounce another instance already published (same snapshot,
+            # reason and tip) is not written, counted or sent again (§5.2).
+            fresh.clear()
+            paths = []
+            for b in bounces:
+                path = self.store.bounce_path(b.branch, b.snapshot)
+                if _same_bounce(path, b):
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(b.to_toml(), encoding="utf-8")
+                paths.append(path)
+                fresh.append(b)
+            return paths
+
+        self.store.write(apply, f"landing: {self.c.repo} bounced " + ", ".join(f"{b.branch}@{b.snapshot[:12]} ({b.reason})" for b in bounces))
+        for b in bounces:
+            self.state["handled"][b.branch] = b.snapshot
+        for b in fresh:
+            key = f'landing_bounces_total{{reason="{b.reason}"}}'
+            self.metrics[key] = self.metrics.get(key, 0) + 1
+            self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot)
+        for b in bounces:
+            if b not in fresh:
+                self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
+        self._save_state()
+
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> None:
+        """Sends ``message`` to the session a registration names, by its handle (§5.1).
+
+        The registration's ``session`` starts with the session's handle,
+        ``<host>:<window>@<manager>``. A session on another host is reached
+        through the fleet hub (``ah session prompt --server <hub>``), one on
+        this host through the host's running daemon, falling back to its tmux
+        window only when no daemon can take it. Nothing goes over SSH. The
+        delivery id is :func:`notice_operation_id`, so the same notice sent
+        twice is one delivery at the hub. A failure of any kind is counted
+        and logged and never raised: the outcome the notice reports stands.
+        """
+
+        if not session or (self.c.ah is None and self.c.notify is None):
+            return
+        address = session.split()[0]
+        failures: list[str] = []
+        try:
+            ok = self._deliver(address, message, notice_operation_id(kind, snapshot, message), failures)
+        except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
+            failures.append(f"{type(error).__name__}: {error}")
+            ok = False
+        if not ok:
+            self.metrics["landing_notify_failures_total"] += 1
+            self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
+
+    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> bool:
+        host, _, window = address.partition(":")
+        local = _same_host(host, self.c.host)
+        if not local:
+            if self.c.ah is None:
+                return False
+            if not self.c.hub:
+                failures.append("no --hub is configured for a session on another host")
+                return False
+            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures) == "ok"
+        outcome = "unreachable"
+        if self.c.ah is not None:
+            base = self._daemon_base_url(failures)
+            if base:
+                outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
+        if outcome == "ok":
+            return True
+        # tmux only when the daemon certainly did not take it: no daemon, one
+        # that does not answer or does not know the session, or one with no
+        # transport to it. A conflict, an uncertain delivery or a timeout may
+        # hide a delivery, and typing it again would send it twice (§5.1).
+        if outcome != "unreachable" or not self.c.notify or not window:
+            return False
+        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
+        return self._run_notifier(argv, failures)[0]
+
+    def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
+                failures: list[str]) -> str:
+        """One ``ah session prompt``: "ok", "unreachable" (certainly not delivered) or "failed".
+
+        ``before`` holds ``ah``'s global options (``--api-base-url``),
+        ``after`` the subcommand's own (``--server`` is not global).
+        """
+
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="land-queue-notice-", suffix=".txt") as notice:
+            notice.write(message)
+            notice.flush()
+            ok, said = self._run_notifier([*self.c.ah, *before, "session", "prompt", *after, address,
+                                           "--message-file", notice.name, "--operation-id", operation_id], failures)
+        if ok:
+            return "ok"
+        return "unreachable" if _certainly_undelivered(said) else "failed"
+
+    def _daemon_base_url(self, failures: list[str]) -> str | None:
+        """The REST base URL of this host's running daemon, or None when none is running."""
+
+        if self.c.daemon_socket is None or not self.c.daemon_socket.exists():
+            failures.append("no daemon is running on this host")
+            return None
+        ok, said = self._run_notifier([*self.c.ah, "daemon", "status"], failures)
+        rest = re.search(r"^rest=(\S+)$", said, re.M) if ok else None
+        if not rest:
+            failures.append("ah daemon status names no REST address")
+            return None
+        return f"http://{rest.group(1)}"
+
+    def _run_notifier(self, argv: list[str], failures: list[str]) -> tuple[bool, str]:
+        """Runs one notice command: whether it exited 0, and what it printed. Why it failed goes to ``failures``."""
+
+        name = Path(argv[0]).name
+        try:
+            sent = subprocess.run(argv, capture_output=True, text=True, timeout=self.c.notify_timeout, check=False)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name} did not answer in {self.c.notify_timeout:.0f} s")
+            return False, ""
+        except (OSError, ValueError) as error:  # ValueError: a NUL byte in an argument
+            failures.append(f"{name}: {error}")
+            return False, ""
+        said = (sent.stdout or "") + (sent.stderr or "")
+        if sent.returncode != 0:
+            lines = said.strip().splitlines()
+            failures.append(f"{name} exited {sent.returncode}" + (f": {lines[-1][:300]}" if lines else ""))
+            return False, said
+        return True, said
+
+    # -- the loop ---------------------------------------------------------------
+
+    def recover(self) -> None:
+        """Finishes or abandons the batch a previous run had in flight (§4). Never pushes."""
+
+        flight = self.state.get("in_flight")
+        if not flight:
+            return
+        tip = self._remote_target()
+        if tip == flight["tip"]:
+            self.log(f"the batch in flight landed as {tip[:12]} before the restart; recording it")
+            merged = [Merged(Candidate(m["branch"], m["sha"], m.get("session", ""), 0), m["merge"]) for m in flight["merged"]]
+            self.record_landed(merged, tip)
+        else:
+            self.log("abandoning the batch in flight before the restart; its candidates are collected again")
+        self.state["in_flight"] = None
+        self._save_state()
+
+    def land(self, candidates: Sequence[Candidate], retries: int = 3) -> None:
+        """Merges, gates and lands ``candidates``; bounces or splits on red (§3.2–§3.5)."""
+
+        gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
+        for _ in range(retries):
+            base = self._fetch_target()
+            merged, bounces = self.merge_batch(base, candidates)
+            self.publish_bounces(bounces)
+            if not merged:
+                return
+            tip = merged[-1].merge
+            self.state["in_flight"] = {
+                "base": base,
+                "tip": tip,
+                "merged": [{"branch": m.candidate.branch, "sha": m.candidate.sha, "session": m.candidate.session, "merge": m.merge} for m in merged],
+            }
+            self._save_state()
+            self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
+            result = self.gate_push(base, tip)
+            gated += self.last_gate_seconds or 0.0
+            self.state["in_flight"] = None
+            self._save_state()
+            if result.status == "landed":
+                self.log(f"landed {tip[:12]} on {self.c.target}")
+                self.suspect = 0
+                self.record_landed(merged, tip, GateTime(self.last_gate_seconds or 0.0, gated, lost))
+                return
+            if result.status == "lost":
+                lost += 1
+                self.log(f"{self.c.target} moved during the gate; merging again onto the new tip")
+                candidates = self._retry_candidates([m.candidate for m in merged])
+                continue
+            self._on_red(base, merged, result)
+            return
+        self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def _retry_candidates(self, batch: Sequence[Candidate]) -> list[Candidate]:
+        """The batch to merge again after a lost race: this one, plus what arrived meanwhile.
+
+        A retry collects again (§3.1) on the new tip, so a branch pushed during
+        the gate joins it rather than waiting behind a batch that keeps losing
+        (fm-mgr, 2026-11-16). The batch keeps its candidates first; a branch
+        with a newer tip takes the newer snapshot; new branches follow in
+        arrival order, up to ``batch_max``. Snapshots the new collection
+        bounces are published, and dropped from the batch.
+        """
+
+        fresh, bounces = self.collect(self._fetch_target())
+        self.publish_bounces(bounces)
+        bounced = {b.branch for b in bounces}
+        newest = {c.branch: c for c in fresh}
+        kept = [newest.get(c.branch, c) for c in batch if c.branch not in bounced]
+        joined = [c for c in fresh if c.branch not in {k.branch for k in kept}]
+        retry = (kept + joined)[: max(self.c.batch_max, len(kept))]
+        if joined and len(retry) > len(kept):
+            self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
+        return retry
+
+    def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
+        if len(merged) == 1:
+            cand = merged[0].candidate
+            if result.status == "timeout":
+                count = self.state["timeouts"].get(cand.sha, 0) + 1
+                self.state["timeouts"][cand.sha] = count
+                self._save_state()
+                if count < 2:
+                    self.log(f"the gate timed out for {cand.short()}; it is tried once more")
+                    return
+                self.publish_bounces([self._bounce(cand, GATE_TIMEOUT, "The gate did not finish twice.", base, result.log)])
+                return
+            locations = diagnostic_paths(result.output)
+            mine = self._changed_files(base, cand.sha)
+            if not any(_owned(loc, mine) for loc in locations):
+                self.suspect += 1
+                if self.suspect >= self.c.suspect_after:
+                    self.suspect_until = self.c.clock() + self.c.suspect_pause_seconds
+                    self.log(
+                        f"{self.suspect} single-candidate reds in a row named none of the candidates' files: "
+                        "suspecting the gate host, not bouncing; candidates wait"
+                    )
+                    return
+            else:
+                self.suspect = 0
+            self.publish_bounces([self._bounce(cand, RED, extract_diagnostics(result.output), base, result.log)])
+            return
+        culprit = self.attribute(base, merged, result.output) if result.status == "red" else None
+        if culprit is not None:
+            self.log(f"the diagnostics name only {culprit.candidate.short()}'s files: bouncing it, re-gating the rest")
+            self.publish_bounces([self._bounce(culprit.candidate, RED, extract_diagnostics(result.output), base, result.log)])
+            rest = [m.candidate for m in merged if m is not culprit]
+            self.land(rest)
+            return
+        self.log("the failure is not one candidate's: landing the batch one candidate at a time")
+        for m in merged:
+            self.land([m.candidate])
+
+    def step(self) -> bool:
+        """One round; True when it did something (landed, bounced or gated)."""
+
+        _watchdog_ping()
+        if not self.acquire_lease():
+            self.log(f"{self.lease_refusal or 'the lease is not held'}; standing by")
+            return False
+        if not self.leftover_holds_checked:
+            # Only the lease holder may delete holds of this host's name (§3.9):
+            # another instance on the host could be gating under one.
+            self.leftover_holds_checked = self.release_leftover_holds()
+        base = self._fetch_target()
+        candidates, bounces = self.collect(base)
+        if self.c.use_lease and self.queue_depth != self.published_depth:
+            # Publish the depth just measured with the lease now, not at the
+            # next renewal: ``land-status`` reads it from there (§4).
+            self.lease_renewed_at = float("-inf")
+            if not self.acquire_lease():
+                self.log(f"{self.lease_refusal or 'the lease is not held'}; standing by")
+                return False
+        self.publish_bounces(bounces)
+        self._save_state()
+        if candidates and self.c.clock() < self.suspect_until:
+            self.write_metrics()
+            return False  # the gate host is suspected; wait before gating again
+        if candidates:
+            self.land(candidates)
+        self.write_metrics()
+        return bool(candidates or bounces)
+
+    def run(self, once: bool = False) -> None:
+        self.recover()
+        stop = {"now": False}
+
+        def _stop(*_: object) -> None:
+            stop["now"] = True
+
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _stop)
+        _sd_notify("READY=1")
+        try:
+            while not stop["now"]:
+                try:
+                    busy = self.step()
+                except LandQueueError as error:
+                    self.log(f"step failed: {error}")
+                    busy = False
+                if once:
+                    return
+                if not busy:
+                    deadline = time.monotonic() + self.c.poll_seconds
+                    while time.monotonic() < deadline and not stop["now"]:
+                        _watchdog_ping()
+                        time.sleep(1)
+        finally:
+            # A clean stop (SIGTERM, or one round with --once) hands over at once.
+            self.release_hold()
+            self.release_lease()
+            self._save_state()
+
+    # -- metrics (§4) -----------------------------------------------------------
+
+    def write_metrics(self) -> None:
+        """Prometheus text format, for node_exporter's textfile collector (written atomically).
+
+        Format: https://prometheus.io/docs/instrumenting/exposition_formats/
+        """
+
+        self._save_state()  # the counters, so a restart continues them
+        if not self.c.metrics_path:
+            return
+        now = self.c.clock()
+        gauges = {
+            "landing_queue_depth": self.queue_depth,
+            "landing_oldest_candidate_age_seconds": self.oldest_candidate_age,
+            "landing_last_landed_age_seconds": (now - self.last_landed_at) if self.last_landed_at else -1,
+            "landing_gate_duration_seconds": self.last_gate_seconds if self.last_gate_seconds is not None else -1,
+            "landing_gate_suspect": self.suspect,
+            "landing_branch_interval_seconds": self.interval,
+            "landing_deferred_candidates": self.deferred,
+        }
+        lines = [f"{name} {value:g}" for name, value in {**gauges, **self.metrics}.items()]
+        path = self.c.metrics_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".landing-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp, path)
+
+
+# ==============================================================================
+# Diagnostics (§3.5)
+# ==============================================================================
+
+#: rustc and clippy print a location as ``--> path:line:col``; most other tools
+#: start a line with ``path:line:``. prek indents a hook's output by two spaces.
+_ARROW = re.compile(r"-->\s+([^\s:]+):\d+")
+_LEADING = re.compile(r"^\s*([\w./-]+\.\w+):\d+[:\s]", re.MULTILINE)
+_SEVERITY = re.compile(r"^\s*(error|warning)(\[|:)")
+
+
+def diagnostic_paths(output: str) -> set[str]:
+    paths = set(_ARROW.findall(output)) | set(_LEADING.findall(output))
+    return {p.removeprefix("./") for p in paths if not p.startswith("/")}
+
+
+def _owned(location: str, files: set[str]) -> bool:
+    """Whether a candidate that changed ``files`` owns a diagnostic at ``location``.
+
+    A location inside a submodule (``platform/...``) belongs to whoever moved
+    that submodule's pin.
+    """
+
+    return location in files or any(location.startswith(f + "/") for f in files)
+
+
+def extract_diagnostics(output: str, limit: int = 60) -> str:
+    """The error and warning blocks of a gate log, or its tail."""
+
+    lines = output.splitlines()
+    picked: list[str] = []
+    for i, line in enumerate(lines):
+        if _SEVERITY.match(line):
+            picked.extend(lines[i : i + 6])
+    picked = picked or lines[-limit:]
+    return "\n".join(picked[:limit])
+
+
+# ==============================================================================
+# systemd (§4)
+# ==============================================================================
+
+
+def _sd_notify(message: str) -> None:
+    """sd_notify(3) without libsystemd: one datagram to $NOTIFY_SOCKET."""
+
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(message.encode())
+    except OSError:
+        pass
+
+
+def _watchdog_ping() -> None:
+    _sd_notify("WATCHDOG=1")
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        process.wait(timeout=30)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def _bot_identity() -> dict[str, str]:
+    return {
+        "GIT_AUTHOR_NAME": "landing queue",
+        "GIT_AUTHOR_EMAIL": "landing-queue@agent-harbor.invalid",
+        "GIT_COMMITTER_NAME": "landing queue",
+        "GIT_COMMITTER_EMAIL": "landing-queue@agent-harbor.invalid",
+    }
+
+
+# ==============================================================================
+# CLI
+# ==============================================================================
+
+
+def _default_store() -> Path:
+    found = find_store(Path.cwd())
+    if found is None:
+        raise LandQueueError("no record store found above this directory; pass --store or clone .repro/records")
+    return found
+
+
+def _epoch(value: str | None) -> float | None:
+    """A lease field's Unix time, or ``None`` when it is missing or not a number."""
+
+    try:
+        epoch = float(value) if value else None
+    except ValueError:
+        return None
+    return epoch if epoch is not None and epoch == epoch and abs(epoch) < 1e11 else None
+
+
+def _utc(epoch: float) -> str:
+    return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_stale_seconds) -> list[str]:
+    """The queue's own health, as its lease publishes it in ``store``'s remote (§4).
+
+    Readable from any host, without reaching the gate host: which instance
+    holds the lease (the gate host and pid), the unit it runs as and the
+    ``systemctl`` level that shows it, since when, its last heartbeat, the
+    depth it last measured, and the last landing in the registry.
+    """
+
+    ref = f"refs/landing/{store.repo}/lease"
+    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    lines: list[str] = []
+    if not listed:
+        lines.append("landing queue: no queue instance holds the lease (none is running, or the last one stopped cleanly)")
+    else:
+        git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
+        body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
+        fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+        host, _, pid = fields.get("holder", "unknown").rpartition(":")
+        where = f"gate host {host} (pid {pid})" if host else f"holder {fields.get('holder', 'unknown')}"
+        unit, level = fields.get("unit"), fields.get("level")
+        if unit and level == "user":
+            how = f"user unit {unit} (systemctl --user status {unit})"
+        elif unit:
+            how = f"system unit {unit} (systemctl status {unit})"
+        else:
+            how = "not running under a systemd unit"
+        started = _epoch(fields.get("started"))
+        since = f", running since {_utc(started)}" if started is not None else ""
+        beat = _epoch(fields.get("heartbeat"))
+        if beat is None:
+            heartbeat = "heartbeat unknown"
+        else:
+            age = max(0.0, now - beat)
+            stale = ": STALE, the queue may be down" if age >= stale_seconds else ""
+            heartbeat = f"heartbeat {age / 60:.0f} min ago{stale}"
+        lines.append(f"landing queue: {where}, {how}{since}, {heartbeat}")
+        depth = fields.get("depth", "")
+        if depth.isascii() and depth.isdigit():
+            measured = _epoch(fields.get("depth_at"))
+            when = f" measured at {_utc(measured)}" if measured is not None else ""
+            lines.append(f"  depth {depth} ready candidate(s){when}")
+    landed = [reg for reg in store.registrations() if reg.last_landed_snapshot and reg.last_landed_at]
+    if landed:
+        last = max(landed, key=lambda reg: reg.last_landed_at)
+        lines.append(f"  last landing: {last.branch}@{last.last_landed_snapshot[:12]} as {last.last_landed_merge[:12]} at {last.last_landed_at}")
+    else:
+        lines.append("  last landing: none recorded")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("register", "close", "status"):
+        p = sub.add_parser(name)
+        p.add_argument("--store", type=Path)
+        p.add_argument("--repo", default=REPO)
+        p.add_argument("--branch", required=name != "status")
+        if name == "register":
+            p.add_argument("--session", required=True, help="the session's handle, <host>:<window>@<manager>, which notices are addressed to (§5.1)")
+    run = sub.add_parser("run")
+    run.add_argument("--checkout", type=Path, required=True)
+    run.add_argument("--store", type=Path)
+    run.add_argument("--repo", default=REPO)
+    run.add_argument("--once", action="store_true")
+    run.add_argument("--batch-max", type=int, default=4)
+    run.add_argument("--max-staleness-hours", type=float, default=24)
+    run.add_argument("--min-interval-minutes", type=float, default=0,
+                     help="least time between two landings of one branch; the queue raises it while behind (§3.8)")
+    run.add_argument("--interval-max-hours", type=float, default=4)
+    run.add_argument("--gate-timeout-minutes", type=float, default=45)
+    run.add_argument("--poll-seconds", type=float, default=30)
+    run.add_argument("--state-dir", type=Path)
+    run.add_argument("--metrics", type=Path)
+    run.add_argument("--ah", default="ah",
+                     help="the ah command that sends notices by handle (§5.1; '' sends none)")
+    run.add_argument("--hub", default=os.environ.get("AH_LANDING_HUB") or None,
+                     help="the ah server-catalog name of the fleet hub, for sessions on other hosts")
+    run.add_argument("--host", default=socket.gethostname(),
+                     help="this host's name as session handles qualify it (default: the hostname)")
+    run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
+                     help="argv template of the tmux fallback for a session on this host ('' disables)")
+    run.add_argument("--no-lock-records", action="store_true")
+    run.add_argument("--no-lease", action="store_true")
+    run.add_argument("--app-key", type=Path, default=_default_app_key(),
+                     help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
+    sub.add_parser("pre-push-check")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "pre-push-check":
+            reason = pre_push_check(dict(os.environ), Path.cwd())
+            if reason:
+                print(reason, file=sys.stderr)
+                return 1
+            return 0
+        store = Store(args.store or _default_store(), args.repo)
+        if args.command == "register":
+            by = os.environ.get("USER", "") + "@" + socket.gethostname()
+            reg = register(store, args.branch, args.session, by)
+            print(f"registered {reg.repo} {reg.branch} -> {reg.session}")
+        elif args.command == "close":
+            close(store, args.branch)
+            print(f"closed {args.repo} {args.branch}")
+        elif args.command == "status":
+            store.refresh()
+            if not args.branch:
+                for line in queue_health(store, time.time()):
+                    print(line)
+            for reg in store.registrations():
+                if args.branch and reg.branch != args.branch:
+                    continue
+                landed = f"landed {reg.last_landed_snapshot[:12]} as {reg.last_landed_merge[:12]} at {reg.last_landed_at}" if reg.last_landed_snapshot else "nothing landed yet"
+                print(f"{reg.branch} [{reg.state}] {reg.session}: {landed}")
+                bounces = sorted((store.root / "bounces" / reg.branch).glob("*.toml"), key=lambda p: p.stat().st_mtime)
+                for path in bounces[-3:]:
+                    data = tomllib.loads(path.read_text(encoding="utf-8"))
+                    print(f"  bounced {data['snapshot'][:12]} at {data['at']}: {data['reason']}")
+        elif args.command == "run":
+            config = Config(
+                checkout=args.checkout.resolve(),
+                store=store.path.resolve(),
+                repo=args.repo,
+                batch_max=args.batch_max,
+                max_staleness=args.max_staleness_hours * 3600,
+                min_interval=args.min_interval_minutes * 60,
+                interval_max=args.interval_max_hours * 3600,
+                gate_timeout=args.gate_timeout_minutes * 60,
+                poll_seconds=args.poll_seconds,
+                state_dir=args.state_dir,
+                metrics_path=args.metrics,
+                ah=args.ah.split() if args.ah else None,
+                hub=args.hub,
+                host=args.host,
+                notify=args.notify.split() if args.notify else None,
+                lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
+                use_lease=not args.no_lease,
+                app_key=args.app_key,
+            )
+            Queue(config).run(once=args.once)
+    except LandQueueError as error:
+        print(f"land-queue: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

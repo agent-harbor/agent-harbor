@@ -27,9 +27,7 @@ use llm_api_proxy::notification_socket::{
 };
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ExtendedProviderDefinition, ModelMapping};
-use llm_api_proxy::request_shield::RequestShieldRuntime;
-use llm_api_proxy::response_rehydrate::ResponseRehydrator;
-use llm_api_proxy::secret_shielding::ResolvedSecrets;
+use llm_api_proxy::shielding_launch::ShieldingComponents;
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -79,11 +77,27 @@ struct CursorMockState {
     /// scramble tool ordering. A single monotonic counter across every RunSSE
     /// connection of the session keeps the broadcast order stable.
     event_counter: Arc<std::sync::atomic::AtomicUsize>,
+    /// Cursor's conversation blob store traffic (`KvServerMessage` /
+    /// `KvClientMessage`). Ids are unique across every RunSSE connection of the
+    /// server, so a result is matched by id alone, whatever BidiAppend request
+    /// id carries it.
+    kv: Arc<CursorKvExchange>,
+}
+
+/// The KV requests the mock sent to cursor-agent and the results it answered.
+#[derive(Default)]
+struct CursorKvExchange {
+    next_id: std::sync::atomic::AtomicU32,
+    results: AsyncMutex<HashMap<u32, llm_api_proxy::cursor_proto::CursorKvResult>>,
+    notify: Notify,
 }
 
 #[derive(Default)]
 struct CursorRunExchange {
     prompt: AsyncMutex<Option<String>>,
+    /// The turn blob ids of the run request's `conversation_state` (empty for
+    /// a new conversation).
+    conversation_turn_ids: AsyncMutex<Vec<Vec<u8>>>,
     pending_tools: AsyncMutex<HashMap<u32, PendingCursorTool>>,
     write_results: AsyncMutex<HashMap<u32, llm_api_proxy::cursor_proto::CursorWriteResult>>,
     prompt_notify: Notify,
@@ -106,6 +120,51 @@ impl CursorMockState {
             event_tx,
             exchanges: Arc::new(AsyncMutex::new(HashMap::new())),
             event_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            kv: Arc::new(CursorKvExchange {
+                // proto3 leaves a zero id off the wire; start at 1.
+                next_id: std::sync::atomic::AtomicU32::new(1),
+                ..CursorKvExchange::default()
+            }),
+        }
+    }
+
+    async fn set_conversation_turn_ids(&self, request_id: &str, turn_ids: Vec<Vec<u8>>) {
+        let exchange = self.exchange(request_id).await;
+        *exchange.conversation_turn_ids.lock().await = turn_ids;
+    }
+
+    async fn conversation_turn_ids(&self, request_id: &str) -> Vec<Vec<u8>> {
+        self.exchange(request_id).await.conversation_turn_ids.lock().await.clone()
+    }
+
+    fn next_kv_id(&self) -> u32 {
+        self.kv.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn record_kv_result(&self, result: llm_api_proxy::cursor_proto::CursorKvResult) {
+        self.kv.results.lock().await.insert(result.id, result);
+        self.kv.notify.notify_waiters();
+    }
+
+    async fn wait_for_kv_result(
+        &self,
+        id: u32,
+        timeout: Duration,
+    ) -> Option<llm_api_proxy::cursor_proto::CursorKvResult> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Register for the wake-up before checking, so a result recorded
+            // between the check and the wait is not missed.
+            let notified = self.kv.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = self.kv.results.lock().await.remove(&id) {
+                return Some(result);
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => return None,
+            }
         }
     }
 
@@ -922,9 +981,17 @@ enum Commands {
         #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
         secret_shield_mode: Option<String>,
 
-        /// Explicit secret value to shield. Repeatable.
+        /// Explicit secret value to shield. Repeatable. On a command line any
+        /// process of the same user can read it, so `ah` uses
+        /// `--shield-secrets-file` instead.
         #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
         shield_secret: Vec<String>,
+
+        /// A file of secret values to shield, a JSON array of strings, read once
+        /// at start and removed with its directory: the values never appear on a
+        /// command line or in an environment (`shield_secrets_file`).
+        #[arg(long = "shield-secrets-file", value_name = "PATH")]
+        shield_secrets_file: Option<std::path::PathBuf>,
 
         /// File/glob to extract known secret values from. Repeatable.
         #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
@@ -938,6 +1005,24 @@ enum Commands {
         /// in outbound bodies (M3). Off by default.
         #[arg(long = "shield-patterns", default_value_t = false)]
         shield_patterns: bool,
+
+        /// A department shield pattern of the session's connectors (Department
+        /// SaaS Connectors M7f, decision E). Repeatable; the launcher passes the
+        /// union of the effective connectors' `shield_patterns`. Each name must
+        /// be in the department registry (`iban`, `routing_number`,
+        /// `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`,
+        /// `contract_signatory_pii`): an unknown name refuses the launch before
+        /// anything is created. With any pattern the session's shielding is
+        /// active and `strict` whatever `--secret-shield-mode` says, and the
+        /// detected values are tokenized into the same placeholder map as the
+        /// declared secrets. Distinct from the boolean `--shield-patterns`
+        /// (the backstop for undeclared secrets).
+        #[arg(
+            long = "shield-department-pattern",
+            value_name = "NAME",
+            action = clap::ArgAction::Append
+        )]
+        shield_department_patterns: Vec<String>,
 
         /// The session's **trust class** (TPWI M16 deliverable 2).
         ///
@@ -1119,6 +1204,31 @@ enum Commands {
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
 
+        /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`;
+        /// specs/Active-Proxy.md § "Journal-feed turns"), as the JSON of a
+        /// `ManagerFeedSpec` the Manager host resolved for this launch. A
+        /// baseline's own journal-feed turns are then answered with the fixed
+        /// reply and recorded in `<out-dir>/synthesized-turns.jsonl`; a fork's
+        /// first turn advances the baseline's cache record in the spec's
+        /// `state_dir`. Unlike `--monitor-bootstrap`, a spec that does not
+        /// parse or validate fails the launch: a baseline without its feed
+        /// stage would put model turns into the baseline.
+        #[arg(long = "manager-feed", value_name = "JSON")]
+        manager_feed: Option<String>,
+
+        /// The Manager forks' prefix-normalization stage (`FM-AREQ37`;
+        /// specs/Active-Proxy.md § "Prefix normalization (Manager forks)"),
+        /// as the JSON of a `PrefixNormalizationSpec` the Manager host
+        /// resolved for this launch (e.g. `{"rules":["agy_conversation_id",
+        /// "agy_fork_notice"]}`). The rules it names then rewrite the
+        /// session's requests before they are forwarded, each rewrite
+        /// recorded in `<out-dir>/synthesized-turns.jsonl`. A spec that does
+        /// not parse or validate fails the launch: a Manager agent launched
+        /// without its stage would write its forks' prefixes again on every
+        /// event.
+        #[arg(long = "prefix-normalization", value_name = "JSON")]
+        prefix_normalization: Option<String>,
+
         /// The session's Active Proxy response note (Agent Notification
         /// Channel M5, the `proxy-inject` tier), as the JSON of a
         /// `ProxyNoteSpec` the launcher resolved from the agent's capability
@@ -1146,12 +1256,14 @@ enum Commands {
             conflicts_with_all = [
                 "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
-                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
-                "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret",
+                "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
+                "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "prefix_normalization", "proxy_note",
                 "collection_mode",
             ]
         )]
@@ -1452,9 +1564,62 @@ enum Commands {
     },
 }
 
+/// The `--shield-secrets-file` path in a command line that did not parse, when
+/// it names a file in a directory `ah` made for one
+/// ([`llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX`]). Only such a
+/// file is removed: a command line that did not parse may not mean what its
+/// words say, and a file the operator named by hand is theirs.
+fn unparsed_shield_secrets_file(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shield-secrets-file" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(value) =
+            arg.to_str().and_then(|arg| arg.strip_prefix("--shield-secrets-file="))
+        {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found.filter(|path| {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX)
+            })
+    })
+}
+
+fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::OsString>) {
+    if let Some(path) = unparsed_shield_secrets_file(args) {
+        if let Err(error) = llm_api_proxy::secret_shielding::remove_secrets_file(&path) {
+            // The command line did not parse, so logging is not set up: the
+            // failure goes to stderr, through `Write` so that a closed stderr is
+            // not a panic (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {error}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `ah` wrote a secrets file for `--shield-secrets-file` that this
+            // process was to take; it exits before taking it, so it removes it
+            // here, or the values would stay on disk.
+            remove_unparsed_shield_secrets_file(std::env::args_os());
+            error.exit();
+        }
+    };
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1554,9 +1719,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
+            shield_secrets_file,
             shield_from,
             shield_env,
             shield_patterns,
+            shield_department_patterns,
             session_trust_class,
             agent,
             agent_version,
@@ -1577,6 +1744,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_limits_ingest,
             collection_mode,
             monitor_bootstrap,
+            manager_feed,
+            prefix_normalization,
             proxy_note,
             remote_proxy,
             remote_proxy_ca,
@@ -1654,10 +1823,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
-                    secrets: shield_secret,
+                    secrets: {
+                        let mut secrets = shield_secret;
+                        if let Some(path) = shield_secrets_file.as_deref() {
+                            secrets
+                                .extend(llm_api_proxy::secret_shielding::take_secrets_file(path)?);
+                        }
+                        secrets
+                    },
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,
+                    department_patterns: shield_department_patterns,
                     trust_class: session_trust_class,
                 },
                 agent,
@@ -1684,6 +1861,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_ingest,
                 },
                 monitor_bootstrap,
+                manager_feed,
+                prefix_normalization,
                 proxy_note,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -1879,14 +2058,15 @@ struct ServeRemoteArgs {
     )]
     capture_session_idle_ttl: u64,
 
-    /// Seconds after which a capture session expires however busy it is.
+    /// Seconds after which a capture session expires however busy it is. No
+    /// limit by default: only the idle TTL and the per-device cap end a
+    /// session (`specs/LLM-Request-Capture.md` § Capture-session bounds).
     #[arg(
         long = "capture-session-max-age",
         value_name = "SECONDS",
-        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_AGE.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    capture_session_max_age: u64,
+    capture_session_max_age: Option<u64>,
 
     /// Most capture sessions one device holds; issuing one more evicts the
     /// device's least recently used session.
@@ -1973,6 +2153,20 @@ impl std::str::FromStr for TokenVerifierSpec {
 /// How often `serve-remote` re-reads its registry for changes of the held
 /// logins it reports, when `--ca-watch-interval` is 0.
 const CUSTODY_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The local capture's context-breakdown channel (LRC-AREQ4): stops serving
+/// and removes its socket file when the launch ends.
+struct ContextChannelGuard {
+    path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ContextChannelGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 /// A duration flag where 0 means "off".
 fn optional_interval(seconds: u64) -> Option<Duration> {
@@ -2112,7 +2306,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         credentials: credentials.clone(),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
-            max_age: Duration::from_secs(args.capture_session_max_age),
+            max_age: args.capture_session_max_age.map(Duration::from_secs),
             max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
         },
         ca_watch_interval: optional_interval(args.ca_watch_interval),
@@ -2148,6 +2342,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             ),
         );
         server.set_limit_reporter(reporter);
+        // LOSS-AREQ1: the unspent-limits-loss counters are computed from the
+        // hub's stored limit history, read with the same service token.
+        server.set_limit_history_source(client.clone());
         tracing::info!("serve-remote reports the limit windows it parses to the server");
         // LRC-AREQ1: the usage record of every request it serves goes to the
         // same server, which forwards it on the session's event stream; the
@@ -2156,6 +2353,20 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             client.clone(),
             llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
         ));
+        // LRC-AREQ4: the latest request bodies of each capture session stay in
+        // this process's memory, and the hub's asks for a session's context
+        // breakdown (which this proxy polls for: it holds no inbound channel)
+        // are answered from them; the same service token (scope
+        // `llm-usage:write`).
+        {
+            let holder = Arc::new(llm_api_proxy::context_breakdown::ContextHolder::new());
+            server.set_context_holder(holder.clone());
+            llm_api_proxy::context_breakdown::hub::ContextAskPoller::start(
+                holder,
+                client.clone(),
+                server.capture_session_ended(),
+            );
+        }
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;
@@ -2817,29 +3028,14 @@ struct SecretShieldingCliArgs {
     env: Vec<String>,
     /// Enable the M3 pattern/entropy backstop for undeclared secrets.
     patterns: bool,
+    /// `--shield-department-pattern` names, unresolved (Department SaaS
+    /// Connectors M7f). Resolved in the registry at the top of the launch,
+    /// before any side effect, so an unknown name refuses it.
+    department_patterns: Vec<String>,
     /// `--session-trust-class`; `None` means `trusted-local` (the pre-M16
     /// default). An unrecognized spelling is a hard error, never a default — see
     /// [`resolve_session_trust_class`].
     trust_class: Option<String>,
-}
-
-/// The active shielding components for a session: a request-path runtime (M1
-/// known-value tokenizer + M3 backstop + strict gate) and, **only for a
-/// trusted-local session**, a response-path rehydrator built from the SAME shared
-/// value↔placeholder map, so a placeholder minted on the request reverses exactly
-/// on the response.
-struct ShieldingComponents {
-    request_shield_runtime: Arc<RequestShieldRuntime>,
-    /// The session's telemetry scanner over the same known values, so an
-    /// exported span carries the placeholder the provider saw
-    /// (`specs/OpenTelemetry-Observability-Export.md` § "Structural Rules").
-    telemetry_shield: ah_otel::TelemetryShield,
-    /// `None` for a `third_party_no_store` session. Not "disabled": TPWI M16
-    /// deliverable 2 requires the reversible un-shield to be structurally
-    /// unavailable, and
-    /// [`ResponseRehydrator::for_trusted_local`] takes a witness such a session
-    /// cannot obtain — so this is `None` because there was nothing to construct.
-    response_rehydrator: Option<Arc<ResponseRehydrator>>,
 }
 
 /// Resolve `--session-trust-class` against the executor-propagated grant marker.
@@ -2861,78 +3057,26 @@ fn resolve_trust_class_from_flag_and_env(
     resolve_session_trust_class(raw, third_party_grant_presence_from_env())
 }
 
-/// Build the shielding components from the launch CLI flags. Returns `None` when
-/// shielding is disabled (mode `off`/unset), or when `on` mode resolves no known
-/// values and the pattern backstop is off (nothing to do). In `strict` mode, or
-/// whenever the pattern backstop is enabled, the runtime is built even with no
-/// known values so the strict fail-closed gate and the backstop still run.
+/// Build the shielding components from the launch CLI flags and the
+/// already-resolved department patterns
+/// ([`llm_api_proxy::shielding_launch::build_shielding_components`], which
+/// documents when it returns `None`).
 fn build_shielding_components(
     args: &SecretShieldingCliArgs,
+    department_patterns: &[ah_active_proxy::shield::ShieldPattern],
     trust_class: &SessionTrustClass,
 ) -> Option<ShieldingComponents> {
-    use ah_config_types::secret_shielding::{
-        SecretShieldMode, SecretShieldingConfig, SecretSource,
-    };
-
-    let mode = match args.mode.as_deref() {
-        Some("on") => SecretShieldMode::On,
-        Some("strict") => SecretShieldMode::Strict,
-        // `off`, None, or anything unrecognized → shielding inactive.
-        _ => return None,
-    };
-
-    let config = SecretShieldingConfig {
-        mode: Some(mode),
-        patterns: Some(args.patterns),
-        secrets: vec![SecretSource {
-            from_files: args.from.clone(),
-            from_env: args.env.clone(),
-            values: args.secrets.clone(),
-            min_length: None,
-        }],
-    };
-
-    // Resolve known values and pre-assign each a stable placeholder in a single
-    // shared PlaceholderMap. Both the request runtime (M1+M3) and the response
-    // rehydrator (M2) are derived from this same ResolvedSecrets, so the maps
-    // are identical and reversible.
-    let resolved = ResolvedSecrets::resolve(&config);
-    if resolved.known_values().is_empty() && mode != SecretShieldMode::Strict && !args.patterns {
-        // `on` mode with nothing to shield and no backstop: nothing to do.
-        tracing::info!(
-            mode = ?resolved.mode(),
-            "secret-shielding: mode active but no known values, no backstop; transform inactive"
-        );
-        return None;
-    }
-
-    let request_shield_runtime = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
-    // M5: the response rehydrator references the SAME live shared map the request
-    // runtime mints into, so backstop-minted (undeclared-secret) placeholders are
-    // rehydrated on the response path too — not just the pre-assigned known ones.
-    //
-    // TPWI M16 deliverable 2: for a `third_party_no_store` session there is no
-    // rehydrator, because `trusted_local()` yields no witness to construct one
-    // with. The request path still shields; only the reversal is absent.
-    let response_rehydrator = trust_class.trusted_local().map(|witness| {
-        Arc::new(ResponseRehydrator::for_trusted_local(
-            witness,
-            request_shield_runtime.shared_map(),
-        ))
-    });
-    tracing::info!(
-        mode = ?resolved.mode(),
-        secrets = resolved.known_values().len(),
-        patterns = resolved.patterns_enabled(),
-        trust_class = %trust_class,
-        un_shield_available = response_rehydrator.is_some(),
-        "secret-shielding: request runtime active"
-    );
-    Some(ShieldingComponents {
-        request_shield_runtime,
-        response_rehydrator,
-        telemetry_shield: llm_api_proxy::secret_shielding::telemetry_shield(Some(&resolved)),
-    })
+    llm_api_proxy::shielding_launch::build_shielding_components(
+        &llm_api_proxy::shielding_launch::ShieldingLaunch {
+            mode: args.mode.clone(),
+            secrets: args.secrets.clone(),
+            from: args.from.clone(),
+            env: args.env.clone(),
+            patterns: args.patterns,
+            department_patterns: department_patterns.to_vec(),
+        },
+        trust_class,
+    )
 }
 
 /// The session's monitor bootstrap from `--monitor-bootstrap` (Agent
@@ -2972,6 +3116,52 @@ fn build_monitor_bootstrap(
             None
         }
     }
+}
+
+/// The session's Manager feed stage from `--manager-feed` (`FM-AREQ36`,
+/// specs/Active-Proxy.md § "Journal-feed turns"), its ledger the capture
+/// directory's synthesized-turn ledger. Unlike the monitor bootstrap, an
+/// error fails the launch: a baseline launched without its stage would
+/// forward its journal-feed turns to the model, which the Manager forbids.
+fn build_manager_feed(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::manager_feed::FeedStage>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::manager_feed::ManagerFeedSpec =
+        serde_json::from_str(json).context("the --manager-feed spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --manager-feed")?;
+    let stage =
+        llm_api_proxy::manager_feed::FeedStage::new(spec, Some(std::sync::Arc::new(ledger)))
+            .context("the --manager-feed spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
+}
+
+/// The session's prefix-normalization stage from `--prefix-normalization`
+/// (`FM-AREQ37`, specs/Active-Proxy.md § "Prefix normalization"), its ledger
+/// the capture directory's synthesized-turn ledger. An error fails the
+/// launch, as for `--manager-feed`: the Manager asked for the stage, and a
+/// session run without it would pay its forks' prefixes on every event.
+fn build_prefix_normalization(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::prefix_normalization::PrefixNormalizer>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::prefix_normalization::PrefixNormalizationSpec =
+        serde_json::from_str(json).context("the --prefix-normalization spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --prefix-normalization")?;
+    let stage = llm_api_proxy::prefix_normalization::PrefixNormalizer::new(
+        spec,
+        std::sync::Arc::new(ledger),
+    )
+    .context("the --prefix-normalization spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
 }
 
 /// The session's response notes from `--proxy-note` (Agent Notification
@@ -3284,6 +3474,8 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    manager_feed_json: Option<String>,
+    prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -3320,6 +3512,19 @@ async fn run_raw_tls_mitm_launch(
     // a `?` and not an `unwrap_or_else`.
     let session_trust = resolve_trust_class_from_flag_and_env(
         secret_shielding.trust_class.as_deref(),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e.to_string(),
+        ))
+    })?;
+    // Department SaaS Connectors M7f: the connectors' department patterns are
+    // resolved in the registry here, beside the trust class and before any side
+    // effect, so an unknown name refuses the launch instead of running a
+    // session in which that pattern silently does not apply.
+    let department_patterns = ah_active_proxy::shield::resolve_patterns(
+        &secret_shielding.department_patterns,
     )
     .map_err(|e| -> Box<dyn std::error::Error> {
         Box::new(std::io::Error::new(
@@ -3801,7 +4006,8 @@ async fn run_raw_tls_mitm_launch(
     //
     // `session_trust` was resolved at the very top of this function, before any
     // side effect — see the comment there for why the position matters.
-    let shielding = build_shielding_components(&secret_shielding, &session_trust);
+    let shielding =
+        build_shielding_components(&secret_shielding, &department_patterns, &session_trust);
     let (request_shield_runtime, response_rehydrator, telemetry_shield) = match shielding {
         Some(components) => (
             Some(components.request_shield_runtime),
@@ -3898,17 +4104,28 @@ async fn run_raw_tls_mitm_launch(
     let monitor_bootstrap = monitor_bootstrap_json
         .as_deref()
         .and_then(|json| build_monitor_bootstrap(json, &out_dir));
+    let manager_feed = manager_feed_json
+        .as_deref()
+        .map(|json| build_manager_feed(json, &out_dir))
+        .transpose()?;
+    let prefix_normalization = prefix_normalization_json
+        .as_deref()
+        .map(|json| build_prefix_normalization(json, &out_dir))
+        .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
     // replayed model turn (Agent Notification Channel M5).
+    let mut _context_channel: Option<ContextChannelGuard> = None;
     let recorded_note_ledger = notification_injector
         .is_none()
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
     let mitm_config = TlsMitmConfig {
+        // The spend gate is installed per session, not per listener (M3).
+        spend_gate: None,
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
         // Unused by `bind_with_ca`: the key is passed in memory below.
@@ -3945,6 +4162,36 @@ async fn run_raw_tls_mitm_launch(
         None => proxy,
     };
     let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = match manager_feed {
+        Some(stage) => proxy.with_manager_feed(stage),
+        None => proxy,
+    };
+    let proxy = match prefix_normalization {
+        Some(stage) => proxy.with_prefix_normalization(stage),
+        None => proxy,
+    };
+    // LRC-AREQ4: this process holds the plaintext of a local session's requests,
+    // so it keeps the latest bodies in memory and serves the owner-only channel
+    // the daemon and the recorder ask for the context breakdown on, at the path
+    // derived from the session id. Without a session id nothing could find it.
+    let proxy = {
+        let holder = std::sync::Arc::new(llm_api_proxy::context_breakdown::ContextHolder::new());
+        if !llm_traffic_session_id.is_empty() {
+            let path = ah_context_channel::socket_path(&llm_traffic_session_id);
+            match llm_api_proxy::context_breakdown::local::serve(holder.clone(), &path) {
+                Ok(task) => {
+                    // The channel lives as long as this launch; its socket file
+                    // goes with it.
+                    _context_channel = Some(ContextChannelGuard { path, task });
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "cannot serve the context breakdown channel; the session's breakdown is unavailable"
+                ),
+            }
+        }
+        proxy.with_context_holder(holder)
+    };
     // HD-AREQ5 and HD-AREQ2: the two per-exchange observers, each installed
     // only when its own key asked for it.
     let mut monitors = llm_api_proxy::traffic_capture::ExchangeMonitors::default();
@@ -4574,23 +4821,23 @@ impl Redirector {
                 redirect_rules,
             } => {
                 // Node-redirector agents handle connect(2) redirection in JS
-                // (`ah_node_connect_redirect.cjs`). The native LD_PRELOAD /
-                // DYLD_INSERT_LIBRARIES shim is intentionally not loaded for
-                // these agents because:
-                //   - the JS shim covers what we need at the right layer
-                //     (Node's net.Socket.connect, before TLS), and
-                //   - the native shim's posix_spawn hook interferes with
-                //     Node's `child_process.fork` IPC channel setup. For
-                //     example, gemini-cli's `relaunchAppInChildProcess` path
-                //     dies with `write EPIPE` on Linux when both shims are
-                //     active.
-                // The proxy strips the preload variables from its own
-                // environment in `run_raw_tls_mitm_launch` before reaching
-                // here, so the inherited env passed to the child is already
-                // clean. AHR event fusion still receives `LlmRequest`
-                // events via the LLM proxy's TLS MITM observation path,
-                // which is the documented source for these agents in
-                // AHR-Event-Fusion.md.
+                // (`ah_node_connect_redirect.cjs`), at Node's
+                // net.Socket.connect, before TLS. This arm does not inject
+                // the native LD_PRELOAD / DYLD_INSERT_LIBRARIES shim and sets
+                // no native redirect rule, but it does not strip the shim
+                // either: when this wrapper runs under the command-trace shim
+                // (a recorded session), the shim's auto-propagation carries it
+                // into the agent and every process below it (see the
+                // comment at the `--shim`/`--node-connect-shim` check in
+                // `run_raw_tls_mitm_launch`). Inside a Node process
+                // on Linux the shim stays inert (the `child_process.fork` IPC
+                // race); a non-Node descendant runs it fully, so it is traced
+                // and, under `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, its
+                // non-local connects are refused, as no rule redirects them.
+                // An image that drops the preload (a SIP-protected macOS
+                // binary, a static executable) carries neither shim. AHR
+                // event fusion receives `LlmRequest` events for these agents
+                // through the TLS MITM observation path (AHR-Event-Fusion.md).
                 child
                     .env("AH_NODE_CONNECT_REDIRECTS", redirect_rules)
                     .env("NODE_OPTIONS", prepend_node_require(shim_path));
@@ -4876,6 +5123,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        spend_gate: None,
         notification_injector: None,
         task_tracker: None,
         collection_mode: None,
@@ -6046,6 +6294,7 @@ data: [DONE]\n\n"
             sse_data: Some(sse_data),
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         };
     }
@@ -6075,6 +6324,7 @@ data: [DONE]\n\n"
         sse_data: None,
         serving_credential_account: None,
         provider_original: None,
+        spend_signals: Vec::new(),
         rate_limit_absorbed: None,
     }
 }
@@ -6988,10 +7238,19 @@ async fn handle_cursor_bidi_append(state: CursorMockState, body: Bytes) -> Respo
         Ok(append) => {
             match append.message {
                 llm_api_proxy::cursor_proto::CursorClientMessage::RunRequest { prompt } => {
+                    // The conversation state first: the prompt is what wakes the
+                    // RunSSE driver, which then reads it.
+                    let turn_ids =
+                        llm_api_proxy::cursor_proto::parse_bidi_append_conversation_turn_ids(&body)
+                            .unwrap_or_default();
+                    state.set_conversation_turn_ids(&append.request_id, turn_ids).await;
                     state.set_prompt(&append.request_id, prompt).await;
                 }
                 llm_api_proxy::cursor_proto::CursorClientMessage::WriteResult(result) => {
                     state.record_write_result(&append.request_id, result).await;
+                }
+                llm_api_proxy::cursor_proto::CursorClientMessage::KvResult(result) => {
+                    state.record_kv_result(result).await;
                 }
                 llm_api_proxy::cursor_proto::CursorClientMessage::Heartbeat
                 | llm_api_proxy::cursor_proto::CursorClientMessage::Other => {}
@@ -7125,12 +7384,19 @@ async fn drive_cursor_run_sse(
 ) -> Result<(), String> {
     let prompt = resolve_cursor_initial_prompt(&state, &request_id, Duration::from_secs(5)).await;
 
+    // A resumed conversation arrives as the turn blob ids of the run request's
+    // `conversation_state`; the turns themselves live in cursor-agent's own
+    // store, so read them back over KV and replay them ahead of the new prompt,
+    // as the model request of a continued conversation carries them.
+    let prior_turn_ids = state.conversation_turn_ids(&request_id).await;
+    let mut messages = cursor_conversation_history(&state, tx, &prior_turn_ids).await?;
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": prompt.clone(),
+    }));
     let initial_payload = serde_json::json!({
         "model": ah_domain_types::model_defaults::provider_model("openai"),
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-        }],
+        "messages": messages,
     });
 
     let mut response =
@@ -7140,6 +7406,8 @@ async fn drive_cursor_run_sse(
         };
 
     let mut exec_id = 1u32;
+    // The assistant text of the whole turn, recorded in its checkpoint.
+    let mut assistant_texts: Vec<String> = Vec::new();
 
     for _turn in 0..16 {
         let (assistant_text, tool_calls) = openai_response_message_parts(&response.payload);
@@ -7149,11 +7417,19 @@ async fn drive_cursor_run_sse(
                 llm_api_proxy::cursor_proto::encode_agent_text_delta(&assistant_text),
             )
             .await?;
+            assistant_texts.push(assistant_text);
         }
 
         if tool_calls.is_empty() {
-            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
-            return Ok(());
+            return finish_cursor_turn(
+                &state,
+                tx,
+                &request_id,
+                &prompt,
+                &assistant_texts.join("\n"),
+                &prior_turn_ids,
+            )
+            .await;
         }
 
         let mut advanced_after_tool = false;
@@ -7250,12 +7526,180 @@ async fn drive_cursor_run_sse(
         }
 
         if !advanced_after_tool {
-            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
-            return Ok(());
+            return finish_cursor_turn(
+                &state,
+                tx,
+                &request_id,
+                &prompt,
+                &assistant_texts.join("\n"),
+                &prior_turn_ids,
+            )
+            .await;
         }
     }
 
     Err("Cursor mock exceeded maximum scenario turns".to_string())
+}
+
+/// How long the mock waits for cursor-agent to answer one KV request.
+const CURSOR_KV_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// End a Cursor turn the way Cursor's service does: store the turn's blobs in
+/// cursor-agent's chat store (`KvServerMessage.set_blob_args`), send the
+/// conversation checkpoint that lists every turn so far
+/// (`conversation_checkpoint_update`), then `turn_ended`. The checkpoint goes
+/// before `turn_ended` because cursor-agent marks a checkpoint that follows
+/// `turn_ended` as `ineligible_terminal_turn`.
+///
+/// The turn records the user prompt and the assistant text only; tool steps
+/// are not recorded. When cursor-agent does not store a blob (an error, or no
+/// answer within [`CURSOR_KV_TIMEOUT`]), the turn still ends, without a
+/// checkpoint, and the conversation is not resumable.
+async fn finish_cursor_turn(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    request_id: &str,
+    prompt: &str,
+    assistant_text: &str,
+    prior_turn_ids: &[Vec<u8>],
+) -> Result<(), String> {
+    match store_cursor_turn(state, tx, request_id, prompt, assistant_text).await {
+        Ok(turn_id) => {
+            let mut turn_ids = prior_turn_ids.to_vec();
+            turn_ids.push(turn_id);
+            send_cursor_message(
+                tx,
+                llm_api_proxy::cursor_proto::encode_conversation_checkpoint(&turn_ids),
+            )
+            .await?;
+        }
+        Err(error) => {
+            tracing::warn!(
+                request_id,
+                "Cursor mock serves no conversation checkpoint for this turn: {error}"
+            );
+        }
+    }
+    send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await
+}
+
+/// Store one turn's blobs in cursor-agent's chat store; returns the turn's
+/// blob id.
+async fn store_cursor_turn(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    request_id: &str,
+    prompt: &str,
+    assistant_text: &str,
+) -> Result<Vec<u8>, String> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let turn = llm_api_proxy::cursor_proto::encode_agent_turn_blobs(
+        prompt,
+        &message_id,
+        assistant_text,
+        request_id,
+    );
+    for (blob_id, data) in &turn.blobs {
+        let id = state.next_kv_id();
+        send_cursor_message(
+            tx,
+            llm_api_proxy::cursor_proto::encode_kv_set_blob(id, blob_id, data),
+        )
+        .await?;
+        match state.wait_for_kv_result(id, CURSOR_KV_TIMEOUT).await {
+            Some(llm_api_proxy::cursor_proto::CursorKvResult {
+                outcome: llm_api_proxy::cursor_proto::CursorKvOutcome::SetBlob { error: None },
+                ..
+            }) => {}
+            Some(other) => return Err(format!("set_blob {id} was answered with {other:?}")),
+            None => {
+                return Err(format!(
+                    "set_blob {id} got no answer in {CURSOR_KV_TIMEOUT:?}"
+                ));
+            }
+        }
+    }
+    Ok(turn.turn_id)
+}
+
+/// The OpenAI-shape messages of the turns `turn_ids` names, read from
+/// cursor-agent's chat store over KV: each agent turn's user message, then its
+/// assistant text. A shell turn has no model message and is skipped. Fails
+/// when cursor-agent cannot produce a blob the conversation names: a resumed
+/// conversation whose history is missing must not be answered as a new one.
+async fn cursor_conversation_history(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    turn_ids: &[Vec<u8>],
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut messages = Vec::new();
+    for turn_id in turn_ids {
+        let turn = fetch_cursor_blob(state, tx, turn_id).await?;
+        let Some(refs) = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(&turn)
+        else {
+            continue;
+        };
+        let user_message = fetch_cursor_blob(state, tx, &refs.user_message).await?;
+        if let Some(text) = llm_api_proxy::cursor_proto::parse_user_message_text(&user_message) {
+            messages.push(serde_json::json!({ "role": "user", "content": text }));
+        }
+        let mut assistant_texts = Vec::new();
+        for step_id in &refs.steps {
+            let step = fetch_cursor_blob(state, tx, step_id).await?;
+            if let Some(text) =
+                llm_api_proxy::cursor_proto::parse_conversation_step_assistant_text(&step)
+            {
+                assistant_texts.push(text);
+            }
+        }
+        if !assistant_texts.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": assistant_texts.join("\n"),
+            }));
+        }
+    }
+    Ok(messages)
+}
+
+/// Read the blob `blob_id` from cursor-agent's chat store
+/// (`KvServerMessage.get_blob_args`), checking that it is the blob the id
+/// names (Cursor's blob ids are the SHA-256 of the bytes).
+async fn fetch_cursor_blob(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    blob_id: &[u8],
+) -> Result<Vec<u8>, String> {
+    let id = state.next_kv_id();
+    send_cursor_message(
+        tx,
+        llm_api_proxy::cursor_proto::encode_kv_get_blob(id, blob_id),
+    )
+    .await?;
+    let hex_id = hex::encode(blob_id);
+    match state.wait_for_kv_result(id, CURSOR_KV_TIMEOUT).await {
+        Some(llm_api_proxy::cursor_proto::CursorKvResult {
+            outcome:
+                llm_api_proxy::cursor_proto::CursorKvOutcome::GetBlob {
+                    data: Some(data),
+                    error: None,
+                },
+            ..
+        }) => {
+            if llm_api_proxy::cursor_proto::cursor_blob_id(&data) != blob_id {
+                return Err(format!(
+                    "cursor-agent's blob {hex_id} does not hash to its id"
+                ));
+            }
+            Ok(data)
+        }
+        Some(other) => Err(format!(
+            "cursor-agent did not produce conversation blob {hex_id}: {other:?}"
+        )),
+        None => Err(format!(
+            "cursor-agent did not answer get_blob for {hex_id} in {CURSOR_KV_TIMEOUT:?}"
+        )),
+    }
 }
 
 async fn resolve_cursor_initial_prompt(
@@ -7314,6 +7758,7 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
+        llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
         broadcast_llm_api_call_openai(
             response.provider_payload(),
             &request_id,
@@ -8334,6 +8779,7 @@ async fn handle_antigravity_stream_generate_content(
             ),
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         });
     }
@@ -8452,6 +8898,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 });
             }
@@ -8462,6 +8909,7 @@ async fn handle_gemini_generate_content_inner(
                 sse_data: None,
                 serving_credential_account: None,
                 provider_original: None,
+                spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
             });
         }
@@ -8486,6 +8934,7 @@ async fn handle_gemini_generate_content_inner(
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 extract_and_broadcast_gemini_events(&gemini_payload, &request_id, tx);
             }
 
@@ -8500,6 +8949,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             } else {
@@ -8510,6 +8960,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -8607,6 +9058,7 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -9374,6 +9826,7 @@ async fn handle_openai_responses(
                     &request_id,
                     tx,
                 );
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
             }
             proxy_response_to_axum_response(response)
         }
@@ -9638,6 +10091,7 @@ async fn handle_openai_responses_websocket(
                         &request_id,
                         tx,
                     );
+                    llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                     if let Some(sse_data) = response.provider_sse_data() {
                         extract_and_broadcast_openai_responses_sse_events(
                             sse_data,
@@ -10160,6 +10614,11 @@ async fn handle_anthropic_messages(
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
             if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
+                // The spend signals of a settled or refused turn
+                // (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
+                // recorder writes `SpendWarning` and
+                // `BudgetCircuitBreakerTripped` from them.
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -12145,6 +12604,213 @@ timeline:
         addr
     }
 
+    /// The session key the gated base-URL WebSocket tests send.
+    const GATED_WS_KEY: &str = "sk-ws-spend-gate";
+
+    /// A scenario of one served turn per entry of `texts`, each carrying the
+    /// same usage: 100,000 uncached input and 20,000 output tokens.
+    fn gated_ws_scenario(texts: &[&str]) -> String {
+        let mut yaml = String::from("name: ws-gated\ntimeline:\n");
+        for text in texts {
+            yaml.push_str(&format!(
+                "  - llmResponse:\n      - assistant:\n          - relativeTime: 0\n            content: '{text}'\n      - usage:\n          inputTokens: 100000\n          outputTokens: 20000\n"
+            ));
+        }
+        yaml
+    }
+
+    /// A ledger and a spend gate capping the implementer role's per-branch spend
+    /// at `cap` microdollars. The database is returned so it outlives the gate.
+    async fn gated_ws_spend_gate(
+        dir: &std::path::Path,
+        cap: u64,
+    ) -> (ah_local_db::Database, ah_spend_gate::SpendGate) {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &dir.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the spend ledger opens and migrates");
+        let gate = ah_spend_gate::SpendGate::new(
+            database.pool().clone(),
+            Arc::new(ah_llm_cost::PriceTable::builtin().expect("the built-in price table")),
+            ah_llm_cost::SpendEnforcerPolicy::default(),
+            vec![ah_llm_cost::SpendLimit {
+                scope_kind: ah_domain_types::spend::SpendScopeKind::Role,
+                scope_id: "implementer".to_string(),
+                window: ah_domain_types::spend::SpendWindowKind::PerBranch,
+                usd_microdollars: Some(cap),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            ah_local_db::SpendTurnScopes {
+                org_id: "org-ws-gate".to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: "ses-ws-gate".to_string(),
+                role: "implementer".to_string(),
+            },
+        );
+        (database, gate)
+    }
+
+    /// The base-URL WebSocket route of [`start_responses_ws_test_server`] with
+    /// `gate` installed for [`GATED_WS_KEY`], the key a client sends in its
+    /// `authorization` header on the upgrade.
+    async fn start_gated_responses_ws_test_server(
+        scenario_path: &std::path::Path,
+        gate: ah_spend_gate::SpendGate,
+    ) -> SocketAddr {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+        config.scenario.agent_type = Some("codex".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        proxy.read().await.install_session_spend_gate(GATED_WS_KEY, Some(gate)).await;
+        let proxy_for_ws = proxy.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            get(
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                    let request_headers = extract_session_headers_for_proxy(&headers);
+                    let proxy = proxy_for_ws.clone();
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                        })
+                    }
+                },
+            ),
+        );
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve gated websocket test app");
+        });
+        addr
+    }
+
+    /// Upgrade `/v1/responses` on `addr` as the session [`GATED_WS_KEY`].
+    async fn gated_ws_connect(
+        addr: SocketAddr,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {GATED_WS_KEY}").parse().expect("authorization header"),
+        );
+        let (socket, _) =
+            tokio_tungstenite::connect_async(request).await.expect("connect websocket");
+        socket
+    }
+
+    /// Send one `response.create` for the implementer's model and return every
+    /// frame the server sends back for it, up to and including its terminal
+    /// `response.completed` or `error` frame.
+    async fn gated_ws_turn(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request_id: &str,
+    ) -> Vec<serde_json::Value> {
+        let create = serde_json::json!({
+            "type": "response.create",
+            "model": "claude-sonnet-5-5",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": request_id}]}],
+        });
+        socket
+            .send(WsMessage::Text(create.to_string()))
+            .await
+            .expect("send response.create frame");
+        let mut frames = Vec::new();
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+                .await
+                .expect("the turn answers within ten seconds")
+                .expect("the websocket stays open until the turn ends")
+                .expect("websocket frame should be ok");
+            let WsMessage::Text(text) = message else {
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).expect("websocket event should be JSON");
+            let terminal = matches!(
+                payload.get("type").and_then(|value| value.as_str()),
+                Some("response.completed") | Some("error")
+            );
+            frames.push(payload);
+            if terminal {
+                return frames;
+            }
+        }
+    }
+
+    /// Spend Circuit-Breakers M3, Deliverable 2 on the base-URL WebSocket
+    /// (`handle_openai_responses_websocket`): a turn that crosses 100% of its
+    /// cap streams every frame to `response.completed`, and the next
+    /// `response.create` is answered with one wrapped 429 `error` frame, with no
+    /// turn served by the provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scenario_path = temp.path().join("scenario.yaml");
+        std::fs::write(&scenario_path, gated_ws_scenario(&["done", "never served"]))
+            .expect("write scenario");
+        // 10,000 microdollars: the 400,000-microdollar turn crosses it many times over.
+        let (_database, gate) = gated_ws_spend_gate(temp.path(), 10_000).await;
+        let addr = start_gated_responses_ws_test_server(&scenario_path, gate).await;
+        let mut socket = gated_ws_connect(addr).await;
+
+        let first = gated_ws_turn(&mut socket, "ws-gated-1").await;
+        assert_eq!(
+            first.last().and_then(|f| f.get("type")).and_then(|t| t.as_str()),
+            Some("response.completed"),
+            "the admitted turn streams to response.completed: {first:?}"
+        );
+
+        let second = gated_ws_turn(&mut socket, "ws-gated-2").await;
+        assert_eq!(
+            second.len(),
+            1,
+            "the refused turn is one error frame: {second:?}"
+        );
+        assert_eq!(second[0]["type"], "error");
+        assert_eq!(second[0]["status"], 429, "wrapped 429: {}", second[0]);
+        assert_eq!(
+            second[0]["error"]["type"], "budget_circuit_breaker_tripped",
+            "structured error: {}",
+            second[0]
+        );
+    }
+
+    /// Negative control: under the cap both turns stream to completion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_ws_turn_under_the_cap_is_admitted_twice() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scenario_path = temp.path().join("scenario.yaml");
+        std::fs::write(&scenario_path, gated_ws_scenario(&["done", "again"]))
+            .expect("write scenario");
+        let (_database, gate) = gated_ws_spend_gate(temp.path(), 10_000_000).await;
+        let addr = start_gated_responses_ws_test_server(&scenario_path, gate).await;
+        let mut socket = gated_ws_connect(addr).await;
+        for request_id in ["ws-wide-1", "ws-wide-2"] {
+            let frames = gated_ws_turn(&mut socket, request_id).await;
+            assert_eq!(
+                frames.last().and_then(|f| f.get("type")).and_then(|t| t.as_str()),
+                Some("response.completed"),
+                "{request_id} is admitted and completes: {frames:?}"
+            );
+        }
+    }
+
     #[test]
     fn native_redirector_marks_raw_mitm_injection_connect_only() {
         let env = native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555");
@@ -13640,6 +14306,155 @@ timeline:
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
     }
 
+    /// `FM-AREQ37`: `--prefix-normalization` carries the Manager host's
+    /// spec, the stage records into the capture directory's ledger, and a spec
+    /// that does not parse or validate fails the launch. It cannot be combined
+    /// with `--remote-proxy`, whose relay rewrites nothing.
+    #[test]
+    fn raw_mitm_launch_builds_the_prefix_normalization_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#;
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--prefix-normalization",
+            spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --prefix-normalization");
+        let Commands::RawTlsMitmLaunch {
+            prefix_normalization,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(prefix_normalization.as_deref(), Some(spec));
+        let stage = build_prefix_normalization(spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec(),
+            &ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork()
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_prefix_normalization("{not json", out_dir.path()).is_err());
+        assert!(build_prefix_normalization(r#"{"rules":[]}"#, out_dir.path()).is_err());
+        assert!(
+            build_prefix_normalization(r#"{"rules":["codex_item_id"]}"#, out_dir.path()).is_err()
+        );
+        let relay = |with_stage: bool| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if with_stage {
+                args.extend(["--prefix-normalization", spec]);
+            }
+            args.extend(["--", "agy"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(relay(false).is_ok(), "the relay's own arguments parse");
+        assert!(relay(true).is_err(), "the relay applies no local stage");
+    }
+
+    /// `FM-AREQ36`: `--manager-feed` carries the Manager host's spec, the
+    /// stage records into the capture directory's ledger, and a spec that does
+    /// not parse or validate fails the launch (never a baseline without its
+    /// stage). It cannot be combined with `--remote-proxy`: in fleet mode the
+    /// spec travels in the capture-session request instead.
+    #[test]
+    fn raw_mitm_launch_builds_the_manager_feed_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = out_dir.path().join("feed");
+        let spec = serde_json::json!({
+            "role": "baseline",
+            "baseline_conversation": "3C7A9F12-5B6E-4D8A-9C01-2E3F4A5B6C7D",
+            "state_dir": state_dir,
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--manager-feed",
+            &spec,
+            "--",
+            "claude",
+        ])
+        .expect("raw-tls-mitm-launch should accept --manager-feed");
+        let Commands::RawTlsMitmLaunch { manager_feed, .. } = cli.command else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(manager_feed.as_deref(), Some(spec.as_str()));
+        let stage = build_manager_feed(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec().baseline_conversation,
+            "3c7a9f12-5b6e-4d8a-9c01-2e3f4a5b6c7d"
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_manager_feed("{not json", out_dir.path()).is_err());
+        let relative = spec.replace(&*state_dir.to_string_lossy(), "feed");
+        assert!(build_manager_feed(&relative, out_dir.path()).is_err());
+        let not_a_conversation = spec.replace("3C7A9F12-5B6E-4D8A-9C01-2E3F4A5B6C7D", "baseline");
+        assert!(build_manager_feed(&not_a_conversation, out_dir.path()).is_err());
+        let relay = |feed: Option<&str>| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if let Some(feed) = feed {
+                args.extend(["--manager-feed", feed]);
+            }
+            args.extend(["--", "claude"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(
+            relay(None).is_ok(),
+            "the relay command line parses without the flag"
+        );
+        assert!(
+            relay(Some(&spec)).is_err(),
+            "--manager-feed conflicts with --remote-proxy"
+        );
+    }
+
     /// Agent Notification Channel M9: the managed proxy reduces a request's
     /// headers to the few it acts on before routing it, and the monitor
     /// bootstrap tells the session's own top-level conversation from a
@@ -13721,7 +14536,8 @@ timeline:
         // off / unset: no components, whatever the trust class.
         for class in [&trusted, &third_party] {
             assert!(
-                build_shielding_components(&SecretShieldingCliArgs::default(), class).is_none()
+                build_shielding_components(&SecretShieldingCliArgs::default(), &[], class)
+                    .is_none()
             );
             assert!(
                 build_shielding_components(
@@ -13730,6 +14546,7 @@ timeline:
                         secrets: vec!["a-declared-secret-value".to_string()],
                         ..Default::default()
                     },
+                    &[],
                     class
                 )
                 .is_none()
@@ -13741,6 +14558,7 @@ timeline:
                         mode: Some("on".to_string()),
                         ..Default::default()
                     },
+                    &[],
                     class
                 )
                 .is_none()
@@ -13759,6 +14577,7 @@ timeline:
                         secrets: vec![secret.to_string()],
                         ..Default::default()
                     },
+                    &[],
                     class,
                 )
                 .unwrap_or_else(|| panic!("{label} must activate shielding"));
@@ -15746,21 +16565,261 @@ timeline:
             )
             .await;
 
+        // cursor-agent's KV handler answers the turn's blob writes; the stream
+        // ends when the driver drops its sender.
+        let mut store = HashMap::new();
+        let mut remaining = Vec::new();
+        let mut checkpoint = None;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), rx.next())
+            .await
+            .expect("remaining frame timeout")
+        {
+            let frame = frame.expect("remaining frame ok");
+            answer_cursor_kv(&state, &mut store, &frame).await;
+            if let Some(turns) =
+                llm_api_proxy::cursor_proto::parse_agent_conversation_checkpoint(&frame)
+            {
+                checkpoint = Some(turns);
+            }
+            remaining.extend(frame);
+        }
         let result = tokio::time::timeout(Duration::from_secs(2), driver)
             .await
             .expect("driver completion timeout")
             .expect("driver join");
         assert!(result.is_ok(), "driver error: {result:?}");
-
-        let mut remaining = Vec::new();
-        while let Some(frame) = rx.next().await {
-            remaining.extend(frame.expect("remaining frame ok"));
-        }
         assert!(
             remaining
                 .windows(b"Done. Created test.txt.".len())
                 .any(|window| window == b"Done. Created test.txt."),
             "final assistant text should stream only after the write result is accepted"
+        );
+
+        // The turn's checkpoint names one turn, stored in the client's store,
+        // recording the prompt and the turn's assistant text.
+        let turns = checkpoint.expect("the turn ends with a conversation checkpoint");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            stored_turn_messages(&store, &turns[0]),
+            (
+                "Create test.txt".to_string(),
+                vec!["Creating it now.\nDone. Created test.txt.".to_string()]
+            )
+        );
+    }
+
+    /// Answer the KV request `frame` carries (if any) the way cursor-agent's
+    /// KV handler does: store a `set_blob_args` blob in `store`, answer a
+    /// `get_blob_args` from it (no data when it is not there).
+    async fn answer_cursor_kv(
+        state: &CursorMockState,
+        store: &mut HashMap<Vec<u8>, Vec<u8>>,
+        frame: &[u8],
+    ) -> Option<llm_api_proxy::cursor_proto::CursorKvRequest> {
+        use llm_api_proxy::cursor_proto::{CursorKvOutcome, CursorKvRequest, CursorKvResult};
+        let (id, request) = llm_api_proxy::cursor_proto::parse_agent_kv_request(frame)?;
+        let outcome = match &request {
+            CursorKvRequest::SetBlob { blob_id, data } => {
+                store.insert(blob_id.clone(), data.clone());
+                CursorKvOutcome::SetBlob { error: None }
+            }
+            CursorKvRequest::GetBlob { blob_id } => CursorKvOutcome::GetBlob {
+                data: store.get(blob_id).cloned(),
+                error: None,
+            },
+        };
+        state.record_kv_result(CursorKvResult { id, outcome }).await;
+        Some(request)
+    }
+
+    /// The user text and assistant texts of the agent turn `turn_id` in
+    /// `store`.
+    fn stored_turn_messages(
+        store: &HashMap<Vec<u8>, Vec<u8>>,
+        turn_id: &[u8],
+    ) -> (String, Vec<String>) {
+        let refs = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(
+            store.get(turn_id).expect("turn blob stored"),
+        )
+        .expect("agent turn");
+        let user = llm_api_proxy::cursor_proto::parse_user_message_text(
+            store.get(&refs.user_message).expect("user message stored"),
+        )
+        .expect("user text");
+        let steps = refs
+            .steps
+            .iter()
+            .map(|step| {
+                llm_api_proxy::cursor_proto::parse_conversation_step_assistant_text(
+                    store.get(step).expect("step stored"),
+                )
+                .expect("assistant text")
+            })
+            .collect();
+        (user, steps)
+    }
+
+    async fn cursor_test_state(
+        input: &str,
+        answer: &str,
+    ) -> (CursorMockState, tempfile::NamedTempFile) {
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        std::fs::write(
+            scenario.path(),
+            format!(
+                r#"
+name: cursor_resume
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: '{input}'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: '{answer}'
+  - complete: true
+"#
+            ),
+        )
+        .expect("write scenario");
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("proxy"),
+        ));
+        (CursorMockState::new(proxy, None), scenario)
+    }
+
+    /// A resumed run request names its prior turns; the mock reads each one
+    /// back from the client's store (turn, user message, steps, in that
+    /// order) before it answers, and the new checkpoint lists the prior turn
+    /// then the new one.
+    #[tokio::test]
+    async fn cursor_run_sse_reads_resumed_conversation_from_client_store() {
+        use futures::StreamExt;
+        use llm_api_proxy::cursor_proto::CursorKvRequest;
+
+        let (state, _scenario) = cursor_test_state("Again", "Second answer.").await;
+        let prior = llm_api_proxy::cursor_proto::encode_agent_turn_blobs(
+            "First prompt",
+            "m1",
+            "First answer.",
+            "r1",
+        );
+        let mut store: HashMap<Vec<u8>, Vec<u8>> = prior.blobs.iter().cloned().collect();
+        let request_id = "cursor-resume-test";
+        state.set_conversation_turn_ids(request_id, vec![prior.turn_id.clone()]).await;
+        state.set_prompt(request_id, Some("Again".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+
+        let mut reads = Vec::new();
+        let mut checkpoint = None;
+        let mut text = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), rx.next())
+            .await
+            .expect("frame timeout")
+        {
+            let frame = frame.expect("frame ok");
+            if let Some(CursorKvRequest::GetBlob { blob_id }) =
+                answer_cursor_kv(&state, &mut store, &frame).await
+            {
+                reads.push(blob_id);
+            }
+            if let Some(turns) =
+                llm_api_proxy::cursor_proto::parse_agent_conversation_checkpoint(&frame)
+            {
+                checkpoint = Some(turns);
+            }
+            text.extend(frame);
+        }
+        let result = driver.await.expect("driver join");
+        assert!(result.is_ok(), "driver error: {result:?}");
+
+        let refs = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(
+            &prior.blobs.last().expect("turn").1,
+        )
+        .expect("agent turn");
+        assert_eq!(
+            reads,
+            vec![
+                prior.turn_id.clone(),
+                refs.user_message,
+                refs.steps[0].clone()
+            ],
+            "the prior turn is read back before the model answers"
+        );
+        assert!(
+            text.windows(b"Second answer.".len()).any(|window| window == b"Second answer."),
+            "the resumed turn is answered"
+        );
+        let turns = checkpoint.expect("the resumed turn ends with a checkpoint");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], prior.turn_id, "the prior turn stays first");
+        assert_eq!(
+            stored_turn_messages(&store, &turns[1]),
+            ("Again".to_string(), vec!["Second answer.".to_string()])
+        );
+    }
+
+    /// A resumed conversation whose turn the client does not hold is not
+    /// answered as a new conversation: the run fails.
+    #[tokio::test]
+    async fn cursor_run_sse_fails_when_client_lacks_a_resumed_turn() {
+        use futures::StreamExt;
+
+        let (state, _scenario) = cursor_test_state("Again", "Second answer.").await;
+        let request_id = "cursor-resume-missing";
+        state.set_conversation_turn_ids(request_id, vec![vec![0x5a; 32]]).await;
+        state.set_prompt(request_id, Some("Again".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+        let mut store = HashMap::new();
+        let mut text = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), rx.next())
+            .await
+            .expect("frame timeout")
+        {
+            let frame = frame.expect("frame ok");
+            answer_cursor_kv(&state, &mut store, &frame).await;
+            text.extend(frame);
+        }
+        let error = driver.await.expect("driver join").expect_err("missing turn fails the run");
+        assert!(
+            error.contains("did not produce conversation blob"),
+            "{error}"
+        );
+        assert!(
+            !text.windows(b"Second answer.".len()).any(|window| window == b"Second answer."),
+            "no answer is served without the resumed history"
         );
     }
 

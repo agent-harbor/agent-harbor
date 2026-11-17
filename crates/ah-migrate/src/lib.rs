@@ -334,7 +334,10 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   creates, reads, lists and transitions login requests, each operation in
 ///   the owning org's signed tenant transaction. A transition or expiry is an
 ///   UPDATE of `status`/`completed_at`, and nothing deletes a login request,
-///   so the request role gets no DELETE.
+///   so the request role gets no DELETE. The executor gateway's compute-order
+///   definers read it and update its `approval` column as the schema owner
+///   ([`converge_executor_gateway_control_plane`]); no worker or gateway login
+///   holds anything on it.
 /// * `org_executor_policies`: the per-org executor policy
 ///   (Executor-Enrollment.md §2.4.5, §3.4.1). `OrgExecutorPolicyStore` reads
 ///   it in the owning org's signed tenant transaction; the read must be
@@ -420,14 +423,53 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   (DELETE), each in the owning org's signed tenant transaction. The tokens
 ///   are inserted and deleted, never updated. Neither text key has a
 ///   sequence.
+/// * `chat_org_installs`: the chat-platform installs
+///   (External-Conversation-Routing.md "`chat_org_installs`"; migration
+///   `20261116000100_chat_org_installs_hosted_store`). The request-scoped
+///   `ChatOrgInstallStore` creates an install from an install callback
+///   (INSERT), reads an organization's installs (the install routes, the
+///   chat-install placement info) and stores new metadata or a revocation
+///   (UPDATE), each in the install's organization's signed tenant
+///   transaction. Nothing deletes an install (revocation sets `revoked_at`),
+///   so the request role gets no DELETE; its inserts draw the id from the
+///   owned `chat_org_installs_id_seq` through the column default, which needs
+///   only USAGE. The lookups that name no organization (a webhook's routing
+///   secret, a forge installation id, a Slack team or enterprise) are refused
+///   by the request-scoped store, so they need no authority here.
+///
+/// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
+///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
+///   `chat_session_aliases`: the chat history's sync state
+///   ([`ah_local_db::SYNC_STATE_TABLES`]; Encrypted-Chat-History-Database.md
+///   "Tenant-scoped history (FSA12)"; migration
+///   `20261117000100_chat_history_sync_state_tenancy`). Each row is one
+///   member's: the backfill records where the member's provider accounts
+///   stand, and a tenant data move reads, writes, rewrites and removes them,
+///   so the request role gets SELECT, INSERT, UPDATE and DELETE. Besides the
+///   floor, each carries the RESTRICTIVE owner policy
+///   [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] scoped to the request role
+///   (`owner_user_id = current_user_id()`), so a transaction signed for the
+///   organization and the member (`Database::begin_tenant_member_tx`)
+///   reaches only that member's rows. No text key has a sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 19] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 27] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_org_installs", "SELECT, INSERT, UPDATE"),
+    ("chat_session_aliases", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
+    (
+        "chat_sync_account_throttle",
+        "SELECT, INSERT, UPDATE, DELETE",
+    ),
+    ("chat_sync_accounts", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_sync_conversations", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_sync_listings", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -625,6 +667,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
 ///   keeps of each device's registry and collector state (migration
 ///   `20261031000100_account_limit_hub_view`, milestone AL39).
+/// * `account_standings`: the hub's copy of each account's standing record
+///   (Account-Onboarding.md § The standing record; migration
+///   `20261115000100_account_standings`, milestone ASC2), served under the
+///   same `/api/v1/account-limits` routes.
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -649,6 +695,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `spend_ledger_entries`: one row per settled LLM turn;
 /// * `spend_window_rollups`: per-scope, per-window running totals;
 /// * `spend_budget_overrides`: the audit log of approved top-ups.
+///
+/// The deletions of direct sessions their origin has not acknowledged
+/// (Session-Activity-States.md § How an execution ends, decision 6;
+/// migration `20261114000200_direct_session_deletions`), which only a
+/// single-user server, the one that serves the reverse stream, keeps:
+///
+/// * `direct_session_deletions`: each deletion its origin has not
+///   acknowledged yet.
 ///
 /// Recording summaries (Session-Activity-States.md § "Recording summaries
 /// are kept as recordings are written"; migration
@@ -680,6 +734,24 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   its approval request.
 /// * `email_suppressions`: the addresses an organization no longer writes to.
 ///
+/// Write-gated connector proposals (Department-SaaS-Connectors.md § Approval
+/// Proposals, "The proposal store is what runs"; migration
+/// `20261113000900_connector_proposals`), a single-operator feature: a
+/// multi-tenant server answers `404` on every proposal route, so no hosted
+/// path reads or writes them:
+///
+/// * `connector_proposals`: each held call, its decision and its effect state;
+/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+///
+/// The record of each external thread an agent conducts, with the replies it
+/// received (Communication-Channels.md EML-AREQ3; migration
+/// `20261114000100_email_correspondence`), kept by the same server and no
+/// other:
+///
+/// * `email_threads`: one row per thread: counterparty, whose turn, the next
+///   follow-up, the outcome.
+/// * `email_thread_replies`: each reply, new until its summary is recorded.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -687,7 +759,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 30] = [
+const UNSERVED_TENANT_TABLES: [&str; 36] = [
     "agents",
     "runtimes",
     "operations",
@@ -707,8 +779,10 @@ const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_standings",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
@@ -718,6 +792,10 @@ const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "email_agent_messages",
     "email_outbound_messages",
     "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
+    "email_threads",
+    "email_thread_replies",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
@@ -1364,6 +1442,35 @@ async fn converge_forced_floor(
     Ok(())
 }
 
+/// Create the RESTRICTIVE owner policy of one sync-state relation
+/// ([`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`], Hosted-Tenant-Isolation.md
+/// "Planned: tenant-scoped history (FSA12)"), after the relation's forced
+/// tenant floor dropped every earlier policy: for every command, scoped to
+/// the request role, `owner_user_id = current_user_id()` as both `USING` and
+/// `WITH CHECK`. Combined with the PUBLIC tenant floor, a request reads and
+/// writes only the rows of the member its transaction is signed for, within
+/// the signed organization; a transaction signed for the organization alone
+/// reaches none. Maintenance's gated read is not restricted by it.
+///
+/// `table`, `security_schema` and `request` must already be quoted
+/// identifiers.
+async fn converge_history_owner_policy(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    security_schema: &str,
+    request: &str,
+) -> Result<(), sqlx::Error> {
+    let predicate = ah_local_db::hosted_history_owner_predicate(security_schema);
+    sqlx::query(&format!(
+        "CREATE POLICY {policy} ON {table} AS RESTRICTIVE FOR ALL TO {request} \
+         USING ({predicate}) WITH CHECK ({predicate})",
+        policy = ah_local_db::HOSTED_HISTORY_OWNER_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
 /// Converge the vault-sync relations ([`ah_local_db::HOSTED_VAULT_RELATIONS`],
 /// Platform-Login-and-Credential-Sync.md "Hosted vault storage").
 ///
@@ -1865,6 +1972,17 @@ async fn converge_org_resource_ledger_clear(
 ///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
 ///   which this convergence owns beside the platform's policies there; the
 ///   gateway holds nothing on that relation.
+/// * the compute-order definers
+///   [`ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION`] and
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION`],
+///   executable by the gateway alone, through which it lists an
+///   organization's approved compute orders and records on one of them a
+///   machine that enrolled after the approval (AQ8, FBAL-AREQ9). Their owner
+///   reads `login_requests` through the owner-only
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY`] and writes the
+///   `approval` column alone through
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY`]; the gateway
+///   holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -2042,6 +2160,63 @@ async fn converge_executor_gateway_control_plane(
             body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
             language: "sql",
             volatility: "STABLE",
+        },
+    )
+    .await?;
+
+    // The gateway's compute-order definers (AQ8, FBAL-AREQ9: an order is
+    // verified when a machine it bought enrolls). `login_requests` is a
+    // signed-request tenant relation, converged above with the request role's
+    // privileges only; its owner-only SELECT and UPDATE policies and the
+    // owner's SELECT and UPDATE of `approval` are added here, after that
+    // convergence dropped every policy and revoked the complete ACL. The
+    // gateway gets EXECUTE on the two definers and nothing on the relation.
+    let login_requests = format!("{schema}.\"login_requests\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {read_policy} ON {login_requests}; \
+         DROP POLICY IF EXISTS {update_policy} ON {login_requests}; \
+         CREATE POLICY {read_policy} ON {login_requests} \
+           FOR SELECT TO {owner} USING (true); \
+         CREATE POLICY {update_policy} ON {login_requests} \
+           FOR UPDATE TO {owner} USING (true) WITH CHECK (true); \
+         GRANT SELECT ON TABLE {login_requests} TO {owner}; \
+         GRANT UPDATE (approval) ON TABLE {login_requests} TO {owner}",
+        read_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY,
+        update_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+            language: "plpgsql",
+            volatility: "VOLATILE",
         },
     )
     .await
@@ -2509,8 +2684,8 @@ async fn converge_session_delivery_policy(
                 // Genesis tenant tables whose only hosted accessors already run
                 // inside the signed tenant transaction take the same forced
                 // floor with request-only runtime authority.
-                for (tenant_table, request_privileges) in REQUEST_SIGNED_TENANT_TABLES {
-                    let tenant_table = format!("{schema}.\"{tenant_table}\"");
+                for (relation, request_privileges) in REQUEST_SIGNED_TENANT_TABLES {
+                    let tenant_table = format!("{schema}.\"{relation}\"");
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &tenant_table,
@@ -2525,6 +2700,18 @@ async fn converge_session_delivery_policy(
                     ))
                     .execute(transaction.as_mut())
                     .await?;
+                    // A member's sync state (FSA12): only the member the
+                    // request is signed for reaches it, inside the tenant
+                    // the floor admits.
+                    if ah_local_db::SYNC_STATE_TABLES.contains(&relation) {
+                        converge_history_owner_policy(
+                            transaction.as_mut(),
+                            &tenant_table,
+                            &security_schema,
+                            &request,
+                        )
+                        .await?;
+                    }
                 }
                 // Nothing inserts into `events`, so no principal needs its id
                 // sequence. Own that ACL too, or the platform's schema-wide
@@ -2555,6 +2742,18 @@ async fn converge_session_delivery_policy(
                 converge_owned_sequence_acl(
                     transaction.as_mut(),
                     &format!("{schema}.\"fs_snapshots\""),
+                    "id",
+                    Some(("USAGE", request.as_str())),
+                )
+                .await?;
+                // `ChatOrgInstallStore::create` draws each id from the owned
+                // `chat_org_installs_id_seq` through the column default
+                // (nextval needs only USAGE) and reads the row back by its
+                // key, never through currval or lastval. The request role
+                // keeps exactly USAGE; every other grantee is stripped.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"chat_org_installs\""),
                     "id",
                     Some(("USAGE", request.as_str())),
                 )
@@ -2921,11 +3120,32 @@ async fn run_product_migration(
         .await
         .map_err(|_| MigrationError::ProductConnection)?;
 
+    // `migrate_postgres_to_current` also runs the PostgreSQL data steps after
+    // the migrations, on this connection as this migration login and under
+    // the same advisory lock: conversions that lift FORCE row-level security,
+    // which the `dev` range check refuses inside a migration (today the
+    // recording generation backfill of FSA10b; docs/Database-Migrations.md,
+    // "Data steps on PostgreSQL"). They run before convergence, so on an
+    // established installation they find FORCE set and restore it.
     let operation = match phase {
         MigrationPhase::FullCurrent => ah_local_db::migrate_postgres_to_current(&pool).await,
     }
-    .map_err(|_| MigrationError::ProductMigration {
-        phase: phase.as_str(),
+    .map_err(|error| {
+        // The cause goes to the log only (this crate's logging contract,
+        // `platform_migration_failure`): it is a PostgreSQL diagnostic or the
+        // name of the failed data step, never the URL, because this pool
+        // disables statement logging and the error carries no DSN.
+        tracing::warn!(
+            component = "ah-migrate",
+            operation = "product_migration",
+            phase = phase.as_str(),
+            error = %error,
+            "product migration or one of its PostgreSQL data steps failed; the returned \
+             error stays redacted as MigrationError::ProductMigration"
+        );
+        MigrationError::ProductMigration {
+            phase: phase.as_str(),
+        }
     });
     let cleanup = close_privileged_product_pool(&pool).await;
 

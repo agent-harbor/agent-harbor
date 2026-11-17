@@ -10,11 +10,26 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# `resource_sampler::test_support`: which samplers this process started, for
+# the recorder tests in `ah-tui` that check one ran (or did not).
+test-support = []
+
 [[bin]]
 name = "inspect_ahr"
 path = "../../tests/tools/inspect_ahr.rs"
 
+# A measurement program, not a test: it prints what the annotation stage costs
+# per PTY chunk and per event (run with `cargo bench -p ah-recorder --bench
+# annotation_cost`) and asserts nothing about time, so it is kept out of the
+# test run.
+[[bench]]
+name = "annotation_cost"
+harness = false
+test = false
+
 [dependencies]
+ah-proc-contain = { workspace = true }
 ah-process-output = { workspace = true }
 
 # Agent Harbor workspace crates
@@ -87,6 +102,10 @@ ah-command-trace-server = { workspace = true }
 # OTLP collector received, and configures its exporter from a
 # `[telemetry.otel]` table.
 ah-config-types = { workspace = true }
+# `benches/annotation_cost.rs` measures the clickable-identifier annotation
+# stage on this crate's vt100 model against a full-size fixture registry
+# (specs/Clickable-Identifiers.md § "Measurements").
+ah-identifiers = { workspace = true, features = ["fixtures"] }
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 ah-safety-harness = { workspace = true }
@@ -97,10 +116,14 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ah-proc-contain = { workspace = true }
+# The session resource sampler (`src/resource_sampler.rs`) reads each
+# process's CPU time with `ah-proc-inspect`'s `/proc/<pid>/stat` parser and its
+# file bytes with the anti-halting progress sampler's `IoSampler` and
+# `TmpfsWriteTracker`, rather than a sampler of its own.
+ah-hang-diag = { workspace = true }
+ah-proc-inspect = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-ah-proc-contain = { workspace = true }
 # Used by the PTY recorder's child-exit watchdog to wait on the spawned
 # process by PID (ConPTY does not reliably deliver EOF on child exit).
 winapi = { version = "0.3", features = [

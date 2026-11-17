@@ -609,3 +609,12 @@ records for each version range.
 | `draft`            | assumption: read from the input box on screen.                                                                                                                                 |
 | `quirks`           | no `AH_OPENCODE_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                                          |
 | `tested_versions`  | 1.19.4 (resume_behavior measured in the lab).                                                                                                                                  |
+
+_Amendment (LU-M6 other agents, proposed by the LU-M6 session; awaiting
+approval):_ `quit`: `/exit` at the idle prompt, measured on 1.19.4 in the lab
+as typed keys (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`). It
+is not declared to the runner yet: whether it works as one write with its
+Enter, and which keys empty the input box, are not measured, and the
+workspace's `third-party/opencode` clone is the archived Go project of the
+same name (`opencode-ai/opencode`, v0.0.55), not the OpenCode this
+declaration covers, so neither can be read from source.

@@ -1,0 +1,49 @@
+#+TITLE: `fleet-issues cancel` releases the claim and removes the workspace but leaves the detached `repro branch` cut process running, orphaning it
+
+* Issue
+  :PROPERTIES:
+  :status: open -- observed and reproduced; fix is in the dotfiles fleet helper
+  :recorded: 2026-11-14
+  :observed_in: dotfiles bin/fleet-issues (cancel path), driven from gpu-server-002 against gpu-server-001; repro 0.2.24 on the host
+  :area: dotfiles `bin/fleet-issues` (cmd_cancel). Filed here per the fleet-tooling-migration plan (fleet helpers' behaviours are being absorbed into Agent Harbor); the defect currently lives in the dotfiles helper.
+  :END:
+
+* Observed
+
+  A `fleet-issues launch` on a host without a warm shared clone cache cut a full
+  `repro branch --projects=reprobuild` workspace that was still cloning after ~69 minutes
+  (pathologically slow cold cut). I cancelled it:
+
+  : fleet-issues cancel io-mon-issues gpu-server-001 2026-11-04-linux-inline-trap-control-needs-two-late-opens-by-chance.md
+
+  The command reported `removed fix-linux-inline-trap-control-needs-two-late` and
+  `claim released`. But the detached cut process was still alive afterwards:
+
+  : $ ssh gpu-server-001 'ps -eo pid,etimes,args | grep "reprobuild-wrapped branch"'
+  : 3240512  ... /nix/store/.../.reprobuild-wrapped branch /home/zahary/m/fix-linux-inline-trap-control-needs-two-late --mainline --projects=reprobuild
+
+  Its cwd was `~/m/dev` and it kept a `git` child cloning. I had to kill it by hand, by
+  verified PID (checking `/proc/<pid>/cmdline` and cwd first, then `kill` of that exact PID
+  and its child — never `pkill`, per the fleet process-kill rule).
+
+* Impact
+
+  An orphaned cut keeps consuming CPU/IO (and git/network) on an already CPU-pressured host,
+  cloning into a directory `cancel` has just removed, with nothing watching it. It defeats the
+  purpose of `cancel` (free the host + the claim) and forces a manual, careful PID hunt that is
+  exactly the kind of process kill the fleet rule warns against doing with patterns.
+
+* Expected
+
+  `fleet-issues cancel` should terminate the launch's own detached cut process (the
+  `reprobuild-wrapped branch` it started, and that process's children) before/while removing
+  the workspace, so no orphan survives -- recording the cut PID at launch and killing that
+  exact PID (and its process group), never a pattern match.
+
+* Suggested fix
+
+  Record the cut's PID (or start it in its own process group / `setsid`) when `cmd_launch`
+  kicks off `repro branch`, persist it in the campaign state, and have `cmd_cancel` send the
+  group a TERM (then KILL) by that recorded id before `rm`-ing the workspace. This also makes
+  the switch to the `--ah-branch` cut path (which should be near-instant) moot for this case,
+  but the orphan bug applies to any detached cut.

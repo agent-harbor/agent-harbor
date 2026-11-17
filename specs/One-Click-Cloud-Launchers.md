@@ -1,7 +1,7 @@
 ---
 title: 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-14
 ---
 
 # 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
@@ -84,10 +84,10 @@ Every cloud image and 1-click stack provisions two storage volumes:
 │   ├── token.key            # Durable HS256 JWT/recording signing key (--server-token-key, 0600)
 │   └── tls-internal/        # Auto-generated TLS leaf + CA when running without a public domain
 ├── bootstrap/               (0700, ah:ah)
-│   ├── bootstrap-token.hash # Argon2id / SHA-256 verifier of unredeemed initial bootstrap token
+│   ├── bootstrap-token.hash # SHA-256 verifier of the unredeemed initial bootstrap secret
 │   └── redeemed.marker      # Written atomically when initial admin claims the server
 ├── api-keys/                (0700, ah:ah)
-│   └── <key-id>.hash        # Hashed owner/operator API keys managed by the hub
+│   └── owner.hash           # SHA-256 verifier of the owner's durable API key (minted at redemption)
 ├── db/                      (0700, ah:ah)
 │   ├── daemon.sqlite        # Default single-org SQLite WAL database
 │   ├── daemon.sqlite-wal
@@ -106,12 +106,107 @@ Every cloud image and 1-click stack provisions two storage volumes:
 ### Database Profile Selection (`sqlite` vs `postgresql`)
 
 - **`sqlite` (Default for 1–10 executors, ≥ 2 vCPU / 4 GiB RAM)**:
-  Uses `/var/lib/ah/db/daemon.sqlite` in `WAL` mode with `synchronous = NORMAL` and automated
-  hourly `VACUUM INTO` + `zstd` snapshots under `/var/lib/ah/db/backups/`.
+  Uses `/var/lib/ah/db/daemon.sqlite` in `WAL` mode and automated hourly `VACUUM INTO` + `zstd`
+  snapshots under `/var/lib/ah/db/backups/` (`ah-hub-sqlite-backup.timer`; the newest 48 are kept,
+  `services.agent-harbor.fleet-hub.database.sqlite.backup.keep`). _Amended 2026-11-14:_ the
+  durability level is `synchronous = FULL`, as `ah-local-db` sets it for every daemon database
+  (`crates/ah-local-db/src/connection.rs`, which explains why `NORMAL` can lose a committed
+  transaction on power loss); this spec previously said `NORMAL`.
 - **`postgresql` (Recommended for single-org teams with 10–250 executors, ≥ 4 vCPU / 8 GiB RAM)**:
   Enables `services.agent-harbor.postgresql` (`nix/nixos-modules/ah-postgresql.nix`) storing
   PostgreSQL 16 data under `/var/lib/ah/postgresql/16/` with PgBouncer transaction pooling and
-  `pgBackRest` retention.
+  `pgBackRest` retention. PostgreSQL is reachable only over its local socket, so the appliance
+  defaults `database.enableSSL` to `false` (_amended 2026-11-14_; the module's own default of
+  `true` cannot evaluate without a certificate, and an operator who exposes PostgreSQL sets it back
+  with certificate paths). The units are ordered after the volume
+  (`RequiresMountsFor=/var/lib/ah`) and the hub starts after PostgreSQL.
+  _Amended 2026-11-15 (operator decision, relayed by fm-mgr):_ with `database.backend =
+"postgresql"` the hub's own state lives in that PostgreSQL, through the explicitly selected
+  **single-owner PostgreSQL** deployment mode described below. (The 2026-11-14 text said the hub's
+  state stayed on SQLite pending this decision.)
+
+#### Single-owner PostgreSQL mode
+
+The OSS hub is one owner's hub. Before this mode, `ah server start` accepted a PostgreSQL URL only
+as the shared fleet-gateway database (`--db-url`, `AH_GATEWAY_DATABASE_URL`); on the REST server a
+PostgreSQL `database_path` meant the hosted multi-tenant plane (`DeploymentMode::from_database_url`
+makes it `MultiTenant`: JWT required, row-level-security pools). Single-owner PostgreSQL mode is the
+third combination: **the single-owner hub's own database, on PostgreSQL.**
+
+- **Selection is explicit and never inferred.** The mode is selected by one setting of the hub's
+  configuration, the environment variable `AH_HUB_POSTGRES_URL` of `ah server start` (specified in
+  [`CLI/server.md`](CLI/server.md#ah-server-start)), whose value is the hub database's PostgreSQL
+  URL. No PostgreSQL URL anywhere else selects it: `DeploymentMode::from_database_url` is
+  unchanged (a PostgreSQL URL still means `MultiTenant`), the daemon's database path
+  (`AH_DAEMON_DB_PATH`, `--db-path`) always names a file, and `--db-url` stays the gateway
+  database. A deployment that does not set `AH_HUB_POSTGRES_URL` behaves exactly as before.
+- **Auth model: the owner principal.** In this mode the REST server runs with the single-user
+  semantics of the SQLite hub: one owner, every request scoped to the default tenant, no JWT
+  tenancy and no `org_id` claims, and no row-level security. Callers authenticate as they do
+  against the SQLite hub: the shared API key, the named per-client keys and the owner key minted by
+  the bootstrap-token redemption, with the session an `ah login` exchange mints
+  (`POST /api/v1/auth/bootstrap-token/redeem`, [`CLI/login.md`](CLI/login.md)). The database
+  connection's own role is the owner of every table; it is the only database principal, and no
+  hosted `ah_request` / `ah_worker` / `ah_jit` roles exist.
+- **The database never carries the hosted security layer.** Opening refuses, before changing
+  anything, a database that has the `ah_security` schema or any row-level-security policy in its
+  current schema: serving such a database without an org context would see no rows, and as the
+  table owner would bypass isolation the hosted plane relies on. The hub needs an empty database of
+  its own.
+- **Migrations.** Every start migrates the database to the current schema with the PostgreSQL
+  migration set, serialized by SQLx's PostgreSQL advisory lock (a start against a current database
+  changes nothing), by the same `ah-local-db` runner the SQLite hub uses, with the same rule for a
+  legacy generation ([`docs/Database-Migrations.md`](../docs/Database-Migrations.md)). The hub's
+  database role therefore needs the right to create tables in its own database, which it has as the
+  database's owner.
+- **What lives in PostgreSQL.** Everything the hub stores through `ah-local-db` in `daemon.sqlite`
+  on the SQLite hub: the REST server's own database and every store the daemon opens on its own
+  database (the executor lease, presence and gateway stores, the shard coordinator, the command
+  worker, the reconcilers, the pre-warm pool), and the fleet QUIC service's durable state
+  (`executor_gateways`, `issued_svids`, which share `--db-path`'s file on the SQLite hub). Each
+  opens the same database. With the mode selected, `--db-path` therefore no longer names a
+  database; it only locates the directory of the files below, and `--db-url` (the shared
+  fleet-gateway database of a different deployment) is refused beside it.
+- **What stays on the volume.** The files beside the database (`webui-password.json`, the passkey
+  and step-up factor files, the connector proposal directory), the bootstrap and owner-key state
+  (`bootstrap/`, `api-keys/`), the identity, recordings and the vault. They are not database
+  content on the SQLite hub either.
+- **Failure behaviour.** The hub does not start, and does not fall back to SQLite, when: the
+  setting is set but empty or not a `postgres://` / `postgresql://` URL; the database cannot be
+  reached or authenticated to; the database carries the hosted security layer; or the migration
+  fails. Each failure is a startup error that names the cause, with any password in the URL
+  masked. A connection lost while serving fails the requests that need it, and the pool
+  reconnects when PostgreSQL returns; `ah-fleet-hub.service` is ordered after PostgreSQL, so the
+  usual cause of a failed start (PostgreSQL not up yet) is not a race.
+- **How the NixOS module selects it.** With `database.backend = "postgresql"` the hub unit sets
+  `AH_HUB_POSTGRES_URL` to `postgresql:///<name>?host=/run/postgresql&port=<port>&user=<user>`, where
+  `<user>` is the hub's account (`ah` on the volume appliance) and `<name>` is a database of the
+  same name. The module sets `services.agent-harbor.postgresql.database.{name,user}` to that
+  account so `ensureDatabases` / `ensureUsers` create the role as the database's owner, and adds
+  that role to `services.agent-harbor.postgresql.database.peerAuthUsers`, which makes
+  `ah-postgresql.nix` authenticate it with `peer` over the local socket: the connection needs no
+  password, and no secret exists to leak. The volume's root stays the hub account's private `0700` directory, which `postgres` cannot traverse, so PostgreSQL's unit bind-mounts `/var/lib/ah/postgresql` at `/run/ah-postgresql` in its own mount namespace and keeps its cluster there (`database.dataDir = /run/ah-postgresql/16`); `ah-hub-postgres-dir.service` creates the directories after the mount, because tmpfiles rules run before a late-attaching volume is mounted. PostgreSQL's data stays under `/var/lib/ah/postgresql/16/`
+  and nothing listens on TCP for the hub. An operator who sets `database.backend = "postgresql"`
+  and also overrides `AH_HUB_POSTGRES_URL` through `environment` (a remote PostgreSQL, a password
+  in a file-backed URL) is on their own for that connection; the mode and its checks are the same.
+
+_Not settled by the 2026-11-15 decision, `approval: pending` (see the milestone's Spec Changes):_
+two stores of the SQLite hub are not yet portable to PostgreSQL. The notification-routing store
+(`/api/v1/notification-routes`, `ah-notification-routing`) opens its own SQLite pool and answers
+`503` in this mode, and the per-host daemon state that is addressed by file path (the
+agent-notification queue writer, the recorder's own database, the account-limits snapshot import)
+still uses `daemon.sqlite` on the volume. Whether these move to PostgreSQL, or stay a documented
+limit of the profile, is for the operator to decide.
+
+The NixOS module `services.agent-harbor.fleet-hub` selects the profile and the layout with
+`dataVolume.enable`, `dataVolume.device` (declares the `ext4`, `nosuid,nodev` mount),
+`database.backend` and `bootstrap.enable`. Every hub unit that touches the volume carries
+`RequiresMountsFor=/var/lib/ah`, and the hub additionally refuses to start (`ExecStartPre`, as root)
+unless `/var/lib/ah` is a mountpoint of its own, so a volume that failed to attach cannot make the
+hub create a second, empty identity and database on the replaceable root volume. The same
+pre-start step re-asserts the hierarchy above with its owners and modes on every start. Formatting
+a blank volume on first attachment (`ah-hub-volume-mount.service`) belongs to the provider
+launchers and is not part of the base module.
 
 ---
 
@@ -162,16 +257,27 @@ cloud instances, first-boot initialization uses a one-time cryptographic bootstr
 
 ### 1. First-Boot Generation (`ah-hub-first-boot.service`)
 
-When `/var/lib/ah/bootstrap/redeemed.marker` and `/var/lib/ah/api-keys/` are both empty:
+When `/var/lib/ah/bootstrap/redeemed.marker` and `/var/lib/ah/api-keys/` are both empty,
+`ah-hub-first-boot.service` (a oneshot the hub unit requires, run as the hub's account) does the
+following. The command is specified in
+[`CLI/server.md` § `ah server bootstrap-token`](CLI/server.md#ah-server-bootstrap-token); the hub
+learns the state directory from `AH_HUB_STATE_DIR` and the tmpfs directory of the plaintext from
+`AH_BOOTSTRAP_RUNTIME_DIR` (default `/run/ah-bootstrap`).
 
 1. `ah server bootstrap-token --init --state-dir /var/lib/ah` generates:
    - The durable SVID CA (`/var/lib/ah/identity/ca.crt`, `ca.key`) and token signing key
      (`/var/lib/ah/identity/token.key`) if not already present.
    - A 256-bit cryptographically random one-time bootstrap secret formatted as:
      `bootstrap_v1_<base62_secret>[_fp_<tls_ca_sha256_hex>]`
-2. Only the SHA-256 verifier hash (`bootstrap-token.hash`) is persisted to `/var/lib/ah/bootstrap/`
-   for verification by `ah-rest-server`; the plaintext token is written with mode `0600` to
-   `/run/ah-bootstrap/initial-token` (tmpfs) so `sudo ah server bootstrap-token` can display it.
+2. Only the SHA-256 verifier hash (`bootstrap-token.hash`) of the secret is persisted to
+   `/var/lib/ah/bootstrap/` for verification by `ah-rest-server`; the plaintext token is written with
+   mode `0600` to `/run/ah-bootstrap/initial-token` (tmpfs) so `sudo ah server bootstrap-token` can
+   display it. SHA-256 rather than Argon2id is deliberate (amended 2026-11-14): the secret is 256
+   bits of cryptographically secure random output, so there is nothing to brute-force, and the owner key's verifier is
+   evaluated on every authenticated request, where a memory-hard KDF would only add latency.
+   The `_fp_` suffix is not part of the secret and is not hashed. The step is idempotent; a hub
+   that has already been claimed refuses it. Because the plaintext lives on tmpfs, a reboot before
+   redemption loses it, and the next first boot replaces the verifier with a new token's.
 3. The token is **never** served over unauthenticated HTTP endpoints or published to world-readable
    cloud metadata. An operator retrieves it by running:
    ```bash
@@ -196,17 +302,38 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 3. **Server State Transition**:
    - `ah-rest-server` verifies the token against `/var/lib/ah/bootstrap/bootstrap-token.hash` in
      constant time.
-   - It mints the owner's durable `ApiKey` (`ahk_...`), stores its hash under
-     `/var/lib/ah/api-keys/owner.hash`, writes `/var/lib/ah/bootstrap/redeemed.marker`, and
+   - It mints the owner's durable `ApiKey` (`ahk_` plus 43 base62 characters), stores its SHA-256
+     under `/var/lib/ah/api-keys/owner.hash`, writes `/var/lib/ah/bootstrap/redeemed.marker`, and
      unlinks `/var/lib/ah/bootstrap/bootstrap-token.hash` and `/run/ah-bootstrap/initial-token`.
-   - Any subsequent call to `/api/v1/auth/bootstrap-token/redeem` returns `410 Gone`.
-   - The response returns the newly minted `api_key`, an initial HS256 access/refresh JWT pair
-     (`Self-Hosted-Fleet.md` §3.1), and the hub's fleet QUIC gateway address.
+     The owner key authenticates as the deployment owner from that moment, like the shared
+     `AH_API_KEY`, with no restart. It is verified against its hash on every request.
+   - Any subsequent call to `/api/v1/auth/bootstrap-token/redeem` returns `410 Gone`, and never
+     a key.
+   - The response (`200`, `Cache-Control: no-store`) returns the newly minted `api_key`, an initial
+     HS256 `access_token` / `refresh_token` pair with `token_type`, `expires_in` and `user_id`
+     (the shape of `Self-Hosted-Fleet.md` §3.1's exchange), and `fleet_url`, the hub's fleet QUIC
+     gateway address (`AH_EXECUTOR_GATEWAY_URL`), when it advertises one.
+   - Status codes (amended 2026-11-14, the spec said only `410`): `401` for a wrong or malformed
+     token, which consumes nothing; `404` when the hub has no bootstrap state or no pending token;
+     `410` when already redeemed (checked before the token, so a replay is `410` whatever it
+     sends); `503` when the hub has no session signing key. The session is minted _before_ the
+     token is consumed, so a `503` leaves the token redeemable.
+   - The transaction is atomic against concurrent callers holding the same token: exactly one
+     succeeds and every other gets `410`. The claim is a `rename(2)` of the verifier file; the
+     owner verifier is written (temp file, `fsync`, `rename`) before anything is destroyed; any
+     failure after the claim restores the unredeemed state, so a full disk cannot burn the token
+     without minting the key. There is no throttle on wrong tokens, because a 256-bit secret is
+     not guessable.
 4. **Workstation Configuration & Auto-Enrollment**:
-   - `ah login` saves the `[servers.<name>]` catalog entry in `~/.config/agent-harbor/config.toml`,
-     stores the session in `SessionStore`, and triggers `ReconcileFleet` so the workstation's
+   - `ah login` saves the `[servers.<name>]` catalog entry in `~/.config/agent-harbor/config.toml`
+     (`auth_mode = "api_key"`, with the owner key in `keys/<name>.apikey`, `0600`), stores the
+     session in `SessionStore`, and triggers `ReconcileFleet` so the workstation's
      local daemon immediately self-enrolls (`POST /api/v1/executors/self-enroll`) as the hub's
-     first executor.
+     first executor. The command line, flag disambiguation against the executor enrollment token
+     and failure messages are specified in
+     [`CLI/login.md` § Claiming a new hub](CLI/login.md#claiming-a-new-hub).
+   - Until M2 lands the TLS pin check of step 1, `ah login` refuses a token that carries a
+     `_fp_` suffix, and sends a token over plain `http://` only to a loopback host.
 
 ---
 

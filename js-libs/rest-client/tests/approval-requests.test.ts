@@ -72,6 +72,11 @@ const FULL_REQUEST: ApprovalRequest = {
   taskId: 'task-1',
   sessionId: 'session-1',
   requestedBy: 'agent-1',
+  surface: {
+    url: 'https://checkout.example.test/pay',
+    completion: { kind: 'page_url_starts_with', url: 'https://checkout.example.test/done' },
+    paymentMethod: 'virtual-card-1',
+  },
   createdAt: '2026-11-13T10:00:00.000Z',
   completedAt: '2026-11-13T10:05:00.000Z',
   expiresAt: '2026-11-14T10:00:00.000Z',
@@ -84,10 +89,12 @@ const FULL_REQUEST: ApprovalRequest = {
     reason: 'fine',
   },
   coveredBy: 'grant-1',
+  alsoCoveredBy: ['grant-2'],
   pendingGrant: {
     grantId: 'grant-1',
     capability: 'message.send',
     runsAt: '2026-11-13T10:10:00.000Z',
+    alsoGrantIds: ['grant-2'],
   },
   audit: [
     {
@@ -178,6 +185,7 @@ describe('test_rest_client_approval_types_match_openapi', () => {
     expectKeysMatch('ApprovalDecisionRecord', FULL_REQUEST.decision!);
     expectKeysMatch('PendingGrant', FULL_REQUEST.pendingGrant!);
     expectKeysMatch('ApprovalAuditEntry', FULL_REQUEST.audit[0]!);
+    expectKeysMatch('ApprovalSurface', FULL_REQUEST.surface!);
     expectKeysMatch('ApprovalRequestLinks', FULL_REQUEST.links);
     expectKeysMatch('ApprovalDecisionRequest', FULL_DECISION);
     expectKeysMatch('ApprovalRequestList', { items: [], total: 0 });

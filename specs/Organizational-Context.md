@@ -1,7 +1,7 @@
 ---
 title: Organizational Context
 status: Draft
-last_updated: 2026-07-21
+last_updated: 2026-11-16
 ---
 
 # Organizational Context
@@ -242,6 +242,90 @@ has no flag for most categories. How each category relates to it:
 third party or a regulator, so the Manager defers to a person holding `legal.approve`
 (typically the owner of the legal department, then the founder). Unlike `spend.approve`
 it carries no spend-envelope gate.
+
+### Capabilities and grant bundles (proposed)
+
+> **Status:** ☐ Proposed, approval pending (2026-11-16, at the operator's
+> direction of 2026-11-15 for Department SaaS Connectors decisions P and O,
+> relayed by fm-mgr). The model, the capability registry and the
+> rules for connector calls are specified in
+> [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
+> This section states what it adds to the `org` configuration. Nothing here is
+> implemented.
+
+A **capability** is a named kind of step outside Agent Harbor, such as
+`cms.draft.create`, `cms.publish.public` or `contracts.send`. The vocabulary is
+the session-capability list of
+[Interactive-Login-Requests.md APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved),
+extended with the connector capabilities. Agent Harbor owns it and keeps it
+closed. Each capability belongs to exactly one **built-in grant bundle**, one of
+the three approval categories `spend.approve`, `publication.approve` and
+`legal.approve`. The request-category vocabulary above does not change. These
+three stay request categories, and also name the bundle of the capabilities
+that belong to them.
+
+**Role grants.** An entry of `[[org.roles]].grants` may name:
+
+- a request category, as today; an approval category also grants every
+  capability of its bundle;
+- a single capability (`cms.draft.create`);
+- an organization bundle (below), which grants each capability it lists; or
+- `"*"`.
+
+An entry that is none of these makes the `org` configuration malformed, and a
+malformed configuration fails closed as described in this document.
+
+**Organization bundles.** `[[org.bundles]]` defines role-like groups of
+capabilities that several roles can share:
+
+```toml
+[[org.bundles]]
+id = "content-drafting"
+description = "Create unpublished CMS and email drafts."
+capabilities = ["cms.draft.create", "email.draft.create"]
+
+[[org.roles]]
+id = "marketing-writer"
+grants = ["task.create", "task.steer", "content-drafting"]
+
+[[org.roles]]
+id = "marketing-lead"
+grants = ["content-drafting", "cms.publish.public", "social.post.public"]
+```
+
+A bundle `id` is a lowercase slug without a dot, unique among bundles, so it
+never collides with a category or a capability. Its `capabilities` are
+registered capability names, without bundles or categories, so a bundle is
+flat. Bundles are `org` configuration, so changing them is `org.change`, and
+the tenant or team layer can pin them like the rest of the section.
+
+**Holding a capability.** A resolved person holds capability C when a role they
+hold grants C, a bundle containing C, C's built-in bundle, or `"*"`. A solo
+workspace and the local owner hold every capability. The proposed
+`OrgContext::holds_capability(person, capability)` is the one check behind the
+following:
+
+- deciding a connector proposal (Department-SaaS-Connectors.md);
+- granting a session a capability (APR-AREQ4, which today checks the
+  capability's category); and
+- deciding an approval request, whose step needs one capability (APR-AREQ2,
+  which today checks the category).
+
+**Escalation.** `[org.escalation]` may also be keyed by a capability. The chain
+for C is the entry keyed by C, then the one keyed by C's bundle category, then
+`default`. An organization bundle is not a key. A configuration that keys only
+categories routes exactly as before.
+
+**Spend.** `[org.spend]` stays role-keyed. The envelope applies to every
+proposal that carries an amount, whatever its capability, and approving still
+needs the approver's own envelope to cover the amount. No envelope per
+capability is added.
+
+**Compatibility.** Every existing configuration keeps its authority: a role
+granting `publication.approve` holds every capability of that bundle, and a
+person in the `publication.approve` chain may still decide each of them. A role
+granted a single capability, such as `cms.draft.create`, can now decide drafts
+without being able to approve the publication that follows.
 
 ## Integration Points
 
@@ -530,6 +614,24 @@ but, because a proposal today carries no structured spend amount, defers
 to a human when the amount is unspecified. The solo / no-`.ah/org/`
 default resolves to `unlimited` (the solo developer spends under their
 own authority), so single-user behavior is unchanged.
+
+**Connector proposals (Department SaaS Connectors M3).** A write-gated connector
+tool call is a second consumer of both
+([Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)).
+`OrgContext::escalation_levels(category)` returns the chain as ordered levels (a
+role and the people holding it; unlike `escalation_people`, a person holding two
+chain roles appears at each level). A proposal carrying an amount is routed to the
+first level with an approver whose envelope covers it, so an amount over the first
+role's envelope **escalates to the next chain level** instead of waiting on someone
+who could not approve it; an approval attempt over the caller's envelope is refused
+and escalated the same way, never approved. A person decides a proposal when they
+are in the category's chain or hold its grant (`legal.approve` and
+`publication.approve` carry no envelope gate; `spend.approve`, and any rule with an
+`amount_field`, do), checked against the org context at decision time. The envelope
+remains the per-request ceiling described above: no cumulative ledger is added.
+_(Proposed, approval pending: a proposal needs one capability rather than a
+category, and is decided by a person holding it; see
+[Capabilities and grant bundles](#capabilities-and-grant-bundles-proposed).)_
 
 **Follow-up (out of scope for A3):** cumulative monthly spend tracking. A
 true "within the remaining monthly balance" decision — and honoring a

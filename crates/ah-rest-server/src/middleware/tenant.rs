@@ -324,7 +324,14 @@ pub async fn tenant_middleware(
         if matches!(config.deployment_mode, DeploymentMode::SingleUser)
             && config.auth_config.requires_auth()
             && req.headers().get(header::AUTHORIZATION).is_none()
-            && crate::data_auth::password_session_admits(ui_auth, req.headers(), req.method())
+            && crate::data_auth::password_session_admits(
+                ui_auth,
+                req.headers(),
+                req.method(),
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|axum::extract::ConnectInfo(addr)| addr.ip()),
+            )
         {
             return admit_password_session(req, next).await;
         }
@@ -400,6 +407,20 @@ pub async fn tenant_middleware(
                 reason = %reason,
                 "authentication rejected"
             );
+            // LRC-AREQ4: the context breakdown's `401` carries its code
+            // (`unauthorized`, API.md § Context Breakdown) like its other
+            // errors.
+            if matches!(error_response, TenantError::Unauthorized(_))
+                && method_for_audit == Method::GET
+                && path_for_audit.starts_with("/api/v1/sessions/")
+                && path_for_audit.ends_with("/context-breakdown")
+            {
+                return crate::error::ServerError::from(crate::error::ContextBreakdownError::new(
+                    ah_rest_api_contract::ContextBreakdownErrorCode::Unauthorized,
+                    "no credential",
+                ))
+                .into_response();
+            }
             // Return the error response
             error_response.into_response()
         }
@@ -576,6 +597,9 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // a refresh token in the body), so they bypass the tenant resolver the
         // same way the hosted auth-start routes do.
         || path == "/api/v1/auth/api-key/session"
+        // One-Click-Cloud-Launchers.md: the bootstrap-token redemption
+        // authenticates its own caller by the single-use token in the body.
+        || path == crate::handlers::bootstrap_token::REDEEM_PATH
         // SDS5: the WebUI's one-time login exchange authenticates the caller
         // by the single-use code it redeems (`crate::data_auth::ui_login`).
         || path == crate::data_auth::UI_LOGIN_PATH
@@ -615,12 +639,18 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
         || is_public_sso_path(path)
+        // Public Telemetry Badges M4: the SVG and JSON badges are public by
+        // design (an image in a README); the handler serves only what the
+        // badge's owner opted into and answers every unavailable handle alike.
+        || crate::handlers::badges::is_public_badge_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
 }
 
 /// The remote LLM proxy's service routes (`POST /api/v1/llm-proxy/tokens/introspect`,
-/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`). They authenticate the proxy's
+/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`, and the
+/// context-breakdown asks `GET /api/v1/llm-proxy/context-requests` and `POST
+/// /api/v1/llm-proxy/context-requests/{id}`). They authenticate the proxy's
 /// service token themselves (`handlers::llm_proxy`), which no user resolver
 /// would accept, and take their organization from that token. Method-aware:
 /// `GET /api/v1/llm-proxy/registration` is a user route and is resolved
@@ -629,6 +659,14 @@ fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
     (method == Method::POST && path == crate::handlers::llm_proxy::INTROSPECT_PATH)
         || (method == Method::PUT && path == crate::handlers::llm_proxy::REGISTRATION_PATH)
         || (method == Method::POST && path == crate::handlers::llm_proxy::USAGE_PATH)
+        // LRC-AREQ4: the proxy polls for context-breakdown asks and answers them.
+        || (method == Method::GET
+            && path == ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
+        || (method == Method::POST
+            && path
+                .strip_prefix(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
 }
 
 fn is_public_sso_path(path: &str) -> bool {

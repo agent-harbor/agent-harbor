@@ -84,6 +84,11 @@ pub struct TuiDependencies {
     /// priority (Inbox-Prioritization M7): the remote server's REST API, or
     /// the local daemon's. `None` keeps the dashboard's own order.
     pub inbox: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// Where the account picker reads its items (`GET /api/v1/account-picker`,
+    /// ACCP-AREQ1): the remote server's REST API, or the local daemon's.
+    /// `None` shows an error in the picker's place and keeps the Account rows
+    /// at the default strategy.
+    pub account_picker: Option<crate::view_model::account_picker::AccountPickerSource>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
@@ -111,9 +116,11 @@ pub mod plugin_panel; // Experimental Plugin Framework: composite plugin TUI fra
 pub mod session_viewer; // Session viewer rendering components
 pub mod share_view; // Share popup rendering (Session-Sharing M12)
 pub mod status_bar; // Unified footer/status-bar renderer shared by both session views
+pub mod status_popup; // The shared status-row popup every status-row popup is (SVSB-AREQ11)
 pub mod sudo_approval_view; // Sudo-broker approval dialog rendering (M4)
 pub mod text_utils; // Text sanitization utilities for safe display
 pub mod title_box; // Shared floating title boxes
+pub mod version_popup; // The Agent Harbor versions popup (SVSB-AREQ12)
 
 pub use dashboard_view::render;
 pub use hit_test::{HitMatch, HitTestRegistry, HitZone};

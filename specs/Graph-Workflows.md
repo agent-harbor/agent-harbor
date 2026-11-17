@@ -222,6 +222,22 @@ const result = await sdk.waitOperation(operation);
   so the server cannot read an organization's secrets to send them.
   [status:implemented]
 
+  The same effect path performs the **approved write-gated tool calls** of the
+  Department SaaS connectors ([Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals),
+  `crates/ah-rest-server/src/handlers/proposals.rs`): approving a proposal sends
+  its held call (an MCP `tools/call`) with `operation_effects::send` to the
+  action registered under the tool's name, with the proposal id as its idempotency
+  key, and recovers a lost answer by exactly the rules above (re-send to an
+  `idempotent` receiver, `reconcile-url` lookup, otherwise ambiguous and never
+  re-sent); for a proposal a `502`, `503` or `504` answer is also treated as a
+  lost answer, because a gateway in front of the connector may have forwarded
+  the call. A proposal is not a task `integration` operation, because a direct
+  launch has no task; its durable record, and its effect's, is the proposal
+  store (`connector_proposals` and the effect log `connector_proposal_effects`,
+  [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)),
+  where each claim and each outcome is a compare-and-swap as `task_operations`
+  dispatch claims are.
+
 - A `wait` operation suspends on a deadline, a wait event, another
   operation of the task (which must already exist, so waits form no cycle), or
   a person's answer, holding no agent process. Events are delivered to

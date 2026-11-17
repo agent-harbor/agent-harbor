@@ -538,6 +538,15 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
+☐ _Proposed, approval pending (2026-11-16):_ the capability a connector's
+write-gated tool rule names (`cms.publish.public`, `contracts.send`) is not a
+part capability. A part capability is what the part may reach. A connector
+capability names the effect of one call and who may decide it, and comes from a
+closed registry the manifest cannot extend
+([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+The two are granted separately: a part capability at install, a connector
+capability to an org role or a session.
+
 Install confirmation groups requests by `(part_type, part_id)`, shows required
 versus optional requests and their scopes, and records the approver. A user can
 approve, narrow, or deny optional requests. An administrator-managed install
@@ -1093,6 +1102,80 @@ The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
 that cannot host a piece yields an honest _unsupported_ result, surfaced
 to the user, never a silent no-op.
+
+## Site packs (SITE-AREQ1–SITE-AREQ6)
+
+Decided by the operator on 2026-11-17. Agents that work with web sites (an
+accountant harvesting bank statements and portal invoices, an acquisition agent
+watching dealers, marketplaces and a hosting provider's auction) build site
+tools as they go: `ah browser` run-scripts that log in through a profile,
+navigate, and export. Until now each such tool lived only in the workspace that
+wrote it. A **site pack** makes that knowledge a shareable, maintained unit, so
+the library of supported sites grows over time instead of being rewritten per
+workspace.
+
+### SITE-AREQ1: Site knowledge is packaged as a site pack, one format for every source `[status:approved]`
+
+A site pack is a piece of an Extension (`[[site_packs]]`). It holds the
+site's run-scripts and harvesters and a descriptor: the site's name and class
+(for example dealer shop, classifieds, hosting console, bank portal), the
+domains it may reach, how a login is acquired (none, an interactive login
+request, an API key), the site's default mode and terms posture
+(SITE-AREQ4), the fixtures its tests run against, and a health check
+(SITE-AREQ5). The same format serves packs bundled with Agent Harbor, packs
+from the marketplace, an organization's own packs in `.ah/org/`, and packs an
+agent wrote in its workspace.
+
+### SITE-AREQ2: Global sites ship bundled, regional sites come from the marketplace, agent-written packs can be promoted `[status:approved]`
+
+Packs for sites used worldwide (for example eBay and the large hosting
+providers) ship with Agent Harbor as bundled Extensions in ah-lib, disabled
+until a person enables them; they are add-ons like any other, not code built
+into the product. Packs for sites of regional significance (a country's
+classifieds, its banks, local dealers) are distributed through the Extensions
+Marketplace. A pack an agent wrote in a workspace's `tools/` can be promoted to
+the organization's set or published to the marketplace only after a person has
+reviewed it, and publishing outward is gated by `publication.approve`
+([Organizational-Context](Organizational-Context.md)).
+
+### SITE-AREQ3: Pack code is trusted code, so only signed or person-reviewed packs run in a credentialed browser `[status:approved]`
+
+A site pack's scripts run as first-party code inside the browser that holds the
+site's login, while the reasoning agent stays untrusted and receives only the
+files and status the scripts produce. Agent Harbor therefore runs a pack in a
+credentialed profile only when the pack is signed (bundled or marketplace,
+under the marketplace's trust rules) or a person has reviewed and approved that
+version (organization and workspace packs). The browser host refuses any origin
+outside the pack's declared domains, and a new version of a pack needs the same
+approval again before it runs.
+
+### SITE-AREQ4: A pack carries its site's terms posture, which sets the default mode `[status:approved]`
+
+A pack declares how the site's terms treat automated agents, and that sets the
+site's default mode ([Browser-Command.md BRW-AREQ3](Browser-Automation/Browser-Command.md)):
+a site whose terms forbid agents (eBay since 2026-02) ships `operator-only`, so
+agents only read alert mail about it; a site that allows reading but
+restricts automated messaging ships `read-only`. The operator can change the
+mode per profile; the pack's declaration is the starting point and the stated
+reason.
+
+### SITE-AREQ5: Installed packs are kept working through scheduled health checks `[status:approved]`
+
+Each installed pack's health check runs on a schedule through the real-site
+suite (BRW-AREQ1) and reports pass, challenge, blocked or broken per site. A
+broken pack raises an issue for its owner: the publisher for a bundled or
+marketplace pack, and for an agent-written pack a repair task for the workspace
+that wrote it, whose fix goes through the same review before it runs. Every
+pack keeps its version history, and a site that starts blocking is reported,
+never retried harder.
+
+### SITE-AREQ6: Agents reuse before they write `[status:approved]`
+
+When an agent needs to work with a site, it first takes the cheapest source
+that works (an API, an emailed document or link) and, if a browser is needed,
+an installed pack, then a marketplace pack, before writing its own tool. A tool
+it writes is shaped as a site pack from the start, so promoting it later needs
+no rewrite.
 
 ## Extensions Marketplace
 

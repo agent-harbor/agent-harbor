@@ -16,19 +16,9 @@
 //! their own directories under it, and listing it shows only their names.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// The default root of every launch's directory:
-/// `$TMPDIR/agent-harbor/request-capture`.
-pub fn default_capture_root() -> PathBuf {
-    std::env::temp_dir().join("agent-harbor").join("request-capture")
-}
-
-/// The default directory of `agent`'s session `session_id`, under
-/// [`default_capture_root`].
-pub fn default_out_dir(agent: &str, session_id: &str) -> PathBuf {
-    default_capture_root().join(agent).join(session_id)
-}
+pub use ah_domain_types::capture_dir::{default_capture_root, default_out_dir, session_out_dir};
 
 /// Create `dir` and every missing directory above it, each owner-only
 /// (`0700`), and make the existing directories of this user from

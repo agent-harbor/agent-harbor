@@ -243,7 +243,19 @@ canvas{display:block;max-width:100%;outline:none;margin:0 auto;background:#000;c
   const ctx = canvas.getContext('2d');
   const status = document.getElementById('status');
   let viewport = { width: 1, height: 1 };
-  const ws = new WebSocket(location.href.replace(/^http/, 'ws').replace(/\\/?$/, '/ws'));
+  // The socket is the page's own path plus /ws, never its query or
+  // fragment. Served through the daemon (an opaque, sandboxed origin, whose
+  // socket's Origin is null) the page carries a one-time ticket in a meta
+  // tag the daemon added; the loopback view has none.
+  const wsUrl = new URL(location.href);
+  wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  wsUrl.pathname = wsUrl.pathname.replace(/\\/?$/, '/ws');
+  wsUrl.search = '';
+  wsUrl.hash = '';
+  const ticketMeta = document.querySelector('meta[name="ah-view-ticket"]');
+  const ticket = ticketMeta ? ticketMeta.getAttribute('content') : null;
+  if (ticket) wsUrl.search = '?ticket=' + encodeURIComponent(ticket);
+  const ws = new WebSocket(wsUrl.toString());
   const send = msg => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); };
   ws.onopen = () => { status.textContent = 'Live. Click into the page to interact.'; };
   ws.onclose = () => { status.textContent = 'The handoff has ended.'; };
@@ -312,6 +324,18 @@ export interface RemoteViewOptions {
  * One handoff's remote view: serves the control page and streams the live
  * page while at least one viewer is connected.
  */
+/**
+ * The ports of every remote view this process has listening. A browser the
+ * daemon hosts for an agent session never reaches them
+ * (`browser-automation/egress-proxy.ts`): a view is the person's channel.
+ */
+const listeningViewPorts = new Set<number>();
+
+/** The ports of this process's listening remote views (see above). */
+export function remoteViewPorts(): ReadonlySet<number> {
+  return listeningViewPorts;
+}
+
 export class RemoteViewServer {
   private server: Server | null = null;
   private readonly token = randomBytes(32).toString('hex');
@@ -338,6 +362,14 @@ export class RemoteViewServer {
       server.once('error', reject);
       server.listen(0, this.host, () => resolve());
     });
+    // A run that ended while the listener was still binding (the script
+    // returned or timed out right after `ah.requestHumanAttention`) already
+    // stopped this view; listening now would leave a server nobody stops,
+    // serving the page to the token's holder after the run.
+    if (this.stopped) {
+      server.close();
+      throw new Error('the remote view was stopped before it started');
+    }
     const address = server.address();
     if (address === null || typeof address === 'string') {
       server.close();
@@ -345,6 +377,7 @@ export class RemoteViewServer {
     }
     this.port = address.port;
     this.server = server;
+    listeningViewPorts.add(this.port);
     return this.url();
   }
 
@@ -367,6 +400,7 @@ export class RemoteViewServer {
     this.clients.clear();
     this.server?.close();
     this.server = null;
+    listeningViewPorts.delete(this.port);
   }
 
   private tokenMatches(candidate: string): boolean {

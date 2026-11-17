@@ -213,6 +213,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         account_limits_scheduler: true,
         // Loaded when the server starts.
         llm_proxy: None,
+        fleet_server_leaf: Default::default(),
     };
 
     run_unified_server(config).await
@@ -331,6 +332,7 @@ pub(super) fn configured_manager() -> (
         ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
     >,
     ah_rest_server::inbox_claims::InboxClaims,
+    Option<String>,
 ) {
     manager_from_host_config(
         crate::config::load_host_config(),
@@ -351,6 +353,9 @@ pub(super) fn configured_manager() -> (
 ///   minutes). A value that is not a duration, or is zero, is logged naming
 ///   its layer, and the default applies: like an `[inbox]` preference, it
 ///   never keeps the server from starting.
+/// - The account every Manager launch names (`manager.account`), or none. A
+///   blank value is logged naming its layer and no account is named; a
+///   configuration that did not load names none either.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
@@ -360,6 +365,7 @@ fn manager_from_host_config(
         ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
     >,
     ah_rest_server::inbox_claims::InboxClaims,
+    Option<String>,
 ) {
     use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
     use ah_rest_server::inbox_claims::InboxClaims;
@@ -371,6 +377,7 @@ fn manager_from_host_config(
             return (
                 Err(ManagerAgentUnresolved::Unreadable(error)),
                 InboxClaims::default(),
+                None,
             );
         }
     };
@@ -404,7 +411,12 @@ fn manager_from_host_config(
             "a configuration layer did not load; manager.claim-lifetime is read from the others"
         );
     }
-    (agent, claims)
+    let account = crate::manager_session_agent::layered_manager_account(&config.provenance)
+        .unwrap_or_else(|err| {
+            warn!(error = %format!("{err:#}"), "manager.account: no account is named");
+            None
+        });
+    (agent, claims, account)
 }
 
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
@@ -517,6 +529,7 @@ mod manager_config_tests {
     ) -> (
         Result<ah_core::agent_selection::ManagerAgentChoice, ManagerAgentUnresolved>,
         ah_rest_server::inbox_claims::InboxClaims,
+        Option<String>,
     ) {
         let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -526,6 +539,7 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_AGENT_ENV_VAR,
             crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
             crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACCOUNT_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
         }
@@ -533,21 +547,29 @@ mod manager_config_tests {
         manager_from_host_config(crate::config::load_host_config(), &|_| true)
     }
 
-    /// The daemon reads `manager.agent`, `manager.model` and
-    /// `manager.claim-lifetime` from the host's user layer.
+    /// The daemon reads `manager.agent`, `manager.model`,
+    /// `manager.claim-lifetime` and `manager.account` from the host's user
+    /// layer.
     ///
     /// @tag inbox-prioritization
     /// @spec specs/Configuration.md#manager-section
     #[test]
     #[serial_test::serial(env)]
     fn test_the_daemon_reads_the_manager_from_the_host_layers() {
-        let (agent, claims) = from_user_file(
-            "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n",
+        let (agent, claims, account) = from_user_file(
+            "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
+             account = \"work\"\n",
         );
         let agent = agent.expect("the agent resolves");
         assert_eq!(agent.agent, AgentSoftware::Codex);
         assert_eq!(agent.model.as_deref(), Some("m"));
         assert_eq!(claims.lifetime(), Duration::from_secs(5 * 60));
+        assert_eq!(account.as_deref(), Some("work"));
+
+        // A blank account names none, and the server still starts.
+        let (agent, _, account) = from_user_file("[manager]\nagent = \"codex\"\naccount = \"\"\n");
+        assert!(agent.is_ok(), "{agent:?}");
+        assert_eq!(account, None);
     }
 
     /// A user layer the loader drops leaves the Manager agent unreadable,
@@ -561,7 +583,7 @@ mod manager_config_tests {
     #[test]
     #[serial_test::serial(env)]
     fn test_a_dropped_layer_leaves_the_manager_agent_unreadable() {
-        let (agent, claims) = from_user_file(
+        let (agent, claims, _) = from_user_file(
             "[manager]\nagent = \"codex\"\nclaim-lifetime = \"5m\"\nthis is not toml\n",
         );
         match agent {

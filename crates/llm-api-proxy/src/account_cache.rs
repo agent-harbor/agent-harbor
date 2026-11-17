@@ -385,6 +385,22 @@ impl ResolvedCredential {
     }
 }
 
+/// How many entries of a request's fingerprint chain a ledger entry keeps
+/// ([`AccountCacheLedgerEntry::prefix_chain_tail`]). A follow-up turn is
+/// recognised when the earlier turn's fingerprint is among the last this many
+/// blocks of its prefix, so it bounds how much a conversation may append
+/// between two turns (tool results of one agent step are a handful of blocks)
+/// while keeping an entry small: 32 twelve-character fingerprints are under
+/// 0.5 KiB of JSON. A turn that appended more is not recognised as a
+/// continuation and is classified as a new prefix, never as a loss
+/// (LOSS-INV1).
+pub const PREFIX_CHAIN_TAIL_LEN: usize = 32;
+
+/// `skip_serializing_if` helper: keeps ledgers without a tier split byte-stable.
+fn is_zero_tokens(tokens: &u64) -> bool {
+    *tokens == 0
+}
+
 /// One inference request/response pair in the ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountCacheLedgerEntry {
@@ -410,11 +426,45 @@ pub struct AccountCacheLedgerEntry {
     /// values across two records mean an identical cacheable prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_fingerprint: Option<String>,
+    /// The last [`PREFIX_CHAIN_TAIL_LEN`] entries of the request's fingerprint
+    /// chain (`ah_llm_cost::prompt::fingerprint_chain`), oldest first: entry
+    /// `i` identifies the prefix through block `i`, so the LAST entry is the
+    /// fingerprint of the request's own full prefix.
+    ///
+    /// `prefix_fingerprint` alone cannot tie a conversation's turns together:
+    /// a follow-up appends the assistant's answer and a new user message, so
+    /// its second-to-last block is a different block and the two values never
+    /// meet. The chain of the follow-up still CONTAINS the earlier turn's
+    /// full-prefix fingerprint (its last tail entry), because a hash chain's
+    /// entry `i` depends only on blocks `0..=i`. Recording the tail lets the
+    /// cold-cache classifier ([`crate::cold_cache_loss`], LOSS-AREQ3) find it;
+    /// a turn whose earlier content was edited has a chain that diverges at the
+    /// edit and does not contain it. Ledgers written before the field existed
+    /// read it as empty, and the classifier then falls back to equality of
+    /// `prefix_fingerprint`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_chain_tail: Vec<String>,
     pub prompt_tokens: u64,
     pub uncached_input_tokens: u64,
     pub cache_read_tokens: u64,
     /// Every cache write, whatever its lifetime tier.
     pub cache_creation_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written to a 5-minute entry.
+    ///
+    /// The tier split is what the cold-cache loss classifier
+    /// ([`crate::cold_cache_loss`]) needs: the cache lifetime and the write
+    /// price both depend on the tier. Ledgers written before the split
+    /// existed read these three as zero, which the classifier treats as an
+    /// untiered write (never as a guessed tier).
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_5m_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written to a 1-hour entry.
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_1h_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written at the provider's single
+    /// default lifetime (OpenAI).
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_default_tokens: u64,
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_ratio: Option<f64>,
@@ -518,6 +568,10 @@ struct LedgerState {
     file: Option<File>,
     next_seq: u64,
     tracker: AccountCacheTracker,
+    /// Whether `entries` keeps what is recorded. A long-lived process
+    /// ([`AccountCacheLedger::resume`]) keeps only the file, so memory does
+    /// not grow with the number of turns served.
+    retain: bool,
     entries: Vec<AccountCacheLedgerEntry>,
 }
 
@@ -542,6 +596,7 @@ impl AccountCacheLedger {
             state: Mutex::new(LedgerState {
                 file: Some(file),
                 next_seq: 1,
+                retain: true,
                 ..LedgerState::default()
             }),
         })
@@ -553,9 +608,95 @@ impl AccountCacheLedger {
             path: None,
             state: Mutex::new(LedgerState {
                 next_seq: 1,
+                retain: true,
                 ..LedgerState::default()
             }),
         }
+    }
+
+    /// Open the ledger of a long-lived process: append to `path` (created
+    /// with owner-only permissions when absent) after the entries it already
+    /// holds, and return those entries so the caller can rebuild whatever it
+    /// derives from them (the cold-cache counters, LOSS-INV2).
+    ///
+    /// What a restart must restore is exactly what the next record depends
+    /// on: the sequence number continues after the last entry, and the
+    /// account tracker is replayed over the served entries, so a session's
+    /// first turn after the restart is still recognised as a switch of
+    /// account. Unlike [`Self::create`] this never truncates, and it does not
+    /// keep the recorded entries in memory: a proxy that serves turns for
+    /// weeks would otherwise grow with every one.
+    ///
+    /// A line that is not an entry is an error (a count derived from a
+    /// silently shortened ledger is wrong in the quiet direction), with one
+    /// exception: an unterminated last line is a write the previous process
+    /// did not finish, and is cut off.
+    pub fn resume(path: &Path) -> Result<(Self, Vec<AccountCacheLedgerEntry>)> {
+        let existing = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read cache affinity ledger {}", path.display()));
+            }
+        };
+        let entries = parse_ledger_text(&existing)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // The ledger names accounts and sessions: owner only, like the
+            // rest of the proxy's state directory.
+            options.mode(0o600);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("open cache affinity ledger {}", path.display()))?;
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            let complete = existing.rfind('\n').map_or(0, |index| index + 1);
+            if serde_json::from_str::<AccountCacheLedgerEntry>(&existing[complete..]).is_ok() {
+                // A whole entry that only lacks its newline was counted in
+                // `entries`: keep it, so a count never falls across a restart.
+                use std::io::Write as _;
+                (&file)
+                    .write_all(b"\n")
+                    .context("terminate the last cache affinity ledger line")?;
+            } else {
+                // Cut the unfinished line off, so the next entry starts on its
+                // own line and the file stays a ledger a later restart can read.
+                file.set_len(complete as u64)
+                    .context("cut an unfinished cache affinity ledger line")?;
+            }
+        }
+        let mut tracker = AccountCacheTracker::new();
+        for entry in entries.iter().filter(|entry| (200..300).contains(&entry.status)) {
+            // Only the cached total of a served turn moves the tracker, so a
+            // breakdown carrying just the read and the (untiered) write is
+            // the same input the live turn gave it.
+            tracker.observe_turn(
+                &entry.session_id,
+                &entry.credential_id,
+                &entry.upstream_account_fingerprint,
+                &UsageBreakdown {
+                    cache_read: entry.cache_read_tokens,
+                    cache_write_default: entry.cache_creation_tokens,
+                    ..UsageBreakdown::default()
+                },
+            );
+        }
+        let next_seq = entries.iter().map(|entry| entry.seq).max().unwrap_or(0) + 1;
+        let ledger = Self {
+            path: Some(path.to_path_buf()),
+            state: Mutex::new(LedgerState {
+                file: Some(file),
+                next_seq,
+                tracker,
+                retain: false,
+                entries: Vec::new(),
+            }),
+        };
+        Ok((ledger, entries))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -564,6 +705,19 @@ impl AccountCacheLedger {
 
     /// Attribute, measure and append one exchange.
     pub fn record(&self, exchange: ObservedExchange<'_>) -> Result<AccountCacheLedgerEntry> {
+        self.record_at(exchange, chrono::Utc::now())
+    }
+
+    /// [`Self::record`] with the completion time given instead of read from
+    /// the wall clock. A cache lifetime is minutes to an hour, so a test of
+    /// anything that reads the gap between turns
+    /// ([`crate::cold_cache_loss`]) must be able to place turns on a clock it
+    /// controls, over the same real recording path.
+    pub fn record_at(
+        &self,
+        exchange: ObservedExchange<'_>,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<AccountCacheLedgerEntry> {
         let request = serde_json::from_slice::<serde_json::Value>(exchange.request_body).ok();
         let model = request
             .as_ref()
@@ -577,12 +731,17 @@ impl AccountCacheLedger {
             .and_then(|value| value.as_str())
             .map(ToOwned::to_owned);
         let dialect = UsageDialect::from_path(exchange.path);
-        let prefix_fingerprint = request.as_ref().and_then(|request| {
-            let flat = ah_llm_cost::prompt::flatten_request(dialect, request);
-            let chain = ah_llm_cost::prompt::fingerprint_chain(dialect, &model, &flat.blocks);
-            let index = chain.len().checked_sub(2).or_else(|| chain.len().checked_sub(1))?;
-            chain.get(index).cloned()
-        });
+        let (prefix_fingerprint, prefix_chain_tail) = request
+            .as_ref()
+            .map(|request| {
+                let flat = ah_llm_cost::prompt::flatten_request(dialect, request);
+                let chain = ah_llm_cost::prompt::fingerprint_chain(dialect, &model, &flat.blocks);
+                let index = chain.len().checked_sub(2).or_else(|| chain.len().checked_sub(1));
+                let cut = index.and_then(|index| chain.get(index).cloned());
+                let tail = chain[chain.len().saturating_sub(PREFIX_CHAIN_TAIL_LEN)..].to_vec();
+                (cut, tail)
+            })
+            .unwrap_or_default();
         let tokens = ah_llm_cost::response_usage(exchange.response_body)
             .map(|usage| {
                 UsageBreakdown::from_usage(&ah_llm_cost::normalize_usage(
@@ -629,7 +788,7 @@ impl AccountCacheLedger {
         state.next_seq += 1;
         let entry = AccountCacheLedgerEntry {
             seq,
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: completed_at.to_rfc3339(),
             session_id: exchange.session_id.to_string(),
             credential_id: credential.id.clone(),
             credential_source: credential.source,
@@ -642,10 +801,14 @@ impl AccountCacheLedger {
             model,
             prompt_cache_key,
             prefix_fingerprint,
+            prefix_chain_tail,
             prompt_tokens: tokens.prompt(),
             uncached_input_tokens: tokens.uncached_input,
             cache_read_tokens: tokens.cache_read,
             cache_creation_tokens: tokens.cache_write(),
+            cache_creation_5m_tokens: tokens.cache_write_5m,
+            cache_creation_1h_tokens: tokens.cache_write_1h,
+            cache_creation_default_tokens: tokens.cache_write_default,
             output_tokens: tokens.output,
             cache_hit_ratio: tokens.cache_hit_rate(),
             error_type,
@@ -659,7 +822,9 @@ impl AccountCacheLedger {
             file.write_all(&line).context("append cache affinity ledger")?;
             file.flush().context("flush cache affinity ledger")?;
         }
-        state.entries.push(entry.clone());
+        if state.retain {
+            state.entries.push(entry.clone());
+        }
         Ok(entry)
     }
 
@@ -682,6 +847,26 @@ impl AccountCacheLedger {
         .with_context(|| format!("write cache affinity summary {}", path.display()))?;
         Ok(summary)
     }
+}
+
+/// Parse a persisted ledger (JSONL). Fails, naming the line, on a line that
+/// is not an entry, except an unterminated last one (see
+/// [`AccountCacheLedger::resume`]).
+pub fn parse_ledger_text(text: &str) -> Result<Vec<AccountCacheLedgerEntry>> {
+    let terminated = text.is_empty() || text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut entries = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AccountCacheLedgerEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) if !terminated && index + 1 == lines.len() => {}
+            Err(error) => bail!("ledger line {} is not an entry: {error}", index + 1),
+        }
+    }
+    Ok(entries)
 }
 
 /// `error.type` / `error.code` / top-level `type` of a provider error body.

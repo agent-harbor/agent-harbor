@@ -114,11 +114,32 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// signed for the session's organization: SELECT and INSERT only, no
 /// sequence. The session index's entries are written, read and deleted (a
 /// re-import) and their blind-index tokens inserted, read and deleted, never
-/// updated (Fleet-Session-Archive.md §4; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
+/// updated (Fleet-Session-Archive.md §4; no sequence). The chat-platform
+/// installs are created by the install callbacks, read by the install routes
+/// and the chat-install placement info, and given new metadata or revoked
+/// (an UPDATE), in their organization's signed transaction; nothing deletes
+/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
+/// is read, written, rewritten and removed by its member alone, in a
+/// transaction signed for the organization and the member: all four
+/// privileges, no sequence, and the RESTRICTIVE owner policy
+/// ([`RelationAccess::member_owner`]).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
+    ("chat_org_installs", "INSERT,SELECT,UPDATE", "USAGE"),
+    ("chat_session_aliases", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
+    (
+        "chat_sync_account_throttle",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
+    ("chat_sync_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_sync_conversations", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_sync_listings", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -141,6 +162,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
+/// Connections of the real-hosted badge service pool
+/// (`AppState::badge_service_pool`). The badge service writes only on a
+/// rollup materialization or a forge merge confirmation, each a handful of
+/// statements, so a small pool serves it.
+const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -158,7 +185,10 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
 /// tracker persists only off the real-hosted plane, and the direct sessions'
 /// origins (`20261029000100_direct_sessions`), whose registration route
-/// single-user servers alone serve. So is the spend ledger
+/// single-user servers alone serve, and so are the deletions of them their
+/// origins have not acknowledged (`20261114000200_direct_session_deletions`),
+/// which only the server serving the reverse stream keeps. So is the spend
+/// ledger
 /// (`20261107000500_spend_ledger`), which no hosted path reads or writes
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
@@ -166,17 +196,21 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
-/// Manager installed keeps (no real-hosted server installs one yet), and the
+/// Manager installed keeps (no real-hosted server installs one yet), the
 /// messages agents sent from an agent mailbox
 /// (`20261113000100_email_agent_messages`), which only a server polling a
 /// mailbox of its own keeps, and the first messages an agent sends to a new
 /// address and the addresses a bounce suppressed
-/// (`20261113000300_email_first_messages`), kept by the same server. The
+/// (`20261113000300_email_first_messages`), the record of each thread an
+/// agent conducts with its replies (`20261114000100_email_correspondence`),
+/// and the write-gated connector proposals and their effect log
+/// (`20261113000900_connector_proposals`), which only a single-operator
+/// server keeps (a multi-tenant one answers `404` on every proposal route). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 30] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
     "agents",
     "runtimes",
     "operations",
@@ -196,8 +230,10 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 30] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_standings",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
@@ -207,6 +243,10 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 30] = [
     "email_agent_messages",
     "email_outbound_messages",
     "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
+    "email_threads",
+    "email_thread_replies",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -276,6 +316,29 @@ impl TenantTransactionContext for PlatformTenantTransactionContext {
     ) -> std::result::Result<(), sqlx::Error> {
         ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
     }
+
+    /// The member, as the hosted vault signs it (`begin_vault_tx`): the
+    /// platform's HMAC-proven user scope, which `current_user_id()` returns
+    /// and the owner policies of a member's rows compare with.
+    async fn establish_member(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        user_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        ah_platform_api::security::set_user_context(tx, &self.signer, user_id).await
+    }
+}
+
+/// The production adapter that signs a hosted request transaction for an
+/// organization and, for the relations whose rows each belong to one member,
+/// for the member (`Database::begin_tenant_member_tx`). The real-hosted
+/// serving pool is built with it; it is public so the request-login proofs
+/// (`tests/chat_history_sync_state_tenant_pg.rs`) drive this exact adapter
+/// rather than a copy of it.
+pub fn platform_tenant_transaction_context(
+    signer: ah_platform_api::security::OrgContextSigner,
+) -> Arc<dyn TenantTransactionContext> {
+    Arc::new(PlatformTenantTransactionContext { signer })
 }
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
@@ -2092,6 +2155,22 @@ async fn validate_real_hosted_session_delivery_posture(
     for (tenant_table, request_privileges, request_sequence_privileges) in
         REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES
     {
+        // The executor gateway's compute-order definers read and update the
+        // approval requests as the schema owner.
+        let access = if tenant_table == "login_requests" {
+            RelationAccess {
+                owner: Some(LOGIN_REQUESTS_OWNER_ACCESS),
+                worker: None,
+                member_owner: false,
+            }
+        } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
+            RelationAccess {
+                member_owner: true,
+                ..RelationAccess::default()
+            }
+        } else {
+            RelationAccess::default()
+        };
         validate_real_hosted_signed_request_tenant_relation(
             pool,
             names,
@@ -2099,7 +2178,7 @@ async fn validate_real_hosted_session_delivery_posture(
             TenantRelation::keyed_by_org_id(tenant_table),
             request_privileges,
             request_sequence_privileges,
-            RelationAccess::default(),
+            access,
         )
         .await?;
     }
@@ -2134,6 +2213,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: Some(SHARE_GRANTS_OWNER_ACCESS),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2168,8 +2248,10 @@ async fn validate_real_hosted_session_delivery_posture(
                 policy_using: &ledger_policy_using,
                 table_privileges: "SELECT",
                 column_privileges: "",
+                update_policy: None,
             }),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2195,6 +2277,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: Some(RESOURCE_BRANCHES_OWNER_ACCESS),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2231,6 +2314,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: None,
             worker: Some(WORKSPACES_SWEEP_ACCESS),
+            member_owner: false,
         },
     )
     .await?;
@@ -2867,8 +2951,9 @@ const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
 ///   platform audits), exactly the gateway's own constant-true policy applies
 ///   to it, and it holds exactly SELECT, DELETE and UPDATE of the
 ///   claim/result columns;
-/// * the presence resolver's SECURITY DEFINER hardening, and the gateway's
-///   session-placement predicate's (executable by the gateway alone).
+/// * the presence resolver's SECURITY DEFINER hardening, and that of the
+///   gateway's session-placement predicate and compute-order listing and
+///   match recorder (each executable by the gateway alone).
 ///
 /// A drift here could let one organization read or forge another's executor
 /// enrollment or connection routing, or leave the gateway unable to run. The
@@ -3172,6 +3257,43 @@ async fn validate_real_hosted_executor_gateway_control_plane(
         gateway_role,
         &[names.request.as_str(), delivery_worker_role],
     )
+    .await?;
+
+    // The gateway's compute-order definers (AQ8): the same hardening,
+    // executable by the gateway login alone.
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway compute-order listing",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+            language: "sql",
+            volatility: "s",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
+    )
+    .await?;
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway compute-order match recorder",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+            language: "plpgsql",
+            volatility: "v",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
+    )
     .await
 }
 
@@ -3294,6 +3416,12 @@ struct WorkerAccess<'a> {
 struct RelationAccess<'a> {
     owner: Option<OwnerAccess<'a>>,
     worker: Option<WorkerAccess<'a>>,
+    /// The relation's rows each belong to one member: it carries, besides the
+    /// tenant floor, exactly the RESTRICTIVE
+    /// [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every command, scoped
+    /// to the request role alone, `owner_user_id = current_user_id()` as both
+    /// `USING` and `WITH CHECK` (the chat history's sync state, FSA12).
+    member_owner: bool,
 }
 
 /// The background login's read of `workspaces` for the workspace feed's
@@ -3321,6 +3449,9 @@ struct OwnerAccess<'a> {
     /// The owner's exact direct column privileges, as sorted comma-separated
     /// `column:PRIVILEGE` entries.
     column_privileges: &'a str,
+    /// The owner-only, UPDATE-only policy a function writes through, if any:
+    /// both its `USING` and `WITH CHECK` are [`OwnerAccess::policy_using`].
+    update_policy: Option<&'a str>,
 }
 
 /// Normalize a policy expression for comparison with its deparsed catalog
@@ -3344,6 +3475,7 @@ const SHARE_GRANTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy_using: "true",
     table_privileges: "SELECT",
     column_privileges: "",
+    update_policy: None,
 };
 
 /// The schema owner's posture on `resource_branches`, for the resource-ledger
@@ -3355,6 +3487,19 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy_using: "",
     table_privileges: "DELETE,SELECT",
     column_privileges: "last_seen:UPDATE",
+    update_policy: None,
+};
+
+/// The schema owner's posture on `login_requests`, for the executor gateway's
+/// compute-order definers (AQ8): SELECT through the listing's constant-`true`
+/// read policy, and UPDATE of `approval` alone through the recorder's
+/// constant-`true` update policy. The definers' bodies are the boundary.
+const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: Some(ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY),
+    policy_using: "true",
+    table_privileges: "SELECT",
+    column_privileges: "approval:UPDATE",
+    update_policy: Some(ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY),
 };
 
 /// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
@@ -3373,8 +3518,10 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// directly and without grant option (unless it owns the relation), and the
 /// relation carries exactly one more policy when [`OwnerAccess::policy`] names
 /// one: SELECT-only (no WITH CHECK), scoped to that role alone, with the
-/// expected `USING` expression. Without it the role holds nothing and no
-/// third policy is allowed.
+/// expected `USING` expression; and one more again when
+/// [`OwnerAccess::update_policy`] names one: UPDATE-only, scoped to that role
+/// alone, with that expression as both `USING` and `WITH CHECK`. Without it
+/// the role holds nothing and no third policy is allowed.
 ///
 /// With `access.worker`, the product background login (`delivery_worker_role`) holds
 /// exactly [`WorkerAccess::table_privileges`] directly and without grant
@@ -3382,6 +3529,14 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// scoped to that login alone, named [`WorkerAccess::policy`], with the
 /// expected `USING` expression. Without it the login holds nothing (the
 /// platform worker never holds anything either way).
+///
+/// With `access.member_owner`, the relation carries exactly one more policy:
+/// the RESTRICTIVE [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every
+/// command, scoped to the request role alone, with
+/// `owner_user_id = current_user_id()` as both `USING` and `WITH CHECK`.
+/// Dropped, widened to PERMISSIVE (which would OR it into the floor), scoped
+/// to another role or given another predicate, it refuses the boot: the
+/// relation's rows would be readable across the members of an organization.
 ///
 /// An empty `request_privileges` is the no-request-access mode used for
 /// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
@@ -3403,7 +3558,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     request_sequence_privileges: &str,
     access: RelationAccess<'_>,
 ) -> Result<()> {
-    let RelationAccess { owner, worker } = access;
+    let RelationAccess {
+        owner,
+        worker,
+        member_owner,
+    } = access;
     let TenantRelation {
         table: tenant_table,
         tenant_column,
@@ -3445,6 +3604,17 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                      pg_get_expr(policy.polqual, policy.polrelid), \
                      '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
                AND policy.polwithcheck IS NULL)) \
+             AND (NOT $21 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = $22 \
+                 AND policy.polcmd = 'w' AND policy.polpermissive \
+                 AND policy.polroles = ARRAY[($10::name)::regrole::oid] \
+                 AND regexp_replace(regexp_replace( \
+                       pg_get_expr(policy.polqual, policy.polrelid), \
+                       '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
+                 AND regexp_replace(regexp_replace( \
+                       pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                       '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14)) \
              AND (NOT $17 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
                WHERE policy.polrelid = relation.oid \
                  AND policy.polname = $18 \
@@ -3453,9 +3623,20 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                  AND regexp_replace(regexp_replace( \
                        pg_get_expr(policy.polqual, policy.polrelid), \
                        '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $19 \
-                 AND policy.polwithcheck IS NULL)), \
+                 AND policy.polwithcheck IS NULL)) \
+             AND (NOT $23 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = $24 \
+                 AND policy.polcmd = '*' AND NOT policy.polpermissive \
+                 AND policy.polroles = ARRAY[($2::name)::regrole::oid] \
+                 AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                     = format('owner_user_id=%s.current_user_id', $4) \
+                 AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                     = format('owner_user_id=%s.current_user_id', $4))), \
            (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
+                                + CASE WHEN $21 THEN 1 ELSE 0 END \
                                 + CASE WHEN $17 THEN 1 ELSE 0 END \
+                                + CASE WHEN $23 THEN 1 ELSE 0 END \
               FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
            COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
@@ -3575,6 +3756,10 @@ async fn validate_real_hosted_signed_request_tenant_relation(
         normalize_owner_policy_expression(worker.policy_using)
     }))
     .bind(worker.map_or("", |worker| worker.table_privileges))
+    .bind(owner.and_then(|owner| owner.update_policy).is_some())
+    .bind(owner.and_then(|owner| owner.update_policy).unwrap_or(""))
+    .bind(member_owner)
+    .bind(ah_local_db::HOSTED_HISTORY_OWNER_POLICY)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;
@@ -4247,6 +4432,9 @@ struct BuildOptions {
     /// Test-support seam into the session store's inserts.
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn crate::models::SessionInsertProbe>>,
+    /// Where the host installs the backend the `cloud-vm-image` route launches
+    /// through once it has one (the daemon, after its cloud launcher).
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 }
 
 impl BuildOptions {
@@ -4257,6 +4445,7 @@ impl BuildOptions {
             launch_probe: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
+            cloud_vm_image_backend: Default::default(),
         }
     }
 
@@ -4282,6 +4471,18 @@ impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
     pub fn new(config: ServerConfig) -> BuildFuture {
         Self::build_boxed(config, BuildOptions::serving())
+    }
+
+    /// [`Self::new`], with the task executor's `cloud-vm-image` route launching
+    /// through the backend the caller later installs in `backend` (it fails
+    /// closed until then).
+    pub fn new_with_cloud_vm_image_backend(
+        config: ServerConfig,
+        backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.cloud_vm_image_backend = backend;
+        Self::build_boxed(config, options)
     }
 
     /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
@@ -4380,6 +4581,29 @@ impl DefaultServerDependencies {
                     .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext {
                         signer,
                     })),
+            )
+        } else if config.single_owner_postgres {
+            // The explicitly selected single-owner PostgreSQL mode (the OSS hub
+            // with `database.backend = "postgresql"`): the hub's own state in
+            // one PostgreSQL database, one owner principal, no org context and
+            // no row-level security. It migrates the schema like the SQLite
+            // open does, and refuses a database carrying the hosted security
+            // layer. The selection is `ServerConfig::single_owner_postgres`,
+            // set only by `with_single_owner_postgres`; this branch is never
+            // reached from a PostgreSQL URL alone.
+            anyhow::ensure!(
+                crate::config::is_postgres(&config.database_path),
+                "single-owner PostgreSQL mode is selected but the database is not a PostgreSQL URL"
+            );
+            Arc::new(
+                Database::open_single_owner_postgres(&config.database_path, &Default::default())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "opening the hub's single-owner PostgreSQL database {}",
+                            crate::config::redact_url_credentials(&config.database_path)
+                        )
+                    })?,
             )
         } else if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
@@ -4532,6 +4756,30 @@ impl DefaultServerDependencies {
             worker
         } else {
             Arc::clone(&db)
+        };
+        // The badge relations are class B (`specs/Hosted-Tenant-Isolation.md`):
+        // on the real-hosted plane the request login holds nothing on them,
+        // and the badge stores run on the badge service's own pool, whose
+        // connections assume the badge role as they open. The role's posture
+        // was verified above (`validate_real_hosted_badge_service_role`).
+        let badge_service_pool = if real_hosted {
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+                .context("derive hosted badge service role")?;
+            Some(
+                ah_local_db::connect_badge_service_pool(
+                    &config.database_path,
+                    &badge_role,
+                    BADGE_SERVICE_POOL_CONNECTIONS,
+                )
+                .await
+                .context("open the hosted badge service pool")?,
+            )
+        } else {
+            None
         };
         let mut background_abort_handles = Vec::new();
         if let Some(recordings_dir) = config.recordings_dir.clone() {
@@ -4907,6 +5155,7 @@ impl DefaultServerDependencies {
                 &config,
                 background_database_path,
                 Arc::clone(&branch_maintenance_service),
+                options.cloud_vm_image_backend.clone(),
             )
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
@@ -4927,6 +5176,16 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // WA3: sessions whose contract pins a dependency closure are
+            // prepared through the confined project-materializer preparer.
+            let task_executor =
+                match crate::contract_preparation::ContractWorkspacePreparer::from_config(
+                    &config,
+                    Arc::clone(&side_effects),
+                ) {
+                    Some(preparer) => task_executor.with_contract_preparer(preparer),
+                    None => task_executor,
+                };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this
             // server's own address — so a run it starts is nested under the
@@ -5021,9 +5280,16 @@ impl DefaultServerDependencies {
         let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(background_db.clone()));
 
         // Slack-Chat M1: store for `chat_org_installs` rows.  Empty
-        // at boot — populated by M2's OAuth handler or by tests.
-        let chat_org_installs_store =
-            Arc::new(ah_bot_manager::ChatOrgInstallStore::new(db.clone()));
+        // at boot — populated by M2's OAuth handler or by tests.  On the
+        // real-hosted plane the relation is under the forced tenant floor
+        // (Hosted-Tenant-Isolation class R): the request-scoped store signs
+        // every operation for the install's organization and refuses the
+        // lookups that name none.
+        let chat_org_installs_store = Arc::new(if real_hosted {
+            ah_bot_manager::ChatOrgInstallStore::for_database(db.clone())
+        } else {
+            ah_bot_manager::ChatOrgInstallStore::new(db.clone())
+        });
 
         // GitHub-Channel M1: stores for project bindings + webhook
         // delivery dedup.  Empty at boot.
@@ -5167,6 +5433,10 @@ impl DefaultServerDependencies {
                  X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
             );
         }
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before any request
+        // (`handlers::proposals::initialize_configured_approver_credential`).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
@@ -5276,9 +5546,23 @@ impl DefaultServerDependencies {
             .watch_store(&session_store_trait);
         }
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
+        // The payment methods Agent Harbor fills from (APR-AREQ5): the vault of
+        // the daemon's credential registry, unless the configuration names a
+        // store. Read from `AppState::config` by the surface handlers.
+        let mut config = config;
+        if config.payment_methods.is_none() {
+            config.payment_methods = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(
+                    Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
+                        as crate::payment_methods::SharedPaymentMethods,
+                )
+            });
+        }
         let state = AppState {
             db,
             background_db,
+            badge_service_pool,
             config,
             chat_history_keys,
             session_index: Default::default(),
@@ -5314,17 +5598,23 @@ impl DefaultServerDependencies {
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
             ui_auth,
             data_access,
+            person_credentials: Default::default(),
+            approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
@@ -5646,6 +5936,7 @@ fn build_default_task_executor(
     config: &ServerConfig,
     background_database_path: &str,
     branch_maintenance_service: Arc<BranchMaintenanceService>,
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> TaskExecutor {
     // EX9: the real production paid-Extra entitlement source — a thin HTTP client
     // for the platform entitlement endpoint (`GET /api/v1/orgs/:org/entitlements/:sku`),
@@ -5665,6 +5956,7 @@ fn build_default_task_executor(
     .with_expected_events_bridge(config.execution.expected_events_socket_path.clone())
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
+        cloud_vm_image_backend,
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
     .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config))
@@ -5690,11 +5982,12 @@ fn build_default_task_executor(
 
 fn default_provider_native_image_launcher(
     starting_point: Option<&StartingPointConfig>,
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> Arc<dyn ProviderNativeImageLauncher> {
     let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
         Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
     let local_vm_launcher = default_local_vm_image_launcher(starting_point);
-    let cloud_vm_launcher = default_cloud_vm_image_launcher();
+    let cloud_vm_launcher = default_cloud_vm_image_launcher(cloud_vm_image_backend);
     Arc::new(
         RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
             devcontainer_launcher,
@@ -5753,16 +6046,16 @@ fn unavailable_local_vm_image_launcher(
     Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(reason))
 }
 
-fn default_cloud_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
-    unavailable_cloud_vm_image_launcher(
-        "no configured cloud VM image launcher; live cloud provider-native launch support is not wired",
-    )
-}
-
-fn unavailable_cloud_vm_image_launcher(
-    reason: impl Into<String>,
+fn default_cloud_vm_image_launcher(
+    backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> Arc<dyn ProviderNativeImageLauncher> {
-    Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(reason))
+    Arc::new(
+        crate::cloud_vm_image_launcher::CloudVmImageLauncher::with_backend_slot(
+            "no configured cloud VM image launcher; cloud image starting points launch only from \
+         the Agent Harbor daemon (`ah server start`), which wires its cloud launcher here",
+            backend,
+        ),
+    )
 }
 
 fn launch_layer4_build_service_for_config(
@@ -6492,6 +6785,7 @@ mod tests {
             config,
             &config.database_path,
             branch_maintenance_service,
+            Default::default(),
         )
     }
 

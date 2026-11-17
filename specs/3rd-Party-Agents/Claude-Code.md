@@ -484,7 +484,7 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 
 | Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
 | ----------------- | ------------------ | ------------------ | ---------------------- |
-| 2.1.140 – 2.1.316 | kept A (4 retries) | B on the 1st retry | B                      |
+| 2.1.140 – 2.1.322 | kept A (4 retries) | B on the 1st retry | B                      |
 
 | Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529          | ui-login, 401                               |
 | -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ---------------------- | ------------------------------------------- |
@@ -492,7 +492,7 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 | 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
 | 2.1.312  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | no retry (turn failed) | no retry (turn failed)                      |
 
-Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312).
+Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312), 2026-11-16 (2.1.322).
 
 **What the runs show:**
 
@@ -684,7 +684,7 @@ Agent Harbor's `supports_skills()` returns `true` for Claude Code. When `--use-d
 
 - Tooling: `docs/research/Tools/SessionFileExperiments/claude.py` runs a minimal session (pexpect‑only) and sets up a temporary `PostToolUse` hook. It also includes a filesystem fallback to discover transcripts without relying on hooks.
 - Transcript paths (observed): JSONL transcripts under `~/.claude/projects/<project-id>/<session-id>.jsonl`. On this machine and repo, the `<project-id>` resolved to:
-  - `~/.claude/projects/-home-zahary-blocksense-agent-harbor-specs/<UUID>.jsonl`
+  - `~/.claude/projects/-home-account-A-blocksense-agent-harbor-specs/<UUID>.jsonl`
 - Minimal JSONL structure (observed): one JSON object per line; fields include `type` ("user"|"assistant"|"summary"), `sessionId`, `uuid`, `timestamp`, `cwd`, `version`, and a `message` object with `role`, `content` (array of parts), and optional `usage`. API errors appear as assistant entries with `isApiErrorMessage=true` and text like "Credit balance is too low".
 - Hook capture: `PostToolUse` hooks fire after a successful tool step. If authentication/permissions prevent tools from running, the fallback locates the latest transcript for the current working directory and proceeds.
 - Trimming: `trim_jsonl_midpoint()` safely trims sufficiently long transcripts after creating a timestamped backup. If a transcript is too short (<4 lines), the script skips trimming and advises letting the session run longer.
@@ -692,7 +692,7 @@ Agent Harbor's `supports_skills()` returns `true` for Claude Code. When `--use-d
 
 Trim test (this machine):
 
-- Source: `~/.claude/projects/-home-zahary-blocksense-agent-harbor-specs/95d9929f-a314-472f-89d8-135f9d1c4ffc.jsonl`
+- Source: `~/.claude/projects/-home-account-A-blocksense-agent-harbor-specs/95d9929f-a314-472f-89d8-135f9d1c4ffc.jsonl`
 - Backup: same path with `.bak-YYYYMMDD-HHMMSS`
 - Output: same path with `.trimmed` (keeps first half of lines)
 
@@ -724,4 +724,4 @@ records for each version range.
 | `resume_behavior`  | measured on 2.1.312 in the lab (mock LLM): after a checkpoint stop (/exit) and after a mid-turn stop (kill -9 during a Bash call), claude --resume made no request in 40 to 45 s, so it starts no turn by itself.                                                                                                                                                                                                                                                                                                                     |
 | `draft`            | assumption: read from the input box on screen; a long paste is collapsed into a placeholder and counts as not readable; no draft store known.                                                                                                                                                                                                                                                                                                                                                                                         |
 | `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                                                                                                                                                                                                                          |
-| `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); no automated test yet.                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); native resume by `test_session_supervision_native_resume_history_matrix` on 2.1.312 and 2.1.322, whose entry declares none of the 2.1.312 observations.                                                                                                                                                                                                                                                                                                     |

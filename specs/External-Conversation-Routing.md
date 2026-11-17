@@ -1,7 +1,7 @@
 ---
 title: External Conversation Routing
 status: Draft
-last_updated: 2026-06-02
+last_updated: 2026-11-16
 ---
 
 # External Conversation Routing
@@ -452,6 +452,12 @@ The `{network}` segment is `telegram` / `slack` / `discord`. The
 `manager_channels` row, so a single bot's webhook can't be replayed
 against another bot.
 
+For an org-having network the `{secret}` is the install's routing secret
+(`chat_org_installs.install_metadata.webhook_secret`). On the real-hosted
+plane the route is not reached (the tenant middleware answers `401`) and
+that resolution is refused, until the mechanism is decided; see
+[Hosted storage](#hosted-storage).
+
 ### Channel CRUD (existing surface, unchanged)
 
 The existing `/api/v1/manager/channels[/...]` endpoints continue to
@@ -547,6 +553,31 @@ row IS the install. `chat_org_installs` is empty for Telegram rows;
 the dispatcher special-cases `channel_type = "telegram"` to skip the
 org lookup. This keeps the existing M2-M5 code path unchanged while
 the new layer lights up only for the org-having networks.
+
+#### Hosted storage
+
+On the real-hosted plane `chat_org_installs` is a PostgreSQL relation
+(migration `20261116000100_chat_org_installs_hosted_store`, the SQLite
+columns, keys and indexes) under the forced tenant floor on `org_id`, class
+R of [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry): the
+request login holds SELECT, INSERT and UPDATE (nothing deletes an install;
+revocation sets `revoked_at`) and USAGE on the id sequence. Every operation
+that names the install's organization runs in that organization's signed
+transaction: the install callbacks' insert, the install routes' reads, their
+metadata updates and revocations, and
+`GET /api/v1/chat-installs/{id}/placement-info`. Another organization's
+install answers exactly as a missing one.
+
+The lookups that name no organization are refused on that plane: the webhook
+receivers' resolution by `{secret}`, the GitHub management events'
+resolution by installation id, the Slack event and slash-command
+resolution by team or enterprise, and the poll supervisors' cross-tenant
+listings. On a multi-tenant server the webhook receivers below are also not
+exempt from the tenant middleware, which answers a delivery `401` before its
+handler runs (a delivery carries no user credential). So on the real-hosted
+plane no delivery reaches an install. How the receivers are admitted and
+resolve their install there is an open decision
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)).
 
 ### Per-tenant base URL handling
 
@@ -1338,6 +1369,57 @@ A person lifts a suppression with `DELETE /api/v1/email/suppressions/{address}`
 (`GET /api/v1/email/suppressions` lists them). "Approved counterparties" are
 the capability grant's named counterparties; an approved first message does not
 add its recipient to any list.
+
+✓ (Acquisition Gaps AQ5) Every thread an agent starts is tracked
+([Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved);
+`ah_rest_server::email_correspondence`, `ah_local_db::EmailThreads`, migration
+`20261114000100_email_correspondence`). Sending the first message of a thread
+makes its record in `email_threads`: counterparty (the first recipient), subject
+and what was asked (the subject until someone sets better), owner, whose turn it
+is (`them` after we send, `us` after a reply, `closed` with an outcome of
+`quote`, `order`, `refusal`, `no_answer` or `other`), the time and `Message-ID`
+of the newest message we sent, and the pending follow-up. A message an agent
+sends in a recorded thread puts it back on `them` and reopens a closed one; a
+reply to a bound user's chat message is not correspondence and is not tracked.
+A reply that passed the mailbox's authentication gate (the gate of EML-AREQ1) is
+recorded before it is dispatched: one row of `email_thread_replies` per
+`Message-ID` (a redelivery is the same row and changes nothing; a thread keeps at
+most 1000), `new` until `POST /api/v1/email/threads/{id}/replies/{messageId}/record`
+stores a summary (at most 4000 characters), which moves it to `recorded`. The
+state is the row's, so it survives a restart. The reply also puts the thread on
+`us`, deletes the thread's pending follow-up task and withdraws a reminder still
+waiting on its approval (a reminder approved before the reply is refused at send
+time). The routes are `GET /api/v1/email/threads` (`turn`, `needsAttention`,
+`limit`), `GET|PATCH /api/v1/email/threads/{id}`, `PUT|DELETE
+/api/v1/email/threads/{id}/follow-up` and `POST /api/v1/email/threads/{id}/close`;
+the CLI is `ah inbox threads ...` for a person and `ah agent email-thread ...`
+for an agent. A person sees every thread of the organization; an agent only the
+threads whose owner is its task, one of its task's sessions, or itself, and
+another's thread is "not found".
+
+The follow-up of a thread waiting on its counterparty is a one-shot Scheduled
+Task ([Scheduled-Tasks.md](Scheduled-Tasks.md), the `at` trigger), set with an
+RFC 3339 instant with an explicit offset, in the future and at most 365 days
+ahead, and optionally the reminder text the agent prepared (at most 32 KiB; the
+server writes a short default from what was asked otherwise). When it fires, the
+thread must still name that task and still wait on its counterparty (so a task
+that outlived its deletion prepares nothing); the server then raises an approval
+request (`publication.approve`) for a message in the thread, to its counterparty,
+from its mailbox, under the thread owner's session, so a standing capability
+grant of that session covers it exactly as for any other message, and it waits
+on a person otherwise. The reminder is the server's own message: when the request
+is approved (or a grant with no cancel window covers it) the server sends it once
+through `AgentThreads::send`, with `In-Reply-To` and `References` naming the
+thread, and tells the owning session not to send it again. A grant's cancel
+window ends when the thread (or the approval) is next read. A suppressed
+counterparty refuses the reminder and the follow-up's run fails (its owner is
+notified). The record the person reads "in the inbox" is `ah inbox threads` and
+`GET /api/v1/email/threads?needsAttention=true` (threads on our turn, with a new
+reply, first). A thread is not an item of the session-ranked `GET /inbox`: that
+order ranks what a stopped or working session waits on, by its prompt cache
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)),
+and a thread has no session waiting; the reminder it prepares is an approval
+request, which is such an item.
 
 ## Planned Changes: Shared Processing Execution Profile
 

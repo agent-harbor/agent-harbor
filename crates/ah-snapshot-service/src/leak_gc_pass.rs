@@ -169,16 +169,40 @@ pub fn zfs_pass_with_policy(
     .map_err(|error| error.to_string())
 }
 
-/// What the local resource-intent ledger still names, or `None` when it
-/// cannot be read — which makes the pass destroy nothing.
+/// What the local resource-intent ledger still names, plus every branch an open
+/// session obligation names, or `None` when either cannot be read — which makes
+/// the pass destroy nothing.
 pub async fn ledger_names(db: &ah_local_db::Database) -> Option<leak_gc::LedgerNames> {
     let store = ah_local_db::ResourceIntentStore::new(db.pool());
-    match store.list_active(ah_local_db::ResourceProvider::Zfs).await {
-        Ok(intents) => Some(ledger_names_of(&intents)),
+    let mut ledger = match store.list_active(ah_local_db::ResourceProvider::Zfs).await {
+        Ok(intents) => ledger_names_of(&intents),
         Err(error) => {
             tracing::warn!(target: "ah::leak_gc", error = %error, "the resource-intent ledger could not be listed; the leak GC destroys nothing");
-            None
+            return None;
         }
+    };
+    match ah_local_db::SessionObligationStore::open_obligation_branch_ids(db.pool()).await {
+        Ok(branches) => protect_open_obligation_branches(&mut ledger, &branches),
+        Err(error) => {
+            tracing::warn!(target: "ah::leak_gc", error = %error, "the session obligations could not be listed; the leak GC destroys nothing");
+            return None;
+        }
+    }
+    Some(ledger)
+}
+
+/// Keep the branches that open session obligations name out of every tier of
+/// the pass, whatever an owner record says: a session whose obligation is open
+/// is recoverable into its workspace, so the death of the process that
+/// allocated the workspace does not make it a leak
+/// (`specs/Agent-Session-Supervision.md` SS-2 and section 3.1, rule 7). Pure.
+pub fn protect_open_obligation_branches(
+    ledger: &mut leak_gc::LedgerNames,
+    open_obligation_branches: &[String],
+) {
+    for branch in open_obligation_branches {
+        ledger.persistent.insert(branch.clone());
+        ledger.all.insert(branch.clone());
     }
 }
 
@@ -345,6 +369,35 @@ mod tests {
             ("NEXTEST", "1"),
             (LEAK_GC_ENABLED_ENV, "0")
         ])));
+    }
+
+    /// A branch an open session obligation names is protected from every tier,
+    /// exactly as a persistent workspace is: the leak GC must not reap a
+    /// session workspace because its launcher died while the session is still
+    /// recoverable.
+    #[test]
+    fn test_session_supervision_open_obligation_branch_protected_from_every_tier() {
+        let mut ledger = leak_gc::LedgerNames::default();
+        protect_open_obligation_branches(
+            &mut ledger,
+            &["branch-0001".to_string(), "branch-0002".to_string()],
+        );
+        for branch in ["branch-0001", "branch-0002"] {
+            assert!(ledger.persistent.contains(branch), "{branch} is persistent");
+            assert!(ledger.all.contains(branch), "{branch} is named");
+        }
+        assert!(!ledger.persistent.contains("branch-0003"));
+        assert!(
+            ledger == {
+                let mut again = leak_gc::LedgerNames::default();
+                protect_open_obligation_branches(
+                    &mut again,
+                    &["branch-0002".to_string(), "branch-0001".to_string()],
+                );
+                again
+            },
+            "the protection does not depend on the order of the obligations"
+        );
     }
 
     /// The rate limit: the first claim runs a pass, a second one within the

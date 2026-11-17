@@ -84,6 +84,8 @@ pub mod safety_controller;
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
 pub mod set_password;
 
+pub mod bootstrap_token;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
@@ -227,6 +229,11 @@ pub enum ServerCommands {
     /// an argument or an environment variable; stores only its hash.
     #[command(name = "set-password")]
     SetPassword(set_password::SetPasswordArgs),
+    /// Generate (`--init`) or show the one-time token with which a freshly
+    /// booted self-hosted hub is claimed by its owner
+    /// (`ah login --server <url> --bootstrap-token <token>`).
+    #[command(name = "bootstrap-token")]
+    BootstrapToken(bootstrap_token::BootstrapTokenArgs),
 }
 
 impl ServerArgs {
@@ -283,6 +290,7 @@ impl ServerArgs {
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
+            Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
@@ -310,6 +318,20 @@ async fn run_server_start(
         // The supervisor's journal is where the user looks; a write that
         // fails there has nowhere better to go, so it is not an error.
         let _ = writeln!(std::io::stderr(), "{message}");
+        // Self-Hosted-Fleet.md §3.2.1: a declaration does not imply run at
+        // startup. Say so where the operator of a headless host will look.
+        let declared = crate::fleet::declared::DeclaredEnrollments::from_config(config);
+        if !declared.entries.is_empty() {
+            let names: Vec<&str> =
+                declared.entries.iter().map(|decl| decl.catalog_name.as_str()).collect();
+            let note = format!(
+                "the configuration declares a fleet enrollment (enroll = true for {}), which \
+                 this host keeps only while its daemon runs: set daemon.autostart = true",
+                names.join(", ")
+            );
+            tracing::warn!(note = %note, "startup service exiting beside a declared enrollment");
+            let _ = writeln!(std::io::stderr(), "{note}");
+        }
         return Ok(());
     }
     let at_startup = args.at_startup;

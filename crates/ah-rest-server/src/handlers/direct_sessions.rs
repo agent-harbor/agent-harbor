@@ -56,6 +56,7 @@ use tracing::{debug, info, warn};
 use crate::config::DeploymentMode;
 use crate::daemon_channel::AttachDelivery;
 use crate::error::ServerError;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// The longest device id accepted.
@@ -75,7 +76,7 @@ const NOT_APPLICABLE: &str = "-";
 /// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
 /// `-` that does not look like an Agent Harbor token is echoed; any other is
 /// logged as `invalid`.
-pub(crate) fn loggable_id(session_id: &str) -> &str {
+pub fn loggable_id(session_id: &str) -> &str {
     let plain = !session_id.is_empty()
         && session_id.len() <= MAX_DEVICE_ID_LEN
         && session_id
@@ -206,10 +207,18 @@ pub async fn direct_session(
     tenant: &TenantContext,
     session_id: &str,
 ) -> Result<Option<DirectSessionRecord>, ServerError> {
+    direct_session_in_org(state, tenant.org_id().as_str(), session_id).await
+}
+
+/// [`direct_session`] by organization id.
+pub(crate) async fn direct_session_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Option<DirectSessionRecord>, ServerError> {
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         return Ok(None);
     }
-    let org_id = tenant.org_id().as_str();
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
     let row = DirectSessions::get(tx.as_mut(), org_id, session_id).await?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
@@ -447,6 +456,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
 /// `PUT /api/v1/sessions/{id}/direct`.
 pub async fn register_direct_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
@@ -519,12 +529,19 @@ pub async fn register_direct_session(
                 .insert_on(tx.as_mut(), &record)
                 .await
             {
+                // LRC-AREQ1: the session's launcher on record is the user
+                // this registration is authenticated as, the user the
+                // registering machine's own device token is issued by, so
+                // that the remote proxy's usage records for it are taken.
                 Ok(()) => DirectSessions::insert(
                     tx.as_mut(),
                     &org_id,
                     &session_id,
                     &origin,
                     registration.agent.as_deref(),
+                    principal
+                        .as_ref()
+                        .and_then(|Extension(principal)| principal.user_id.as_deref()),
                 )
                 .await
                 .map_err(internal)?,
@@ -877,6 +894,11 @@ pub async fn daemon_channel_stream(
     let org_id = tenant_ctx.org_id().as_str().to_string();
     let opened = state.daemon_channels.open(&org_id, &origin);
     let generation = opened.guard.generation();
+    // Every deletion this origin has not acknowledged goes down the new
+    // stream (decision 6); the stream is registered first, so a deletion
+    // made meanwhile is sent at least once.
+    crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
+        .await;
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",
@@ -966,16 +988,21 @@ pub async fn daemon_channel_answer(
 /// The `503 origin_unreachable` (or no-answer) refusal of a request for a
 /// direct session whose machine cannot be reached.
 pub fn origin_unreachable_response(error: &crate::daemon_channel::ChannelError) -> Response {
-    let code = match error {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "code": origin_error_code(error), "message": error.to_string() })),
+    )
+        .into_response()
+}
+
+/// The `code` of the `503` a request relayed to a direct session's origin is
+/// answered when the origin could not be asked or did not answer.
+pub fn origin_error_code(error: &crate::daemon_channel::ChannelError) -> &'static str {
+    match error {
         crate::daemon_channel::ChannelError::OriginUnreachable => "origin_unreachable",
         crate::daemon_channel::ChannelError::NoAnswer => "origin_no_answer",
         crate::daemon_channel::ChannelError::Malformed(_) => "origin_malformed_answer",
-    };
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "code": code, "message": error.to_string() })),
-    )
-        .into_response()
+    }
 }
 
 #[cfg(test)]

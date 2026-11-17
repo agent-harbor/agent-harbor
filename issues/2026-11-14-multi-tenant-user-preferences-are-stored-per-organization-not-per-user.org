@@ -1,0 +1,47 @@
+#+TITLE: Existing organization-level preferences files belong to no user and have no migration rule
+
+* Issue
+  :PROPERTIES:
+  :status: open — the operator has not answered the migration question; M12e deliverable 2 waits for it
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 9031249d76c
+  :area: crates/ah-rest-server/src/handlers/user.rs (multi_tenant_preferences_path), specs/REST-Service/API.md § User Preferences
+  :narrowed: 2026-11-15, after M12e deliverable 1 landed the per-user store
+  :END:
+
+* Observed
+
+  In multi-tenant mode =/api/v1/user/preferences= keeps one document per
+  organization and authenticated user, at =<root>/<org>/users/<user>.json=. The
+  files of the earlier layout, =<root>/<org>/preferences.json=, belong to no
+  user. The store neither reads, copies nor deletes them, so a user without a
+  document of their own starts from an empty one, and an organization's earlier
+  settings (for example a =theme= or =show_real_cost= saved before the per-user
+  store) no longer show for any user.
+
+* Expected
+
+  Not specified. =specs/REST-Service/API.md= § User Preferences states the
+  per-user store and that the organization-level files are left untouched and
+  unread; it does not say whether a user inherits them. Proposed: the operator
+  decides between the two answers of the open question below.
+
+* Evidence
+
+  =crates/ah-rest-server/tests/user_preferences_per_user.rs=,
+  =an_organization_level_file_is_left_untouched_and_unread=: a user reads an empty document
+  beside an organization-level file, and a =PUT=
+  leaves that file byte-identical.
+
+* Related
+
+  - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M12e,
+    deliverable 2.
+
+* Open question
+
+  When a user who has no document of their own first reads, does the server
+  start them from the organization's file (copying it into their own document
+  on their first write, and leaving the organization's file untouched), or from
+  an empty document? The operator decides; M12e's migration deliverable
+  implements the answer, and the issue file is deleted when it has.

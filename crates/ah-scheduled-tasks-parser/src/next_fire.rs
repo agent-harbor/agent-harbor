@@ -151,6 +151,16 @@ pub fn base_next_fire(
                 .map(|dt| dt.with_timezone(&Utc))
                 .ok_or(ScheduleError::Exhausted)
         }
+        // One-shot: the instant itself while it lies ahead of the cursor,
+        // nothing once it has passed. An instant is absolute, so the
+        // timezone plays no part.
+        ScheduleTrigger::At { at } => {
+            if *at > after {
+                Ok(*at)
+            } else {
+                Err(ScheduleError::Exhausted)
+            }
+        }
     }
 }
 
@@ -228,6 +238,42 @@ pub fn check_jitter(spec: &ScheduleSpec, cap: u32) -> Result<(), ScheduleError> 
             jitter_secs: spec.jitter_secs,
             cap,
         });
+    }
+    Ok(())
+}
+
+/// The furthest ahead a one-shot (`at`) instant may lie. A follow-up or a
+/// reminder is days or weeks away; a decade-away instant is a typo, and an
+/// unbounded horizon lets a caller park rows nothing will ever look at.
+pub const MAX_AT_HORIZON_DAYS: i64 = 3650;
+
+/// Refuse a one-shot (`at`) schedule that cannot be created at `now`: an
+/// instant that is not in the future (it would never fire, since a past
+/// instant has no next fire), one beyond [`MAX_AT_HORIZON_DAYS`], or jitter
+/// (the instant is the fire, not a point near it). Other triggers pass.
+///
+/// Creation and every edit of a schedule call this; a task already created
+/// is not re-checked, so an `at` task whose instant passes while the host is
+/// down still fires through the misfire policy.
+pub fn check_one_shot(spec: &ScheduleSpec, now: DateTime<Utc>) -> Result<(), ScheduleError> {
+    let ScheduleTrigger::At { at } = &spec.trigger else {
+        return Ok(());
+    };
+    if spec.jitter_secs != 0 {
+        return Err(ScheduleError::InvalidAt(
+            "jitter_secs must be 0: a one-shot fires at its instant".to_string(),
+        ));
+    }
+    if *at <= now {
+        return Err(ScheduleError::InvalidAt(format!(
+            "the instant {} is not in the future",
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )));
+    }
+    if *at > now + Duration::days(MAX_AT_HORIZON_DAYS) {
+        return Err(ScheduleError::InvalidAt(format!(
+            "the instant lies more than {MAX_AT_HORIZON_DAYS} days ahead"
+        )));
     }
     Ok(())
 }
@@ -750,5 +796,101 @@ mod tests {
             next_fire(&with_hint, cursor).unwrap(),
             next_fire(&other, cursor).unwrap(),
         );
+    }
+
+    // ---------------------------------------------------------------
+    // One-shot (`at`) trigger
+    // ---------------------------------------------------------------
+
+    fn at_spec(at: DateTime<Utc>) -> ScheduleSpec {
+        ScheduleSpec {
+            trigger: ScheduleTrigger::At { at },
+            timezone: "UTC".to_string(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        }
+    }
+
+    #[test]
+    fn at_fires_at_its_instant_and_never_after() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let spec = at_spec(at);
+        let before = at - Duration::seconds(1);
+        assert_eq!(next_fire(&spec, before).unwrap(), at);
+        // Strictly after the cursor: the instant itself has fired.
+        assert!(matches!(
+            next_fire(&spec, at),
+            Err(ScheduleError::Exhausted)
+        ));
+        assert!(matches!(
+            next_fire(&spec, at + Duration::days(1)),
+            Err(ScheduleError::Exhausted)
+        ));
+        assert_eq!(preview_fires(&spec, before, 5).unwrap(), vec![at]);
+    }
+
+    #[test]
+    fn at_ignores_the_timezone_of_the_schedule() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let mut spec = at_spec(at);
+        spec.timezone = "Pacific/Kiritimati".to_string();
+        assert_eq!(next_fire(&spec, at - Duration::hours(1)).unwrap(), at);
+    }
+
+    #[test]
+    fn one_shots_in_the_past_beyond_the_horizon_or_with_jitter_are_refused() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 14, 12, 0, 0).unwrap();
+        assert!(check_one_shot(&at_spec(now + Duration::minutes(1)), now).is_ok());
+        for bad in [
+            now,
+            now - Duration::days(1),
+            now + Duration::days(MAX_AT_HORIZON_DAYS + 1),
+        ] {
+            let error = check_one_shot(&at_spec(bad), now).expect_err("must be refused");
+            assert_eq!(error.kind(), "InvalidAt", "{bad}");
+        }
+        let mut jittered = at_spec(now + Duration::hours(1));
+        jittered.jitter_secs = 30;
+        assert_eq!(
+            check_one_shot(&jittered, now).unwrap_err().kind(),
+            "InvalidAt"
+        );
+        // Other triggers are not one-shots and pass.
+        assert!(check_one_shot(&cron_spec("0 * * * *", "UTC"), now).is_ok());
+    }
+
+    #[test]
+    fn an_enabled_one_shot_has_its_instant_as_its_next_fire_until_it_passes() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let created = at - Duration::days(2);
+        let task = ScheduledTask {
+            id: "t".to_string(),
+            org_id: "o".to_string(),
+            name: "n".to_string(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: at_spec(at),
+            target: ah_domain_types::scheduled_task::ScheduledTaskSpec::Task {
+                task_payload_json: serde_json::json!({}),
+            },
+            concurrency_policy: ah_domain_types::scheduled_task::ConcurrencyPolicy::Allow,
+            misfire_policy: ah_domain_types::scheduled_task::MisfirePolicy::RunOnce,
+            history_retention: Default::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: created,
+            updated_at: created,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
+        };
+        assert_eq!(scheduled_next_fire_at(&task, created).unwrap(), Some(at));
+        assert_eq!(scheduled_next_fire_at(&task, at).unwrap(), None);
     }
 }

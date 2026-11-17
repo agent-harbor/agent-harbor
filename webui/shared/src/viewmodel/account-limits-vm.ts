@@ -1404,6 +1404,119 @@ export function accountPacingOf(account: AccountLimits, nowMs: number): PacingMo
   return pacingOf(account.windows, nowMs, account.five_hour_limit);
 }
 
+// ---------------------------------------------------------------------------
+// Weekly expiry and the latest binding (MAS-AREQ7)
+// ---------------------------------------------------------------------------
+//
+// The arithmetic of `ah_account_limits::weekly_expiry` over the account-wide
+// weekly window (the 5-hour window says nothing about quota that expires at the
+// week's end), evaluated at the render time like the pacing so the countdown
+// moves with the clock. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/expiry/vectors.json`) are checked in
+// both languages. The decision of an account's latest binding is not shown
+// here: no API payload carries it (the EWS5 no-wire-change rule), so it is in
+// `ah credentials status` on the proxy host and in the proxy's metrics.
+
+/** The days-to-reset buckets, in order: the metric's label set. */
+export const DAYS_TO_RESET_BUCKETS = ['0-1', '1-2', '2-4', '4-7', 'unknown'] as const;
+
+/** One of {@link DAYS_TO_RESET_BUCKETS}. */
+export type DaysToResetBucket = (typeof DAYS_TO_RESET_BUCKETS)[number];
+
+/**
+ * The bucket of `days` to a weekly reset (`ah_account_limits::days_to_reset_bucket`):
+ * under one day, one to two, two to four, four to seven (a longer span, a clock
+ * skew, is the last), `unknown` for no reset or one not ahead.
+ */
+export function daysToResetBucket(days: number | null): DaysToResetBucket {
+  if (days === null || !Number.isFinite(days) || days <= 0) return 'unknown';
+  if (days < 1) return '0-1';
+  if (days < 2) return '1-2';
+  if (days < 4) return '2-4';
+  return '4-7';
+}
+
+/** An account's weekly window as the expiry-weighted ordering reads it. */
+export interface WeeklyExpiryModel {
+  /** When the weekly window resets, Unix ms. */
+  resetAtMs: number;
+  /** The share of the weekly quota not yet spent, 0-1; null without a usage reading. */
+  unspentShare: number | null;
+  /** Days to the reset; null when it is not ahead (a rolled-over window). */
+  daysToReset: number | null;
+  /** {@link daysToResetBucket} of `daysToReset`. */
+  bucket: DaysToResetBucket;
+}
+
+/**
+ * The weekly expiry of `windows` at `nowMs`: the account-wide weekly window
+ * with a reset time, or `null` (`ah_account_limits::weekly_expiry`). The unspent
+ * share is `1 - used_percent / 100`, clamped, from the usage as shown (a
+ * rolled-over window reads as unspent: the presumed 0 %).
+ */
+export function weeklyExpiryOf(
+  windows: AccountLimitWindow[],
+  nowMs: number,
+): WeeklyExpiryModel | null {
+  const weekly = accountWideWindow(windows, 'weekly');
+  if (!weekly || weekly.reset_at_ms === null || weekly.reset_at_ms === undefined) return null;
+  const used = windowUsedPercentAt(weekly, nowMs);
+  const seconds = (weekly.reset_at_ms - nowMs) / 1000;
+  const daysToReset = seconds > 0 ? seconds / 86_400 : null;
+  return {
+    resetAtMs: weekly.reset_at_ms,
+    unspentShare: used === null ? null : Math.min(1, Math.max(0, 1 - used / 100)),
+    daysToReset,
+    bucket: daysToResetBucket(daysToReset),
+  };
+}
+
+/** What the card says of an account's weekly expiry (MAS-AREQ7). */
+export interface ExpiryModel {
+  /** The weekly window's reading; null without a weekly reset. */
+  weekly: WeeklyExpiryModel | null;
+  /** `Weekly reset Thu 18:00 (in 3d 12h)`, `Weekly window rolled over`, or `Weekly reset unknown`. */
+  weeklyResetLabel: string;
+  /** `70% unspent`, or `unspent share unknown`. */
+  unspentLabel: string;
+}
+
+/** `3d 12h`, `5h 30m` or `45m`: the span to a reset in the card's words. */
+export function formatDaysToReset(days: number): string {
+  const totalMinutes = Math.max(0, Math.round(days * 24 * 60));
+  const d = Math.floor(totalMinutes / (24 * 60));
+  const h = Math.floor(totalMinutes / 60) % 24;
+  const m = totalMinutes % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+/** The card's expiry lines for `account` at `nowMs`. */
+export function toExpiryModel(
+  account: AccountLimits,
+  nowMs: number,
+  clock?: ClockFormat,
+): ExpiryModel {
+  const weekly = weeklyExpiryOf(account.windows, nowMs);
+  let weeklyResetLabel = 'Weekly reset unknown';
+  if (weekly !== null) {
+    weeklyResetLabel =
+      weekly.daysToReset === null
+        ? 'Weekly window rolled over'
+        : `Weekly reset ${formatClockTime(weekly.resetAtMs, nowMs, clock)} (in ${formatDaysToReset(weekly.daysToReset)})`;
+  }
+  const unspentLabel =
+    weekly?.unspentShare === null || weekly?.unspentShare === undefined
+      ? 'unspent share unknown'
+      : `${Math.round(weekly.unspentShare * 100)}% unspent`;
+  return {
+    weekly,
+    weeklyResetLabel,
+    unspentLabel,
+  };
+}
+
 /** {@link depletionKeyOf} of `account`, its served 5-hour limit applied (AL48). */
 export function accountDepletionKeyOf(account: AccountLimits, nowMs: number): DepletionKey {
   return depletionKeyOf(account.windows, nowMs, account.five_hour_limit);
@@ -1929,6 +2042,8 @@ export interface AccountCardModel {
   pacing: PacingModel;
   /** {@link pacingLabel} of `pacing`. */
   pacingLabel: string;
+  /** The weekly reset and the unspent share (MAS-AREQ7). */
+  expiry: ExpiryModel;
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
   credential: CredentialDeviceModel | null;
@@ -3050,6 +3165,7 @@ export function toAccountCardModel(
     weekly: toLimitBarModel(inForce, 'weekly', nowMs, options),
     pacing,
     pacingLabel: pacingLabel(pacing),
+    expiry: toExpiryModel(account, nowMs, options.clock),
     provenance:
       newest === null
         ? null

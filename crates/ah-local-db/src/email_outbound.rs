@@ -77,6 +77,19 @@ pub struct StoredOutbound {
     pub thread_id: Option<String>,
     /// Why it was refused.
     pub refusal: Option<String>,
+    /// For a reminder, the thread it belongs to and the message it replies to
+    /// (a first message has none). A message with these is sent by the server
+    /// when its request is decided.
+    pub reply_to: Option<ReplyTarget>,
+}
+
+/// The thread a reminder belongs to and the message it answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    /// The thread's root `Message-ID`.
+    pub thread_id: String,
+    /// The `Message-ID` of the message the reminder replies to.
+    pub message_id: String,
 }
 
 /// A first message to record.
@@ -92,13 +105,16 @@ pub struct NewOutbound<'a> {
     pub subject: &'a str,
     /// Who owns the thread.
     pub owner: &'a EmailThreadOwner,
+    /// For a reminder, the thread and message it answers.
+    pub reply_to: Option<&'a ReplyTarget>,
 }
 
 /// The first messages agents sent, of one organization.
 pub struct EmailOutbound;
 
 const COLUMNS: &str = "request_id, channel_id, to_address, subject, owner_kind, owner_id, \
-                       state, message_id, thread_id, refusal";
+                       state, message_id, thread_id, refusal, reply_to_thread_id, \
+                       reply_to_message_id";
 
 impl EmailOutbound {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<StoredOutbound> {
@@ -121,6 +137,16 @@ impl EmailOutbound {
             message_id: row.try_get("message_id")?,
             thread_id: row.try_get("thread_id")?,
             refusal: row.try_get("refusal")?,
+            reply_to: match (
+                row.try_get::<Option<String>, _>("reply_to_thread_id")?,
+                row.try_get::<Option<String>, _>("reply_to_message_id")?,
+            ) {
+                (Some(thread_id), Some(message_id)) => Some(ReplyTarget {
+                    thread_id,
+                    message_id,
+                }),
+                _ => None,
+            },
         })
     }
 
@@ -135,8 +161,8 @@ impl EmailOutbound {
             conn,
             "INSERT INTO email_outbound_messages \
              (org_id, request_id, channel_id, to_address, subject, owner_kind, owner_id, \
-              state, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting', ?, ?)",
+              state, created_at, updated_at, reply_to_thread_id, reply_to_message_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting', ?, ?, ?, ?)",
         );
         sqlx::query(&sql)
             .bind(org_id)
@@ -148,6 +174,8 @@ impl EmailOutbound {
             .bind(&new.owner.id)
             .bind(&now)
             .bind(&now)
+            .bind(new.reply_to.map(|target| target.thread_id.as_str()))
+            .bind(new.reply_to.map(|target| target.message_id.as_str()))
             .execute(&mut *conn)
             .await?;
         Self::get(conn, org_id, new.request_id)

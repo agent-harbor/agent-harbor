@@ -95,8 +95,9 @@ pub fn session_credentials_from(
     let Some(url) = url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty()) else {
         bail!(
             "this session holds a capability token ({SESSION_TOKEN_ENV}) but no daemon session \
-             listener ({SESSION_URL_ENV}); the history is reachable from a session only through \
-             the daemon, so the session needs a network uplink to its session listener"
+             listener ({SESSION_URL_ENV}); a session reaches the daemon (its history, its \
+             browser handoffs) only through that listener, so the session needs a network uplink \
+             to it"
         );
     };
     let parsed =
@@ -104,10 +105,13 @@ pub fn session_credentials_from(
     if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("{SESSION_URL_ENV} must be a plain http:// URL of the daemon's session listener");
     }
-    let mut base = url;
-    if !base.ends_with('/') {
-        base.push('/');
-    }
+    // `AH_DAEMON_SESSION_URL` is the listener's `…/api/v1`, and the paths
+    // this client calls start with `api/v1/`: take the listener's root, so
+    // neither spelling doubles the prefix
+    // (issues/2026-11-14-ah-history-in-a-daemon-launched-session-doubles-the-api-prefix.org,
+    // closed).
+    let base = ah_rest_server::data_auth::session_listener_root(&url)
+        .with_context(|| format!("{SESSION_URL_ENV} is not a URL"))?;
     Ok(Some((base, Zeroizing::new(token.trim().to_string()))))
 }
 

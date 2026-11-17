@@ -1,10 +1,10 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-10
+last_updated: 2026-11-14
 ---
 
-<!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
+<!-- cspell:ignore cutime cstime semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
 
 # Native OpenTelemetry (OTel) Span & Metric Export Bridge
 
@@ -15,12 +15,23 @@ last_updated: 2026-11-10
 > metrics and the analytics bridge) and M4 (vendor presets, the
 > `ah telemetry status` and `test-export` commands, backpressure, and the
 > per-process exporter lifecycle loaded from layered configuration)
-> implemented; M5 partially implemented (the REST and WebUI health surface
-> and the `ah.campaign` span are implemented; its end-to-end campaign trace
-> cannot yet include the Active Proxy's transaction spans, which wait on
-> [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org)
-> bringing the Active Proxy into `llm-api-proxy`'s request path).
-> Milestones M0–M5 in
+> implemented; M5 (the REST and WebUI health surface, the `ah.campaign`
+> span, and the end-to-end multi-agent campaign trace verified at an OTLP
+> collector) implemented; M6 (the export settings honoured only from trusted
+> layers) implemented. Three things this specification describes are not
+> yet in production traces, or not yet shown to be. They were dropped from M5's verification by operator
+> decision on 2026-11-12, and are tracked by open issues: the Active Proxy's
+> `ah.active_proxy.transaction` spans (the Active Proxy is not in
+> `llm-api-proxy`'s request path until
+> [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org);
+> `issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org`),
+> credential rotation in a REST session's trace
+> (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`)
+> and snapshot ids on a REST session's `ah.command_exec` spans
+> (`issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org`).
+> M7 (the recorder samples its session's CPU and I/O, on Linux, the
+> producer of `ah.session.cpu.utilization` and `ah.session.io.bytes`)
+> implemented. The campaign is complete: milestones M0–M7, all completed, in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -62,8 +73,11 @@ Export Bridge**:
    `ah.role`, `ah.sandbox_type`, `ah.snapshot_provider`,
    `ah.anti_halting.recoveries`, and `ah.cost.*`.
 3. **Turnkey vendor presets** for **Langfuse**, **Datadog LLM Observability**,
-   **Grafana Tempo / Prometheus**, and **Honeycomb** in `.agents/config.toml` and
-   layered org configuration.
+   **Grafana Tempo / Prometheus**, and **Honeycomb** in the user's or system
+   configuration and layered org configuration (a repository's
+   `.agents/config.toml` may switch export on or off and narrow its content,
+   never choose the endpoint or credentials; see "Trusted-layer export
+   settings").
 4. **Structural Outbound Secret Shielding before export**: every exported span
    attribute, prompt/completion event, and command trace passes through the
    `Outbound-Secret-Shielding` tokenizer and scanner _before_ entering the OTLP
@@ -284,6 +298,11 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
   interval, with `ah.wait_phase` (`proxy_credential` / `proxy_rate_limit`) and
   `ah.proxy.wait_ms`. A credential wait is a credential switch or refresh; a
   rate-limit wait is a held 429/529/overload or an account limit waited out.
+  Only the base-URL proxy rotates credentials; the transparent capture every
+  REST session uses does not, and no REST launch puts the base-URL proxy in a
+  session's trace, so no REST session's trace carries an
+  `ah.proxy.credential_wait` span yet
+  (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`).
 - **`ah.active_proxy.transaction`** (`SpanKind::Internal`): one per item transaction
   the Active Proxy runs, from the start of the decision pipeline to the settle (its
   duration is the correction latency). `crates/ah-active-proxy` (feature `otel`,
@@ -292,7 +311,9 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
   Active Proxy mode is `off` runs no transaction and emits no such span.
   `llm-api-proxy` does not run the Active Proxy yet — that integration is
   [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org) — so no
-  production trace carries this span until it lands. Attributes:
+  production trace carries this span until it lands
+  (`issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org`).
+  Attributes:
   - `ah.active_proxy.status`: `corrected` (a committed correction was delivered),
     `validated` (every stage accepted the item unchanged), `passthrough` (`observe`
     mode delivered the original although a stage proposed a correction or a block),
@@ -362,11 +383,11 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   `SpawnRequest` does, the local shim's `CommandStart` event does not),
   `process.command_args` (content: exported only with `include_command_args`) and the
   snapshot attributes below. A non-zero exit or a signal sets an error status.
-  Known limitation: the passthrough recorder takes the process it spawned as
-  the agent, which on a REST launch is the `ah <agent>` launcher, so there its
-  command spans are the launcher's children (the agent CLI and the capture
-  wrapper) rather than the agent's commands, and they carry no snapshot ids
-  (`issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org`).
+  On a REST launch the passthrough recorder spans the agent's own commands, as
+  the Anti-Halting Monitor places them. A REST session's command spans are
+  not yet shown to carry snapshot ids. An `in_place` session takes no
+  snapshots. No test checks a copy-on-write REST session's command spans
+  (`issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org`).
 
 Snapshot association happens in the event fusion buffer
 (`EventFusionBuffer::attach_telemetry`), which sees every snapshot the recorder
@@ -390,7 +411,8 @@ snapshot that captures content and nothing otherwise (never a false `0`).
 sender's `Snapshot` still parses; a sender facing a recorder that cannot decode it
 falls back to the legacy `Snapshot`. The headless passthrough recorder declines snapshot-service
 notifications (its snapshots arrive on its own snapshot-moment channel, which carries
-no usage), so its command spans never carry `ah.snapshot.reclaimable_bytes`.
+no usage), so its command spans never carry `ah.snapshot.reclaimable_bytes`
+(tracked by [2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org](../issues/2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org)).
 
 How the common attributes are sourced on recorder spans (each omitted when unknown,
 never invented): `ah.session_id` from `--session-id`, `ah.agent.harness` from
@@ -467,14 +489,164 @@ records):
 - `ah.session.cpu.utilization` is the CPU time over the wall-clock time of one
   sampling window (two cumulative `ah_analytics::ResourceSample`s; `1.0` is one core
   busy throughout) and `ah.session.io.bytes` adds the window's bytes read and written,
-  each under its `ah.io.direction` (Linux `/proc/<pid>/io` `read_bytes` /
-  `write_bytes`). No production sampler feeds windows to the bridge: which component
-  samples a session's CPU and I/O is not specified (Session-Analytics names the
-  anti-halting sampler, which samples only a command suspected of stalling), so the
-  metrics have no producer yet (`issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org`).
+  each under its `ah.io.direction` (`read` and `write`, never summed). The windows
+  come from the recorder's session resource sampler (below).
 - Metric attributes are scrubbed like span strings (content attributes removed,
   secrets and URL credentials replaced) by `TelemetryEmitter::record_metric`; the
   emitter's common span attributes are not added to metrics.
+
+#### The session resource sampler (`crates/ah-recorder/src/resource_sampler.rs`)
+
+The recorder samples its session's CPU and I/O; it is the only producer of
+`ah.session.cpu.utilization` and `ah.session.io.bytes` (operator decision,
+2026-11-12, relayed by fm-mgr).
+
+- **Who and when.** Both recorders — `ah agent record` in the foreground (`execute`)
+  and the headless passthrough recorder (`execute_with_passthrough_api`), including
+  the direct launchers' in-process recorder — start one `ResourceSampler` once the
+  recorded process is spawned, **only while the session exports telemetry** (its
+  span bridge has an exporter, `RecorderTelemetry::exports`). With export off, or
+  `[telemetry.otel]` absent, no sampler thread starts and no `/proc` entry is read
+  for it. A remote command-exec passthrough recording (no local recorded process)
+  samples nothing.
+- **What.** The recorded process (on the foreground path the command supervisor,
+  whose tree is the agent's) and every process below it, walked breadth-first down
+  the kernel's per-thread `/proc/<pid>/task/<tid>/children` lists, or, on a kernel
+  without them (`CONFIG_PROC_CHILDREN` unset), from one scan of `/proc` per sample.
+  Per process: cumulative CPU time `utime + stime + cutime + cstime` of
+  `/proc/<pid>/stat` (the `c` fields are the children it waited for), file bytes
+  `read_bytes` and `write_bytes` of `/proc/<pid>/io`
+  (`ah_hang_diag::progress::linux::IoSampler`). A sample is the sum over the tree,
+  plus the session's tmpfs writes (next item), added to the write direction;
+  consecutive samples form a window, handed to
+  `RecorderTelemetry::observe_resource_window`.
+- **tmpfs writes: the growth of the tmpfs files the session holds open for
+  writing.** `write_bytes` never charges writes to tmpfs or ramfs files, so the
+  write direction adds a second quantity, defined per **file**, not per process or
+  descriptor. It is the definition of the session's tmpfs write bytes, not an
+  approximation of some other count:
+  - **Held.** A tmpfs or ramfs regular file is _held_ at a tick when the tick's scan
+    finds a listed process of the tree holding it on a descriptor open for writing
+    (`O_WRONLY` or `O_RDWR`; a descriptor open only for reading does not hold it).
+    The scan is `ah_hang_diag::progress::linux::TmpfsFileScan`: a descriptor's file
+    system is found from its `fdinfo` `mnt_id` and the process's `mountinfo`, and
+    only a descriptor already known to be on tmpfs or ramfs is `stat`ed, through
+    `/proc/<pid>/fd/N`, which also reaches a file renamed or deleted while open. A
+    file is identified by its device and inode.
+  - **Content extent.** On tmpfs, the file's size capped by the memory the file
+    system has allocated to it (`st_blocks` × 512, whole pages); on ramfs, which
+    keeps no allocation, its size.
+  - **The quantity.** The session's tmpfs write bytes are the sum, over files and
+    over each pair of consecutive ticks at which a file is held, of the rise of its
+    content extent between the two ticks (nothing when it fell), **whoever made the
+    content**: a process of the tree or one outside it. A file held by several
+    processes or descriptors — a parent and the child writing through a descriptor
+    it inherited, `script > log` at every level of a tree, a descriptor passed over
+    a socket — is one file and counts once, at the largest extent its descriptors
+    showed that tick. A session-wide table keeps each held file's extent as last
+    seen.
+  - **What raises the extent.** Content tmpfs holds for the file: `write(2)` and
+    its variants, stores through a shared mapping, `fallocate(2)`, and a read
+    through a shared mapping of a page never written, which makes tmpfs allocate
+    that page to the file. A write into a hole counts the whole page it allocates,
+    as `write_bytes` charges a whole dirtied page; growth by several appenders adds
+    up. On tmpfs, an extension that allocates nothing (`ftruncate`, a seek past the
+    end) adds nothing until its pages are allocated; on ramfs it is growth of the
+    size and counts.
+  - **What does not.** Reads through a descriptor, seeks and position moves;
+    rewriting content inside the extent; a fall (a truncation, a hole punched),
+    after which the file is measured from the lower extent, so a rewrite counts
+    again; content made while no tick finds the file held: before the first tick
+    that finds it (its extent then is the baseline, whether at the session's first
+    sample or later), between a tick that last finds it and its next sighting (a
+    file no listed process holds for writing leaves the table, its counted bytes
+    kept), and in a file opened, written and closed between two ticks.
+  - **Bounds.** One tick examines at most 16 384 descriptors over all the listed
+    processes, begins none after 250 ms, and holds each process to 4096 descriptors
+    and 50 ms. A process or descriptor past the budget is not read that tick, so a
+    file seen only through it is not held that tick. The table holds only the files
+    held at the last tick, so it never exceeds 16 384 entries.
+  - **No overlap with `/proc`.** tmpfs and ramfs writes are never in `write_bytes`,
+    and every other file system's are only there, so no byte is in both.
+- **Interval and bounds.** One sample per second, on fixed ticks, on a thread of the
+  sampler's own — never the PTY or event loop, so it cannot delay the agent, the
+  recorder's output or its shutdown. A sample lists and reads at most 256 processes
+  (the same breadth-first prefix each time; the cut is counted as a truncated
+  sample, and tracked processes not reached keep their last counts while they
+  exist); the `/proc` scan
+  examines at most 65 536 entries. A sample that runs past the next tick skips the
+  ticks it overran instead of queueing them.
+- **A consistent snapshot.** A reaped child's CPU time and `/proc` bytes move into its
+  parent's counters (`wait(2)`), so a sample that reads the parent after a reap and
+  the child before it would count the child twice. One sample therefore (1) lists
+  the tree; (2) checks every tracked process the listing lacks, before any counter is
+  read: one whose pid is gone or belongs to a later process was reaped, and the
+  kernel moves a reaped process's use into its parent before it releases the pid, so
+  that use is in whatever counters step 3 reads; (3) reads every listed process's
+  counters (a fresh `stat` for the listing's start time, then `io`); (4) verifies
+  that every listed process still exists with the same start time (a zombie exists;
+  a process being reaped, state `X`, does not) and re-checks the unlisted ones step 2
+  found still there. The kernel marks a child `X` before it adds the child's use to
+  the parent's counters, so when every listed process passes step 4, no reading
+  includes another's use. A sample in which a listed process vanished or was
+  replaced, a read failed, or a tracked process died during steps 3–4 is **torn**.
+  It is discarded: the totals do not move, no window is emitted, and the next tick
+  tries again. After 4 torn samples in a row, the next sample is taken even if it is
+  torn, and so is the last sample at session end. A torn sample that is taken leaves
+  out every listed process that vanished, and keeps the last counts of one whose
+  read failed but which still exists. So there is a window at least every 5 ticks
+  while the recorded process runs. tmpfs bytes are read after step 4, outside the
+  snapshot, on every tick, whether the sample is taken or discarded. A file's
+  content extent is a property of the file, not of any process: a reap moves CPU
+  time and `/proc` bytes into the reaper's counters but never a file's size or
+  allocation, so no reap, and no order of reads around one, can make an extent count
+  twice. Within a tick every sighting of a file collapses to one entry, and across
+  ticks each file's rise is measured against its own last extent. Reading them
+  inside the snapshot would widen the window in which a reap tears it from
+  microseconds to up to 50 ms a process.
+- **A process that leaves the tree.** Between two samples:
+  - A process that is reaped is counted no further itself; its use, including what
+    it did after the last sample that saw it, is in its reaper's counters. When the
+    reaper is a member of the tree, the session's sum stays level across the reap.
+  - A process still running outside the tree (orphaned and re-parented to `init` or
+    a subreaper above the recorded process), or a zombie there, keeps the counts it
+    was last seen with and is not sampled again. Its later work is not counted.
+  - tmpfs bytes once counted always stay. A file that only that process held leaves
+    the tmpfs table, and its later growth is not counted.
+  - A process that starts and exits between two samples is seen only through its
+    reaper's counters.
+
+  A process's counted value never falls while it exists. Its `/proc` counters only
+  grow, and a read that falls (a zombie's `io` is unreadable and reads as zero)
+  keeps the last counts. The exported totals advance by the rise of the sum over a
+  mark. After a **clean** sample (consistent, the listing complete, every tracked
+  process accounted for), the mark becomes that sum. A drop, such as a process
+  reaped outside the tree whose use left the session, then holds the totals still
+  for that window, and later growth counts again. After any other sample that is
+  taken (torn, or with the listing cut at the cap), the mark stays at the highest
+  sum since the last clean sample. There, a drop may come back: a process reaped
+  after its reaper was read, or by a process the capped listing did not reach. Such
+  a drop is repaid before the totals move again. **Guarantee:** the exported
+  totals never decrease, and they never count any use twice. Their CPU time and
+  `/proc` bytes never exceed the use of the tree's current members (which includes
+  their reaped descendants) plus the last observed use of the processes that left
+  the tree alive; their tmpfs bytes are the quantity the tmpfs item above defines,
+  each file's growth counted once. The CPU time and `/proc` bytes may fall short of
+  the use: through use lost to automatic reaping (a process reaped outside the
+  tree, or by a reaper that does not wait, such as one that ignores `SIGCHLD`,
+  whose use reaches no member's counters), the later work of a process that left
+  the tree alive, and a process beyond the 256-process cap.
+
+- **Session end.** When the recorded process has exited (the passthrough recorder's
+  run returns; the foreground recorder reaches its session-end teardown) and on
+  every other exit path (the sampler is dropped before the span bridge ends), the
+  sampler takes its last sample, emits its last window and stops, waiting at most
+  2 s for a sample in progress, before the session span ends and the exporter is
+  flushed. A sample that finds the recorded process gone measures nothing and emits
+  no window.
+- **Platforms.** Linux only. On macOS and Windows the recorder starts no sampler and
+  a session exports neither metric: nothing, never a zero for a quantity that was
+  not measured (tracked by [2026-11-16-the-session-resource-sampler-runs-only-on-linux.org](../issues/2026-11-16-the-session-resource-sampler-runs-only-on-linux.org)).
 
 ---
 
@@ -540,15 +712,17 @@ real secret`). When `include_prompts = true` is enabled:
 
 ## Turnkey Vendor Presets & Configuration
 
-Configuration lives under `[telemetry.otel]` in `.agents/config.toml` (and layered
-org/team DB configuration). Which layers decide the table for the daemon, for
-the sessions it launches and for an inherited table is in "Exporter Lifecycle"
-and [Configuration.md](Configuration.md) § "`[telemetry]` Section". The table is
-an ordinary preference, so a repository's file configures export for its own
-sessions; whether its endpoint, credential references and content switches
-should instead be security-critical (as `breakage-reports.endpoint` is) is an
-open policy question
-(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
+Configuration lives under `[telemetry.otel]` in a **trusted layer**: the
+user's own configuration file, the system file, or the organization's or
+team's database configuration (an enrolled workspace file counts too). Which
+layers decide the table for the daemon, for the sessions it launches and for
+an inherited table is in "Exporter Lifecycle" and
+[Configuration.md](Configuration.md) § "`[telemetry]` Section". A repository's
+`.agents/config.toml` does not choose where its sessions export or what
+credentials travel with them (see "Trusted-layer export settings" below).
+
+The example is a user's `config.toml` (or a system file, or an org database
+fragment):
 
 ```toml
 [telemetry.otel]
@@ -563,7 +737,8 @@ protocol = "otlp-http"
 endpoint = "https://cloud.langfuse.com/api/public/otel"
 
 # Authentication credentials — always resolved from env vars or secret files,
-# never committed in plaintext in repo config (enforced by config loader).
+# never written inline (enforced by the config loader), and honoured only from
+# a trusted layer: a repository's credential references are ignored.
 public_key_env = "LANGFUSE_PUBLIC_KEY"
 secret_key_env = "LANGFUSE_SECRET_KEY"
 # Also accepted: public_key_file / secret_key_file / api_key_env / api_key_file,
@@ -576,7 +751,8 @@ secret_key_env = "LANGFUSE_SECRET_KEY"
 service_name = "agent-harbor"
 environment = "production"
 
-# Content export controls (all default to false; always gated by Outbound Secret Shielding).
+# Content export controls (all default to false; always gated by Outbound Secret
+# Shielding). A repository may turn one off, never on.
 include_prompts = false
 include_tool_arguments = false
 include_command_args = true
@@ -589,6 +765,49 @@ max_export_batch_size = 512
 scheduled_delay_ms = 2000
 export_timeout_ms = 5000
 ```
+
+### Trusted-layer export settings
+
+The export settings of `[telemetry.otel]` are honoured only from trusted
+layers (milestone M6; approved 2026-11-12 by the operator, relayed by fm-mgr):
+the system and user files, the organization, team, workspace and repository
+**database** layers, a workspace file at its enrolled revision, and the
+invoking user's own `AH_*` variables, `--config` and flags. A repository's
+in-tree `.agents/config.toml` and `.agents/config.user.toml`, and an unenrolled
+workspace file, are untrusted. The rule is the one `breakage-reports.endpoint`
+follows, and the keys are security-critical keys of
+[Configuration.md](Configuration.md) § "Security-critical keys and the
+monotonic policy floor":
+
+- **Ignored from an untrusted layer**: `endpoint`, `preset` and `protocol`
+  (the preset chooses the default endpoint and which environment variables are
+  read as credentials), every credential reference (`public_key_env`,
+  `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
+  `api_key_file`, and each `headers_env` entry), and `tenant_id` and `dataset`
+  (which route the data within a collector). The highest trusted layer's value
+  stands; with none, the key is unset.
+- **Narrow only**: `include_prompts`, `include_tool_arguments`,
+  `include_command_args` and `include_command_output` widen what leaves the
+  machine, so a repository may turn one off but not on; `hash_account_names`
+  narrows it, so a repository may turn it on but not off.
+- **The repository's to set**: `enabled` (a repository may switch export on or
+  off), `service_name`, `environment` and the queue and timing keys. A
+  repository's `enabled = true` exports only to an endpoint a trusted layer
+  configured: with no trusted `endpoint` and no trusted preset that has a
+  canonical one, export stays off. An organization that must also keep a
+  repository from switching export on pins `telemetry.otel.enabled`.
+
+The configuration loader applies the rule at the end of every resolution
+(`config_core::otel_floor`), so every reader of the table gets it: `ah` at
+startup, the daemon's host layers, the REST executor's per-session resolution
+and the campaign span's table, and `ah_cli::telemetry::pinned_inherited_table`
+(which reads the floored table). An ignored value is never an error and never
+stops a session: the loader warns once per process on standard error, naming
+the key and the layer and never the value, and the executor logs the ignored
+keys per session. `ah config --explain-security` reports each key's requested
+and effective value, and each `headers_env` entry as its own row
+(`telemetry.otel.headers_env.<header>`). A repository cannot pin these keys
+either.
 
 ### Delivery to the Proxy Processes
 
@@ -625,8 +844,9 @@ exists between them.
   switches. Untrusted (repository) and invoking-user pins are not re-applied: a
   repository's pin must not rewrite a launcher's endpoint. `ah` resolves
   `[telemetry.otel]` from its layered configuration (system, user, workspace file,
-  repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI) at
-  startup and, unless it inherited a table, exports it — also a disabled one, so a
+  repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI;
+  the export settings from its trusted layers only, "Trusted-layer export
+  settings") at startup and, unless it inherited a table, exports it — also a disabled one, so a
   child does not fall back to a table of its own — as `AH_TELEMETRY_OTEL`, with
   `AH_TELEMETRY_STATUS_DIR`, into its own environment
   (`ah_cli::telemetry::export_launch_env`). Every process it launches inherits
@@ -660,7 +880,8 @@ exists between them.
     not know one;
   - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
     and team's database layers over the file layers of its workspace
-    (`resolve_session_config`), their `enforced` pins applied — sets a table.
+    (`resolve_session_config`), their `enforced` pins applied and the export
+    settings taken from trusted layers only — sets a table.
 
   A session never inherits the daemon's own `AH_TELEMETRY_OTEL` or
   `AH_TELEMETRY_SESSION`: both are removed from every launch and relaunch
@@ -699,18 +920,25 @@ exists between them.
   campaign whose root was running when the daemon stopped is not emitted by the
   next daemon (the executor that observes the root's end emits it). The loop
   driver emits no campaign span: it neither propagates a trace context to the
-  sessions it launches nor runs an exporter.
+  sessions it launches nor runs an exporter
+  (tracked by [2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org](../issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org)).
+  Ownership: M4 left the campaign span to M5's campaign trace, and the operator
+  confirmed on 2026-11-12 that M5 owns it (implemented there).
 - **Recorder**: `ah agent record` (foreground and headless passthrough) and the
   direct launchers' in-process recorder set `RecordArgs::otel`
   (`ah_cli::telemetry::recorder_otel_setup`): an exporter of their own (component
   `ah-recorder`), the recorder's telemetry shield, the table's content policy and
   the attributes of `AH_TELEMETRY_SESSION`; the recorder fills in what it knows
-  itself. The exporter is flushed (5 s) when the recording ends. The loop driver
+  itself. While it exports, the recorder also runs the session resource sampler
+  (§ "OpenTelemetry Metrics", "The session resource sampler"), stopped with its last
+  window before the session span ends. The exporter is flushed (5 s) when the
+  recording ends. The loop driver
   hands its campaign id, its current milestone and the role `implementer` to the
   implementation sessions it launches the same way; its coordinator, reviewer and
-  supervisor launches carry no attributes yet. A foreground `ah <agent>` run started
+  supervisor launches carry no attributes yet
+  (tracked by [2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org](../issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org)). A foreground `ah <agent>` run started
   from a shell has no launcher attributes, so its recorder exports only what it
-  knows itself.
+  knows itself (tracked by [2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org](../issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org)).
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
   `llm-api-proxy`).
 - With no table, or `enabled = false`, no process starts an exporter.

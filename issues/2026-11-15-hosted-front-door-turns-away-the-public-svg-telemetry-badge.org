@@ -1,0 +1,88 @@
+#+TITLE: The hosted front door turns away the public SVG telemetry badge
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-15
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 4fa083d933 with the platform pin 59481ec, by reading the code (Public-Telemetry-Badges M4)
+  :area: platform/crates/ah-platform-api/src/front_door.rs (is_public_path, decide)
+  :END:
+
+* Observed
+
+  Badge milestone M4 mounts =GET /badges/users/{handle}/telemetry.svg= on every
+  plane, tenant-exempt, with no credential. On the real-hosted server the whole
+  application is wrapped by =ah_platform_api::front_door::front_door_layer=, and
+  =decide= lets a request without a session through only when its path is
+  public (=is_public_path=: =/api/v1/auth/*=, =/auth/*=, assets, health,
+  =/.well-known/*=), an internal service path, or under =/api/=. A
+  =/badges/...= request without a credential is neither: an image fetch (the
+  GitHub image proxy, a browser =<img>=) is not a navigation and gets the JSON
+  =401= "Missing session credential", and a navigation is redirected to the
+  marketing site. The JSON badge, =/api/v1/users/{handle}/telemetry-badge.json=,
+  passes (branch 5, "any other API request passes through to the router").
+
+* Expected
+
+  =specs/Public-Telemetry-Badges.md= § "HTTP Endpoints & Caching Contract" §1:
+  the SVG badge is "Mounted on both the public/hosted router
+  (=agent-harbor.com=) and =ah-rest-server=", and is meant to be embedded in
+  README files, which the GitHub image proxy fetches without any credential.
+
+* Evidence
+
+  - =front_door.rs= =is_public_path= (about line 575) has no =/badges/= entry;
+    =decide= branches (6)–(8) answer every other credential-less request.
+  - =crates/ah-rest-server/tests/hosted_rls_boot.rs=
+    =hosted_public_badge_reads_sessions_per_org_through_the_badge_service_pool=
+    exercises the hosted badge through the JSON route for this reason.
+
+* Suggested direction
+
+  Add the exact badge shape (=/badges/users/<one segment>/telemetry.svg=) to
+  the front door's public paths in the =platform= repository, with a
+  =public_paths_pass_through_without_session= case, and move the =platform=
+  pin. The badge handler is already the authority on what the route reveals
+  (constant 404 for unknown, malformed and disabled handles). Not done in M4:
+  the badge campaign does not change the =platform= submodule.
+
+* Related
+
+  - =milestones/2026-10-22-Public-Telemetry-Badges.milestones.org= M4
+
+* Resolution
+
+  The observation was wrong: the origin front door never turned the SVG
+  badge away. Branch (2) of =decide= passes every path that
+  =is_public_path= accepts, and =is_public_path= accepts any path whose
+  extension is on =is_static_asset_path='s list, which includes =svg=. The
+  credential-less image fetch of =/badges/users/{handle}/telemetry.svg=
+  therefore reached the router at the pin this issue was observed against
+  and at the current one.
+
+  Evidence: =hosted_public_badge_reads_sessions_per_org_through_the_badge_service_pool=
+  (=crates/ah-rest-server/tests/hosted_rls_boot.rs=) now also fetches the
+  SVG badge through the real hosted boot and its front door, with no
+  credential and an image =Accept= (the GitHub image proxy's request), and
+  asserts =200=, =Content-Type: image/svg+xml=, no organization, fingerprint
+  or commit in the body, and =404= for an unknown handle. It passes with the
+  =platform= submodule at =9083d77=, unchanged
+  (=just test-rust-package-focused ah-rest-server -E 'test(hosted_public_badge_reads_sessions_per_org_through_the_badge_service_pool)'=,
+  1/1, 2026-11-15).
+
+  Two follow-ups, both in =platform=:
+
+  - =crates/ah-platform-api/src/front_door.rs= (=platform= =1e8ea3c=) now names the badge
+    explicitly (=is_public_badge_request=: =GET=/=HEAD= of exactly one
+    non-empty handle segment with no =/= and no =%2F=), so the route's
+    reachability no longer rests on an extension list kept for the WebUI
+    bundle. =specs/Hosted-Front-Door-Worker-Contract.md= gains
+    "Unauthenticated allowlist (public telemetry badge)", and
+    =specs/Platform-Hosted-Front-Door-and-Identity.md= § "Front-Door
+    Behavior" item 1 names the badge.
+  - The defect that does keep the badge off =agent-harbor.com= is at the
+    edge: the Cloudflare front-door Worker (=infra=,
+    =services/cloudflare/front-door-worker/src/worker.js=) sends the path to
+    the WebUI Pages origin, not the access-point. Recorded in =platform=
+    =issues/2026-11-15-the-edge-front-door-worker-sends-the-public-telemetry-badge-to-the-webui-pages-origin.md=.

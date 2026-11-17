@@ -131,6 +131,11 @@ pub struct ForkRun {
 impl ForkRun {
     /// Start a proxy for `agent` playing [`agent_fork_scenario`].
     pub async fn start(label: &str, agent: AgentType) -> Result<Self> {
+        Self::start_with(label, agent, agent_fork_scenario()).await
+    }
+
+    /// Start a proxy for `agent` playing `scenario`.
+    pub async fn start_with(label: &str, agent: AgentType, scenario: PathBuf) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix(&format!("ah-agent-fork-{label}-"))
             .tempdir()
@@ -148,13 +153,7 @@ impl ForkRun {
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(15));
         let proxy = orchestrator
-            .spawn_proxy_for_agent_with_options(
-                agent_fork_scenario(),
-                0,
-                agent,
-                None,
-                Some(&request_log),
-            )
+            .spawn_proxy_for_agent_with_options(scenario, 0, agent, None, Some(&request_log))
             .await
             .context("spawn the LLM API Proxy")?;
         let port = proxy.port();
@@ -203,9 +202,17 @@ impl ForkRun {
     // ---- agent configurations -------------------------------------------
 
     /// Claude Code's CLI against this run.
+    ///
+    /// The binary is `$AH_TEST_CLAUDE` when set (a Claude Code version other
+    /// than the dev shell's, as `AH_TEST_AGY` names agy), else `claude` on
+    /// `PATH`.
     pub fn claude_cli(&self) -> Result<ClaudeCli> {
+        let program = match std::env::var_os("AH_TEST_CLAUDE") {
+            Some(path) => PathBuf::from(path),
+            None => require_binary("claude")?,
+        };
         Ok(ClaudeCli {
-            program: require_binary("claude")?,
+            program,
             home: self.home.clone(),
             work: self.work.clone(),
             base_url: self.base_url(),
@@ -750,9 +757,19 @@ pub struct Captured {
     pub requested_at: Option<DateTime<Utc>>,
     /// When the proxy answered it.
     pub responded_at: Option<DateTime<Utc>>,
+    /// The request headers as the mock logged them (`LLM_API_PROXY_LOG_HEADERS`,
+    /// on by default), `Null` when the log holds none.
+    pub headers: Value,
 }
 
 impl Captured {
+    /// The value of header `name` (case-insensitive), when the mock logged it.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.as_object()?.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case(name).then(|| value.as_str()).flatten()
+        })
+    }
+
     /// The request's wire format.
     pub fn format(&self) -> WireFormat {
         WireFormat::detect(self.path.as_deref(), &self.body)
@@ -872,6 +889,7 @@ pub fn read_request_log(path: &Path) -> Result<Vec<Captured>> {
                     api_key: entry.get("api_key").and_then(Value::as_str).map(str::to_string),
                     path: entry.get("path").and_then(Value::as_str).map(str::to_string),
                     body: entry.get("body").cloned().unwrap_or(Value::Null),
+                    headers: entry.get("headers").cloned().unwrap_or(Value::Null),
                     requested_at: timestamp,
                     responded_at: None,
                 });

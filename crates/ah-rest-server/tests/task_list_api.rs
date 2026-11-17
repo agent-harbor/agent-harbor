@@ -1342,3 +1342,106 @@ fn loop_session_ids(task: &Value) -> Vec<String> {
         .map(|session_id| session_id.as_str().expect("session id string").to_string())
         .collect()
 }
+
+/// A page without a status or loop-type filter projects only its own rows, so
+/// the cost of `GET /api/v1/tasks?limit=N` follows the page and not the
+/// history. The observable: a task on a later page whose durable session
+/// history is corrupt makes the projection of *its* page fail, and must not
+/// fail the pages before it (issues/2026-11-14-get-api-v1-tasks-projects-every-
+/// task-before-it-takes-the-page.org: the dashboard waited 5 to 9 s on m1).
+#[tokio::test]
+async fn task_list_page_projects_only_its_own_rows() {
+    let mut log = TestLog::new("page-projects-only-its-rows");
+    let tenant = "123e4567-e89b-12d3-a456-426614174000";
+    let task_ids_in_order = [
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaa0001",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaa0002",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaa0003",
+    ];
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store = std::sync::Arc::new(DatabaseSessionStore::new(state.db.clone()));
+    for (index, task_id) in task_ids_in_order.iter().enumerate() {
+        seed_task(&state, tenant, task_id, "Paged task", "running", None).await;
+        // Distinct creation times: the listing orders by `created_at` only, so
+        // tasks created within one clock tick could swap places between requests.
+        sqlx::query("UPDATE tasks SET created_at = ? WHERE id = ?")
+            .bind(format!("2026-07-05T0{index}:00:00.000Z"))
+            .bind(task_id)
+            .execute(state.db.pool())
+            .await
+            .expect("spread seeded task creation times");
+        seed_event_backed_session(
+            &state,
+            tenant,
+            task_id,
+            &format!("session-paged-{index}"),
+            SessionStatus::Running,
+            chrono::Utc::now().timestamp_millis() as u64 + 60_000,
+        )
+        .await;
+    }
+
+    let server = start_server(&mut state).await;
+    let client = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let token = create_jwt_token(tenant);
+    let get = |path: String| {
+        let client = client.clone();
+        let url = format!("{}{path}", server.base_url);
+        let token = token.clone();
+        async move { client.get(url).bearer_auth(token).send().await.expect("request task page") }
+    };
+
+    // The listing order is whatever the store gives; learn it before corrupting.
+    let full = get("/api/v1/tasks".to_string())
+        .await
+        .error_for_status()
+        .expect("full listing")
+        .json::<Value>()
+        .await
+        .expect("full listing JSON");
+    let order = task_ids(&full);
+    assert_eq!(order.len(), 3, "{full}");
+    let last = order.last().expect("a last task").clone();
+    let last_index = task_ids_in_order
+        .iter()
+        .position(|id| *id == last)
+        .expect("the last listed task is a seeded one");
+    SessionEventStore::new(state.db.pool())
+        .append(
+            &format!("session-paged-{last_index}"),
+            "status",
+            Some("{not-valid-session-event-json"),
+        )
+        .await
+        .expect("append malformed durable fixture");
+
+    // The first page does not hold the corrupt task: it answers, and still
+    // counts the whole history.
+    let first = get("/api/v1/tasks?limit=1&offset=0".to_string()).await;
+    log.record(format!("first page returned {}", first.status()));
+    assert_eq!(
+        first.status(),
+        reqwest::StatusCode::OK,
+        "a page must not project the rows of later pages"
+    );
+    let first = first.json::<Value>().await.expect("first page JSON");
+    assert_eq!(first["total"].as_i64(), Some(3));
+    assert_eq!(task_ids(&first), vec![order[0].clone()]);
+    assert!(first["next_page"].is_string(), "{first}");
+
+    // The page that does hold it still reports the corruption.
+    let corrupt_page = get("/api/v1/tasks?limit=1&offset=2".to_string()).await;
+    assert_eq!(
+        corrupt_page.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    server.stop().await;
+}

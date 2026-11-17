@@ -181,6 +181,10 @@ pub struct UnifiedServerConfig {
     /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
     /// `None` loads the configuration when the server starts.
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
+    /// The leaf certificate the fleet listener in this process serves (empty
+    /// when there is none). Cloud launches derive their guests' server TLS
+    /// pin from it (`crate::agent::cloud_callbacks`).
+    pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -217,6 +221,11 @@ pub fn api_key_auth_configured_from_env() -> bool {
     ah_rest_server::config::ApiKeySources::from_process_env()
         .resolve()
         .is_ok_and(|(shared, named)| shared.is_some() || named.is_some())
+        // A bootstrap-token hub (`AH_HUB_STATE_DIR`) requires API-key
+        // authentication from its first start, before any key exists, so its
+        // sessions are signed with the persistent token key like any API-key
+        // hub's.
+        || nonempty_env(ah_rest_server::bootstrap_token::STATE_DIR_ENV).is_some()
 }
 
 /// Environment variable selecting the daemon's production sandbox VM backend.
@@ -335,7 +344,7 @@ pub(crate) fn session_capability_minter_for(
     issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     session_listener: SocketAddr,
 ) -> ah_server::rpc::server::SessionCapabilityMinter {
-    let session_url = format!("http://{session_listener}/api/v1");
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
     let releaser = Arc::clone(&issuer);
     ah_server::rpc::server::SessionCapabilityMinter::new(
         move |session_id, accounts, binding| {
@@ -352,7 +361,35 @@ pub(crate) fn session_capability_minter_for(
     )
 }
 
-/// Best-effort removal of a stale on-disk socket file before rebinding it.
+/// AQ6: the control socket's starter of a directly launched sandboxed
+/// agent's browser session (`MintBrowserSession`;
+/// `ah_rest_server::direct_sessions`): the session is recorded in the REST
+/// server's state, its token signed by the issuer the session listener
+/// verifies, and it lives as long as the lease, which the control socket
+/// holds for the launcher's connection. Called only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn browser_session_minter_for(
+    state: ah_rest_server::state::AppState,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::BrowserSessionMinter {
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
+    ah_server::rpc::server::BrowserSessionMinter::new(move |session_id, sources, allow_network| {
+        let state = state.clone();
+        let session_url = session_url.clone();
+        async move {
+            let started = std::sync::Arc::clone(&state.direct_sessions)
+                .start(&state, &session_url, &session_id, &sources, allow_network)
+                .await?;
+            Ok(ah_server::rpc::server::MintedBrowserSession {
+                session_id: started.session_id,
+                env: started.env,
+                lease: Box::new(started.lease),
+            })
+        }
+    })
+}
+
+/// Removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
 /// this is load-bearing. On Windows the listener is a named pipe, which the
@@ -362,13 +399,78 @@ pub(crate) fn session_capability_minter_for(
 /// `remove_file` would be an operation against the NPFS device namespace. Skip
 /// those explicitly; a plain path that happens to hold a stray regular file
 /// left by an older build is still cleaned up.
-fn remove_stale_socket_file(path: &std::path::Path) {
+///
+/// With `refuse_live`, a path that another process still serves is refused
+/// rather than unlinked, naming that process (`specs/Auto-Daemonization.md`
+/// § Sockets and ports). A daemon with a state root of its own
+/// ([`daemon_has_own_state_root`]) passes it: the instance lock keeps
+/// two daemons of one PID file apart, but a daemon of another `AH_HOME` that
+/// names the user's socket would otherwise unlink the live one and take every
+/// client that connects afterwards from the user's daemon (issue
+/// `2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub`).
+/// The user's own daemon does not: its default paths are its own, and it
+/// still reclaims them from a stray daemon an older build left there. Nor
+/// does a hot-upgrade successor, which rebinds the sockets its drained
+/// predecessor hands over.
+async fn remove_stale_socket_file(path: &std::path::Path, refuse_live: bool) -> Result<()> {
     if ah_ipc::is_named_pipe_path(path) {
-        return;
+        return Ok(());
+    }
+    if refuse_live {
+        if let SocketOccupant::Live { pid } = socket_occupant(path).await {
+            let by = pid.map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+            bail!(
+                "{by} is serving the socket {}: refusing to unlink it and take it over. \
+                 Stop that process, or give this daemon sockets of its own (AH_SOCKET_DIR, \
+                 or the socket flags of `ah daemon serve`)",
+                path.display()
+            );
+        }
     }
     if path.exists() {
         let _ = fs::remove_file(path);
     }
+    Ok(())
+}
+
+/// Whether something serves the Unix-domain socket at a path now.
+#[derive(Debug, PartialEq, Eq)]
+enum SocketOccupant {
+    /// Nothing does: the path is missing, not a socket, or its listener is
+    /// gone (the connection is refused). Only then is it safe to unlink.
+    Stale,
+    /// A listener accepted a connection (its pid, when the kernel says), or
+    /// could not be told apart from one: a connection still pending after
+    /// [`SOCKET_PROBE_TIMEOUT`] (a full accept queue) or refused for another
+    /// reason (such as permissions).
+    Live { pid: Option<i32> },
+}
+
+/// How long [`socket_occupant`] waits for a connection: a listener with a
+/// full accept queue keeps a blocking connect waiting indefinitely on Linux.
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+async fn socket_occupant(path: &std::path::Path) -> SocketOccupant {
+    match tokio::time::timeout(SOCKET_PROBE_TIMEOUT, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(stream)) => SocketOccupant::Live {
+            pid: ah_ipc::PeerProcess::of_unix_stream(&stream).pid(),
+        },
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) || error.raw_os_error() == Some(libc::ENOTSOCK) =>
+        {
+            SocketOccupant::Stale
+        }
+        Ok(Err(_)) | Err(_) => SocketOccupant::Live { pid: None },
+    }
+}
+
+#[cfg(not(unix))]
+async fn socket_occupant(_path: &std::path::Path) -> SocketOccupant {
+    SocketOccupant::Stale
 }
 
 /// Resolve a local recorder session-socket path for the daemon's
@@ -744,8 +846,19 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
         if let Some(parent) = fs_db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
-        let db = match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+        let hub_database = match super::hub_database::HubDatabase::from_process_env(fs_db_path) {
+            Ok(hub_database) => hub_database,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Task-Resource-Management: the hub database selection is invalid; local \
+                     resource reconciler not started"
+                );
+                return;
+            }
+        };
+        let fs_db_url = hub_database.url();
+        let db = match hub_database.open().await {
             Ok(db) => db,
             Err(err) => {
                 warn!(
@@ -804,6 +917,20 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
 /// would replace the primary's stream, and be replaced by it in turn.
 fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolated: bool) -> bool {
     !isolated && acp_sock == Some(default_acp_sock)
+}
+
+/// Whether this daemon was given a state root of its own: a non-empty
+/// `AH_HOME` or `AH_SOCKET_DIR`. Such a daemon's sockets default into that
+/// root, so a live socket at the path it is about to bind is someone else's,
+/// and it refuses to take it over ([`remove_stale_socket_file`]). A dev-mode
+/// worktree is not one here: on Unix its task-manager socket is still the
+/// per-user path (`specs/Local-State-Channels.md` § State roots names an
+/// `ah-dev/<checkout>` one, not implemented yet), so refusing would keep every
+/// dev-shell daemon from starting beside the user's.
+fn daemon_has_own_state_root() -> bool {
+    ["AH_HOME", "AH_SOCKET_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Whether this daemon's environment gives it state of its own, apart from the
@@ -890,24 +1017,6 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
-/// The connection pool every daemon-side open of the daemon's own database
-/// uses.
-///
-/// The daemon opens its database about ten times, each open with its own
-/// pool, and the library default is ten connections per pool. Each connection
-/// holds a descriptor for the database and one for its WAL, so the default
-/// lets one file reach dozens of descriptors. The daemon's own work is not
-/// that parallel, so four connections per pool bound the total without
-/// starving a request, and the pool's own `connect_timeout` still bounds a
-/// request that waits for a connection. Sharing one pool across the opens is
-/// the further step; this bound applies to the opens as they are.
-fn daemon_database_pool() -> ah_local_db::PoolConfig {
-    ah_local_db::PoolConfig {
-        max_connections: 4,
-        ..Default::default()
-    }
-}
-
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -971,6 +1080,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_upload_tokens,
         account_limits_scheduler,
         llm_proxy,
+        fleet_server_leaf,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1138,15 +1248,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // configured salvage window, only the extra extension is lost.
                 {
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-                    let upgrade_db_path = ah_server::recorder::default_daemon_db_path()
-                        .to_string_lossy()
-                        .into_owned();
-                    match ah_local_db::Database::open(
-                        &format!("sqlite:{upgrade_db_path}"),
-                        &daemon_database_pool(),
+                    // An invalid selection stops the start (it would stop it
+                    // moments later at the hub database resolution anyway): the
+                    // hub never substitutes SQLite for a PostgreSQL selection.
+                    let upgrade_database = super::hub_database::HubDatabase::from_process_env(
+                        ah_server::recorder::default_daemon_db_path(),
                     )
-                    .await
-                    {
+                    .context("resolving the hub database for the hot-upgrade salvage extension")?;
+                    match upgrade_database.open().await {
                         Ok(db) => {
                             let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
                                 .unwrap_or_else(|_| "ah-local".to_string());
@@ -1230,12 +1339,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
-    remove_stale_socket_file(&control_sock_path);
+    let refuse_live = !is_upgrade_successor && daemon_has_own_state_root();
+    remove_stale_socket_file(&control_sock_path, refuse_live).await?;
     if let Some(acp) = acp_sock_path.as_ref() {
-        remove_stale_socket_file(acp);
+        remove_stale_socket_file(acp, refuse_live).await?;
     }
     if let Some(tm) = task_manager_sock_path.as_ref() {
-        remove_stale_socket_file(tm);
+        remove_stale_socket_file(tm, refuse_live).await?;
     }
 
     startup.step("reading the REST API keys");
@@ -1277,7 +1387,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .resolve()
             .map_err(anyhow::Error::msg)
             .context("reading the REST API keys")?;
-    let api_key_auth_configured = env_api_key.is_some() || env_named_api_keys.is_some();
+    // One-Click-Cloud-Launchers: a hub with a state directory
+    // (`AH_HUB_STATE_DIR`) serves the first-boot bootstrap-token redemption and
+    // authenticates with the owner key it mints. An unreadable state is
+    // refused here, like a broken key file: starting with fewer credentials
+    // than the operator provisioned would lock the owner out silently.
+    let bootstrap_state = ah_rest_server::bootstrap_token::BootstrapState::from_process_env()
+        .map_err(anyhow::Error::new)
+        .context("opening the hub bootstrap state (AH_HUB_STATE_DIR)")?
+        .map(Arc::new);
+    let api_key_auth_configured =
+        env_api_key.is_some() || env_named_api_keys.is_some() || bootstrap_state.is_some();
     // Without an explicit `AH_JWT_SECRET`, an API-key-authenticated hub with a
     // persistent token-signing key signs its exchanged sessions with a secret
     // derived from that key, so `ah login` works out of the box and sessions
@@ -1406,6 +1526,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal directory"
+            );
+        }
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =
@@ -1414,6 +1555,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
+        // One-Click-Cloud-Launchers (single-owner PostgreSQL): the hub's own
+        // database is the daemon's SQLite file unless the hub configuration
+        // explicitly selects PostgreSQL (`AH_HUB_POSTGRES_URL`). A selection
+        // that cannot be honoured stops the start: the hub never falls back to
+        // SQLite after being asked for PostgreSQL.
+        let hub_database =
+            super::hub_database::HubDatabase::from_process_env(daemon_db_path.clone())
+                .context("resolving the hub database")?;
+        if hub_database.is_single_owner_postgres() {
+            info!(
+                database = %hub_database.redacted_url(),
+                "hub state lives in PostgreSQL (single-owner mode)"
+            );
+        }
 
         // Account limits (AL1): import the accounts.toml usage snapshot into
         // the daemon database's limit store, in the background. Idempotent,
@@ -1422,12 +1577,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
         startup.step("marking stale persisted sessions interrupted");
         if let Some(live_runners) = startup_reconciliation.as_ref() {
-            let db_url = format!("sqlite:{database_path}");
-            let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
-                .await
-                .with_context(|| {
-                    format!("opening daemon DB for session reconciliation at {db_url}")
-                })?;
+            let db_url = hub_database.redacted_url();
+            let db = hub_database.open().await.with_context(|| {
+                format!("opening daemon DB for session reconciliation at {db_url}")
+            })?;
             let ended_at = Utc::now().to_rfc3339();
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
@@ -1537,7 +1690,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let (manager_agent, inbox_claims) = configured_manager();
+        let (manager_agent, inbox_claims, manager_account) = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1557,13 +1710,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
+            bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager_agent),
+            manager_account,
             inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
@@ -1627,6 +1783,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                  text; only for a network that protects the traffic itself"
             );
         }
+        // Single-owner PostgreSQL mode: the REST server's own database is the
+        // selected PostgreSQL database, the owner principal replaces JWT
+        // tenancy (`DeploymentMode::SingleUser`), and the database is opened
+        // by `Database::open_single_owner_postgres`.
+        if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
+            server_config = server_config
+                .with_single_owner_postgres(url)
+                .map_err(anyhow::Error::msg)
+                .context("selecting single-owner PostgreSQL mode")?;
+        }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
         // standalone `ah-rest-server` binary reads, so a host configured once
@@ -1634,10 +1800,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         server_config.platform.apply_executor_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
-        let deps =
-            ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
-                .await
-                .context("constructing REST server dependencies")?;
+        // NSP10: the task executor's `cloud-vm-image` route launches through a
+        // backend installed once the cloud VM session launcher exists (below,
+        // just before the REST server is built).
+        let cloud_vm_image_backend =
+            ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+        )
+        .await
+        .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
         // retained listener. Publish the same port through AppState so task
@@ -1650,9 +1823,61 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // capability, signed by the issuer the session listener verifies.
         let session_capability_minter =
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
+        // AQ6: and a directly launched sandboxed agent's browser session.
+        let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // The sessions whose launch narrowed the browser's network below
+        // their stored request keep it narrowed across a restart
+        // (`ah_rest_server::browser_network`). A ledger that cannot be read
+        // stops the daemon: without it those sessions' browsers would reach
+        // the network their sandboxes do not.
+        let narrowed_networks_ledger =
+            std::path::Path::new(&lease_db_path).with_file_name("browser-session-networks.json");
+        state
+            .direct_sessions
+            .narrowed_networks()
+            .persist_at(narrowed_networks_ledger.clone())
+            .with_context(|| {
+                format!(
+                    "reading the narrowed browser network ledger {}",
+                    narrowed_networks_ledger.display()
+                )
+            })?;
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()])
+                // The proxy of a handoff's view forwards only for a handoff
+                // one of these helpers raised (`ah_rest_server::handoff_hosts`).
+                .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
+                // A session's kept instances are stopped when it ends, also
+                // across a restart of this daemon.
+                .with_ledger(
+                    std::path::Path::new(&lease_db_path)
+                        .with_file_name("browser-session-instances.json"),
+                );
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
+                }
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+                let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
         // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
@@ -1942,12 +2167,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let cloud_launcher: Option<
             std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
         > = {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
                         deployment_id: std::env::var("AH_DEPLOYMENT_ID")
@@ -1964,11 +2184,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             crate::agent::session_isolation::SessionIsolationConfig::from_env()
                                 .resolved_tenant_trust(),
                     };
-                    let l =
-                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
-                            db.pool().clone(),
-                            identity,
-                        );
+                    // NSP9: cloud guests call back on the configured public
+                    // address and pin the fleet listener's certificate.
+                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                        db.pool().clone(),
+                        identity,
+                        fleet_server_leaf.clone(),
+                    );
                     tracing::info!(
                         "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
                          cloud orchestrator ids through the durable lease layer"
@@ -2131,12 +2353,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // stack uses, so the salvage window (>= reattach_window) is honoured.
         {
             let presence = state.executor_presence.clone();
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
                         .unwrap_or_else(|_| "ah-local".to_string());
@@ -2180,12 +2397,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // spawn the slow checkpoint loop, decoupled from the heartbeat cadence,
         // so a heartbeat burst never produces a write.
         {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let presence = state.executor_presence.clone();
                     let sink = std::sync::Arc::new(
@@ -2235,12 +2447,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // no-op. The shard coordinator (leaderless claim + DB-time renewal)
         // and the worker are leaderless: any replica may run them.
         {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
@@ -2310,12 +2517,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let presence = state.executor_presence.clone();
-                match ah_local_db::Database::open(
-                    &format!("sqlite:{lease_db_path}"),
-                    &daemon_database_pool(),
-                )
-                .await
-                {
+                match hub_database.open().await {
                     Ok(db) => {
                         // The cloned pool is an Arc-backed handle that keeps the
                         // file-backed connections alive after `db` drops — same
@@ -2386,12 +2588,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // whichever gateway owns its connection.
         {
             let presence = state.executor_presence.clone();
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let gateway_node = crate::agent::access_point::gateway_node_id();
@@ -2454,7 +2651,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     "M7: predictive pre-warm disabled via AH_PREWARM_ENABLED; the warm pool loop is not started"
                 );
             } else {
-                let prewarm_db_path = lease_db_path.clone();
+                let prewarm_database = hub_database.clone();
                 let server_url = format!("http://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
@@ -2486,12 +2683,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             return;
                         }
                     };
-                    let db = match ah_local_db::Database::open(
-                        &format!("sqlite:{prewarm_db_path}"),
-                        &daemon_database_pool(),
-                    )
-                    .await
-                    {
+                    let db = match prewarm_database.open().await {
                         Ok(db) => db,
                         Err(err) => {
                             tracing::warn!(
@@ -2549,12 +2741,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // their pollers in this runtime. Any replica may run it (the import is
         // conditional on `operation_id == action_id`).
         if let Some(controller) = safety_controller.clone() {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let interval_secs = std::env::var("AH_SAFETY_IMPORT_INTERVAL_SECS")
@@ -2602,6 +2789,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         local_session_store = Some(Arc::clone(&state.session_store));
         idle_session_controller = state.task_controller.clone();
         idle_executor_presence = Some(state.executor_presence.clone());
+        // NSP10: REST tasks whose selected artifact is an `aws-ec2` cloud image
+        // launch through the cloud launcher installed above, by the same path
+        // as `vm-sessions/launch`. The backend holds this (final) state.
+        cloud_vm_image_backend.install(
+            crate::agent::cloud_image_task_backend::DaemonCloudImageTaskBackend::new(
+                state.clone(),
+                crate::agent::cloud_image_task_backend::DaemonEndpoints::PidFile(
+                    pid_file_path.clone(),
+                ),
+            ),
+        );
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -2628,7 +2826,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
-            Some((ui_credential_minter, session_capability_minter)),
+            Some((
+                ui_credential_minter,
+                session_capability_minter,
+                browser_session_minter,
+            )),
         )
     };
 
@@ -2749,7 +2951,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let fleet_context = match loaded_config
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("configuration unavailable"))
-        .and_then(crate::fleet::FleetContext::for_host)
+        .and_then(crate::fleet::FleetContext::for_daemon)
     {
         Ok(ctx) => Some(ctx),
         Err(err) => {
@@ -2841,11 +3043,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // field is refreshed: the state directory and the session
                     // path are process-scoped and changing them under a live
                     // connection pool would be a different daemon.
+                    //
+                    // The declarations (`[servers.<name>] enroll = true`,
+                    // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
+                    // poke after a configuration change applies the change.
                     match crate::config::load_config(None, None, None) {
-                        Ok(cfg) => {
-                            ctx.accept_remote_tasks =
-                                crate::fleet::accept_remote_tasks_from_config(&cfg);
-                        }
+                        Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
                             "could not re-read daemon.accept-remote-tasks; reconciling with \
@@ -2909,11 +3112,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
-                let (ui_credential_minter, session_capability_minter) =
-                    credential_minters.clone().unzip();
+                let (ui_credential_minter, session_capability_minter, browser_session_minter) =
+                    match credential_minters.clone() {
+                        Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
+                        None => (None, None, None),
+                    };
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
+                        .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer));
@@ -3025,12 +3232,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // and streamed to, every enabled `[servers.<name>]` entry over the
         // pool's one connection per server, and served to it over the
         // reverse stream. Needs the REST state (for attach and diff) and
-        // this machine's device id (the sessions' origin).
-        let reverse_stream = holds_reverse_stream(
-            acp_sock_path.as_deref(),
-            &ah_acp_bridge::default_uds_path(),
-            daemon_is_isolated(),
-        );
+        // this machine's device id (the sessions' origin). A test that stands
+        // up several machines on one host marks each machine's daemon primary
+        // explicitly (a `test-support` build only; production ignores it).
+        let reverse_stream = ah_server::direct_upstream::test_daemon_is_primary()
+            || holds_reverse_stream(
+                acp_sock_path.as_deref(),
+                &ah_acp_bridge::default_uds_path(),
+                daemon_is_isolated(),
+            );
         if !reverse_stream {
             info!(
                 "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"
@@ -3411,6 +3621,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             drop(reconciling);
         })
     });
+    // Self-Hosted-Fleet.md §3.2.1: a declared enrollment is this daemon's to
+    // keep, with nobody to run `ah login` when the first attempt fails. The
+    // retry loop runs a pass only while one is unsettled, backing off, and is
+    // aborted with the daemon. Only a daemon that started with a declaration
+    // runs it; one added later applies at the next start or `ah` poke.
+    let fleet_declared_retry = fleet_context
+        .clone()
+        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
@@ -3477,6 +3696,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
             let pool = pool.clone();
             async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
+        }));
+    }
+    // A declared enrollment (Self-Hosted-Fleet.md §3.2.1) holds the daemon up
+    // even while it is not connected: this daemon is what retries it, and an
+    // idle exit (status 0) is one the service manager does not restart.
+    if fleet_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.accept_remote_tasks && !ctx.declared.entries.is_empty())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(|| async {
+            Some("a declared fleet enrollment")
         }));
     }
     let idle_activity = activity.clone();
@@ -3576,6 +3806,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // not be in the middle of minting a new enrollment it is about to say
     // goodbye to.
     if let Some(handle) = fleet_startup_pass {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = fleet_declared_retry {
         handle.abort();
         let _ = handle.await;
     }
@@ -4077,6 +4311,62 @@ mod tests {
 
     fn assert_send<T: Send>(_: T) {}
 
+    /// A daemon must not unlink a socket another process still serves: the
+    /// newcomer would take every client that connects afterwards from the
+    /// daemon that is serving them (a daemon started under another `AH_HOME`
+    /// took a host's per-user task-manager socket this way). Fails if a live
+    /// socket is unlinked, or if a refusal leaves the serving listener
+    /// unreachable. A socket whose listener is gone is still cleaned up, and a
+    /// hot-upgrade successor (`refuse_live` false) still takes its
+    /// predecessor's path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_starting_daemon_refuses_to_unlink_a_socket_another_process_serves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("task-manager.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+
+        let refusal = remove_stale_socket_file(&path, true)
+            .await
+            .expect_err("a socket another process serves is refused");
+        let refusal = format!("{refusal:#}");
+        assert!(
+            refusal.contains(&path.display().to_string()),
+            "names the socket: {refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("pid {}", std::process::id())),
+            "names the process serving it: {refusal}"
+        );
+        assert!(path.exists(), "the live socket is left in place");
+        std::os::unix::net::UnixStream::connect(&path)
+            .expect("the serving listener is still reachable after the refusal");
+
+        // The user's own daemon and a hot-upgrade successor take the path.
+        remove_stale_socket_file(&path, false).await.expect("taken over");
+        assert!(!path.exists(), "unlinked when not refusing");
+        drop(listener);
+
+        // A path whose listener is gone is stale, whoever asks.
+        let stale = std::os::unix::net::UnixListener::bind(&path).expect("bind again");
+        drop(stale);
+        assert!(path.exists(), "dropping a listener leaves its path behind");
+        assert_eq!(socket_occupant(&path).await, SocketOccupant::Stale);
+        remove_stale_socket_file(&path, true)
+            .await
+            .expect("a stale socket is not refused");
+        assert!(!path.exists(), "the stale socket is unlinked");
+
+        // Nothing there, or a regular file where the socket goes.
+        remove_stale_socket_file(&path, true).await.expect("a missing path is fine");
+        std::fs::write(&path, b"").expect("write a file");
+        assert_eq!(socket_occupant(&path).await, SocketOccupant::Stale);
+        remove_stale_socket_file(&path, true)
+            .await
+            .expect("a non-socket is not refused");
+        assert!(!path.exists(), "the stray file is removed");
+    }
+
     #[test]
     fn only_the_primary_daemon_holds_the_machine_reverse_stream() {
         let default = Path::new("/run/user/1000/agent-harbor/acp.sock");
@@ -4398,6 +4688,7 @@ mod tests {
             recording_upload_tokens: None,
             account_limits_scheduler: false,
             llm_proxy: None,
+            fleet_server_leaf: Default::default(),
         };
 
         assert_send(run_unified_server(config));

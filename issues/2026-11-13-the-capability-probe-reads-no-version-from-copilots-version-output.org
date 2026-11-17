@@ -1,0 +1,57 @@
+#+TITLE: The capability probe reads no version from Copilot's version output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 2ba3cecd48
+  :area: crates/ah-domain-types/src/agent_version.rs, crates/ah-recovery-capability
+  :END:
+
+* Observed
+
+  The development shell's GitHub Copilot CLI answers =copilot --version=
+  with a sentence that ends in a period:
+
+  #+begin_example
+  GitHub Copilot CLI 1.0.40.
+  #+end_example
+
+  The recovery capability registry reads the version of a probe with
+  =ah_domain_types::agent_version::parse_agent_version=, which splits the
+  output on whitespace and parses each token as SemVer. The last token is
+  =1.0.40.=, which is not SemVer, so no version is read and
+  =Registry::select_software= would refuse the probe with
+  =version_unreadable=.
+
+  =crates/ah-agents/src/installed_version.rs= (=parse_version=) reads the
+  same output as =1.0.40=: its pattern allows a sentence-ending period. The
+  two version readers disagree.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= SS-7 refuses a probe only when "no
+  version can be read". Copilot's output names its version, so the probe
+  should read =1.0.40= and then decide on the tested range.
+
+* Evidence
+
+  =copilot --version= inside =nix develop= printed the line above on
+  2026-11-13. The parse result is inferred from the code of
+  =parse_agent_version= (=semver::Version::parse("1.0.40.")= is an error), not
+  measured through the registry: the Copilot entry declares no tested range,
+  so selection refuses it with =no_tested_version_range= before the version
+  matters. The defect becomes visible when that entry gets a range.
+
+* Suggested direction
+
+  Have =parse_agent_version= accept a token with one trailing period, as
+  =installed_version::parse_version= does, or make one reader the other's
+  implementation. Either changes what the registry reads from any output
+  whose version ends a sentence, so the coverage test should gain a cell for
+  it.
+
+* Related
+
+  =milestones/Agent-Session-Supervision.milestones.org= M2 (the probe
+  deliverable).

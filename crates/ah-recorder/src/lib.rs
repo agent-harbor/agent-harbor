@@ -48,9 +48,15 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+#[cfg(unix)]
+pub(crate) mod pty_wait;
 /// A writer that never blocks its caller and never drops what it accepted:
 /// the live recorder's PTY input and terminal output.
 pub mod queued_writer;
+/// The recorder's sampler of its session's CPU and I/O, the producer of
+/// `ah.session.cpu.utilization` and `ah.session.io.bytes`.
+/// @spec specs/OpenTelemetry-Observability-Export.md § "OpenTelemetry Metrics"
+pub mod resource_sampler;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
 /// The gate that decides whether Agent Harbor may answer a third-party
@@ -104,9 +110,9 @@ pub use link_resolver::{
     scan_path_tokens,
 };
 pub use pty::{
-    PtyEvent, PtyInputModeProbe, PtyRecorder, PtyRecorderConfig,
-    RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession,
-    apply_recorded_child_logging_defaults,
+    DataBacklog, PTY_DATA_BACKLOG_LIMIT, PtyEvent, PtyInputModeProbe, PtyRecorder,
+    PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG,
+    RecordingSession, apply_recorded_child_logging_defaults,
 };
 pub use pty_utils::{
     // SCM_RIGHTS helpers for FD transfer
@@ -145,8 +151,8 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
-    TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LIVE_SCROLLBACK_LINES, LineIndex, ProgramCursor,
+    REPLAY_SCROLLBACK_LINES, SavedMainScreen, ScreenLineIndex, TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 

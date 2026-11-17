@@ -2712,7 +2712,9 @@ fn withdraw_during_launch(name: &str, stage: LaunchStage, how: Withdraw, expecte
         ));
         let pre_running = match stage {
             LaunchStage::Queued => durable_before == "queued",
-            LaunchStage::Claimed | LaunchStage::Provisioned => durable_before == "provisioning",
+            LaunchStage::Claimed
+            | LaunchStage::WorkspaceIntentCommitted
+            | LaunchStage::Provisioned => durable_before == "provisioning",
             LaunchStage::Starting => before == "running",
         };
         assert!(
@@ -3098,4 +3100,733 @@ async fn every_task_completed(server: &RunningServer, expected: usize) {
     for task in &tasks {
         wait_task_completed(server, task).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// WA3: hosted preparation through the server, confined, with the contract's
+// released credentials
+// ---------------------------------------------------------------------------
+
+/// The reference the contract releases, and the other one.
+const RELEASED_REF: &str = "acme-git";
+const UNRELEASED_REF: &str = "other-ref";
+const REMOTE_USER: &str = "bot";
+const REMOTE_SECRET: &str = "wa3-remote-secret";
+
+/// Both references authenticate at the test's remote, so the only thing that
+/// keeps a repository from being fetched is what the contract releases. Used
+/// to resolve the source at enrollment (as the operator's `ah workspace
+/// materialize` would), never by the server.
+#[derive(Debug)]
+struct OperatorCredentials;
+
+impl ah_project_materializer::CredentialSource for OperatorCredentials {
+    fn credential(&self, reference: &str) -> Option<ah_project_materializer::RepositoryCredential> {
+        [RELEASED_REF, UNRELEASED_REF].contains(&reference).then(|| {
+            ah_project_materializer::RepositoryCredential {
+                username: REMOTE_USER.to_string(),
+                secret: REMOTE_SECRET.to_string(),
+            }
+        })
+    }
+}
+
+/// A bare repository `<http_root>/<name>.git` seeded with one commit holding
+/// `file`; its commit.
+fn seeded_bare(http_root: &Path, work: &Path, name: &str, file: &str) -> String {
+    std::fs::create_dir_all(http_root).expect("http root");
+    git(
+        http_root,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "--initial-branch=main",
+            &format!("{name}.git"),
+        ],
+    );
+    let seed = work.join(format!("{name}-seed"));
+    std::fs::create_dir_all(&seed).expect("seed");
+    git(&seed, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(
+        seed.join(file),
+        format!("{name}: kept behind a credential\n"),
+    )
+    .expect("file");
+    git(&seed, &["add", file]);
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=WA3",
+            "-c",
+            "user.email=wa3@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            name,
+        ],
+    );
+    let bare = http_root.join(format!("{name}.git"));
+    git(
+        &seed,
+        &["push", "--quiet", &bare.display().to_string(), "HEAD:main"],
+    );
+    git(&seed, &["rev-parse", "HEAD"])
+}
+
+/// Write `reference`'s secret into the server's credential store for the
+/// local organization, private as the store requires.
+fn store_server_credential(materializer_dir: &Path, reference: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = materializer_dir.join("credentials").join(ORG);
+    std::fs::create_dir_all(&dir).expect("credential store");
+    for ancestor in [materializer_dir.join("credentials"), dir.clone()] {
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod store");
+    }
+    let path = dir.join(format!("{reference}.json"));
+    std::fs::write(
+        &path,
+        json!({ "username": REMOTE_USER, "secret": REMOTE_SECRET }).to_string(),
+    )
+    .expect("credential file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+/// `sha256sum` of every file below `dir` (sorted), so a test can show a tree
+/// was not written to.
+fn tree_digest(dir: &Path) -> String {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("cd \"$1\" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum")
+        .arg("sh")
+        .arg(dir)
+        .reliable_output()
+        .expect("digest");
+    assert!(output.status.success(), "digest of {}", dir.display());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The only session of `task_id`.
+async fn only_session(server: &RunningServer, task_id: &str) -> String {
+    let (_, sessions) = send(
+        reqwest::Method::GET,
+        &server.api(&format!("/sessions?task_id={task_id}")),
+        None,
+        &[],
+    )
+    .await;
+    let items = sessions["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "task {task_id}'s sessions: {sessions}");
+    items[0]["id"].as_str().expect("session id").to_string()
+}
+
+/// The WA3 vault workspace behind a credentialed remote, enrolled on a
+/// running server whose credential store holds BOTH secrets, with the
+/// `partial`, `unreleased` and `full` profiles.
+///
+/// Two credentialed repositories sit behind one real Git HTTP remote that
+/// demands Basic authentication: `secret` (reference `acme-git`) and `vault2`
+/// (`other-ref`). Project `vault` is `secret` alone; `vault-all` is both.
+struct Vaults {
+    server: RunningServer,
+    remote: ah_repo::test_helpers::git_http::GitHttpServer,
+    http_root: PathBuf,
+    secret_head: String,
+    vault2_head: String,
+}
+
+impl Vaults {
+    async fn start(env: &mut Environment) -> Self {
+        launch_repository(&env.launch_dir());
+        let http_root = env.dir().join("http");
+        let secret_head = seeded_bare(&http_root, env.dir(), "secret", "secret.txt");
+        let vault2_head = seeded_bare(&http_root, env.dir(), "vault2", "other.txt");
+        let remote = ah_repo::test_helpers::git_http::GitHttpServer::start(
+            &http_root,
+            REMOTE_USER,
+            REMOTE_SECRET,
+        );
+        let membership = format!(
+            "[repositories.secret]\npath = \"secret\"\nurl = \"{}\"\nref = \"main\"\n\
+             credential = \"{RELEASED_REF}\"\n\n\
+             [repositories.vault2]\npath = \"vault2\"\nurl = \"{}\"\nref = \"main\"\n\
+             credential = \"{UNRELEASED_REF}\"\n\n\
+             [projects.vault]\nrepositories = [\"secret\"]\n\n\
+             [projects.vault-all]\nrepositories = [\"secret\", \"vault2\"]\n",
+            remote.url("secret"),
+            remote.url("vault2"),
+        );
+        env.commit = env
+            .fixture
+            .commit_files(
+                &env.fixture.root,
+                &[(MEMBERSHIP, membership.as_str())],
+                "vaults",
+            )
+            .expect("membership commit");
+
+        // Enrollment: the operator resolved the source once, with both
+        // credentials, so admission plans the closure purely. The server
+        // never resolves.
+        let enrollment = ProjectMaterializerPreparer::new(
+            ProjectMaterializerClient::new(plain_git(&env.ah)).expect("client"),
+            PreparerDirs {
+                cache_dir: env.materializer_dir().join("cache"),
+                state_dir: env.materializer_dir().join("state"),
+            },
+            PreparerOptions {
+                credentials: Some(ah_project_materializer::CredentialRelease::new(
+                    Arc::new(OperatorCredentials),
+                    [RELEASED_REF.to_string(), UNRELEASED_REF.to_string()],
+                )),
+                ..PreparerOptions::default()
+            },
+        );
+        let root = dunce::canonicalize(&env.fixture.root).expect("root");
+        let snapshot = enrollment
+            .resolve_scoped(
+                &SourceSpec {
+                    repository: root.display().to_string(),
+                    revision: "HEAD".to_string(),
+                },
+                &ah_project_materializer::ResolveScope {
+                    repositories: vec![
+                        ah_project_materializer::CredentialGrant {
+                            reference: RELEASED_REF.to_string(),
+                            url: remote.url("secret"),
+                        },
+                        ah_project_materializer::CredentialGrant {
+                            reference: UNRELEASED_REF.to_string(),
+                            url: remote.url("vault2"),
+                        },
+                    ],
+                },
+            )
+            .await
+            .expect("resolve the workspace source at enrollment");
+        assert_eq!(snapshot.source.commit, env.commit);
+        // The server's credential store holds BOTH secrets: only the
+        // contract's release can keep `other-ref` from a fetch.
+        store_server_credential(&env.materializer_dir(), RELEASED_REF);
+        store_server_credential(&env.materializer_dir(), UNRELEASED_REF);
+
+        let server = start_server(env.dir(), &env.materializer_dir(), Some(1)).await;
+        env.enroll(&server).await;
+        let scenario = env.reply_scenario("wa3-prepared", 100);
+        let profile = |projects: Value, repositories: Value, refs: Value| {
+            let mut profile = triage_profile(env, &scenario);
+            profile["projects"] = projects;
+            profile["repositories"] = repositories;
+            profile["credential-refs"] = refs;
+            profile
+        };
+        set_profiles(
+            &server,
+            json!({
+                "partial": profile(json!(["vault"]), json!(["secret"]), json!([RELEASED_REF])),
+                "unreleased": profile(json!(["vault"]), json!(["secret"]), json!([])),
+                "full": profile(
+                    json!(["vault-all"]),
+                    json!(["secret", "vault2"]),
+                    json!([RELEASED_REF, UNRELEASED_REF]),
+                ),
+            }),
+        )
+        .await;
+        Self {
+            server,
+            remote,
+            http_root,
+            secret_head,
+            vault2_head,
+        }
+    }
+
+    /// `(authorized, refused)` requests the remote served for `repository`.
+    fn requests(&self, repository: &str) -> (usize, usize) {
+        self.remote.stats.for_repository(repository)
+    }
+}
+
+/// The entries of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Real server/executor. A hosted session's preparation materializes its
+/// workspace through the server's confined preparer, with exactly the
+/// credentials its admitted contract releases, scoped to its closure
+/// (`ah_rest_server::contract_preparation`, called by the executor's dispatch
+/// after `reauthorize` and before provisioning; the contract's recorded
+/// snapshot is materialized, nothing is resolved again).
+///
+/// The `partial` profile launches project `vault` (closure: `secret`) and
+/// releases only `acme-git`. The session is prepared in
+/// `<materializer-dir>/sessions/<org>/<session>/` and completes there:
+/// `secret` was fetched with its credential, and `vault2` — outside the
+/// closure, its reference unreleased although the server's store holds it —
+/// was never contacted, so it does not break the launch. Nothing outside the
+/// preparer's own directories is written. The task owner's stop then
+/// reclaims the prepared directory and nothing else.
+///
+/// Negative control: the same session with the reference NOT released
+/// (`unreleased`, `credential-refs` empty) is refused at admission
+/// (`credential-not-released`, naming `acme-git`), before anything is created
+/// or fetched.
+#[test]
+fn e2e_wa3_hosted_preparation_fetches_confined_with_released_credentials() {
+    let mut env =
+        Environment::new("e2e_wa3_hosted_preparation_fetches_confined_with_released_credentials");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        let vaults = Vaults::start(&mut env).await;
+        let server = &vaults.server;
+        let driver = Driver { server };
+        let protected = [
+            env.fixture.base.clone(),
+            vaults.http_root.clone(),
+            PathBuf::from(std::env::var("HOME").expect("HOME")),
+        ];
+        let before: Vec<String> = protected.iter().map(|dir| tree_digest(dir)).collect();
+        let secret_before = vaults.requests("secret");
+        let vault2_before = vaults.requests("vault2");
+        let sessions_dir = env.materializer_dir().join("sessions").join(ORG);
+
+        // --- Negative control: the reference not released is refused at
+        // admission, before anything exists or is fetched. ---
+        let clones_before = server.side_effects.snapshot().clones;
+        let (status, refused) = driver.manual(&launch_of("unreleased", json!({})), None).await;
+        env.log.line(format!("unreleased: {status} {refused}"));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        let diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic> =
+            serde_json::from_value(refused["diagnostics"].clone()).expect("diagnostics");
+        assert!(
+            diagnostics.iter().any(|d| d.code == DiagnosticCode::CredentialNotReleased
+                && d.message.contains(RELEASED_REF)
+                && d.message.contains("secret")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(count_rows(server, "SELECT COUNT(*) FROM tasks").await, 0);
+        assert_eq!(server.side_effects.snapshot().clones, clones_before);
+        assert_eq!(
+            (vaults.requests("secret"), vaults.requests("vault2")),
+            (secret_before, vault2_before),
+            "a refused admission fetches nothing"
+        );
+        assert!(entries(&sessions_dir).is_empty(), "nothing prepared");
+
+        // --- Only `acme-git` released: the closure is prepared. ---
+        let (status, created) = driver.manual(&launch_of("partial", json!({})), None).await;
+        env.log.line(format!("partial: {status} {created}"));
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = created["task_id"].as_str().expect("task").to_string();
+        let contract = task_contract(server, &task).await;
+        let closure = contract.contract.closure.as_ref().expect("closure");
+        assert_eq!(
+            closure.repositories.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["secret"]
+        );
+        assert_eq!(
+            contract.contract.grants.materialization_credentials,
+            vec![RELEASED_REF.to_string()],
+            "the contract releases acme-git only"
+        );
+        let session = only_session(server, &task).await;
+        wait_task_completed(server, &task).await;
+        let destination = sessions_dir.join(&session);
+        let record = server
+            .state
+            .session_store
+            .get_session(&session)
+            .await
+            .expect("read the session")
+            .expect("the session");
+        assert_eq!(
+            dunce::canonicalize(&record.session.workspace.mount_path).expect("mount path"),
+            dunce::canonicalize(&destination).expect("destination"),
+            "the prepared workspace is the session's workspace"
+        );
+        assert_eq!(entries(&destination), vec!["secret"], "only the closure");
+        assert_eq!(
+            git(&destination.join("secret"), &["rev-parse", "HEAD"]),
+            vaults.secret_head,
+            "at its pinned commit"
+        );
+        let config =
+            std::fs::read_to_string(destination.join("secret/.git/config")).expect("config");
+        assert!(!config.contains(REMOTE_SECRET), "no secret in the clone");
+        // Vacuity guard: the released repository was fetched with its
+        // credential (the remote counted authorized requests for it).
+        let secret_after = vaults.requests("secret");
+        assert!(
+            secret_after.0 > secret_before.0,
+            "secret was fetched with the released credential: {secret_before:?} -> \
+             {secret_after:?}"
+        );
+        // The repository outside the closure was never contacted: neither a
+        // credential nor a request reached the remote for it.
+        assert_eq!(
+            vaults.requests("vault2"),
+            vault2_before,
+            "vault2, outside the closure, is not fetched"
+        );
+        // Nothing outside the preparer's own directories was written: the
+        // fixture, the remote and HOME are byte-identical, the profile's
+        // configured workspace path holds only its own checkout, and the
+        // materializer directory holds only the preparer's directories.
+        assert_eq!(entries(&env.launch_dir()), vec![".git", "README.md"]);
+        for ((dir, before), after) in
+            protected.iter().zip(&before).zip(protected.iter().map(|dir| tree_digest(dir)))
+        {
+            assert_eq!(
+                *before,
+                after,
+                "nothing outside the preparer's directories was written: {} changed",
+                dir.display()
+            );
+        }
+        let written = entries(&env.materializer_dir());
+        env.log.line(format!("materializer dir: {written:?}"));
+        assert!(
+            written
+                .iter()
+                .all(|name| ["cache", "credentials", "sessions", "state"].contains(&name.as_str())),
+            "only the preparer's own directories: {written:?}"
+        );
+
+        // --- Reclaim: the task owner's stop releases the session's
+        // workspace; the prepared directory goes, the preparer's cache,
+        // state and credential store stay. ---
+        let kept_before: Vec<String> = ["cache", "state", "credentials"]
+            .iter()
+            .map(|dir| tree_digest(&env.materializer_dir().join(dir)))
+            .collect();
+        let (status, stopped) = send(
+            reqwest::Method::POST,
+            &server.api(&format!("/sessions/{session}/stop")),
+            None,
+            &[],
+        )
+        .await;
+        env.log.line(format!("stop: {status} {stopped}"));
+        assert!(status.is_success(), "{stopped}");
+        assert!(
+            !destination.exists(),
+            "the stop reclaimed the prepared directory {}",
+            destination.display()
+        );
+        let kept_after: Vec<String> = ["cache", "state", "credentials"]
+            .iter()
+            .map(|dir| tree_digest(&env.materializer_dir().join(dir)))
+            .collect();
+        assert_eq!(
+            kept_before, kept_after,
+            "the cache, state and credentials are kept"
+        );
+        assert!(
+            !kept_after[0].is_empty() && !kept_after[1].is_empty(),
+            "{kept_after:?}"
+        );
+
+        drop(vaults);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// Isolates the credential release from the closure scope
+/// (`ah_execution_profiles::preparation::contract_preparer_options`, the
+/// broker's grants for the authorized plan).
+///
+/// Admission never seals a contract whose closure needs a reference it does
+/// not release (`credential-not-released`, the negative control above), so
+/// the release cannot be observed apart from the scope through `POST
+/// /api/v1/tasks`. This test takes the contract the server admitted for
+/// `full` (closure `secret` and `vault2`, both references released), launches
+/// it (both repositories prepared with their credentials, the positive
+/// control), then withdraws `other-ref` from its materialization
+/// credentials and prepares that contract through the executor's own
+/// preparer (`ContractWorkspacePreparer`, the server's credential store,
+/// which holds both secrets). `vault2` is in scope, so only the release
+/// keeps its credential out: the broker refuses Git's request for it, the
+/// preparation fails naming the refusal, and nothing is published.
+///
+/// Falsifying mutation: a preparer that releases more than the contract's
+/// materialization credentials (the run's `credential-refs`, or every
+/// reference the plan names) fetches `vault2` with its credential and turns
+/// this test red.
+#[test]
+fn e2e_wa3_preparation_releases_only_the_contracts_credentials() {
+    let mut env = Environment::new("e2e_wa3_preparation_releases_only_the_contracts_credentials");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        let vaults = Vaults::start(&mut env).await;
+        let server = &vaults.server;
+        let driver = Driver { server };
+
+        // Positive control: both released, both prepared with credentials.
+        let vault2_before = vaults.requests("vault2");
+        let (status, created) = driver.manual(&launch_of("full", json!({})), None).await;
+        env.log.line(format!("full: {status} {created}"));
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = created["task_id"].as_str().expect("task").to_string();
+        let session = only_session(server, &task).await;
+        wait_task_completed(server, &task).await;
+        let full = env.materializer_dir().join("sessions").join(ORG).join(&session);
+        assert_eq!(entries(&full), vec!["secret", "vault2"]);
+        assert_eq!(
+            git(&full.join("secret"), &["rev-parse", "HEAD"]),
+            vaults.secret_head
+        );
+        assert_eq!(
+            git(&full.join("vault2"), &["rev-parse", "HEAD"]),
+            vaults.vault2_head
+        );
+        let vault2_full = vaults.requests("vault2");
+        assert!(
+            vault2_full.0 > vault2_before.0,
+            "vault2 was fetched with its released credential: {vault2_before:?} -> \
+             {vault2_full:?}"
+        );
+
+        // The admitted contract with `other-ref` withdrawn from its release.
+        let mut contract = task_contract(server, &task).await.contract;
+        assert_eq!(
+            contract.grants.materialization_credentials,
+            vec![RELEASED_REF.to_string(), UNRELEASED_REF.to_string()]
+        );
+        contract.grants.materialization_credentials = vec![RELEASED_REF.to_string()];
+        let preparer = ah_rest_server::contract_preparation::ContractWorkspacePreparer::new(
+            env.materializer_dir(),
+            plain_git(&env.ah),
+            ah_execution_profiles::Tenancy::SingleTenant,
+            Arc::new(SideEffectCounters::default()),
+        );
+        let secret_before = vaults.requests("secret");
+        let outcome = preparer.prepare(ORG, "isolated-release", &contract).await;
+        env.log.line(format!("withdrawn other-ref: {outcome:?}"));
+        let error = outcome.expect_err("vault2's reference is not released");
+        assert!(
+            error.contains("the credential broker refused")
+                && error.contains("whose reference the contract does not release"),
+            "the preparation names the broker's refusal: {error}"
+        );
+        // Vacuity guard: the released repository was fetched with its
+        // credential in this same preparation, so the broker served the
+        // release; it refused only vault2.
+        let secret_after = vaults.requests("secret");
+        assert!(
+            secret_after.0 > secret_before.0,
+            "secret was fetched with its credential: {secret_before:?} -> {secret_after:?}"
+        );
+        let vault2_after = vaults.requests("vault2");
+        assert_eq!(
+            vault2_after.0, vault2_full.0,
+            "no credential reached the remote for vault2"
+        );
+        assert!(
+            vault2_after.1 > vault2_full.1,
+            "Git asked for vault2 and the remote refused it: {vault2_full:?} -> {vault2_after:?}"
+        );
+        assert!(
+            !preparer.destination(ORG, "isolated-release").expect("destination").exists(),
+            "a failed preparation publishes nothing"
+        );
+
+        drop(vaults);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// The workspace `session_id` works in: its record's mount path, and the
+/// mount path of the `workspace` event its dispatch published.
+async fn session_workspace(server: &RunningServer, session_id: &str) -> (PathBuf, Vec<PathBuf>) {
+    let record = server
+        .state
+        .session_store
+        .get_session(session_id)
+        .await
+        .expect("read the session")
+        .expect("the session");
+    let events = server
+        .state
+        .session_store
+        .get_session_events(session_id)
+        .await
+        .expect("the session's events");
+    let mounted = serde_json::to_value(&events)
+        .expect("events")
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|event| event["type"] == json!("workspace"))
+        .filter_map(|event| event["mount_path"].as_str().map(PathBuf::from))
+        .collect();
+    (PathBuf::from(&record.session.workspace.mount_path), mounted)
+}
+
+/// Real server/executor/preparer. WA3 (`specs/Workspace-Repositories.md` §
+/// "Server-side preparation under the admitted contract"): an SDK sub-session
+/// and a GW1 session operation of a task whose contract pins a dependency
+/// closure are sub-sessions — their contracts are narrowed from the task's —
+/// even though neither spawn named `parentSessionIds`. Neither is prepared
+/// into a closure directory of its own: each works where its spawner placed
+/// it (`create_sub_session`: the task's workspace path, the profile's
+/// `workspace-path`), and completes there.
+///
+/// Negative control: the task's top-level session, under the task's own
+/// contract pinning the same closure, IS prepared, in
+/// `<materializer-dir>/sessions/<org>/<session>/`, and completes there; that
+/// directory is the only one prepared.
+///
+/// Falsifying mutation: deciding "sub-session" by `parent_session_ids` alone
+/// prepares both children into directories of their own and turns this test
+/// red.
+#[test]
+fn e2e_wa3_sub_sessions_work_where_their_spawner_placed_them() {
+    let mut env = Environment::new("e2e_wa3_sub_sessions_work_where_their_spawner_placed_them");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        launch_repository(&env.launch_dir());
+        env.resolve_source().await;
+        // The children run in place in one checkout: one at a time.
+        let server = start_server(env.dir(), &env.materializer_dir(), Some(1)).await;
+        env.enroll(&server).await;
+        let scenario = env.reply_scenario("wa3-sub-sessions", 100);
+        set_profiles(
+            &server,
+            json!({ "triage": triage_profile(&env, &scenario) }),
+        )
+        .await;
+        let driver = Driver { server: &server };
+        let sessions_dir = env.materializer_dir().join("sessions").join(ORG);
+        let launch_dir = dunce::canonicalize(env.launch_dir()).expect("launch dir");
+
+        // --- The task: its top-level session is prepared. ---
+        let (status, created) = driver.manual(&launch_of("triage", json!({})), None).await;
+        env.log.line(format!("task: {status} {created}"));
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task_id"].as_str().expect("task").to_string();
+        let manual = task_contract(&server, &task_id).await;
+        assert!(
+            manual.contract.closure.is_some(),
+            "vacuity: the task's contract pins a dependency closure"
+        );
+        let top = only_session(&server, &task_id).await;
+
+        // --- An SDK sub-session and a GW1 operation, no parent sessions,
+        // spawned while the task is live (a terminal task's token expires). ---
+        let token = server.state.sdk_tokens.mint_manager_token(&task_id).expect("token");
+        let (status, spawned) = driver
+            .sub_session(
+                &task_id,
+                &token,
+                &json!({ "role": "implementation", "prompt": "implement it" }),
+            )
+            .await;
+        env.log.line(format!("sub-session: {status} {spawned}"));
+        assert_eq!(status, StatusCode::CREATED, "{spawned}");
+        let sdk = spawned["id"].as_str().expect("session").to_string();
+        let (status, started) = driver
+            .operation(
+                &task_id,
+                &token,
+                &json!({
+                    "contractVersion": 1,
+                    "kind": "session",
+                    "key": "wa3/implement",
+                    "role": "implementation",
+                    "prompt": "implement it",
+                }),
+            )
+            .await;
+        env.log.line(format!("operation: {status} {started}"));
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let operation =
+            started["operation"]["sessionId"].as_str().expect("bound session").to_string();
+        wait_task_completed(&server, &task_id).await;
+
+        // Negative control: the top-level session was prepared.
+        let (mount, mounted) = session_workspace(&server, &top).await;
+        env.log.line(format!("top-level {top}: {} {mounted:?}", mount.display()));
+        let prepared = dunce::canonicalize(sessions_dir.join(&top)).expect("prepared directory");
+        assert_eq!(
+            dunce::canonicalize(&mount).expect("mount path"),
+            prepared,
+            "negative control: the top-level session works in its prepared closure"
+        );
+
+        for (child, what, kind) in [
+            (&sdk, "SDK sub-session", LaunchCallerKind::SubSession),
+            (&operation, "operation session", LaunchCallerKind::Operation),
+        ] {
+            let contract = session_contract(&server, child).await;
+            assert_eq!(contract.caller.kind, kind, "{what}");
+            assert_eq!(
+                contract.parent_contract_id.as_deref(),
+                Some(manual.id.as_str()),
+                "{what}: narrowed from the task's contract"
+            );
+            assert!(
+                contract.contract.closure.is_some(),
+                "vacuity: the {what}'s contract pins the task's closure"
+            );
+            let record = server
+                .state
+                .session_store
+                .get_session(child)
+                .await
+                .expect("read")
+                .expect("the session");
+            assert!(
+                record.session.parent_session_ids.is_empty(),
+                "vacuity: the {what}'s spawn named no parent sessions"
+            );
+            let (mount, mounted) = session_workspace(&server, child).await;
+            env.log.line(format!("{what} {child}: {} {mounted:?}", mount.display()));
+            assert_eq!(
+                dunce::canonicalize(&mount).expect("mount path"),
+                launch_dir,
+                "the {what} works where its spawner placed it"
+            );
+            assert!(
+                !mounted.is_empty(),
+                "vacuity: the {what}'s workspace was mounted"
+            );
+            for path in &mounted {
+                assert_eq!(
+                    dunce::canonicalize(path).expect("mounted path"),
+                    launch_dir,
+                    "the {what} was mounted where its spawner placed it"
+                );
+            }
+            assert!(
+                !sessions_dir.join(child).exists(),
+                "no closure directory of the {what}'s own"
+            );
+        }
+        assert_eq!(
+            entries(&sessions_dir),
+            vec![top.clone()],
+            "only the top-level session was prepared"
+        );
+
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
 }

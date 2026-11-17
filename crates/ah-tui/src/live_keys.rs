@@ -7,10 +7,12 @@
 //!
 //! In the live recorder's native view every key is the agent's; Agent
 //! Harbor's commands are reached as `keys:ah-leader` followed by the
-//! command's own key. [`LIVE_RECORDER_COMMANDS`] is the one table of those
-//! commands: the command palette lists it ([`palette_entries`]), the
-//! leader-mode status row names its prominent members ([`leader_followers`])
-//! and the follower resolution walks it
+//! command's mnemonic follower (`h` the palette, `c` the context breakdown,
+//! `$` the session cost, `v` the Agent Harbor versions, `t` the switch to the
+//! AH TUI) or its own key (`F10`).
+//! [`LIVE_RECORDER_COMMANDS`] is the one table of those commands: the command
+//! palette lists it ([`palette_entries`]), the leader-mode status row names its
+//! prominent members ([`leader_followers`]) and the follower resolution walks it
 //! (`SwitchableSession::handle_live_key`). The key routing itself lives on
 //! `SwitchableSession`, which owns both views; this module holds the
 //! terminal-agnostic data and the palette model.
@@ -46,38 +48,30 @@ pub trait InboxSource: Send {
     fn step(&mut self, step: InboxStep);
 }
 
-/// A short label naming a command on the leader-mode status row.
-#[derive(Debug, Clone, Copy)]
-pub struct FollowerHint {
-    /// What the row says after the key (`Switch to AH TUI`).
-    pub label: &'static str,
-    /// A second command shown under the same label, its key joined with `/`
-    /// (`PgUp/PgDn Scroll`); that command then carries no hint of its own.
-    pub paired_with: Option<KeyboardOperation>,
-}
-
 /// One Agent Harbor command of the live recorder.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveCommand {
     pub operation: KeyboardOperation,
-    /// Present for the commands the leader-mode status row lists (LRK-AREQ5).
-    pub follower: Option<FollowerHint>,
+    /// The command's mnemonic follower (LRK-AREQ3): a binding resolved after
+    /// the leader only (`c` for the context breakdown, `$` for the cost
+    /// popup, `t` for the switch to the AH TUI), which acts the same over
+    /// either view and is the key the palette and the leader-mode row name.
+    /// It is the command's own operation when the command has no bare key
+    /// anywhere, and a separate operation when it does (`t` for `F4`).
+    pub mnemonic: Option<KeyboardOperation>,
 }
 
 const fn command(operation: KeyboardOperation) -> LiveCommand {
     LiveCommand {
         operation,
-        follower: None,
+        mnemonic: None,
     }
 }
 
-const fn follower(operation: KeyboardOperation, label: &'static str) -> LiveCommand {
+const fn mnemonic(operation: KeyboardOperation, follower: KeyboardOperation) -> LiveCommand {
     LiveCommand {
         operation,
-        follower: Some(FollowerHint {
-            label,
-            paired_with: None,
-        }),
+        mnemonic: Some(follower),
     }
 }
 
@@ -85,13 +79,14 @@ const fn follower(operation: KeyboardOperation, label: &'static str) -> LiveComm
 /// palette order: every command the session viewer's native view bound to a
 /// bare key before §6.0.5, except the ones that stayed the agent's (the
 /// arrows, `Tab`, `Enter`: `AGENT_PTY_PASSTHROUGH_OPERATIONS`) and `Esc`,
-/// which cancels leader mode; and the context breakdown
-/// (`keys:toggle-context-sidebar`, `specs/Session-Viewer-Status-Bar.md`
-/// SVSB-AREQ3), which opens its popup over the native view. A follower is
-/// resolved against this table only, so a command missing here is
-/// unreachable in the live recorder. The
-/// leader-mode status row lists the ones with a [`FollowerHint`], in this
-/// order (LRK-AREQ5: toggle, close, views, scroll).
+/// which cancels leader mode; and the popups of the status row: the context
+/// breakdown (`keys:show-context-breakdown`, `c`,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3) and the session cost
+/// (`keys:show-cost-breakdown`, `$`, SVSB-AREQ6) with its checkbox; and the
+/// version popup the leader-mode row's version item opens
+/// (`keys:show-version-popup`, `v`, SVSB-AREQ12). A
+/// follower is resolved against this table only, so a command missing here
+/// is unreachable in the live recorder.
 ///
 /// The follower resolution takes the first command whose key matches, and a
 /// cursor-key binding also matches with Shift, so the snapshot navigation
@@ -99,17 +94,14 @@ const fn follower(operation: KeyboardOperation, label: &'static str) -> LiveComm
 /// a letter binding matches either case, so the recorded-changes modal
 /// (`Ctrl+Shift+S`) comes before the search (`Ctrl+S`).
 pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
-    follower(KeyboardOperation::ToggleAgentActivityUi, "Switch to AH TUI"),
-    follower(KeyboardOperation::CloseSessionToDashboard, "Close session"),
+    mnemonic(
+        KeyboardOperation::ToggleAgentActivityUi,
+        KeyboardOperation::SwitchToAhTui,
+    ),
+    command(KeyboardOperation::CloseSessionToDashboard),
     command(KeyboardOperation::FocusDashboard),
-    follower(KeyboardOperation::OpenViewSwitcher, "Views"),
-    LiveCommand {
-        operation: KeyboardOperation::ScrollUpOneScreen,
-        follower: Some(FollowerHint {
-            label: "Scroll",
-            paired_with: Some(KeyboardOperation::ScrollDownOneScreen),
-        }),
-    },
+    command(KeyboardOperation::OpenViewSwitcher),
+    command(KeyboardOperation::ScrollUpOneScreen),
     command(KeyboardOperation::ScrollDownOneScreen),
     command(KeyboardOperation::MoveToBeginningOfDocument),
     command(KeyboardOperation::MoveToEndOfDocument),
@@ -121,9 +113,68 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     command(KeyboardOperation::ScrollDownThreeLines),
     command(KeyboardOperation::DraftNewTask),
     command(KeyboardOperation::ShowExecutionFollower),
-    command(KeyboardOperation::ToggleContextSidebar),
-    command(KeyboardOperation::ShowCostBreakdown),
+    mnemonic(
+        KeyboardOperation::ShowContextBreakdown,
+        KeyboardOperation::ShowContextBreakdown,
+    ),
+    mnemonic(
+        KeyboardOperation::ShowCostBreakdown,
+        KeyboardOperation::ShowCostBreakdown,
+    ),
     command(KeyboardOperation::ToggleRealCost),
+    mnemonic(
+        KeyboardOperation::ShowVersionPopup,
+        KeyboardOperation::ShowVersionPopup,
+    ),
+];
+
+/// One item of the leader-mode status row (LRK-AREQ5): a command, named by
+/// its follower key ([`command_key_label`]) and a short label.
+#[derive(Debug, Clone, Copy)]
+struct LeaderRowItem {
+    operation: KeyboardOperation,
+    /// What the row says after the key (`Switch to AH TUI`).
+    label: &'static str,
+    /// A second command shown under the same label, its key joined with `/`
+    /// (`PgUp/PgDn Scroll`).
+    paired_with: Option<KeyboardOperation>,
+}
+
+/// The leader-mode status row's commands, in display order, after
+/// `h All commands` and before `Esc Cancel`
+/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode): the mnemonic
+/// followers first, then the most used keys.
+const LEADER_ROW: &[LeaderRowItem] = &[
+    LeaderRowItem {
+        operation: KeyboardOperation::ToggleAgentActivityUi,
+        label: "Switch to AH TUI",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::ShowContextBreakdown,
+        label: "Context",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::ShowCostBreakdown,
+        label: "Cost",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::CloseSessionToDashboard,
+        label: "Close session",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::OpenViewSwitcher,
+        label: "Views",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::ScrollUpOneScreen,
+        label: "Scroll",
+        paired_with: Some(KeyboardOperation::ScrollDownOneScreen),
+    },
 ];
 
 /// The inbox commands, offered without the leader while an inbox source is
@@ -146,50 +197,133 @@ pub fn primary_key_label(keymap: &KeymapConfig, operation: KeyboardOperation) ->
     keymap.get_matchers(operation).first().map(key_label)
 }
 
+/// The key that reaches `operation` after the leader, as the palette and the
+/// leader-mode row name it: its mnemonic follower when it has a bound one
+/// (`t` for the switch to the AH TUI), otherwise its own key (`F10`).
+pub fn command_key_label(keymap: &KeymapConfig, operation: KeyboardOperation) -> Option<String> {
+    LIVE_RECORDER_COMMANDS
+        .iter()
+        .find(|cmd| cmd.operation == operation)
+        .and_then(|cmd| cmd.mnemonic)
+        .and_then(|follower| primary_key_label(keymap, follower))
+        .or_else(|| primary_key_label(keymap, operation))
+}
+
+/// Which form of the leader the operator types in this host, and so how the
+/// status row and the palette name it (`specs/ah-agent-record.md` §6.0.5
+/// LRK-AREQ2). The leader is 0x1E, typed `Ctrl+6`; a few hosts take `Ctrl+6`
+/// for themselves, and there `Ctrl+Shift+6` delivers 0x1E instead. The
+/// keymap accepts both forms everywhere; only the name differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LeaderForm {
+    /// `Ctrl+6`.
+    #[default]
+    Plain,
+    /// `Ctrl+Shift+6`: Terminal.app (it beeps on `Ctrl+6`), Zed, and the VS
+    /// Code and Cursor terminal on Linux and Windows (which bind `Ctrl+6` to
+    /// `workbench.action.focusSixthEditorGroup` and keep it from the shell).
+    Shifted,
+}
+
+impl LeaderForm {
+    /// The form for a host whose terminal sets `TERM_PROGRAM` to
+    /// `term_program`, on the operating system `os`
+    /// ([`std::env::consts::OS`]). The terminals that eat `Ctrl+6` say so
+    /// through `TERM_PROGRAM`: `Apple_Terminal`, `zed` and `vscode` (Cursor
+    /// sets `vscode` too); a multiplexer in between (`tmux`) sets its own name,
+    /// and then the plain form is named.
+    pub fn for_host(term_program: Option<&str>, os: &str) -> Self {
+        match term_program {
+            Some("Apple_Terminal" | "zed") => LeaderForm::Shifted,
+            Some("vscode") if os != "macos" => LeaderForm::Shifted,
+            _ => LeaderForm::Plain,
+        }
+    }
+
+    /// The form for the terminal this process runs in.
+    pub fn detect() -> Self {
+        let term_program = std::env::var("TERM_PROGRAM").ok();
+        Self::for_host(term_program.as_deref(), std::env::consts::OS)
+    }
+
+    /// How the leader 0x1E is written in this form.
+    pub fn label(self) -> &'static str {
+        match self {
+            LeaderForm::Plain => "Ctrl+6",
+            LeaderForm::Shifted => "Ctrl+Shift+6",
+        }
+    }
+}
+
+/// How the resolved leader is written: [`LeaderForm::label`] for the default
+/// 0x1E (however it was bound, `Ctrl+^` or `Ctrl+6`), the keymap's form for
+/// any other leader; `None` when the leader has no binding.
+pub fn leader_label(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
+    let matchers = keymap.get_matchers(KeyboardOperation::AhLeader);
+    let leader = matchers.first()?;
+    Some(if leader.is_ctrl_caret() {
+        form.label().to_string()
+    } else {
+        key_label(leader)
+    })
+}
+
 /// The status row's caption naming the resolved leader:
-/// `Ctrl+^ to execute AH commands` (LRK-AREQ5). `None` when the leader has
+/// `Ctrl+6 to execute AH commands` (LRK-AREQ5). `None` when the leader has
 /// no binding.
-pub fn leader_caption(keymap: &KeymapConfig) -> Option<String> {
-    primary_key_label(keymap, KeyboardOperation::AhLeader)
-        .map(|leader| format!("{leader} to execute AH commands"))
+pub fn leader_caption(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
+    leader_label(keymap, form).map(|leader| format!("{leader} to execute AH commands"))
 }
 
-/// The caption's short form, `Ctrl+^ AH commands`, which the status row
+/// The caption's short form, `Ctrl+6 AH commands`, which the status row
 /// shows when it is too narrow for [`leader_caption`] (LRK-AREQ5).
-pub fn leader_caption_short(keymap: &KeymapConfig) -> Option<String> {
-    primary_key_label(keymap, KeyboardOperation::AhLeader)
-        .map(|leader| format!("{leader} AH commands"))
+pub fn leader_caption_short(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
+    leader_label(keymap, form).map(|leader| format!("{leader} AH commands"))
 }
 
-/// The caption's shortest form, the leader alone (`Ctrl+^`), which the status
+/// The caption's shortest form, the leader alone (`Ctrl+6`), which the status
 /// row shows when it is too narrow for [`leader_caption_short`] beside the
 /// halts and changes in their compact forms
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow", step
 /// 5).
-pub fn leader_caption_key(keymap: &KeymapConfig) -> Option<String> {
-    primary_key_label(keymap, KeyboardOperation::AhLeader)
+pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
+    leader_label(keymap, form)
 }
 
 /// The leader-mode status row, as separate items in display order:
-/// `? All commands`, then each [`FollowerHint`] of
-/// [`LIVE_RECORDER_COMMANDS`] with its resolved key, then `Esc Cancel`
-/// (LRK-AREQ5). A command without a binding is left out.
+/// `h All commands`, then each [`LEADER_ROW`] command with its follower key,
+/// then `Esc Cancel` (LRK-AREQ5). A command without a binding is left out.
 pub fn leader_followers(keymap: &KeymapConfig) -> Vec<String> {
-    let mut items = vec!["? All commands".to_string()];
-    for cmd in LIVE_RECORDER_COMMANDS {
-        let Some(hint) = cmd.follower else {
+    let palette_key = primary_key_label(keymap, KeyboardOperation::OpenCommandPalette)
+        .unwrap_or_else(|| "?".to_string());
+    let mut items = vec![format!("{palette_key} All commands")];
+    for item in LEADER_ROW {
+        let Some(mut key) = command_key_label(keymap, item.operation) else {
             continue;
         };
-        let Some(mut key) = primary_key_label(keymap, cmd.operation) else {
-            continue;
-        };
-        if let Some(paired) = hint.paired_with.and_then(|op| primary_key_label(keymap, op)) {
+        if let Some(paired) = item.paired_with.and_then(|op| command_key_label(keymap, op)) {
             key = format!("{key}/{paired}");
         }
-        items.push(format!("{key} {}", hint.label));
+        items.push(format!("{key} {}", item.label));
     }
     items.push("Esc Cancel".to_string());
     items
+}
+
+/// The leader-mode row's version item in its two forms, widest first
+/// (`specs/Session-Viewer-Status-Bar.md` § The version item):
+/// `Agent Harbor <version>`, then `<version>` alone. `version` is the local
+/// version without its build metadata. The item never cuts the version: it
+/// drops the prefix, then drops whole.
+pub const VERSION_ITEM_PREFIX: &str = "Agent Harbor ";
+
+/// See [`VERSION_ITEM_PREFIX`]: the item's forms for `version`, as
+/// (prefix, version) pairs, widest first.
+pub fn version_item_forms(version: &str) -> [(&'static str, String); 2] {
+    [
+        (VERSION_ITEM_PREFIX, version.to_string()),
+        ("", version.to_string()),
+    ]
 }
 
 /// One row of the command palette (LRK-AREQ4).
@@ -198,7 +332,7 @@ pub struct PaletteEntry {
     pub operation: KeyboardOperation,
     /// The operation's description, as the `?` help names it.
     pub name: String,
-    /// The full key sequence: `Ctrl+^ F4`; the inbox commands without the
+    /// The full key sequence: `Ctrl+6 t`; the inbox commands without the
     /// leader (`Alt+]`). Empty when the command has no binding.
     pub keys: String,
 }
@@ -232,11 +366,12 @@ impl LiveCommandAvailability {
 pub fn palette_entries(
     keymap: &KeymapConfig,
     available: LiveCommandAvailability,
+    form: LeaderForm,
 ) -> Vec<PaletteEntry> {
-    let leader = primary_key_label(keymap, KeyboardOperation::AhLeader);
+    let leader = leader_label(keymap, form);
     let offered = LIVE_RECORDER_COMMANDS.iter().filter(|cmd| available.offers(cmd.operation));
     let behind_leader = offered.map(|cmd| {
-        let keys = match (&leader, primary_key_label(keymap, cmd.operation)) {
+        let keys = match (&leader, command_key_label(keymap, cmd.operation)) {
             (Some(leader), Some(key)) => format!("{leader} {key}"),
             (None, Some(key)) => key,
             (_, None) => String::new(),
@@ -409,15 +544,19 @@ mod tests {
         );
     }
 
-    /// The leader-mode row pairs the scroll keys and follows overrides.
+    /// The leader-mode row names the mnemonic followers first, pairs the
+    /// scroll keys and follows overrides (`specs/Session-Viewer-Status-Bar.md`
+    /// § Leader mode).
     #[test]
     fn leader_followers_name_resolved_keys_in_order() {
         let keymap = KeymapConfig::default();
         assert_eq!(
             leader_followers(&keymap),
             vec![
-                "? All commands",
-                "F4 Switch to AH TUI",
+                "h All commands",
+                "t Switch to AH TUI",
+                "c Context",
+                "$ Cost",
                 "F10 Close session",
                 "F6 Views",
                 "PgUp/PgDn Scroll",
@@ -425,20 +564,82 @@ mod tests {
             ]
         );
         assert_eq!(
-            leader_caption(&keymap).as_deref(),
-            Some("Ctrl+^ to execute AH commands")
+            leader_caption(&keymap, LeaderForm::Plain).as_deref(),
+            Some("Ctrl+6 to execute AH commands")
         );
         let no_leader = KeymapConfig {
             ah_leader: Some(Vec::new()),
             ..KeymapConfig::default()
         };
-        assert_eq!(leader_caption(&no_leader), None);
-        assert_eq!(leader_caption_key(&no_leader), None);
-        assert_eq!(leader_caption_key(&keymap).as_deref(), Some("Ctrl+^"));
-        let entries = palette_entries(&no_leader, ALL);
+        assert_eq!(leader_caption(&no_leader, LeaderForm::Plain), None);
+        assert_eq!(leader_caption_key(&no_leader, LeaderForm::Plain), None);
         assert_eq!(
-            entries[0].keys, "F4",
-            "without a leader the bare key is shown"
+            leader_caption_key(&keymap, LeaderForm::Plain).as_deref(),
+            Some("Ctrl+6")
+        );
+        let entries = palette_entries(&no_leader, ALL, LeaderForm::Plain);
+        assert_eq!(
+            entries[0].keys, "t",
+            "without a leader the bare follower is shown"
+        );
+    }
+
+    /// LRK-AREQ2: the caption names the form the operator types in each host:
+    /// `Ctrl+Shift+6` where the terminal takes `Ctrl+6` for itself
+    /// (Terminal.app, Zed, VS Code and Cursor off macOS), `Ctrl+6` elsewhere,
+    /// including behind tmux, which sets `TERM_PROGRAM` to its own name.
+    #[test]
+    fn the_leader_caption_names_the_form_each_host_delivers() {
+        let keymap = KeymapConfig::default();
+        let cases = [
+            (None, "linux", "Ctrl+6"),
+            (Some("tmux"), "linux", "Ctrl+6"),
+            (Some("iTerm.app"), "macos", "Ctrl+6"),
+            (Some("ghostty"), "macos", "Ctrl+6"),
+            (Some("WezTerm"), "linux", "Ctrl+6"),
+            (Some("vscode"), "macos", "Ctrl+6"),
+            (Some("Apple_Terminal"), "macos", "Ctrl+Shift+6"),
+            (Some("zed"), "macos", "Ctrl+Shift+6"),
+            (Some("vscode"), "linux", "Ctrl+Shift+6"),
+            (Some("vscode"), "windows", "Ctrl+Shift+6"),
+        ];
+        for (term_program, os, leader) in cases {
+            let form = LeaderForm::for_host(term_program, os);
+            assert_eq!(
+                leader_caption(&keymap, form),
+                Some(format!("{leader} to execute AH commands")),
+                "{term_program:?} on {os}"
+            );
+            assert_eq!(
+                leader_caption_short(&keymap, form),
+                Some(format!("{leader} AH commands")),
+                "{term_program:?} on {os}"
+            );
+            assert_eq!(
+                leader_caption_key(&keymap, form).as_deref(),
+                Some(leader),
+                "{term_program:?} on {os}"
+            );
+            let palette = palette_entries(&keymap, ALL, form);
+            assert_eq!(
+                palette[0].keys,
+                format!("{leader} t"),
+                "{term_program:?} on {os}"
+            );
+        }
+        // A leader bound to another key is named as the keymap writes it.
+        let other = KeymapConfig {
+            ah_leader: Some(vec![
+                crate::settings::KeyBinding::from_string("Ctrl+]")
+                    .expect("parse")
+                    .to_matcher()
+                    .expect("matcher"),
+            ]),
+            ..KeymapConfig::default()
+        };
+        assert_eq!(
+            leader_caption_key(&other, LeaderForm::Shifted).as_deref(),
+            Some("Ctrl+]")
         );
     }
 
@@ -458,21 +659,36 @@ mod tests {
     #[test]
     fn palette_lists_every_command_and_inbox_only_when_available() {
         let keymap = KeymapConfig::default();
-        let without = palette_entries(&keymap, NO_INBOX);
+        let without = palette_entries(&keymap, NO_INBOX, LeaderForm::Plain);
         assert_eq!(without.len(), LIVE_RECORDER_COMMANDS.len());
-        // Every bound command is the leader and its key; the cost popup's
-        // two commands have no default key (SVSB-AREQ6 names none) and are
+        // Every bound command is the leader and its follower; the cost
+        // popup's checkbox has no default key (SVSB-AREQ6 names none) and is
         // listed with none.
         assert!(
-            without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")
-                || (e.keys.is_empty()
-                    && matches!(
-                        e.operation,
-                        KeyboardOperation::ShowCostBreakdown | KeyboardOperation::ToggleRealCost
-                    ))),
+            without.iter().all(|e| e.keys.starts_with("Ctrl+6 ")
+                || (e.keys.is_empty() && e.operation == KeyboardOperation::ToggleRealCost)),
             "{without:#?}"
         );
-        let with = palette_entries(&keymap, ALL);
+        // The popups and the switch are named by their mnemonic followers.
+        let keys_of = |op| {
+            without
+                .iter()
+                .find(|e| e.operation == op)
+                .map(|e| e.keys.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(keys_of(KeyboardOperation::ShowContextBreakdown), "Ctrl+6 c");
+        assert_eq!(keys_of(KeyboardOperation::ShowCostBreakdown), "Ctrl+6 $");
+        assert_eq!(keys_of(KeyboardOperation::ShowVersionPopup), "Ctrl+6 v");
+        assert_eq!(
+            keys_of(KeyboardOperation::ToggleAgentActivityUi),
+            "Ctrl+6 t"
+        );
+        assert!(
+            without.iter().all(|e| e.operation != KeyboardOperation::ToggleContextSidebar),
+            "F2's sidebar is not a command of the live recorder: {without:#?}"
+        );
+        let with = palette_entries(&keymap, ALL, LeaderForm::Plain);
         let inbox: Vec<_> = with.iter().skip(without.len()).map(|e| e.keys.as_str()).collect();
         assert_eq!(inbox, vec!["Alt+]", "Alt+["]);
     }
@@ -484,7 +700,7 @@ mod tests {
     fn palette_offers_recorded_changes_only_with_snapshots() {
         let keymap = KeymapConfig::default();
         let lists_it = |available| {
-            palette_entries(&keymap, available)
+            palette_entries(&keymap, available, LeaderForm::Plain)
                 .iter()
                 .any(|e| e.operation == KeyboardOperation::ShowRecordedChanges)
         };
@@ -495,7 +711,7 @@ mod tests {
         };
         assert!(!lists_it(no_snapshots));
         assert_eq!(
-            palette_entries(&keymap, no_snapshots).len(),
+            palette_entries(&keymap, no_snapshots, LeaderForm::Plain).len(),
             LIVE_RECORDER_COMMANDS.len() - 1
         );
     }

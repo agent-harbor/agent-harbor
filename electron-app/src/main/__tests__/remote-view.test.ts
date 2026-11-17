@@ -14,9 +14,11 @@ import { request as httpRequest } from 'http';
 import { connect, type Socket } from 'net';
 import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
+import { runInNewContext } from 'vm';
 import type { WebContents } from 'electron';
 import {
   RemoteViewServer,
+  remoteViewPorts,
   WebSocketFrameDecoder,
   clampToViewport,
   controlPageHtml,
@@ -142,6 +144,71 @@ test.describe('control-page input', () => {
     expect(html).toContain('&#60;img');
     expect(html).toContain('nonce="n0nce"');
   });
+
+  /**
+   * Run the control page's script against stand-ins for the DOM it touches
+   * and answer the URL its WebSocket opens. Only `location`, `document`,
+   * `WebSocket` and `Image` exist: a script that needed same-origin state
+   * (cookies, `localStorage`), which the daemon's sandboxed, opaque-origin
+   * copy of the page does not have, would throw here.
+   */
+  function socketUrlOf(pageUrl: string, ticket: string | null): string {
+    const html = controlPageHtml('t', 'n');
+    const script = /<script nonce="n">([\s\S]*?)<\/script>/.exec(html)?.[1];
+    if (script === undefined) throw new Error('the page has no script');
+    const element = (): Record<string, unknown> => ({
+      addEventListener: () => undefined,
+      getContext: () => ({ drawImage: () => undefined }),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+      focus: () => undefined,
+      textContent: '',
+    });
+    const opened: string[] = [];
+    class FakeSocket {
+      readyState = 0;
+      constructor(url: string) {
+        opened.push(url);
+      }
+      send(): void {}
+    }
+    runInNewContext(script, {
+      location: new URL(pageUrl),
+      URL,
+      WebSocket: FakeSocket,
+      Image: function Image(this: Record<string, unknown>) {
+        this.src = '';
+      },
+      JSON,
+      Date,
+      document: {
+        getElementById: element,
+        querySelector: (selector: string) =>
+          selector === 'meta[name="ah-view-ticket"]' && ticket !== null
+            ? { getAttribute: (name: string) => (name === 'content' ? ticket : null) }
+            : null,
+      },
+    });
+    expect(opened).toHaveLength(1);
+    return opened[0]!;
+  }
+
+  test('the socket is the page path plus /ws, with the ticket the daemon gave it', () => {
+    // The loopback view: no ticket, the token path.
+    expect(socketUrlOf('http://127.0.0.1:5555/handoff/abc', null)).toBe(
+      'ws://127.0.0.1:5555/handoff/abc/ws',
+    );
+    expect(socketUrlOf('http://127.0.0.1:5555/handoff/abc/', null)).toBe(
+      'ws://127.0.0.1:5555/handoff/abc/ws',
+    );
+    // Through the daemon: its query and fragment never reach the socket,
+    // the ticket does, encoded.
+    expect(
+      socketUrlOf('https://ah.example.lan/api/v1/notifications/n1/remote-view?x=1#f', 'a b/+'),
+    ).toBe('wss://ah.example.lan/api/v1/notifications/n1/remote-view/ws?ticket=a%20b%2F%2B');
+    expect(socketUrlOf('http://127.0.0.1:8080/api/v1/notifications/n1/remote-view', 'T')).toBe(
+      'ws://127.0.0.1:8080/api/v1/notifications/n1/remote-view/ws?ticket=T',
+    );
+  });
 });
 
 /** A stand-in for the parts of `webContents` the view uses, recording CDP. */
@@ -240,7 +307,11 @@ test.describe('RemoteViewServer', () => {
       onEvent: event => events.push(event),
     });
     const url = await view.start();
+    const viewPort = Number(new URL(url).port);
     try {
+      // A listening view's port is known to the egress proxy, which never
+      // lets a daemon-hosted page reach it.
+      expect(remoteViewPorts().has(viewPort)).toBe(true);
       expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/handoff\/[0-9a-f]{64}$/);
       expect(await get(url)).toBe(200);
       expect(await get(url.replace(/[0-9a-f]{64}$/, 'f'.repeat(64)))).toBe(404);
@@ -298,7 +369,33 @@ test.describe('RemoteViewServer', () => {
       view.stop();
     }
     // Stopped: the listener is gone.
+    expect(remoteViewPorts().has(viewPort)).toBe(false);
     await expect(get(url)).rejects.toThrow();
     expect(wc.attached).toBe(false);
+  });
+
+  // The run that asked for the view can end while the listener is still
+  // binding (a script that returns, throws or times out right after an
+  // unawaited `ah.requestHumanAttention`); its cleanup stops the view then.
+  // The view must not start listening afterwards: nothing would stop it, and
+  // it would keep serving the page after the run.
+  test('a view stopped while it is still binding never listens', async () => {
+    const view = new RemoteViewServer({
+      webContents: new FakeWebContents() as unknown as WebContents,
+      title: 'Solve it',
+      onEvent: () => undefined,
+    });
+    const starting = view.start();
+    view.stop();
+    const outcome = await starting.then(
+      url => url,
+      (error: unknown) => error,
+    );
+    if (typeof outcome === 'string') {
+      const status = await get(outcome).catch(() => 0);
+      throw new Error(`the stopped view listens at ${outcome} (GET answered ${status})`);
+    }
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toContain('stopped before it started');
   });
 });

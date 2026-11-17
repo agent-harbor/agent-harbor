@@ -528,6 +528,21 @@ fn workspace_ah_from_current_exe(current_exe: &Path) -> Option<PathBuf> {
     }
 }
 
+/// `env_remove` plus every server secret set in this process
+/// ([`crate::server_secrets::server_secret_names`]): the removals an agent
+/// launch applies, so anything that runs the agent's binary on the launch's
+/// behalf (the capability probe of a managed launch) sees the environment the
+/// launch will hand it, without the server's secrets.
+pub fn with_server_only_env_vars(mut env_remove: Vec<String>) -> Vec<String> {
+    for name in crate::server_secrets::server_secret_names() {
+        let Some(name) = name.to_str() else { continue };
+        if !env_remove.iter().any(|existing| existing == name) {
+            env_remove.push(name.to_string());
+        }
+    }
+    env_remove
+}
+
 impl AgentExecutor {
     /// Create a new agent executor
     pub fn new(config: AgentExecutionConfig) -> Self {
@@ -1020,6 +1035,24 @@ impl AgentExecutor {
             }
         }
 
+        // The account of the launch (ACCP-AREQ2): the entry's
+        // `settings.account` pins it (`--account NAME`), `settings.accountsStrategy`
+        // names a strategy other than the default (`--accounts-strategy NAME`),
+        // and the default `balanced` adds nothing. The same rule the REST
+        // server's launcher applies (`ah_domain_types::launch_account`).
+        let account_choice = model.account_choice().map_err(|error| error.to_string())?;
+        let account_args = account_choice.cli_args();
+        if agent_cli_arg == ah_domain_types::AgentSoftware::Acp.cli_arg()
+            && !account_args.is_empty()
+        {
+            // `ah acp client` has no account flags: refuse rather than start
+            // the agent on an account the operator did not choose.
+            return Err(
+                "an account choice is not supported for an agent launched over ACP".to_string(),
+            );
+        }
+        agent_args.extend(account_args);
+
         // HD-AREQ2: tell the RECORDER, not only the agent, that this launch
         // is unattended.
         //
@@ -1282,6 +1315,7 @@ impl AgentExecutor {
     /// A launch that must not hand an agent credentials unrelated to it names
     /// them here (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
     /// A variable named in both lists is set to the value `env_vars` gives it.
+    /// The server's own secrets ([`crate::server_secrets`]) are always removed.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_with_env_scrubbed(
         &self,
@@ -1314,6 +1348,7 @@ impl AgentExecutor {
             extra_cli_args,
             headless,
             None,
+            ah_proc_contain::launch_secrets::LaunchSecrets::default(),
         )
         .await
     }
@@ -1366,6 +1401,13 @@ impl AgentExecutor {
     /// as soon as the operating system accepted the spawn. When the launcher
     /// cannot be started the observer is never called and the returned handle
     /// resolves with the failure.
+    ///
+    /// The launch `secrets` are handed to the child on a descriptor when there
+    /// are any ([`ah_proc_contain::launch_secrets`]): never on its command line
+    /// or in its environment, so neither the launch capsule
+    /// ([`Self::prepare_launch_command`]) nor anything logged holds them. The
+    /// server's own secrets are removed from what the child inherits
+    /// ([`ah_proc_contain::server_secrets`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_observed(
         &self,
@@ -1383,7 +1425,9 @@ impl AgentExecutor {
         extra_cli_args: Vec<String>,
         headless: bool,
         on_spawned: Option<SpawnObserver>,
+        secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
     ) -> Result<AgentProcessHandle> {
+        let env_remove = with_server_only_env_vars(env_remove);
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -1442,6 +1486,7 @@ impl AgentExecutor {
                 env_vars,
                 env_remove,
                 on_spawned,
+                secrets,
                 cancel,
                 #[cfg(test)]
                 worker_phase,
@@ -1458,6 +1503,22 @@ impl AgentExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_servers_secrets_are_always_scrubbed_from_a_launch() {
+        let scrubbed = super::with_server_only_env_vars(vec![
+            "OPENAI_API_KEY".to_string(),
+            "AH_API_KEY_FILE".to_string(),
+        ]);
+        assert!(scrubbed.iter().any(|name| name == "OPENAI_API_KEY"));
+        for name in crate::server_secrets::SERVER_SECRET_ENV_VARS {
+            assert_eq!(
+                scrubbed.iter().filter(|listed| listed == name).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
     use super::*;
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
 

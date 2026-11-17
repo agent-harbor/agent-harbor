@@ -1,0 +1,63 @@
+#+TITLE: A direct ah <agent> run exports no launcher attributes (organization, team, campaign, role, sandbox type)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= @ 45a1b0231a; code reading
+  :area: crates/ah-cli/src/telemetry.rs (=recorder_otel_setup=, =recorder_otel_setup_for=), crates/ah-cli/src/agent_launchers.rs (the direct launchers' in-process recorder)
+  :related: [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]] § "Recorder spans", § "Exporter Lifecycle" (Recorder), [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M4]]
+  :END:
+
+* Observed
+
+  The recorder takes every launcher-known attribute (=ah.org_id=,
+  =ah.team_id=, =ah.campaign_id=, =ah.milestone_id=, =ah.role=,
+  =ah.parent_session_id=, =ah.sandbox_type=) only from
+  =AH_TELEMETRY_SESSION=:
+  =recorder_otel_setup_for= builds them with
+  =LaunchSessionAttributes::from_env_lookup(lookup)=
+  (=crates/ah-cli/src/telemetry.rs:383=), and =recorder_otel_setup= passes the
+  process environment as that lookup (=:397-400=). The direct launchers'
+  in-process recorder calls it unchanged
+  (=crates/ah-cli/src/agent_launchers.rs:4161=). Only the REST executor
+  (=TaskExecutor::session_telemetry_env=) and the loop driver's
+  implementation launch set that variable. So an =ah <agent>= run started
+  from a shell exports none of these attributes, even the ones the
+  launching process could work out itself. For example, the sandbox type is
+  chosen by the same =ah= process, and its configured organization or team
+  is known.
+
+  The spec records this as a limitation
+  (=specs/OpenTelemetry-Observability-Export.md:936-938=: "A foreground
+  =ah <agent>= run started from a shell has no launcher attributes, so its
+  recorder exports only what it knows itself."). So does the milestone file
+  (M4 "Known limitations"). This issue tracks closing it.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Recorder spans": the
+  common attributes "come from the launcher that hands the recorder its
+  exporter (=RecordArgs::otel=, =RecorderOtelSetup=), which knows the session
+  record; the recorder cannot observe them". For a direct run, the
+  =ah <agent>= process is that launcher. The spec does not say it must
+  supply them, and states the limitation quoted above.
+
+  Not specified. Proposed: when =AH_TELEMETRY_SESSION= is absent, the direct
+  launcher fills in what it knows itself: at least the sandbox type it chose
+  and the organization and team of its configuration scope. A session
+  started by a direct run is the root of its own campaign, so =ah.campaign_id=
+  is its session id. An attribute it cannot know (milestone, role) stays
+  absent, never invented. Which configuration fields name the organization
+  and team of a shell run needs a decision.
+
+* Evidence
+
+  Code reading of the files and lines above.
+
+* Related
+
+  - =issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org=:
+    the other launcher that hands over only part of the attributes.
+  - =specs/OpenTelemetry-Observability-Export.md= § "Exporter Lifecycle",
+    which links here.

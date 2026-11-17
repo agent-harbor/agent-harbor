@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-04
+last_updated: 2026-11-17
 ---
 
 # Voice Channel
@@ -156,17 +156,26 @@ The transport contract is:
    Manager Agent conversation state.
 2. `push_audio_chunk(call_id, sequence, audio)` appends microphone audio to the
    call. Chunks are sequence-checked and sample-rate-stable within the call.
-3. Streaming VAD closes utterances as soon as speech is followed by configured
-   silence or max-duration limits.
+3. Streaming VAD proposes the end of an utterance once speech is followed by
+   the configured silence, or at the max-duration limit. A semantic turn-end
+   model may retract that end (a veto) while the user's turn could still
+   continue; a retraction must land before any reply audio is audible, and
+   the reply it cancels is not heard. When the model holds the turn open, a
+   silence fallback ends it.
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
 5. The Manager Agent's text reply is passed through the configured TTS backend
    and emitted as an assistant-audio event for the transport to play, upload, or
-   forward.
+   forward. When the live responder is a speech-to-speech talker
+   ([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)),
+   the talker's audio is the assistant-audio event, and the text it reports
+   is recorded as the assistant's turn.
 6. The session emits an explicit terminal event with `user_requested`,
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
+
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 Always-on conversation start/end rules:
 
@@ -214,6 +223,26 @@ Manager calls use a two-layer agent shape:
 2. **Manager Thinking Assistants**: background sub-agents that gather context,
    update memory/context files, inspect active Harbor state, and report concise
    findings back to the live responder.
+
+The voice prototypes (`PoC/voice-mode/`, "Findings") built this shape as a
+talker, a brain and a conductor, and measured it:
+
+- The live responder may be a **speech-to-speech talker**: one model that
+  hears the user's audio and answers in audio, with no separate ASR or TTS
+  on its path. It must accept text inserted into its conversation (the
+  thinking assistants' findings) and report the text of what it said.
+- A **conductor** owns the microphone and speaker. It detects the end of the
+  user's turn, sends the audio to the talker and to ASR at once, keeps one
+  conversation record, gives the thinking assistant the user's words and
+  what the talker said, and inserts findings into the talker's conversation.
+- The thinking assistant never speaks to the user directly.
+
+Why: on the operator's desktop under its everyday load, the talker's first
+audible reply came 1.08-2.96 s (median) after the end of speech on every
+measured path, while an agent session took 16-94 s to its first answer to a
+workspace question without pre-fetched facts.
+
+_From the voice prototypes' findings (SP1 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 This follows the voice-agent guidance that browser/client voice agents should
 prefer WebRTC where possible, while server-side integrations can use WebSockets
@@ -272,7 +301,12 @@ The prompt must contain:
 - Active call id, source, user identity/channel identity, locale, configured
   consent policy, and audio/TTS backend ids.
 - The current task/project/session/page/channel snapshot summary, so the first
-  answer does not require a tool call for critical context.
+  answer does not require a tool call for critical context. It must fit the
+  live responder's context limit; for a speech-to-speech talker, the screen
+  summary goes in as a conversation item while the user is silent and the
+  talker idle, not in the instructions, where each 1000 tokens delayed the
+  first reply by about 0.4 s in the prototypes. (MiniCPM-o 4.5 on a 24 GB
+  GPU answered reliably with up to about 4000 tokens of context.)
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -283,7 +317,11 @@ The prompt must contain:
 - A delegation contract: immediately assign any exploration, repository
   inspection, active task discovery, project/session discovery, or context
   gathering to asynchronous Manager Thinking Assistants instead of blocking the
-  spoken turn.
+  spoken turn. The live responder must not state facts about the user's work,
+  repositories, tasks or sessions that are neither in its prompt nor in a
+  finding; it acknowledges the request in one short sentence and waits for
+  the finding. An instruction in the prompt is not enough to meet this: the
+  implementation must test it on spoken workspace questions.
 - An assistant-work contract: thinking assistants may use deeper reasoning,
   parallel tool calls, and subagents as appropriate, while the live responder
   stays available for real-time speech.
@@ -302,6 +340,8 @@ The prompt must contain:
   barge-in. Transport-specific mechanics vary, especially for remote or delayed
   playback such as telephony.
 
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
 that brief-response, clarification, delegation, to-do/context-file, REST/API
@@ -314,6 +354,28 @@ Thinking assistants are background Manager Agent workers scoped to a live call.
 They do not speak to the user directly unless the live responder explicitly
 forwards a finding. Each assistant receives a narrow objective, tool permissions,
 deadline, and reporting cadence.
+
+Each assistant's first prompt carries the workspace facts a spoken question
+most often needs, gathered before the question: at least the workspace's
+repositories and the branch each is on. In the voice prototypes this took a
+workspace question from a median of 29.3 s ("which branch is the platform
+repo on") and 33.7 s ("which repositories are in this workspace") to 2.6 s
+and 3.8 s: one model request and no tool call, where without the facts the
+agent made 2-15 model requests and 2-23 tool calls.
+
+A finding is delivered to the user as soon as the user is not speaking. It
+must not wait long behind a reply that only holds the turn: a holding reply
+is limited to one short sentence, so the finding follows it quickly and
+nothing is cut off (decided 2026-11-17 by Zahary Karadjov). In the
+prototypes, with pre-fetched facts, findings were ready 2.3-3.9 s after the
+end of speech and heard 4.7-19.9 s after it, because they waited for the
+talker's own reply to end.
+
+Assistants run as agent sessions that Agent Harbor starts through its ACP
+server, with the same account selection as any other session
+([ACP.md](ACP.md), "Credentials").
+
+_From the voice prototypes' findings (SP4 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 Assistant responsibilities:
 
@@ -655,7 +717,7 @@ this section on 2026-11-03 with the answers recorded under
 [Decisions](#manager-name-decisions) (drafted for VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 Three subsections were written on 2026-11-04 to carry out those answers and
-are the implementing agent's wording, not yet reviewed by the operator:
+are the implementing agent's wording, approved 2026-11-15 by Zahary Karadjov:
 [Before a name is chosen](#before-a-name-is-chosen) (MN-Q10),
 [The suggestion pool](#the-suggestion-pool) (the suggestion-pool answer and
 MN-Q3) and
@@ -702,7 +764,7 @@ the suffix.
 
 ### Before a name is chosen
 
-_Written 2026-11-04 to carry out MN-Q10; awaiting the operator's review. The
+_Written 2026-11-04 to carry out MN-Q10; approved 2026-11-15 by Zahary Karadjov. The
 first and last items below (the `NoManagerName` reason and the tray item,
 and onboarding without a person to answer) were decided 2026-11-04 by Zahary
 Karadjov (MN-Q14, MN-Q15)._
@@ -815,8 +877,8 @@ with the keyword spotter of stage 1.
 
 _The bar and the re-ranking duty were approved 2026-11-03 by Zahary Karadjov
 (MN-Q3, and the operator's answer that onboarding offers a large set of
-names). The description of the method below was written 2026-11-04 and awaits
-the operator's review. Which names are suggested now and what must happen
+names). The description of the method below was written 2026-11-04 and was
+approved 2026-11-15 by Zahary Karadjov. Which names are suggested now and what must happen
 before onboarding ships, and the treatment of a name the user types, were
 decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16). The table of admitted
 names by category and the list of names kept out were added with MN-Q18,
@@ -1051,7 +1113,7 @@ rule 5. Two workspaces may not share a name (MN-Q8).
 
 #### How the listener learns every name
 
-_Written 2026-11-04 to carry out MN-Q8; awaiting the operator's review._
+_Written 2026-11-04 to carry out MN-Q8; approved 2026-11-15 by Zahary Karadjov._
 
 - **A workspace's name** is `voice.desktop.leader` resolved for that
   workspace: the configuration layers, with the repo and repo-user scopes of
@@ -1193,7 +1255,16 @@ by Zahary Karadjov.
 
 ### Stage 1: Automatic Speech Recognition (ASR)
 
-Raw audio to text. The ASR engine produces the best-effort transcription without domain knowledge.
+Raw audio to text. The ASR engine produces the best-effort transcription.
+When screen context is captured, the identifiers on screen are passed as the
+transcription `prompt` ([`TranscriptionOptions`](#abstract-transcriptionprovider-trait)),
+so that identifiers the user reads aloud come back as written. In the voice
+prototypes this cut the exact-identifier word error rate from 0.74 to 0.49 on
+40 identifier-heavy utterances, with no measurable latency (0.261 s without
+the prompt, 0.262 s with it); identifiers from another screen changed
+nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
+
+_From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 ### Stage 2: Domain Error Correction
 

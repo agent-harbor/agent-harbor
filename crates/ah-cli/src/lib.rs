@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 mod version;
 /// Where to find artifacts this workspace built (honors CARGO_TARGET_DIR).
 mod workspace_artifacts;
-pub use version::{BuildInfo, build_info, version_string};
+pub use version::{BuildInfo, build_info, long_version_string, version_string};
 
 pub mod account_limits;
 pub mod accounts;
@@ -32,13 +32,18 @@ pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
 pub mod browser;
+pub mod browser_captcha;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_handoff;
 pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
+pub mod browser_real_sites;
+pub mod browser_real_sites_schedule;
+pub mod browser_session;
 pub mod bundle;
+pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
@@ -61,6 +66,7 @@ pub mod detach;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;
+pub mod email_threads_cmd;
 pub mod enroll;
 pub mod exec_cmd;
 pub mod execution_profile_cmd;
@@ -104,6 +110,8 @@ pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod profile_cmd;
+pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
 pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
@@ -590,6 +598,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Inspect and act on write-gated SaaS tool calls held for approval
+    ///
+    /// A department connector's write tools (refunds, journal entries, posts,
+    /// contracts) are never run by the agent: the Connector Tool Gateway holds
+    /// each call as a proposal. `specs/CLI/proposals.md` is the reference;
+    /// `ah proposals approve` runs the held call once.
+    Proposals {
+        #[command(subcommand)]
+        subcommand: proposals_cmd::ProposalsCommands,
+    },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
     SessionFile(session_file_cmd::SessionFileArgs),
@@ -610,6 +628,10 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// Your public profile: `ah profile badge` configures your public
+    /// telemetry badge, prints its README embed snippet and exports a static
+    /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
+    Profile(profile_cmd::ProfileArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -885,6 +907,17 @@ CONFIGURATION:
     /// was sent (rejected, expired, withdrawn or suppressed; the reason is
     /// printed). A reply to the message reaches this session.
     SendEmail(agent::send_email::SendEmailArgs),
+    /// Read and keep the record of the email threads you conduct.
+    ///
+    /// Lists your threads (whose turn, new replies, the next follow-up), sets a
+    /// follow-up (a one-shot task that prepares a reminder when it passes with
+    /// no reply), records what a reply says, and closes a thread with its
+    /// outcome.
+    #[command(name = "email-thread")]
+    EmailThread {
+        #[command(subcommand)]
+        command: email_threads_cmd::ThreadsCommand,
+    },
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human
@@ -1036,10 +1069,12 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

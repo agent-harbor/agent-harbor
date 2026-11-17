@@ -1,0 +1,69 @@
+#+TITLE: The task handler's session upsert can put a session the executor already claimed back to queued
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :updated: 2026-11-16 (reproduced on clean origin/agents 73c084c77d4; two more cancel tests)
+  :observed_in: agent-harbor =nsp-wa3-server= on nixos-ci-bare-003 (=wa5_admission_e2e= under =-j 4=), and the WA3 assessment run of 2026-11-14 before the WA3 fail-open fix; the code is the same on =origin/agents= (=crates/ah-rest-server/src/handlers/tasks.rs= line 2567, =crates/ah-local-db/src/models.rs= line 2130)
+  :area: =create_task= (=crates/ah-rest-server/src/handlers/tasks.rs=, the per-session =db_session_store.insert(&session_record)= after the session store created the session), =ah_local_db::SessionStore::insert_on= (=ON CONFLICT(id) DO UPDATE SET ... status = excluded.status=), =TaskExecutor::start_task_inner= (=claim_queued_session=)
+  :END:
+
+* Observed
+
+  =the_task_cancel_reaches_a_claimed_session= (and, in the 2026-11-14
+  assessment run, =the_task_stop_reaches_a_provisioning_session=) failed
+  intermittently in a =-j 4= run of =wa5_admission_e2e=:
+
+  #+begin_example
+  held at Claimed, the session reads queued (durable queued)
+  #+end_example
+
+  The launch probe holds the launch right after the executor's
+  compare-and-swap claim (=queued= -> =provisioning=), yet the durable row
+  reads =queued=.
+
+  2026-11-16 (WA3 review round 2): reproduced on clean =origin/agents=
+  =73c084c77d4= as well as on =nsp-wa3-server=, five isolated runs each in
+  the same hour: =the_task_cancel_reaches_a_claimed_session= 3/5 and 4/5
+  failed, =a_timed_out_run_cancels_its_running_task= 1/5 and 1/5,
+  =the_scheduled_dispatcher_cancels_a_runs_task_in_process= 1/5 and 1/5.
+  The last two fail with "the launch started no agent":
+  =HeldLaunch::ended_for= reads the FIRST recorded end of a launch of the
+  session, so a second claim of the same session (the double launch below)
+  would make the first attempt end without an agent. That link is likely
+  but not shown.
+
+* Cause (code reading)
+
+  =POST /api/v1/tasks= creates a task's sessions through the session store,
+  which writes each session's row together with its launch parameters
+  (=insert_with_launch_params=): from then on the session is runnable and an
+  executor poll may claim it. Afterwards the handler writes the row again
+  (=task_session_record=, "UPSERTs over the one the session store already
+  inserted"), and the upsert sets =status = excluded.status=, which is
+  =queued=. A claim that landed in between is overwritten: the claimed
+  session reads =queued= again, so another poll (this replica's next one, or
+  another replica's) can claim and launch it a second time.
+
+  The same window was the WA3 fail-open fixed on 2026-11-14 (the session was
+  runnable before it was bound to its task; =SessionStore::create_task_sessions=
+  now binds it in its first row). That fix does not touch the second write.
+
+* Expected (grounded)
+
+  =start_task_inner=: "EXCLUSIVE: of two executors over one database, exactly
+  one claims the queued session (a compare-and-swap of its durable status)".
+  A write that resets the status after the claim breaks that exclusivity.
+
+* Options (not decided here)
+
+  - The handler's second write must not regress the status (an upsert that
+    leaves =status= alone on conflict, or a narrower update of the fields the
+    handler adds: priority, repository, executor-anchor flags).
+  - Or the session store writes the complete row the first time and the
+    handler does not write it again.
+
+* Workaround in place
+
+  None.

@@ -42,6 +42,28 @@ fn sshd_binary() -> PathBuf {
     resolve_absolute("sshd").unwrap_or_else(|| PathBuf::from("sshd"))
 }
 
+/// The variable that marks a spawned child as leaving the command-trace
+/// session: a shim that propagates itself into everything the test process
+/// starts leaves a child that carries it out (in a session that only traces).
+/// `stackable_hooks::auto_propagation::LEAVE_MARKER`.
+const LEAVE_SESSION_MARKER: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
+
+/// A command for the daemon under test, outside the session the test runs in.
+///
+/// A private sshd is not a traced command: `sshd-auth` runs under a seccomp
+/// filter, and the shim in a process that makes `getppid`, `socket` or
+/// `connect` there kills it (a test-built `sshd-auth` crashed 122 times on a
+/// fleet host with the shim loaded,
+/// `issues/2026-11-14-localsshd-test-fixture-starts-sshd-with-the-command-trace-shim-preloaded.org`).
+/// So the daemon is started with the marker, and the shim of a test process
+/// that runs under one leaves it out. Tests that want the shim on the remote
+/// side pass it through the session environment (`start_with_session_env`).
+fn sshd_command(sshd: &Path) -> Command {
+    let mut command = Command::new(sshd);
+    command.env(LEAVE_SESSION_MARKER, "1");
+    command
+}
+
 /// Resolve a program name to an absolute path by scanning `PATH` plus the
 /// common sbin directories where `sshd` typically lives.
 fn resolve_absolute(program: &str) -> Option<PathBuf> {
@@ -269,7 +291,7 @@ impl LocalSshd {
 
         // Start sshd in the foreground (-D) with our config, error logging to
         // stderr (-e). `-f` selects the config file.
-        let child = Command::new(sshd_binary())
+        let child = sshd_command(&sshd_binary())
             .arg("-D")
             .arg("-e")
             .arg("-f")
@@ -314,6 +336,13 @@ impl LocalSshd {
     /// The loopback port `sshd` is listening on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// PID of the listening `sshd` process. Every session it serves runs in
+    /// a process forked from it, on this host, so a test that must watch
+    /// what its "remote" side does can root a process-tree walk here.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// The username key auth is configured for (the current user).
@@ -413,4 +442,19 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod sshd_command_tests {
+    use super::*;
+
+    /// The daemon under test is started marked as outside the session.
+    #[test]
+    fn the_sshd_command_carries_the_leave_session_marker() {
+        let command = sshd_command(Path::new("/usr/sbin/sshd"));
+        let marked = command
+            .get_envs()
+            .any(|(key, value)| key == LEAVE_SESSION_MARKER && value.is_some_and(|v| v == "1"));
+        assert!(marked, "sshd must be started with {LEAVE_SESSION_MARKER}=1");
+    }
 }

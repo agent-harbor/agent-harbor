@@ -1,4 +1,4 @@
-<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL -->
+<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder -->
 
 ## `ah browser` — Profile-Bound Browser Scripting CLI
 
@@ -37,6 +37,10 @@ flows: search, open a listing, capture it, read its price and availability. It
 runs on a schedule and reports, per site, whether the flow passed, met a
 challenge or was blocked. A site that starts blocking is reported, not retried
 harder.
+
+The sites the suite covers and their read-only flows come from the installed
+site packs' health checks ([Extensions.md → Site packs](../Extensions.md#site-packs-site-areq1site-areq6)),
+plus any sites in the user's own suite configuration.
 
 #### BRW-AREQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
 
@@ -109,7 +113,7 @@ An instance created **explicitly** — `ah browser instance new`, or `--new` on 
 
 - **Commands act on the instance's page.** `run-script`, `screenshot`, `dom`, `eval` and `network` targeting the instance (by `--instance`, `AH_BROWSER_INSTANCE`, `attach`, or default resolution) send their script to the host, which runs it with `sessionEvalScript` on the page it keeps. Navigation, cookies, form state and anything a person did in the window carry over from one command to the next. `--url` is optional for the convenience commands: given, the command navigates first, as before; omitted, it acts on the current page without navigating. Without `--url` a command needs a durable instance; otherwise it fails before starting anything and says to pass `--url` or create one.
 - **Visibility is decided at spawn.** `--headed` shows the window on the operator's desktop (on Linux, on the display the host was started with). A per-page command that passes `--headed` for an instance created without it fails. The viewport is fixed at creation too (`instance new --viewport-size WxH`); a different `--viewport-size` on a later command is ignored with a warning.
-- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
+- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A script's `ah.requestHumanAttention` works as in a per-command run ([Handing the page to a person](#handing-the-page-to-a-person)): the command's request says it answers the host's own requests (`host_calls`), and the host then keeps that connection open both ways, forwarding each of the Electron host's requests and notifications to the command as a `{"host_call": …}` line and relaying the command's `{"host_reply": …}` answers back. The `ah browser` that sent the script raises the inbox request, pauses the reaper (as the pause's holder), records the measurements and withdraws an unfinished request at the end of its run; the host only relays. A command that goes away while a handoff is pending (killed, or past its `--timeout`) has the request rejected with `HANDOFF_CANCELLED`, which closes the view. An older host or an older `ah` on either side makes the call fail at once with `HANDOFF_UNAVAILABLE`. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
 - **Site modes.** The host opens the page with the profile's site modes and refuses a command whose reading of the profile's modes differs (`PROFILE_NOT_READY`): changed modes apply to a new instance, never silently to an old one.
 - **A window the person closed** is reopened (blank) on the next command, which gets a warning saying so.
 - **Teardown.** `instance kill` (SIGTERM to the host), idle reaping, and removal of the registration make the host shut Electron down and delete its state file; a host that dies abruptly takes Electron with it, because the automation host exits when its stdin closes. If Electron exits, the host removes the registration and exits.
@@ -168,11 +172,14 @@ ah browser instance kill     <ID|NAME>... | --all
 ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
 ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
                              [--limit N] [--output FILE]
+
+ah browser real-sites        [--site ID]... [--output-dir DIR] [--json]
 ```
 
 `handoffs` reads the measurements of past handoffs back (see
 [Handing the page to a person](#handing-the-page-to-a-person)); it drives no
-instance.
+instance. `real-sites` runs the live real-site suite over the operator's
+site list ([The real-site suite](#the-real-site-suite)).
 
 Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
 
@@ -432,6 +439,23 @@ declare const ah: {
    * handoff (`completed`), with an optional short note.
    */
   reportHandoffOutcome(completed: boolean, detail?: string): void;
+
+  /**
+   * Have the page's captcha solved: by the configured solver provider when
+   * the session may use one (see Solving a captcha), else by the person, to
+   * whom the page is handed as `requestHumanAttention` with kind `captcha`
+   * hands it. Resolves `{ via: 'solver', solution }` (the script puts the
+   * solution where the page expects it) or, once the person is done,
+   * `{ via: 'person', reason }`; rejects as `requestHumanAttention` does.
+   */
+  solveCaptcha(opts: {
+    type?: 'token' | 'image'; // default 'token'
+    site_key?: string; // the widget's site key (token captchas; required, 8 to 512 characters, must be on the page)
+    action?: string; // the widget's action, if it names one
+    image_selector?: string; // the <img> or <canvas> of an image captcha (required for 'image'); the host reads it
+    title?: string; // the handoff's title, if it goes to the person
+    expires_in_secs?: number; // the handoff's expiry, if it goes to the person
+  }): Promise<{ via: 'solver'; solution: string } | { via: 'person'; reason: string }>;
 };
 ```
 
@@ -439,7 +463,10 @@ declare const ah: {
 `HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
 (`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
 request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
-the calling `ah` does not answer handoff requests) or `INVALID_ARGUMENT`.
+the calling `ah` does not answer handoff requests), `HANDOFF_RATE_LIMITED`
+(inside an agent session, the session's bound of handoffs is reached, see
+[Bounds](#handing-the-page-to-a-person); nothing was raised) or
+`INVALID_ARGUMENT`.
 The script keeps its page through the wait, so after a resolve or a
 rejection it carries on with the same page. `--timeout` bounds the whole run,
 the person's turn included: give a script that may hand off a timeout long
@@ -456,21 +483,213 @@ How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
 2. The host asks the `ah browser` process (a JSON-RPC request over its stdio
    link, `requestHumanAttention`) to raise the request. `ah browser`
    publishes a notification through
-   [Notification Routing](../Notification-Routing.md) into the local daemon's
-   notification store (`AH_DAEMON_DB_PATH`, else the daemon's default
-   database): kind `AutomationCaptcha`, `AutomationTwoFactor`,
+   [Notification Routing](../Notification-Routing.md) into the local
+   daemon's notification store (`AH_DAEMON_DB_PATH`, else the daemon's
+   default database). Inside an agent session that `ah browser` is the
+   daemon's browser host, not the session's
+   ([From inside a sandbox](#handing-the-page-to-a-person), below): kind
+   `AutomationCaptcha`, `AutomationTwoFactor`,
    `AutomationLoginExpired` or `AutomationAttention`, addressed to the
    `operator` role of the organization (`AH_TENANT_ID`, else the default),
    with the view's URL in `payload.extras.visual_handoff_url`. It pauses the
    instance's idle reaper ([Automation-Session-Lifecycle § Pausing the reaper](../Automation-Session-Lifecycle.md#pausing-the-reaper)).
 3. The person opens the request, drives the page in the view, and says they
    are done (or decline) with the view's **Done** / **Decline** buttons, or by
-   answering the request (`POST /api/v1/notifications/{id}/respond`: a
-   `selection` of `decline` or a `boolean` `false` declines; any other
-   answer is done). Both end in the same recorded response.
-4. `ah browser` sees the response in the store, answers the host, the
-   view closes and the script's promise settles. If the run ends first
-   (timeout, error, killed), the request is withdrawn (`retracted`).
+   answering the request in the signed-in inbox
+   (`POST /api/v1/notifications/{id}/respond` with the person's UI
+   credential: a `selection` of `decline` or a `boolean` `false` declines;
+   any other answer is done). Both end in the same recorded response; nobody
+   else can answer ([Who can answer](#handing-the-page-to-a-person)).
+4. `ah browser` sees the response (in the store, or from the daemon),
+   answers the host, the view closes and the script's promise settles. If
+   the run ends first (timeout, error, killed), the request is withdrawn
+   (`retracted`).
+
+**From inside a sandbox.** Inside an agent session (`AH_SESSION_TOKEN` is
+set) `ah browser` runs no browser of its own. It never starts Electron, never
+reads the instance registry or the profile, and never opens the notification
+store; the session's sandbox may hide or refuse all of them, and a browser
+inside the sandbox would serve a remote view the agent controls. Every
+per-page command (`run-script`, `screenshot`, `dom`, `eval`, `network`)
+builds its script as outside a session and sends it, with the profile's
+name, to the daemon on the token-only session listener
+(`AH_DAEMON_SESSION_URL`), presenting the session's capability token. The
+daemon runs it in a **browser host** it starts itself, outside every
+sandbox: an `ah browser` helper (`ah browser internal-run`, started by `ah
+daemon` with the daemon's environment and database) that drives the profile
+exactly as a person's `ah browser` at the terminal does, with the profile's
+site modes, the script sandbox (Chromium's own sandbox on), the durable
+instance, the remote view and the handoff broker. The run's outcome streams
+back (NDJSON: keepalive lines while a person works, then the outcome);
+artifacts come back as bytes, and the session's `ah browser` writes them
+where it may write, inside its sandbox. A token without a listener fails
+the command rather than run anything locally.
+
+**Which launches get a session.** A session the daemon's executor launches
+gets its token from the executor. A sandboxed agent launched directly (`ah
+claude`, `ah codex`, … and `ah agent start` with the local sandbox) that is
+granted a browser profile (`--data-source browser-profile:<name>`, on every
+direct launcher) gets one from the daemon too: before the agent starts, the
+launcher, still outside the sandbox, asks the local daemon over its control
+socket (`MintBrowserSession`; the daemon is started as for a recorder, and
+answers only a peer it attests as unsandboxed) to start the launch's browser
+session. The daemon records it in memory (`crates/ah-rest-server/src/direct_sessions.rs`),
+never as a stored session (nothing launches, resumes or lists it), and
+answers the agent's environment: `AH_SESSION_TOKEN` (listing only the
+granted `browser-profile:` sources the configuration offers to agents),
+`AH_DAEMON_SESSION_URL`, `AH_DATA_SOURCE_GRANT` and `AH_SESSION_ID` (the
+launch's own id, or one the daemon chose). Both sandbox arms pass them to
+the agent as they pass an executor's. The session lives exactly as long as
+the launcher's control connection, which the launcher holds until its agent
+exits; a launcher that dies, or a daemon that restarts, ends it. An id the
+daemon already holds is refused, so a launch never takes over another
+session. A launch that already has a token (the executor's), or is granted
+no browser profile, asks for nothing; a daemon that cannot be reached or
+refuses leaves the agent without a session, and the launcher prints why.
+
+| Route (session listener, session token)      | What it does                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `POST /api/v1/browser-runs`                  | Run a script on the session's instance of a profile (created for the run, or `--new` to keep it) |
+| `POST /api/v1/browser-instances`             | Start the session's durable instance of a profile (`ah browser instance new`)                    |
+| `GET /api/v1/browser-instances`              | The session's instances (`ah browser instance list`)                                             |
+| `DELETE /api/v1/browser-instances/{profile}` | Stop the session's instance of a profile (`ah browser instance kill <profile>`)                  |
+| `GET /api/v1/browser-handoffs`               | The measurements of the handoffs raised for this session (`ah browser handoffs list`)            |
+| `POST /api/v1/browser-network`               | The launch narrows the session's browser network to none (`{"network":"none"}`); never widens    |
+
+The code is `crates/ah-rest-server/src/browser_hosts.rs` (routes,
+authorization) and `crates/ah-cli/src/browser_session.rs` (the session's
+client, the daemon's hosts, the helper).
+
+- **Which profiles a session may drive.** A browser profile is a data source
+  of [Sensitive-Data-Sources](../Sensitive-Data-Sources.md),
+  `browser-profile:<name>`, governed like the others ("Session
+  availability"): the user's or organization's configuration offers it to
+  agents (`[data-sources."browser-profile:<name>"] agent-access =
+"granted"`; a repository or workspace layer cannot), and the session's
+  launch grants it (its `data-sources`, `--data-source
+browser-profile:<name>`), which puts it in the session's capability token.
+  Each route that names a profile checks both at the time of the call;
+  otherwise `403` (audited as `browser_profile_refused`), and no browser
+  starts. Nothing is offered or granted by default. Only `agent-access`
+  applies to such a source; the profile's per-site modes are in its own
+  `metadata.json`.
+- **One session's instances.** A session's instance of a profile is the
+  registry entry named `ahs-<digest of the organization and session>-<profile>`;
+  the helper finds it by that exact name or creates it with it, never by the
+  default resolution, so a session never reaches another session's instance.
+  One alive instance per profile still holds: a profile in use by another
+  session or a person's instance is `409` (`PROFILE_BUSY`). `--instance`
+  does not apply inside a session (an instance is named by its profile), nor
+  do `instance info|attach|shell`. A run that creates the instance and is
+  not `--new` removes it afterwards, so the profile is free again.
+- **The session's end.** The instances a session keeps (`instance new`, a
+  `--new` run) are stopped when the session ends, and the handoffs they left
+  open withdrawn: the daemon remembers which sessions keep instances (also
+  across its own restart, in `browser-session-instances.json` beside its
+  database) and checks them every two seconds
+  (`ah_rest_server::browser_hosts::spawn_session_reaper`). A session ends when
+  its stored status is terminal, or, for a direct launch, when its launcher's
+  connection closes. A run is stopped as soon as its session ends, whether
+  or not its `ah browser` keeps the connection open: the route watches the
+  session every half second for the run's whole length, not only when the
+  call starts.
+- **The handoff.** The helper's broker raises the request into the store
+  itself, with the remote view its own Electron host started, and names the
+  session in the insert that creates it (`payload.extras.raised_by_session`,
+  from the session id the daemon gave the helper, never from the session).
+  A session cannot raise a handoff: there is no such route, so no session
+  can name a view, its own page or any other. A run whose session goes away
+  (ended, killed, or the connection closed) is stopped, and the open request
+  is withdrawn. The daemon registers each helper it starts
+  (`crates/ah-rest-server/src/handoff_hosts.rs`) with a random id and a
+  256-bit key given to that helper alone (`AH_BROWSER_HANDOFF_HOST_ID`,
+  `AH_BROWSER_HANDOFF_HOST_KEY`, taken out of the helper's environment
+  before it starts anything); the broker writes
+  `payload.extras.raised_by_host = { id, mac }`, the HMAC-SHA256 of the key
+  over the organization, the session and the view URL, in the insert. The
+  daemon's proxy of the view forwards only for a request whose attestation
+  verifies against a helper it is running now.
+- **What a daemon-hosted run cannot do.** `browser.setInputFiles` is refused
+  (`FILE_INPUT_REFUSED`): the helper reads with the daemon's rights, outside
+  the session's sandbox, so a path the script named would be a way out of
+  it. A profile the daemon's host does not have is never created. `--service`
+  without `--profile` is refused inside a session (discovery reads the
+  daemon's profiles directory).
+- **The session's network, no wider than its sandbox's.** A session whose
+  sandbox has no network (`--allow-network false`, the default) drives no
+  browser: `POST /api/v1/browser-runs` and `POST /api/v1/browser-instances`
+  are `403` (audited as `browser_network_refused`) and no helper starts, so
+  a session without the network never gains the web through the daemon. The
+  sandbox's no-network allowance (its model endpoints, [Local-Sandboxing-on-macOS](../Sandboxing/Local-Sandboxing-on-macOS.md) § 7.1)
+  is the agent's own model traffic, not a browsing allowlist, so the browser
+  gets none of it. A session with the network, or without a sandbox, gets
+  the public network only (the daemon reads the session's network from its
+  record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
+  `public` or `none`; absent or malformed in a daemon-hosted run, the host
+  allows none). The launch can run the sandbox with less network than the
+  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  egress allowlist restricts it to named hosts, which the browser's
+  `public`-or-`none` network cannot express, so it is none for the browser.
+  A direct launch passes that narrowed value when it asks for its session.
+  An `ah agent start` the daemon's executor launches holds the session's
+  token already: before its agent starts, whenever its sandbox gives the
+  browser no network (whatever its own `--allow-network` says, since the
+  daemon reads the stored request instead), it reports that
+  (`POST /api/v1/browser-network`, `{"network":"none"}`, audited as
+  `browser_network_narrowed`), and it does not start the agent when the
+  report is not recorded. The route only narrows (the token is also the
+  agent's; any other value is `400`, audited as
+  `browser_network_widen_refused`), and the daemon keeps a narrowing for the
+  session's lifetime, also across its own restart (in
+  `browser-session-networks.json` beside its database; a ledger it cannot
+  read stops the daemon rather than widen those sessions)
+  (`crates/ah-rest-server/src/browser_network.rs`). A browser instance or
+  run keeps the network it started with, so whenever a session's browser
+  network becomes none (a narrowing report, or a record that no longer
+  allows the network, as a resumed session's may), the instances the session
+  kept from an earlier turn are stopped, before the narrowing report is
+  answered (a report whose instances cannot be stopped fails, and the agent
+  does not start), its running runs are stopped by the same watch that stops
+  them at the session's end, and the reaper stops any it finds later
+  (`ah_rest_server::browser_hosts::stop_kept_instances`). No instance of a
+  session has more network than the session has now. The helper's Electron host routes every request of the
+  profile (HTTP, HTTPS, WebSockets, `browser.fetch`, page script, service
+  workers) through a filtering proxy of its own on loopback
+  (`session.setProxy` with `<-loopback>`, so loopback is not bypassed;
+  `electron-app/src/main/browser-automation/egress-proxy.ts`). The proxy
+  resolves each name once, checks every address, and connects only to an
+  address it checked, so a name that answers the check with a public address
+  and the connection with a local one (DNS rebinding) is refused. It refuses
+  loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
+  link-local, multicast, broadcast and reserved addresses, their
+  IPv4-mapped, compatible and NAT64 forms, and every address of this host's
+  own interfaces, unless the profile's own site modes name the site (an
+  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
+  the host; `default` does not count): an operator who means a profile for
+  an intranet or fixture site names it there, in the profile's
+  `metadata.json`, which no session can write. An entry names a whole
+  site: the site may be reached on any of its ports but the refused ones
+  below. Whatever the site modes say,
+  the daemon's own ports (its REST port, which takes the unauthenticated
+  single-user path on loopback, and its session listener;
+  `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
+  and every remote view's port are refused on a local address. A refused
+  request is a `network_refused` event; `browser.goto` and `browser.fetch`
+  reject with `NETWORK_REFUSED`. A navigation to any scheme but `http(s)`,
+  `ws(s)`, `data:`, `blob:` and `about:blank` (or a frame's inline document)
+  (`chrome-extension:`, `devtools:`, `file:`, …) is refused, and WebRTC
+  sends no UDP outside the proxy (`disable_non_proxied_udp`).
+- **Bounds.** A session has at most four browser calls running at once
+  (`429`, `TOO_MANY_RUNS`, beyond), and the daemon reads at most 64 MiB of a
+  helper's output. A session cannot flood the person's inbox with handoffs:
+  the daemon's browser host raises a handoff for a session only while the
+  session has fewer than four open and raised fewer than twelve in the last
+  hour (`ah_notification_routing::session_handoff::check_session_handoff_quota`,
+  the check and the insert serialized across the session's helpers by a
+  lock beside the store). Past the bound nothing is raised: the script's
+  `requestHumanAttention` rejects with `HANDOFF_RATE_LIMITED` and a message
+  naming the bound, the run records the handoff as `failed`, and the refusal
+  is audited (`ah_audit` event `handoff_rate_limited`).
 
 **Measurements.** Each handoff's measurements live in the request itself,
 `payload.extras.handoff`, written when the request is raised and updated as
@@ -495,32 +714,540 @@ JSON envelope carries each record in `events[]` as `{ "type": "handoff", … }`.
 `{ exported_at, sites: [{ site, handoffs, completed, mean_challenge_to_takeover_secs, person_minutes_total }], handoffs: [...] }`,
 and `--format csv` one RFC 4180 row per handoff.
 
-**Who can answer.** The remote view's server binds `127.0.0.1` only, accepts
-a request only when its `Host` header names that address and port (a page
-that rebinds its own name to loopback is refused), and serves only paths
-carrying the token; its WebSocket refuses a foreign `Origin`. The script is
-given neither the view's URL nor its token. The answer is still not
-authenticated as the person's: anything that can read the daemon's
-notification store or reach its `/respond` as the same OS user — an agent
-with a shell, or a script that escapes its `node:vm` context
-(`issues/2026-11-13-a-run-script-script-reaches-the-electron-hosts-node-process-through-its-injected-globals.org`)
-— can answer the request or press Done in the view, and the measurements
-then count it as the person's. The view's URL (with its token) is kept in the
-request's `payload.extras.visual_handoff_url`; it is dead once the handoff
-ends, as the server stops with it.
+**Who can answer.** Only the person completes or declines a handoff: the
+measurements count the person's time, and the agent resumes on their word.
+A handoff request is published **person-answered**
+(`payload.extras.answer_by = "person"`, in the insert that creates it), and
+it is answered in exactly two ways:
 
-**Not yet.** The view cannot be reached from another machine (it is
-loopback-only; the daemon's proxy does not carry it). The WebUI inbox card
-does not show the measurements (they are in the request's
-`payload.extras.handoff`, which no WebUI view renders). A handoff request
-is a Notification Routing notification, not a session inbox item, so `ah inbox
-list` does not show it; on the command line only `ah browser handoffs list`
-does.
-A script sent to a durable instance
-([The durable host and its page](#the-durable-host-and-its-page)) cannot hand
-off yet: the host's IPC does not carry the Electron host's requests back to
-the calling `ah`, so `ah.requestHumanAttention` rejects at once with
-`HANDOFF_UNAVAILABLE`. Handoffs work in per-command runs.
+- **The remote view's Done / Decline.** The view's server binds `127.0.0.1`
+  only, accepts a request only when its `Host` header names that address and
+  port (a page that rebinds its own name to loopback is refused), serves only
+  paths carrying its 256-bit token, and its WebSocket refuses a foreign
+  `Origin`. `ah browser` records a press relayed from the view as the
+  person's answer. The person reaches the view either at its loopback URL
+  (on the machine that runs it) or through the daemon, from wherever the
+  daemon or its WebUI is reachable: `GET /api/v1/notifications/{id}/remote-view`
+  serves the control page and `…/remote-view/ws` relays its WebSocket
+  (`crates/ah-rest-server/src/handoff_view_proxy.rs`). The daemon admits a
+  request there only with the person's UI credential (below), only for a
+  `Host` it answers to (an IP literal, `localhost`, the host of its
+  configured public base URL or canonical origin, or one listed in
+  `AH_DAEMON_ALLOWED_HOSTS`; another is `421`, the DNS-rebinding defence),
+  only without a foreign `Origin`, and only for an open person-answered
+  request whose view URL is a remote view's loopback URL and which one of
+  the daemon's running browser helpers raised (`raised_by_host`, above;
+  a request inserted any other way, such as through the loopback
+  `POST /api/v1/notifications`, is `404`); it then forwards to that
+  `127.0.0.1` port and token alone. The page is served under the daemon's
+  own Content-Security-Policy: `sandbox allow-scripts` (an opaque origin, so
+  no script of the page ever runs in the daemon's origin), the view's script
+  nonce, `connect-src` this host only, `frame-ancestors 'none'`. Its
+  WebSocket therefore presents `Origin: null` and no cookie: the page
+  carries a one-time ticket the daemon issued with it (`<meta
+name="ah-view-ticket">`, sixty seconds, one socket, that notification
+  only), which the socket presents (`?ticket=`); a client that is not a
+  browser (the desktop app) may instead present the person's credential and
+  this host's own `Origin`. The view's token never reaches the person's
+  browser. The
+  signed-in WebUI lists the open handoffs
+  (`GET /api/v1/notifications?recipient_role=operator`) and links each to
+  this page.
+- **The inbox, signed in as the person.** `POST /api/v1/notifications/{id}/respond`
+  accepts an answer to a person-answered request only with the person's UI
+  credential: the desktop app's `AhUiToken`, or the WebUI's session cookie on
+  a request the WebUI itself made (`Sec-Fetch-Site: same-origin`), the
+  credentials of
+  [Sensitive-Data-Sources § Daemon authentication as implemented](../Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5),
+  which the daemon mints only for an attested, unsandboxed Agent Harbor
+  process. No credential, an agent's session or SDK token, an invalid UI
+  token, or the cookie on a cross-site request is refused (`403`) and
+  audited (`ah_audit` event `person_answer_refused`), and the request stays
+  open. A multi-tenant deployment defines no person credential for handoffs
+  and refuses every such answer.
+
+What the person's answer is bound to: the view's URL is the handoff's
+secret. It goes to the script's host and to the person's delivery
+(`payload.extras.visual_handoff_url` of the request), and nowhere else: the
+script never sees it, the daemon's notification reads (`GET
+/api/v1/notifications[/{id}]`) replace it with a placeholder for every caller
+without the person's credential, every sink other than the WebUI inbox (a
+chat session, a webhook, email, SMS: none is authenticated as the person)
+receives the request with the placeholder and a pointer to the signed-in
+inbox, `POST /api/v1/notifications/{id}/reassign` (which moves the request's
+deliveries and returns it) is refused (`403`, audited as
+`person_answer_reassign_refused`) without the person's credential, and so is
+`POST /api/v1/notifications/{id}/acknowledge` (which closes a delivery,
+audited as `person_answer_acknowledge_refused`); a route, which a local
+caller may write on a single-user daemon, never takes the request out of
+the person's inbox: the router delivers it to the inbox whatever the routes
+select, and a sink a route adds gets the placeholder;
+`ah browser` redacts the token from every
+line it logs (the Electron host's JSON-RPC lines are traced at `trace` level;
+they appear as `/handoff/<redacted>`), and it leaves the store when the
+handoff ends, when its view stops working anyway. Every answer the person
+gives writes a proof into the request (`payload.extras.person_answer`: the
+SHA-256 of a domain separator, the request's id and the view URL; with
+`via` = `inbox` or `remote_view` and the responder `ui:<credential digest
+prefix>`, never the secret). `ah browser` accepts an answer only when that
+proof matches its own copy of the URL. An answer recorded through the
+notification library without the person's path (`record_response`, what any
+other `ah` command or an inline sink would use) is refused before it is
+written; a row written into the store around the library carries no valid
+proof, and the handoff then ends `failed` with the refusal in its record
+(`answer_refused`), the script's promise rejecting with
+`HANDOFF_UNAVAILABLE`, so it is never counted as the person's.
+
+**Threat model.** Agent Harbor runs agents in a sandbox
+([Sensitive-Data-Sources § The sandbox removes every other path](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)):
+the daemon's database is hidden from it, it reaches the daemon only through
+its session capability token, and it cannot mint a UI credential. Defended,
+for such an agent and for the script:
+
+| Agent-side channel                                                     | Outcome                                                                                                                                                                              |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The script (`run-script`): `browser.*`, `ah.*`, the realm it runs in   | No answer call, no Node.js, no network of its own; no files in a session's run (the daemon's host refuses `browser.setInputFiles`) ([Sandboxing and safety](#sandboxing-and-safety)) |
+| The daemon's `/respond` without the person's credential                | Refused and audited; the request stays open                                                                                                                                          |
+| Reading the view URL from the daemon                                   | Placeholder in its place                                                                                                                                                             |
+| Routing or reassigning the request to a sink it reads                  | Non-inbox sinks get the placeholder; `/reassign` without the person's credential is refused                                                                                          |
+| Routing it away from the inbox, or acknowledging it there              | The inbox delivery stays whatever the routes say; `/acknowledge` without the person's credential is refused                                                                          |
+| The notification routes with its session or SDK token                  | Refused on both daemon ports (session token by the data-auth layer, SDK token by the SDK route allowlist)                                                                            |
+| Raising a handoff of its own through the daemon, with a page it serves | Not a route: only the daemon's browser host raises a handoff, with the view it started (`POST /api/v1/browser-handoffs` is `405`)                                                    |
+| Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
+| Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
+| The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
+| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless the profile's site modes name the site; the daemon's ports, DevTools and the views never                                        |
+| A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
+| A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
+| Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
+| `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`), per-run page and durable instance alike: the host reads outside the session's sandbox                                                                |
+| `ah browser instance info\|attach\|shell` inside a session             | Refused before reading anything: they read the host's instance registry and would hand out a host shell                                                                              |
+| Flooding the person's inbox with handoffs                              | At most four open and twelve an hour per session; past that `HANDOFF_RATE_LIMITED`, nothing raised, audited                                                                          |
+| Claiming the captcha capability, or spending past the solver's cap     | The daemon's browser host reads the session's own grant from the daemon's database, by the session id the daemon gave it; the cap is checked and reserved under a lock               |
+| Having another site's captcha solved under a site's grant              | The page URL is the host's; the site key must be on the page and the image is read from it by the host; no solution is handed back once the page left its site                       |
+| Its browser reaching a network its launch's sandbox does not           | The launch reports a narrowed network before the agent starts; the route never widens                                                                                                |
+| The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
+| A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
+| The view without its token                                             | `404`                                                                                                                                                                                |
+| `ah browser`'s logs and output, at any log level                       | Token redacted                                                                                                                                                                       |
+
+Not defended: a process of the same OS user **outside** a sandbox (an agent
+launched with the sandbox off, or anything else the user runs) can read the
+daemon's database while the handoff is open, take the view URL and answer as
+the person, as it can read anything else the user can; Agent Harbor does not
+defend against such a process anywhere. A script run by such an unsandboxed
+`ah browser` can do the same through `browser.setInputFiles`, which reads
+any file the host process can. Nor is a process that can debug the
+`ah browser` process or its Electron host (`ptrace`, `task_for_pid`), which
+hold the URL and the broker key in memory while the handoff is open; nor a
+same-user process outside a sandbox that writes the routes or the store
+around the daemon.
+
+Nor is a person who picks a file in a native file chooser a page opens in
+a daemon-hosted run: the chooser appears on the desktop of the daemon's host,
+and the file goes to the page only if a person there chooses it.
+
+**Where the person sees a handoff.** The person's inbox is Notification
+Routing's: the signed-in WebUI's dashboard lists the open handoffs
+(`GET /api/v1/notifications?recipient_role=operator&open=true&kind=<the
+four handoff kinds>`) with their timings (requested and how long it has
+waited, when the person took over and after how long, the person's time so
+far), and the handoffs that ended in the last day with their final timings
+(the person's time, how it ended, whether the flow completed;
+`webui/shared/src/components/inbox/BrowserHandoffCard.tsx`). `ah inbox list`
+lists the open handoffs after the selector's items
+([CLI/inbox.md](../CLI/inbox.md#ah-inbox-list)); `ah browser handoffs
+list|export` reads every handoff's measurements.
+
+**Limits as built.** A direct launch's browser session lives in the
+daemon's memory: a daemon that restarts while the launch runs ends it, and
+the agent's later `ah browser` calls are refused (`401`) for the rest of the
+launch. Inside a session `browser.setInputFiles` is refused rather than
+given the files the session itself may read, and `instance info|attach|shell`
+are refused (a session's instances are named by profile and listed with
+`instance list`). The daemon's proxy of the view admits the hosts listed
+above; a deployment reached under another name lists it in
+`AH_DAEMON_ALLOWED_HOSTS`.
+
+### Solving a captcha
+
+How the captcha half of BRW-AREQ3 is met. A script calls
+`ah.solveCaptcha(opts)` where it would call `ah.requestHumanAttention` with
+kind `captcha`. The Electron host sends the `ah browser` that runs the
+browser a `solveCaptcha` host request (the stdio link the handoff uses; the
+host is told it may, `hostRequests`, and an `ah` that does not list it gets
+none: the page goes to the person). That `ah browser` runs outside every
+sandbox; for an agent session it is the daemon's browser host (`ah browser
+internal-run`), which the daemon starts with the session's id, so a session
+cannot claim anyone's grant, its own included, by what it sends. It decides,
+in this order, and the first check that fails sends the page to the person
+(the answer's `reason`), audited (`ah_audit` event `captcha_solve_refused`):
+
+1. **The site's mode** (`site_mode`). Only a site in mode `agent` is given to
+   a solver. An `operator-only` site's page is never loaded in the first
+   place; a `read-only` site is not solved either, because a solve is an
+   outward step taken to act on the site.
+2. **An agent session** (`no_session`). A person's `ah browser` at the
+   terminal has no session and so no grant: the person solves it.
+3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+   of the user's or organization's configuration
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
+   none is configured by default. Its secret is a vault service credential
+   (`credential = "vault:<name>"`), read with the daemon's vault, never from
+   the repository or the configuration file.
+4. **The captcha capability** (`no_capability`, `cancel_window`). The
+   session's own `solve_captcha` grant in force (a workspace default the
+   session has not been given yet becomes one first, as for any granted step)
+   ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)),
+   whose `sites` limit, if any, names the page's host, read from the daemon's
+   database (`ah_rest_server::handlers::session_capabilities::reserve_captcha_cover`).
+   The attempt is recorded as a use of the grant, with an entry in its audit
+   trail, and each outcome (solved and its cost, failed, the cap reached) is
+   added to that trail. A grant with a cancel window does not cover a solve:
+   a captcha expires in minutes and the page waits on it, so it cannot wait
+   out a window; a grant meant for captchas sets `cancelWindowSeconds: 0`
+   (the solve is then not announced in the inbox, and still audited). A
+   grant with amount caps does not cover a solve either: a captcha states no
+   amount before the provider answers; the provider's monthly cap bounds the
+   spend.
+5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
+   month (UTC) plus `max-cost-per-solve-minor` must not pass
+   `monthly-cap-minor`. The check and the reservation of that amount are one
+   step under an exclusive lock on the spend ledger beside the daemon's
+   database (`browser-captcha-spend.json`, owner-only, per provider and
+   currency, per month), so concurrent runs cannot overshoot; a ledger that
+   cannot be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`.
+
+**What goes to the provider is the page's.** The Electron host, not the
+script, gives the page URL (the top-level page's). A token captcha's
+`site_key` must be on the page: in the URL of the page or of one of its
+frames (the widget frames of the common services carry their key), or the
+whole value of an attribute of an element of the top-level document
+(a `data-site-key` attribute and the like); otherwise the page goes to the person
+(`site_key_not_on_page`) and the provider is not asked. An image captcha's
+image is read by the host from the `<img>` or `<canvas>` the script names
+(`image_selector`; a script cannot pass an image), and one it cannot read
+(missing, not loaded, cross-origin) goes to the person
+(`image_not_on_page`). The probes run in an isolated world, so no page
+script, the run's own `browser.evaluate` included, can replace the DOM
+methods they call; the DOM itself is shared, so they bind the request to
+what the page holds, not to who put it there. A token is bound to its site
+by the captcha service itself, which serves a key only on the domains its
+owner listed, for the page URL the provider is given. A solution comes back
+only while the top-level page is still on the site it was asked for; a page
+that left it meanwhile goes to the person (`page_changed`), and the cost
+stays counted. Each attempt's audit names the site key.
+
+Then the provider is called once (`captcha_solve_attempted`); the cost it
+reports replaces the reservation (`captcha_solved`, with the cost). A
+provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
+sends the page to the person; the cost it reports is counted, and when it
+reports none (a timeout, a broken connection) the whole reservation stays
+counted, as it does when the run ends mid-solve: the ledger errs on the side
+of spending less. The secret and the solution are never logged; the script
+receives the solution, nothing else does.
+
+**The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
+Harbor ships; a service with another API sits behind a small bridge that
+speaks this one). One request per solve, never redirected (the secret goes
+to the configured URL only):
+
+```http
+POST <url>
+Authorization: Bearer <secret>          (when `credential` is set)
+Content-Type: application/json
+
+{ "type": "token" | "image", "site": "<page host>", "page_url": "<origin and path>",
+  "site_key": "…", "action": "…", "image_base64": "…" }
+```
+
+A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
+(`cost_minor` in the configured currency); any other is a failure,
+`{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
+1 MiB, or without both fields, is a failure. The code is
+`crates/ah-cli/src/browser_captcha.rs` (the provider interface
+`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+
+### The real-site suite
+
+`ah browser real-sites` is the live suite of BRW-AREQ1: it runs a read-only
+flow against each site of a list the operator writes, and reports per site
+whether the flow passed, met a challenge or was blocked. The list is the
+operator's, never the repository's; the suite is opt-in and **never runs in
+CI**.
+
+```text
+ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites schedule install --every <DUR> | remove | status
+ah browser real-sites sign-in --site ID [--timeout SECS]   # a console: the person signs in once
+just browser-real-sites [ARGS...]      # builds ah, then runs the command above
+```
+
+**Where the site list comes from.** A TOML file named
+`browser-real-sites.toml` in the user's configuration. The first of these
+that exists is used:
+
+1. `$AH_HOME/browser-real-sites.toml` when `AH_HOME` is set (and then only
+   that path);
+2. the directory of the user configuration file
+   ([Configuration.md](../Configuration.md), `AH_USER_CONFIG_LOCATION` and
+   `user-config-location` included): on macOS by default
+   `~/Library/Application Support/agent-harbor/`, on Linux
+   `~/.config/agent-harbor/`;
+3. `$XDG_CONFIG_HOME/agent-harbor/` (or `~/.config/agent-harbor/`).
+
+The configuration file itself may be read-only (a Nix-managed symlink); only
+its directory needs to hold the suite file. With no file the command fails
+and lists the paths it looked at; there is no default list and no repository
+fallback. A suite file, or a report directory, inside a git work tree is
+refused; a relative `--output-dir` is resolved against the current directory
+and through symbolic links first.
+
+**When it refuses to run.** With `CI` or `GITHUB_ACTIONS` set to anything
+non-empty, and inside an agent session (`AH_SESSION_TOKEN`): the suite loads
+live third-party sites and is the operator's, run by hand or from the
+operator's own schedule ([On a schedule](#on-a-schedule)). No CI recipe or
+workflow runs it.
+
+**The file.**
+
+```toml
+[defaults]                 # values a site may override
+query = "server memory"    # a neutral search term
+results = 3                # result pages to open (1-10)
+retries = 1                # retries of a blocked site (0-3; default 1)
+timeout_secs = 300         # per attempt (10-300: the host runs a script 5 min at most)
+
+[pacing]                   # person-like pauses, uniform in [min, max]
+min_delay_ms = 4000        # between page loads, and between sites
+max_delay_ms = 12000
+retry_delay_ms = 60000     # before a retry, plus up to 50% jitter
+settle_ms = 1500           # after a page's DOM is ready, before it is read
+
+[[sites]]
+id = "shop-a"                      # a-z, 0-9, '-'; names the profile and report
+class = "dealer-shop"              # dealer-shop | classifieds | server-auction | hosting-console
+start_url = "https://shop.example/"
+mode = "read-only"                 # read-only | agent: the site's profile mode
+# site = "shop.example"            # default: start_url's host without "www."
+# search_url = "https://shop.example/search?q={query}"   # else the start page's GET form
+# result_link_pattern = "/product/"                       # a JavaScript regex on path+query
+# result_link_selector = "main a[href]"
+# listing_selector = ".product-detail"                    # present only on a listing page
+# price_selector = ".product-detail .price"               # its text (or content) holds a digit
+# availability_selector = ".product-detail .stock"
+# listings_on_results = true        # the results page holds the listings (needs listing_selector)
+# sign_in_url = "https://shop.example/login"              # for `sign-in` only (a console)
+# query, results, retries, timeout_secs as in [defaults]
+```
+
+Unknown keys are refused, as is `mode = "operator-only"` (the suite would
+load a site agents may not use).
+
+**The flow.** One `ah browser run-script` per attempt, on a fresh durable
+instance of the site's own persistent profile `real-sites-<id>` (created on
+first use; its cookies persist between runs, its instance is stopped after
+each attempt). Its steps, with a paced pause before each after the first:
+
+1. load `start_url`;
+2. search: load `search_url` with the URL-encoded query, or, without it, the
+   URL the start page's first GET form with a text field would submit (its
+   action, hidden fields and the query), loaded with `goto`; a POST form is
+   never used, nor a GET form with a password field, a GET form whose action
+   is one of the pages step 3 leaves out (a sign-in or newsletter form), or
+   any form of a start page that is itself such a page (a redirect to a
+   sign-in page);
+3. collect the results page's same-site links (in the main content first),
+   leaving out sign-in, account, cart, checkout, messaging and similar
+   pages, and load the first `results` of them;
+4. on each result page, decide whether it is a **listing**, and if so
+   capture it and read whether its price and availability are readable
+   (below).
+
+Every step is a `browser.goto` (a GET). The flow never clicks, types,
+submits a form, signs in, accepts a banner or sends a message. As defence in
+depth the profile's `siteModes` are `{ "default": "read-only", "sites": [{
+"site": <site>, "mode": <mode> }] }`, so the Electron host refuses any unsafe
+request the pages themselves send ([Site modes](#site-modes)).
+
+**Listings.** A configured `listing_selector` is waited for (up to 10 s)
+on each page before it is judged, as a catalog may draw its listings by
+script, and a configured `price_selector` is given the same time to hold a
+digit; a selected element's text is its `content` attribute, else its
+text, else, for a web component, its open shadow root's text. With `listings_on_results`, the results page itself is the listing
+(a catalog or auction list with no page per listing): it is read and
+captured as listing `0`, and no result link is opened. Otherwise a result
+page is a listing when, in this order: the site's
+`listing_selector` matches on it; it carries schema.org `Product` (or
+`ProductGroup`, `IndividualProduct`, `Vehicle`), `Offer` or `AggregateOffer`
+markup, as JSON-LD or microdata; or it was reached through a link that
+matched the site's `result_link_pattern`. Its price is readable when
+`price_selector` finds an element whose text (or `content`) holds a digit,
+else when its schema.org offer has a `price`, `lowPrice`, `highPrice` or a
+`priceSpecification.price` (or microdata `itemprop=price`, or an Open Graph
+`product:price:amount`); its availability is readable when
+`availability_selector` finds an element with text, else when the offer has
+an `availability` (or microdata `itemprop=availability`). The availability
+is also normalized to a token: `in_stock`, `out_of_stock`, `limited`,
+`preorder`, `backorder` or `unknown` (schema.org's
+[ItemAvailability](https://schema.org/ItemAvailability) names first, then
+common shop words).
+
+**Consoles.** A `hosting-console` site's pages are behind a sign-in, and the
+suite never signs in: a page that redirects to a sign-in page (by its path:
+`login`, `signin`, `sso`, `auth`, …) when the URL loaded was not one ends
+the flow with `error` / `sign_in_required`, not retried. The operator signs
+the site's suite profile `real-sites-<id>` in once with
+`ah browser real-sites sign-in --site <id>`: it loads the site's
+`sign_in_url` (a GET) and hands the page to the person with
+`ah.requestHumanAttention` (kind `login_expired`; the inbox request and the
+remote view of [Handing the page to a person](#handing-the-page-to-a-person)).
+While the page waits on the person, and only there, the site's own
+`siteModes` entry (`read-only`) counts as `agent`, so the sign-in form the
+person submits through the remote view may post; the script itself only
+loads the page and waits. The widening is never written anywhere:
+
+- the profile's `metadata.json` keeps the configured modes throughout; the
+  sign-in writes only those, once, before it starts;
+- the sign-in runs its script in an Electron host it starts itself for the
+  run (never a durable instance's host, which other commands reach) and
+  tells it, over that host's stdio link, which site to widen
+  (`sessionEvalScript` option `personSignIn`). The host accepts it only for
+  an explicit `read-only` entry of the profile's modes, applies it only to
+  requests the run's own windows send while its `ah.requestHumanAttention`
+  waits, and drops it when the handoff settles and when the run ends. The
+  page loads read-only, and a request no window owns (a service worker's)
+  is never widened;
+- `ah browser run-script` has no flag for it, a script cannot set its run's
+  options (an unknown `ah.requestHumanAttention` option is dropped), and a
+  durable instance's host refuses an eval that names it, so no agent
+  script can ask for it;
+- every other `ah browser` command on the profile, at any moment during or
+  after the sign-in, reads the configured modes and runs under them, and a
+  sign-in that is killed or crashes leaves nothing widened.
+
+A profile that an earlier version's sign-in left widened on disk with its
+`realSitesSignInPending` record (process id and start time, and the
+`siteModes` to put back) is still put right: the next `ah browser` command
+on the profile, the next suite run or the next sign-in finds a record whose
+process is gone and restores the recorded modes (all read-only when the
+record is unreadable) before anything drives the profile.
+
+It succeeds when the page has left the sign-in page; the person
+has `--timeout` (60-300 s, the host's limit on a script) less 30 s. The session
+cookie must outlive the browser (a persistent cookie, as consoles' "stay
+signed in" sets), since each suite attempt starts a fresh instance of the
+profile. The suite then reads the signed-in console pages with GETs only,
+like any other site. The hermetic test
+`real_site_suite_console_class_after_person_login` (`crates/ah-cli/tests/browser_handoff.rs`)
+drives a fixture console this way;
+`real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode`
+(same file) holds the sign-in's page load at the fixture and runs an agent
+script on the profile meanwhile: its post is refused;
+`real_site_sign_in_killed_mid_window_leaves_the_site_read_only` kills a
+sign-in in that window and shows that an agent script on the profile then
+cannot post; `an_agent_handoff_cannot_ask_for_the_sign_in_widening` shows
+that a script's own handoff, whatever options it passes, does not let the
+person's form post. No real console is signed in by a test.
+
+**Captures.** Each listing is captured as `listing-<index>.png` (a viewport
+screenshot) and `listing-<index>.json` (its title, URL, price text,
+availability text and token) in the run's capture directory,
+`<capture dir>/<site id>/attempt-<n>/`. The capture directory is
+`--capture-dir`, by default `browser-real-sites/captures/<UTC time>/` beside
+the reports directory (under `$AH_HOME`, or the local data directory). It is
+refused inside a git work tree and inside the report directory, so a report
+directory can be shared whole while the captures stay private. Its
+directories are `0700` and its files `0600`. The report counts captures; it
+never names or quotes them.
+
+**Classification**, at the first step that is not an ordinary page:
+
+| Outcome     | When                                                                                                                                                                                                                                                                                   | `reason`                                                                                                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `challenge` | a visible captcha widget (not an invisible, score-only one), or a bot-check interstitial; or a consent overlay where the flow finds no search form or no result links (never clicked)                                                                                                  | `captcha`, `interstitial`, `consent_wall`                                                                                                                                                   |
+| `block`     | HTTP `403` or `429`, an access-denied page, or a connection that is refused, reset or closed without a response (Chromium's error page)                                                                                                                                                | `http_403`, `http_429`, `access_denied_page`, `connection_refused`, `connection_failed`                                                                                                     |
+| `pass`      | every step loaded an ordinary page, and at least one opened page was a listing whose price and availability were both readable                                                                                                                                                         | none                                                                                                                                                                                        |
+| `error`     | the flow could not be judged: another `4xx`/`5xx`, no search form, no result links, a timeout, a refused request; or no opened page was a listing, or none read both its price and its availability, or a configured selector the page rejects, or a page redirected to a sign-in page | `http_<status>`, `no_get_search_form`, `no_result_links`, `timeout`, `site_mode_refused`, `no_listing_found`, `price_or_availability_unreadable`, `invalid_selector`, `sign_in_required`, … |
+
+`connection_failed` is a load that reached no response page: the automation
+host's error page does not name the network error, so a refusal and, say, a
+name that does not resolve read the same. A challenge is recorded, never
+handed off or solved, and never retried. A
+`block` (or `error`) is retried at most `retries` times after
+`retry_delay_ms`, then the suite moves on to the next site; an `error` whose
+flow ran to its end and judged the listings (`no_listing_found`,
+`price_or_availability_unreadable`, `invalid_selector`, `sign_in_required`) is not retried, as
+another attempt would load the same pages to the same end.
+
+**The report.** In `--output-dir`, by default
+`$AH_HOME/browser-real-sites/reports/<UTC time>/` when `AH_HOME` is set,
+otherwise `<local data dir>/agent-harbor/browser-real-sites/reports/<UTC
+time>/` (`~/Library/Application Support/…` on macOS, `~/.local/share/…` on
+Linux), mode `0700`: `report.json` (the run), `sites/<id>.json` (one site)
+and `summary.txt` (a line per site). A site's report holds its class, mode,
+site host, outcome and reason, and per attempt the start time, wall time,
+exit status and, per step, its kind (`start`, `search`, `result`), HTTP
+status, milliseconds, the title's length and whether a consent overlay was
+seen. It never holds page content: no result URL, no title, no text, no
+listing's price or seller; result links are counted (`results_found`,
+`results_opened`). Per attempt, `listings` holds one entry per listing
+opened: its result `index`, `detected_by` (`selector`, `schema_org`,
+`pattern`), `price_readable` and `availability_readable` (booleans),
+`price_via` and `availability_via` (`selector`, `schema_org`), the
+`availability` token and `captured`; `captures` counts the listings whose
+screenshot and snapshot are both on disk. The price itself and the
+availability text are only in the capture. The run-script's own diagnostics, which may quote URLs,
+are discarded.
+
+The command prints the summary (or, with `--json`, the report), the report
+and capture directories on stderr, and exits
+`0` when every site was classified, `3` when a site's outcome is `error` (the
+report is still written). The code is
+`crates/ah-cli/src/browser_real_sites.rs` and its flow script
+`browser_real_sites_flow.js`; the hermetic tests are
+`crates/ah-cli/tests/browser_real_sites.rs` (loopback fixture sites).
+
+#### On a schedule
+
+`ah browser real-sites schedule install --every <DUR>` (a number and `m`,
+`h` or `d`, from `1h` to `30d`) installs a per-user recurring run of
+`ah browser real-sites`. Agent Harbor's [scheduled tasks](../Scheduled-Tasks.md)
+fire an agent task or a delegated agent's inbound message, not a local
+command, and the suite refuses to run inside an agent session, so the
+schedule is the platform's per-user supervisor:
+
+- macOS: the LaunchAgent
+  `~/Library/LaunchAgents/com.agent-harbor.browser-real-sites.plist`
+  (`StartInterval`, `RunAtLoad` false), loaded with
+  `launchctl bootstrap gui/<uid>`;
+- Linux: `~/.config/systemd/user/agent-harbor-browser-real-sites.{service,timer}`
+  (`$XDG_CONFIG_HOME` honoured; `OnActiveSec` and `OnUnitActiveSec` of the
+  interval, up to ten minutes of jitter), enabled with
+  `systemctl --user enable --now`.
+
+The job runs the `ah` binary that installed it (or `--ah-bin`) in the
+directory `install` ran in (or `--working-dir`), where a development
+checkout's Electron host is found, with `AH_HOME`,
+`AH_USER_CONFIG_LOCATION`, `XDG_CONFIG_HOME`, `AGENT_BROWSER_PROFILES_DIR`,
+`AH_ELECTRON_PATH` and `PATH` carried over when set; its output goes to
+`browser-real-sites/schedule.log` in the suite's data directory. Installing
+replaces an earlier schedule, never runs the suite at once, and never touches
+the suite file. A replaced systemd timer is restarted, so it re-arms with the
+new interval; a replaced LaunchAgent's `launchctl bootstrap` is retried with
+a bounded backoff while it fails with `EIO` (5) right after the `bootout` of
+the old job. When the new schedule still cannot be loaded, the previous
+unit files are written back and loaded again, and `install` fails saying
+whether that worked, so a failed replacement never leaves the operator
+without the schedule they had; it is refused under CI and inside an agent session, as the
+suite is. Nothing installs it by default. `schedule remove` unloads and
+deletes it; `schedule status [--json]` shows whether it is installed, its
+interval and whether the supervisor has it loaded.
+
+With `_AH_TEST_HOME` set (tests), the unit files go to that home and the
+supervisor tool is not run unless `AH_REAL_SITES_SCHEDULER_TOOL` names a
+stand-in, so a test never loads anything into the real launchd or systemd.
 
 ### Profile resolution semantics
 
@@ -577,7 +1304,66 @@ The `artifacts[]` paths are relative to `--output-dir` (`run-script`) or to the 
 
 ### Sandboxing and safety
 
-The injected `browser` global runs in the Electron renderer alongside the page. The user script does **not** get direct Node.js access; it cannot `require('fs')`, spawn processes, or escape to the host. Side effects flow only through the `browser.*` methods. This matches [Computer-Use › Capability Discovery](../Computer-Use/Computer-Use.md#capability-discovery) for `ah desktop`.
+A `run-script` script (and the scripts behind `screenshot`, `dom`, `eval` and
+`network`) runs in a **sandboxed renderer process of its own**, not in the
+Electron host's Node.js process and not in the page. For each run the host
+opens a fresh hidden window with Chromium's sandbox on, context isolation on,
+no Node.js integration and no preload, on an in-memory session reserved for
+scripts, and destroys it when the run ends (returned, threw, timed out or
+killed). The script's realm holds only web-platform built-ins and the four
+globals the host defines there: `browser`, `ah`, `console` and a small
+`Buffer` (a `Uint8Array` with `alloc`, `from`, `concat`, `isBuffer`,
+`byteLength` and `toString` for `utf8`, `base64` and `hex`). These are stubs
+created inside the sandbox; no object, function, prototype or error of the
+host process is ever placed in it. So the script has no `process`, `require`
+or `module`, and no host constructor to reach them through
+(`Buffer.constructor`, a method's `.constructor`, a prototype walk, a thrown
+error, a promise or its value, `this` in a callback).
+
+- **What crosses.** Each `browser.*` / `ah.*` call is sent to the host as JSON
+  (a function passed to `evaluate` or `evaluatePopup` as its source text),
+  checked against the fixed list of methods above, and answered with JSON
+  that the stub turns back into a value or an `Error` (`code`, `message`,
+  `refusal`, `cause`) of the script's own realm. A message the host cannot
+  parse ends the run with `INTERNAL`; a method outside the list is refused
+  with `INVALID_ARGUMENT`. The script's return value must be
+  JSON-serializable (`EVAL_ERROR` otherwise).
+- **No network of its own.** The scripts' session cancels every request and
+  denies every permission, the page has a `connect-src 'none'` policy, and
+  the window cannot navigate or open windows. WebRTC, which neither governs,
+  is held to the window's `disable_non_proxied_udp` policy (no UDP) and to the
+  session's proxy, a dead end, so its ICE (STUN, TURN over TCP) reaches
+  nothing either. `fetch`, `WebSocket` or
+  `XMLHttpRequest` in the script reach nothing, so it cannot talk to the
+  local daemon, a remote view or any site directly. Network access is the
+  page's, through `browser.goto`, `browser.fetch` and the page itself, under
+  the profile's [site modes](#site-modes).
+- **What the methods still give.** The boundary narrows the script to the
+  `browser.*` and `ah.*` methods; it does not make them harmless.
+  `browser.evaluate` runs code in the page (itself a sandboxed renderer with
+  no Node.js), with the page's cookies and origin. `browser.cookies` reads
+  the profile's cookies. `browser.setInputFiles` is a deliberate **file-read
+  capability**: the host reads the absolute paths it is given (any regular
+  file the host process's user can read, up to 50 MiB per call) and puts
+  their bytes in the page, where `browser.evaluate` can read them back. An
+  agent that may not read a file must not be given `ah browser` outside its
+  own sandbox, which decides what the host process can read
+  ([Sensitive-Data-Sources § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required), "The sandbox removes every other path").
+  Inside an agent session the host is the daemon's, outside the session's
+  sandbox, so it refuses `browser.setInputFiles` (`FILE_INPUT_REFUSED`)
+  ([From inside a sandbox](#handing-the-page-to-a-person)).
+- **Why a separate process.** Node.js documents that `node:vm` "is not a
+  security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
+  `node:vm` beside host objects reached the host's `process` through any
+  injected function's `constructor`. A sandboxed renderer is a process
+  boundary that Chromium's sandbox confines
+  (<https://www.electronjs.org/docs/latest/tutorial/sandbox>). `ShadowRealm` is
+  not shipped in the Electron this host pins, and a `utilityProcess` is a full
+  Node.js process.
+- **Test backends.** `AH_BROWSER_SCRIPT_BACKEND=local|playwright` (test
+  fixtures only) do not run scripts in this sandbox.
+
+This matches [Computer-Use › Capability Discovery](../Computer-Use/Computer-Use.md#capability-discovery) for `ah desktop`.
 
 The Electron host enforces a per-invocation maximum:
 
@@ -609,6 +1395,7 @@ profile's pages; they do not restrict the person's own use of the profile
   | `ah ask --browser chromium` and the sign-in check on that engine, the browser voice turn (`--browser-profile`, or a `--profile-dir` inside a profile) | agent     | refused: the real Chromium they launch cannot enforce the modes, so a profile that restricts any site is not driven (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`), as the `local` and `playwright` backends refuse it |
   | the forwarding-setup window with `--browser-profile` (`setupBrowserOpen`)                                                                             | agent     | the playbook only loads its settings origins and only acts on its settings and dialog origins; the session is refused unless each of them and the start URL is an `agent` site (`read-only` too, because the playbook writes)    |
   | the `awaitLogin` sign-in window                                                                                                                       | person    | none: the person signs in, possibly through sites agents may not use                                                                                                                                                             |
+  | `ah browser real-sites sign-in` while its handoff waits on the person                                                                                 | person    | the site's own `read-only` entry counts as `agent` for the run's own windows only, in memory ([Consoles](#the-real-site-suite)); everything else is bound                                                                        |
   | `ah browser-profiles login` (a system Chromium the person drives), the person's own browsing of the profile                                           | person    | none                                                                                                                                                                                                                             |
 
   In the forwarding-setup window the person also signs in; pages the person
@@ -633,7 +1420,17 @@ profile's pages; they do not restrict the person's own use of the profile
   navigation, `window.open` popups, subresources, the page's own
   `fetch`/XHR/beacons, WebSockets and `browser.fetch`. `browser.goto`,
   `browser.fetch` and the start URL are also checked before any request is
-  made, so a refused site is never contacted. A navigation of any frame,
+  made, so a refused site is never contacted. `browser.fetch` is checked
+  against the init the page sends: the host copies the script's `init` into
+  a null-prototype object of the known `RequestInit` members (`method`,
+  `headers`, `body`, `mode`, `credentials`, `cache`, `redirect`, `referrer`,
+  `referrerPolicy`, `integrity`, `keepalive`), each of its type, and hands it
+  to the page as JSON data, never as object-literal source, so a key such as
+  `"__proto__"` cannot change the method the page sends. Any other member, or
+  a value of the wrong type, rejects with `INVALID_ARGUMENT` before anything
+  is sent; a method-override header (`X-HTTP-Method-Override`,
+  `X-HTTP-Method`, `X-Method-Override`) is checked as the method it names
+  (`electron-app/src/main/browser-automation/page-fetch.ts`). A navigation of any frame,
   each of its redirects and a `window.open` popup are also refused before
   they start (Electron's `will-frame-navigate`, `will-redirect` and window-open
   handler), because a service worker the site registered in the persistent

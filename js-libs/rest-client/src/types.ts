@@ -713,7 +713,80 @@ export type SessionStatus =
    * `stopped`, which now means only a deliberate stop; neither ends the
    * session (`specs/Session-Activity-States.md`, NI-OD5).
    */
-  | 'interrupted';
+  | 'interrupted'
+  /**
+   * A hard spend circuit-breaker paused the session; a budget approval resumes
+   * it. Not terminal. Its pause metadata is a `BudgetPauseState`
+   * (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+   */
+  | 'paused_by_budget';
+
+/**
+ * The pause metadata of a `paused_by_budget` session. Amounts are the unit's
+ * integer: microdollars for `usd`, tokens for `tokens`.
+ */
+export interface BudgetPauseState {
+  trippedAtMs: number;
+  scope: string;
+  window: string;
+  unit: string;
+  limitValue: number;
+  spentValue: number;
+  suggestedTopUp: number;
+}
+
+/**
+ * The body of `POST /api/v1/sessions/{id}/approve-budget` and
+ * `POST /api/v1/tasks/{taskId}/approve-budget`
+ * (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+ * `amount` is microdollars for `usd`, tokens for `tokens`; `add` raises the
+ * tripped ceiling by it, `set` makes it the new ceiling.
+ */
+export interface ApproveBudgetRequest {
+  unit: 'usd' | 'tokens';
+  mode: 'add' | 'set';
+  amount: number;
+  reason?: string;
+}
+
+/** One session an approval resumed. */
+export interface BudgetResumedSession {
+  sessionId: string;
+  status: SessionStatus;
+  woken: boolean;
+  detail?: string;
+}
+
+/** The answer of a recorded budget approval. */
+export interface ApproveBudgetResponse {
+  overrideId: string;
+  scope: string;
+  window: string;
+  unit: string;
+  delta: number;
+  newLimit: number;
+  spent: number;
+  approvedBy: string;
+  resumed: BudgetResumedSession[];
+}
+
+/** The next role of the `spend.approve` escalation chain. */
+export interface SpendNextApprover {
+  role: string;
+  people: string[];
+}
+
+/**
+ * The body of a refused approval: `spend_approval_forbidden` or
+ * `spend_envelope_exceeded` (403), `not_paused_by_budget`,
+ * `spend_approval_ambiguous`, `spend_pause_already_approved` or
+ * `session_paused_by_budget` (409), `spend_top_up_invalid` (422).
+ */
+export interface SpendApprovalErrorBody {
+  error: string;
+  detail: string;
+  nextApprover?: SpendNextApprover;
+}
 
 /**
  * Starting-point selection mode exposed by REST sessions.
@@ -1144,7 +1217,8 @@ export type InboxItemKind =
   | 'permission_gate'
   | 'login_request'
   | 'approval_request'
-  | 'async_feedback';
+  | 'async_feedback'
+  | 'budget_approval_required';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1188,6 +1262,15 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /** The budget approval of a `budget_approval_required` item. */
+  budget?: {
+    pause: BudgetPauseState;
+    campaignId?: string;
+    /** Every session paused on the cap, earliest first. */
+    pausedSessions: string[];
+    /** Seconds left at `generatedAt` before the prompt cache expires. */
+    cacheExpiresInSecs?: number;
+  };
   /**
    * The connected server the item lives on, on a daemon that merges its
    * fleet's inboxes; absent for the daemon's own items. With `id`, it
@@ -7356,6 +7439,12 @@ export interface UserPreferences {
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */
   voice_preferences?: UserVoicePreferences;
+  /**
+   * The WebUI's **Show real cost** choice (WPAR-AREQ1): the cost and spending-rate
+   * chips show the real figure when `true` and the API-equivalent one when `false`.
+   * Unset reads as `true`.
+   */
+  show_real_cost?: boolean;
 }
 
 /**
@@ -8487,6 +8576,84 @@ export interface DowngradeParticipantRequest {
 }
 
 // =============================================================================
+// Account picker items (specs/REST-Service/API.md § Account Picker Items;
+// specs/Credentials-Management.md § Account picker, ACCP-AREQ1)
+// Mirrors crates/ah-rest-api-contract/src/account_picker.rs (camelCase wire
+// form). A client lists what the endpoint answers, in the order it answers,
+// and states no reason or figure of its own.
+// =============================================================================
+
+/** Query of `GET /api/v1/account-picker`. */
+export interface AccountPickerQuery {
+  /** The agent type whose accounts are listed (`claude`, `codex`, ...). Required. */
+  agent: string;
+  /** The session being switched (its repository policy applies). */
+  sessionId?: string;
+  /** For a launch with no session yet: the repository whose LLM policy applies. */
+  repo?: string;
+}
+
+/** One automatic-selection strategy the serving component offers. */
+export interface AccountPickerStrategy {
+  /** The name requests carry (`balanced`, `highest-limit`, `round-robin`). */
+  name: string;
+  /** The title the picker shows (`Balanced (default)`). */
+  title: string;
+  /** One line saying what the strategy does. */
+  description: string;
+  /** Whether this is the default strategy. */
+  default: boolean;
+}
+
+/** The binding window of an account: the one with the least remaining share. */
+export interface AccountPickerHeadroom {
+  /** The window (`5h`, `weekly`, `daily`, `monthly`). */
+  window: string;
+  /** The remaining share of the window, 0 to 1. */
+  remainingFraction: number;
+}
+
+/** Why an account is listed but cannot be chosen. */
+export type AccountPickerDisabledReason = 'limited' | 'policy' | 'current' | 'unavailable';
+
+/** The reason an account is listed but cannot be chosen. */
+export interface AccountPickerDisabled {
+  reason: AccountPickerDisabledReason;
+  /** The reason in words, as a client shows it. */
+  message: string;
+  /** For `limited`: when the limit resets (Unix ms). */
+  untilMs?: number;
+}
+
+/** One account of the agent, as the picker lists it. */
+export interface AccountPickerAccount {
+  /** The registry name. */
+  account: string;
+  plan: string | null;
+  /** `subscription`, `api_key`, `issued_token`; `null` when the facts state none. */
+  authMode: string | null;
+  /** Whether it is the session's account now (`sessionId` only). */
+  current: boolean;
+  /** The binding window and its remaining share; `null` with no reading. */
+  headroom: AccountPickerHeadroom | null;
+  /** When the binding window resets (Unix ms); `null` when unknown. */
+  resetsAtMs: number | null;
+  /** `null` for an account the operator can choose. */
+  disabled: AccountPickerDisabled | null;
+}
+
+/** The answer of `GET /api/v1/account-picker`. */
+export interface AccountPickerItems {
+  agent: string;
+  /** Whether the session (`sessionId`) was launched with a named account. */
+  pinned: boolean;
+  /** The strategies on offer, the default first. */
+  strategies: AccountPickerStrategy[];
+  /** Every account of the agent the caller may see, in the account limits order. */
+  accounts: AccountPickerAccount[];
+}
+
+// =============================================================================
 // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
 // Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
 // form). The enumerated values are strings in the store's spellings, so a
@@ -8627,6 +8794,32 @@ export interface AccountSubscriptionView {
   raw_tier?: string;
   /** The surfaces one subscription entitles, when observed. */
   surfaces?: string[];
+}
+
+/**
+ * One priced plan of an account, for one model class (`GET
+ * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
+ * a bare `max` priced as Claude Max by default; every surface shows it.
+ */
+export interface PlanWorthRow {
+  account_id: string;
+  plan: string;
+  assumed_tier: boolean;
+  model_class: string;
+  window: string;
+  plan_price_usd_month: number;
+  k_usd: number;
+  k_interval_90_usd: [number, number];
+  state: 'prior' | 'blended' | 'measured';
+  observations: number;
+  worth_month_usd: number;
+  worth_per_dollar: number | null;
+}
+
+/** The plan-worth listing with the time it was computed. */
+export interface PlanWorthList {
+  now_ms: number;
+  rows: PlanWorthRow[];
 }
 
 export interface AccountLimits {
@@ -9533,6 +9726,166 @@ export interface WorkspaceTemplateCatalogResponse {
   problems: string[];
 }
 
+// =============================================================================
+// Department Connector catalog
+// (`GET /api/v1/extensions?category=saas-connector|department-preset`)
+// =============================================================================
+
+/** One `write_gated_tools` rule of a connector policy. */
+export interface ConnectorWriteGatedToolNode {
+  tool: string;
+  /** `spend.approve`, `publication.approve` or `legal.approve` */
+  approvalCategory: string;
+  /** The argument path of the amount checked against spend envelopes */
+  amountField?: string;
+  /** The workspace-relative directory proposal artifacts are written to */
+  artifactDir: string;
+}
+
+/** A `saas-connector` Extension's `[connector_policy]`, as written. */
+export interface ConnectorPolicyNode {
+  /** `finance`, `marketing`, `legal`, `ops`, … */
+  department: string;
+  allowedEgressHosts: string[];
+  shieldPatterns: string[];
+  readOnlyTools: string[];
+  writeGatedTools: ConnectorWriteGatedToolNode[];
+  /** `*` forbids every tool that is not read-only */
+  forbiddenTools: string[];
+}
+
+/** The `--mode` the connector server is started with. */
+export interface ConnectorAccessModeNode {
+  /** `read-only` or `write-gated`; absent when the option has no default */
+  default?: string;
+  /** The option key when the mode is selectable; absent when fixed */
+  option?: string;
+  /** The selectable modes, or the one fixed mode */
+  values: string[];
+}
+
+/** A `saas-connector` or `department-preset` Extension. */
+export interface ConnectorCatalogExtension {
+  name: string;
+  title?: string;
+  version: string;
+  description: string;
+  categories: string[];
+  source: 'built-in' | 'installed';
+  /** A preset's members, in declaration order */
+  dependsOn: string[];
+  /** Present for a `saas-connector` */
+  connectorPolicy?: ConnectorPolicyNode;
+  accessMode?: ConnectorAccessModeNode;
+}
+
+/** `GET /api/v1/extensions?category=saas-connector|department-preset`. */
+export interface ConnectorCatalogResponse {
+  extensions: ConnectorCatalogExtension[];
+  /** One line per Extension whose manifest could not be read */
+  problems: string[];
+}
+
+// =============================================================================
+// Write-gated connector tool proposals (`GET /api/v1/proposals[/{id}]`).
+// The server's `Proposal` is snake_case on the wire.
+// =============================================================================
+
+/** A proposal's decision state. */
+export type ConnectorProposalStatus = 'pending' | 'approved' | 'rejected';
+
+/** One level of a proposal's approval route. */
+export interface ConnectorProposalRoutedLevel {
+  role: string;
+  people: string[];
+  /** Those whose spend envelope covers the amount */
+  covering: string[];
+  role_covers?: boolean;
+}
+
+/** Where a proposal was routed. */
+export interface ConnectorProposalRouting {
+  category: string;
+  amount_usd?: number;
+  chain: string[];
+  levels: ConnectorProposalRoutedLevel[];
+  /** Index into `levels` approvers were notified at */
+  notify_level?: number;
+  /** `unrestricted`, `routed`, `envelope_exhausted` or `no_approver` */
+  outcome: string;
+}
+
+/** The decision, once made. */
+export interface ConnectorProposalDecision {
+  subject: string;
+  person?: string;
+  at: string;
+  note?: string;
+}
+
+/** An over-envelope approval attempt that was escalated. */
+export interface ConnectorProposalEscalation {
+  from_subject: string;
+  from_person?: string;
+  to_role?: string;
+  at: string;
+}
+
+/** The receipt of an ended execution. */
+export interface ConnectorProposalReceipt {
+  /** `effect_performed`, `execution_failed` or `dispatch_failed` */
+  outcome: string;
+  idempotency_key: string;
+  status?: number;
+  response: unknown;
+  at: string;
+  attempts: number;
+}
+
+/** Where an approved proposal's effect stands. */
+export interface ConnectorProposalExecution {
+  /** `not_started`, `executing`, `executed`, `failed` or `ambiguous` */
+  state: string;
+  receipt?: ConnectorProposalReceipt;
+  retryable?: boolean;
+  reason?: string;
+}
+
+/** A held write-gated tool call. */
+export interface ConnectorProposal {
+  /** `prop_<ULID>` */
+  id: string;
+  extension: string;
+  department: string;
+  tool: string;
+  approval_category: string;
+  /** The exact tool-call arguments that run on approval */
+  arguments: unknown;
+  amount_usd?: number;
+  session_id?: string;
+  artifact_path: string;
+  summary: string;
+  supporting_documents: string[];
+  created_at: string;
+  routing: ConnectorProposalRouting;
+  status: ConnectorProposalStatus;
+  decision?: ConnectorProposalDecision;
+  escalations: ConnectorProposalEscalation[];
+  execution: ConnectorProposalExecution;
+}
+
+/** `GET /api/v1/proposals`. */
+export interface ConnectorProposalListResponse {
+  /** Oldest first */
+  proposals: ConnectorProposal[];
+}
+
+/** The filters of `GET /api/v1/proposals`. */
+export interface ConnectorProposalListQuery {
+  department?: string;
+  status?: ConnectorProposalStatus;
+}
+
 /**
  * Body of `POST /api/v1/workspaces/{id}/template`: the server-side
  * `ah workspace init --template [--set k=v] [--with c] [--dry-run]`. It names
@@ -9669,6 +10022,29 @@ export interface ApprovalPendingGrant {
   capability: string;
   /** When the step runs unless cancelled (ISO 8601). */
   runsAt: string;
+  /**
+   * The grants that cover the further categories the request requires (the
+   * `sign` grant of a lease); omitted when there are none.
+   */
+  alsoGrantIds?: string[];
+}
+
+/**
+ * How the person's step on a request's surface is known to be done: their
+ * confirmation (approving the request), or a confirmation page Agent Harbor
+ * verifies by reading the surface's address.
+ */
+export type ApprovalCompletion =
+  | { kind: 'person_confirms' }
+  | { kind: 'page_url_starts_with'; url: string };
+
+/** The live page an approval request carries, prepared up to the person's step. It is not recorded. */
+export interface ApprovalSurface {
+  /** The page the surface opens on (http or https). */
+  url: string;
+  completion: ApprovalCompletion;
+  /** The id of the vault payment method Agent Harbor fills the payment from; never its details. */
+  paymentMethod?: string;
 }
 
 /** An approval request as `GET /api/v1/approval-requests` serves it. */
@@ -9682,11 +10058,17 @@ export interface ApprovalRequest {
   taskId?: string;
   sessionId?: string;
   requestedBy?: string;
+  surface?: ApprovalSurface;
   createdAt: string;
   completedAt?: string;
   expiresAt?: string;
   decision?: ApprovalDecisionRecord;
   coveredBy?: string;
+  /**
+   * The grants that covered the further categories the request required (the
+   * `sign` grant of a lease), when no person had to; omitted when there are none.
+   */
+  alsoCoveredBy?: string[];
   pendingGrant?: ApprovalPendingGrant;
   audit: ApprovalAuditEntry[];
   links: { self: string; decision: string; withdraw: string };
@@ -9705,4 +10087,475 @@ export interface ApprovalDecisionRequest {
   editedText?: string;
   /** Required for a rejection. */
   reason?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+// FBAL-AREQ9). These mirror `crates/ah-rest-api-contract/src/compute_orders.rs`.
+// An order is raised as an approval request needing `spend.approve`, and
+// `legal.approve` too for a contract, a lease or a colocation.
+// ---------------------------------------------------------------------------
+
+/** How a recommendation adds compute. Every kind but `buy` is a contract. */
+export type AcquisitionKind = 'buy' | 'colocate' | 'lease';
+
+/** Who the order is placed with. */
+export interface Vendor {
+  name: string;
+  /** The vendor's site (a host name, e.g. `shop.vendor.example.test`). */
+  site: string;
+}
+
+/** What an executor bought by an order line reports when it enrolls. */
+export interface ExecutorExpectation {
+  os?: string;
+  arch?: string;
+  minCpuCores?: number;
+  minMemoryGib?: number;
+}
+
+/** One line an acquisition review recommends. */
+export interface RecommendedLine {
+  description: string;
+  quantity: number;
+  /** Unit price in minor units of the recommendation's currency. */
+  unitPriceMinor: number;
+  /** Where the price was read. */
+  priceSource: string;
+  /** When the price was read (`YYYY-MM-DD`). */
+  priceAsOf: string;
+  /** The machine the line adds, when it adds one. */
+  expect?: ExecutorExpectation;
+}
+
+/** An acquisition review's recommendation to buy, colocate or lease compute. */
+export interface AcquisitionRecommendation {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  /** ISO 4217 code in capitals. */
+  currency: string;
+  lines: RecommendedLine[];
+  /** A purchase that also signs a contract (needs `legal.approve`). */
+  contract?: boolean;
+  /** The checkout page prepared up to the payment. */
+  checkoutUrl?: string;
+  /** The vault payment method id the payment is filled from. */
+  paymentMethod?: string;
+  /** The order-confirmation page; spend-only orders with a checkout page only. */
+  confirmationUrl?: string;
+}
+
+/** One line of a prepared order. */
+export interface OrderLine {
+  description: string;
+  quantity: number;
+  unitPriceMinor: number;
+  lineTotalMinor: number;
+  priceSource: string;
+  priceAsOf: string;
+  expect?: ExecutorExpectation;
+}
+
+/** An executor that enrolled for a line of an order. */
+export interface EnrollmentMatch {
+  executorId: string;
+  /** The zero-based index of the order line it counts for. */
+  line: number;
+  at: string;
+}
+
+/** Whether the machines an order bought have enrolled. */
+export interface OrderVerification {
+  matches?: EnrollmentMatch[];
+  /** Set once every machine line has all its executors. */
+  verifiedAt?: string;
+}
+
+/** The order an approval request carries. */
+export interface PreparedOrder {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  currency: string;
+  lines: OrderLine[];
+  totalMinor: number;
+  /** Delivery details from the organization's acquisition document. */
+  delivery?: ApprovalDetail[];
+  /** Hosting details from the organization's acquisition document. */
+  hosting?: ApprovalDetail[];
+  /** The acquisition document's file name. */
+  document: string;
+  expiresAt: string;
+  /** The categories a person needs (`spend.approve`, and `legal.approve`). */
+  requires: string[];
+  verification?: OrderVerification;
+}
+
+/** Body of `POST /api/v1/compute-orders`. */
+export interface CreateComputeOrder {
+  recommendation: AcquisitionRecommendation;
+  /** When the order lapses (ISO 8601, in the future). */
+  expiresAt: string;
+  sessionId?: string;
+  taskId?: string;
+}
+
+/** A compute order as `POST /api/v1/compute-orders` and `GET /api/v1/compute-orders/{id}` serve it. */
+export interface ComputeOrder {
+  request: ApprovalRequest;
+  order: PreparedOrder;
+}
+
+// =============================================================================
+// Session usage summary (specs/REST-Service/API.md § Session Usage Summary and
+// § The usage-summary stream; specs/WebUI-PRD.md WPAR-AREQ1, WPAR-AREQ2)
+// Mirrors crates/ah-rest-api-contract/src/usage_summary.rs and the
+// `SessionUsage*` schemas of public-repo/api/openapi.json (camelCase wire form;
+// `tests/usage-summary-types.test.ts` fails when a field is added to or removed
+// from one side only). Dollars are integer millionths of a dollar. The server
+// computes every figure; a client renders what the summary carries.
+// =============================================================================
+
+/** The SSE event name of a frame that carries a complete {@link SessionUsageSummary}. */
+export const USAGE_SUMMARY_SSE_EVENT = 'summary';
+
+/** The SSE event name of the frame that ends the stream of a finished session. */
+export const USAGE_SUMMARY_END_SSE_EVENT = 'end';
+
+/** One row of a cost breakdown (by model, role or account). */
+export interface SessionUsageCostRow {
+  /** The model, role or account the row groups by. */
+  key: string;
+  /** The group's API-equivalent cost, millionths of a dollar. */
+  apiEquivalentMicroUsd: number;
+  /** The group's real cost, millionths of a dollar. */
+  realMicroUsd: number;
+  /** The group's requests. */
+  requests: number;
+}
+
+/** The cost of the earlier sessions a resumed conversation continues, with this session's. */
+export interface SessionUsageLineage {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  /** How many earlier sessions it covers. */
+  sessions: number;
+  /** Some earlier session's cost could not be read: the total is at least this. */
+  partial: boolean;
+}
+
+/** The API-equivalent cost by token kind, millionths of a dollar. */
+export interface SessionUsageCostByKind {
+  uncachedInput: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  cacheWriteDefault: number;
+  output: number;
+  webSearch: number;
+}
+
+/** How many requests have each real-cost basis. */
+export interface SessionUsageCostByBasis {
+  apiKey: number;
+  planWithoutEstimate: number;
+  unknown: number;
+}
+
+/** The session's cost in both figures, and the cost popup's breakdowns. */
+export interface SessionUsageCost {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  /** The `~` mark: the real figure is the API-equivalent one for some requests. */
+  realApproximate: boolean;
+  requestsWithoutReal: number;
+  providerReportedMicroUsd: number;
+  lineage?: SessionUsageLineage;
+  byModel: SessionUsageCostRow[];
+  byRole: SessionUsageCostRow[];
+  byAccount: SessionUsageCostRow[];
+  byKind: SessionUsageCostByKind;
+  byBasis: SessionUsageCostByBasis;
+}
+
+/** The rate over the session's life, one bucket per minute, oldest first. */
+export interface SessionUsageRateHistory {
+  apiEquivalentMicroUsdPerHour: number[];
+  realMicroUsdPerHour: number[];
+}
+
+/** The spending rate at `asOfMs`. */
+export interface SessionUsageRate {
+  /** The trailing window the rate is the cost of, minutes. */
+  windowMinutes: number;
+  apiEquivalentMicroUsdPerHour: number;
+  realMicroUsdPerHour: number;
+  history: SessionUsageRateHistory;
+}
+
+/** A model's context window and where it came from. */
+export interface SessionUsageContextWindow {
+  tokens: number;
+  /** `record`, `catalog`, `one-million-variant` or `default`. */
+  source: string;
+}
+
+/** One compaction with the occupancy before and after it. */
+export interface SessionUsageCompaction {
+  requestId: string;
+  completedAtMs: number;
+  /** Omitted when no main request completed before it. */
+  beforePercent?: number;
+  /** Omitted until a main request has completed after it. */
+  afterPercent?: number;
+}
+
+/** The context occupancy of the last measurable main request. */
+export interface SessionUsageContext {
+  requestId: string;
+  model: string;
+  /** Whole percent of the window, at most 100: the `N` of `N% ctx`. */
+  percent: number;
+  tokens: number;
+  window: SessionUsageContextWindow;
+  estimated: boolean;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWrite5mTokens: number;
+  cacheWrite1hTokens: number;
+  cacheWriteDefaultTokens: number;
+  outputTokens: number;
+  compactions: SessionUsageCompaction[];
+}
+
+/**
+ * A session's cost, spending rate and context occupancy
+ * (`GET /api/v1/sessions/{id}/usage-summary`, and each `summary` frame of its
+ * `/stream`).
+ */
+export interface SessionUsageSummary {
+  sessionId: string;
+  /** When the summary was computed, Unix milliseconds. */
+  asOfMs: number;
+  /** `false` means a client shows no cost or context chip. */
+  usageSource: boolean;
+  requests: number;
+  partial: boolean;
+  estimated: boolean;
+  unpricedRequests: number;
+  priceTableVersion: string;
+  cost: SessionUsageCost;
+  rate: SessionUsageRate;
+  /** Absent before the first measurable main request. */
+  context?: SessionUsageContext;
+}
+
+/** The data of the `end` frame of the usage-summary stream. */
+export interface UsageSummaryEnd {
+  reason: string;
+}
+
+/** What a usage-summary stream reports to its consumer. */
+export interface UsageSummaryStreamHandlers {
+  /** A `summary` frame: the whole state, replacing any earlier one. */
+  onSummary: (summary: SessionUsageSummary) => void;
+  /** The `end` frame: the session ended and the server closed the stream. */
+  onEnd?: (end: UsageSummaryEnd) => void;
+  /** The connection broke; the browser reconnects by itself unless the stream is closed. */
+  onError?: (closed: boolean) => void;
+}
+
+// =============================================================================
+// Context breakdown (specs/REST-Service/API.md § Context Breakdown;
+// specs/LLM-Request-Capture.md LRC-AREQ4; specs/WebUI-PRD.md WPAR-AREQ2)
+// Mirrors crates/ah-rest-api-contract/src/context_breakdown.rs and the
+// `ContextBreakdown*` schemas of public-repo/api/openapi.json (camelCase wire
+// form; `tests/context-breakdown.test.ts` fails when a field is added to or
+// removed from one side only). The component that holds the request's plaintext
+// computes every count; a client renders what the answer carries and never
+// counts, scales or prices anything itself.
+// =============================================================================
+
+/** The effective context window of the answer. */
+export interface ContextBreakdownWindow {
+  tokens: number;
+  /** `record`, `catalog` or `default`. */
+  source: string;
+}
+
+/** A token count. */
+export interface ContextBreakdownTokens {
+  tokens: number;
+}
+
+/** The tokenizer that produced the counts. */
+export type ContextBreakdownCountingMethod = 'tiktoken' | 'claude-legacy-bpe' | 'estimated';
+
+/** Why counts are estimates. */
+export type ContextBreakdownCountingReason =
+  | 'ok'
+  | 'proportional'
+  | 'no_tokenizer'
+  | 'unsupported_model'
+  | 'budget';
+
+/** How the counts were made. */
+export interface ContextBreakdownCounting {
+  method: ContextBreakdownCountingMethod;
+  /** Whether the counts are estimates (true for every method but `tiktoken`). */
+  estimated: boolean;
+  reason: ContextBreakdownCountingReason;
+  scale: number;
+}
+
+/** The four kinds of part of a prompt, in the order the answer lists them. */
+export type ContextBreakdownPartKind = 'system' | 'tools' | 'memory' | 'messages';
+
+/** One part of the prompt. */
+export interface ContextBreakdownPart {
+  kind: ContextBreakdownPartKind;
+  tokens: number;
+  estimated: boolean;
+}
+
+/** The tools part divided by source (`built-in`, or `mcp__<server>`). */
+export interface ContextBreakdownToolSet {
+  label: string;
+  tokens: number;
+  tools: number;
+}
+
+/** A one-based, inclusive range of lines. */
+export interface ContextBreakdownLineRange {
+  start: number;
+  end: number;
+}
+
+/** A file still in the context. */
+export interface ContextBreakdownFile {
+  path: string;
+  tokens: number;
+  /** Sorted, merged ranges; `null` or absent when the lines are unknown. */
+  ranges?: ContextBreakdownLineRange[] | null;
+  /** Whether more ranges existed than are listed. */
+  rangesTruncated?: boolean;
+  /** `read`, `edit`, `write`, `search`, `list`, `patch`, `mention`, `memory`. */
+  access: string[];
+  calls: number;
+  estimated: boolean;
+}
+
+/** The files the 200-entry or size bound left out. */
+export interface ContextBreakdownFilesOmitted {
+  count: number;
+  tokens: number;
+}
+
+/** The tool results no extractor attributes to a file. */
+export interface ContextBreakdownOtherToolResults {
+  tokens: number;
+  count: number;
+}
+
+/** One of the largest tool results or attachments, named by what it is and where, never by content. */
+export type ContextBreakdownLargestItem =
+  | { kind: 'toolResult'; tool: string; turn: number; tokens: number; estimated: boolean }
+  | { kind: 'attachment'; mediaType: string; turn: number; tokens: number; estimated: boolean };
+
+/** The cache lifetime in use. */
+export type ContextBreakdownCacheLifetime = '5m' | '1h' | 'default' | 'unknown';
+
+/** The request's cache shares and the state of its cache entry at the moment of the answer. */
+export interface ContextBreakdownCache {
+  readTokens: number;
+  write5mTokens: number;
+  write1hTokens: number;
+  writeDefaultTokens: number;
+  uncachedTokens: number;
+  lifetime: ContextBreakdownCacheLifetime;
+  /** The time left at `answeredAtMs`, a duration; absent when the lifetime is unknown. */
+  expiresInMs?: number;
+  expired: boolean;
+}
+
+/** What the cost was priced against. */
+export interface ContextBreakdownPriceBasis {
+  tableVersion: string;
+  model: string;
+}
+
+/** The context breakdown of one request (`GET /api/v1/sessions/{id}/context-breakdown`). */
+export interface ContextBreakdown {
+  sessionId: string;
+  requestId: string;
+  model: string;
+  /** When this answer was made, Unix ms, the holder's clock. */
+  answeredAtMs: number;
+  /** When the parts were counted. */
+  computedAtMs: number;
+  window: ContextBreakdownWindow;
+  prompt: ContextBreakdownTokens;
+  output: ContextBreakdownTokens;
+  counting: ContextBreakdownCounting;
+  parts: ContextBreakdownPart[];
+  toolSets: ContextBreakdownToolSet[];
+  /** At most 200, by descending tokens. */
+  files: ContextBreakdownFile[];
+  filesOmitted: ContextBreakdownFilesOmitted;
+  otherToolResults: ContextBreakdownOtherToolResults;
+  /** At most 10. */
+  largestItems: ContextBreakdownLargestItem[];
+  cache: ContextBreakdownCache;
+  /** Millionths of a dollar; absent, never 0, for an unpriced model. */
+  costIfColdMicroUsd?: number;
+  priceBasis?: ContextBreakdownPriceBasis;
+}
+
+/** The `code` of a context-breakdown error. */
+export type ContextBreakdownErrorCode =
+  | 'invalid_request_id'
+  | 'unauthorized'
+  | 'session_not_found'
+  | 'request_superseded'
+  | 'body_unavailable'
+  | 'unparseable_body'
+  | 'too_many_requests'
+  | 'holder_error'
+  | 'holder_unreachable'
+  | 'holder_timeout';
+
+/** Why a holder no longer has the body (`reason` of a `410`). */
+export type ContextBodyUnavailableReason =
+  | 'session_ended'
+  | 'evicted'
+  | 'too_large'
+  | 'not_captured';
+
+/** The fields of a context-breakdown Problem+JSON body beyond the standard ones. */
+export interface ContextBreakdownProblem {
+  code: ContextBreakdownErrorCode;
+  /** Why the body is unavailable (`410`). */
+  reason?: ContextBodyUnavailableReason | null;
+  /** The request the holder keeps (`409`). */
+  latestRequestId?: string | null;
+}
+
+/** The query of `GET /api/v1/sessions/{id}/context-breakdown`. */
+export interface ContextBreakdownQuery {
+  /** The request the caller wants: the latest `main` usage record's id. */
+  requestId?: string;
+  /** Recompute instead of answering from the holder's cache (at most once a minute per session). */
+  refresh?: boolean;
+}
+
+/** A refusal of the context-breakdown endpoint, read from an `ApiClientError`. */
+export interface ContextBreakdownRefusal {
+  /** The HTTP status; `0` when the request never got an answer. */
+  status: number;
+  code?: ContextBreakdownErrorCode;
+  reason?: ContextBodyUnavailableReason;
+  latestRequestId?: string;
+  /** Seconds until a `429` may be asked again, when the server said. */
+  retryAfterSeconds?: number;
 }

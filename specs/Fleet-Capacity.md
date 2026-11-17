@@ -1,14 +1,16 @@
 ---
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-11-09
 ---
 
 # Fleet Capacity
 
-> **Status:** ☐ Proposed, 2026-10-21. Nothing here is implemented. Executors already
-> report `load` and `free_slots` in their heartbeat
-> (`ah_connectivity::control_messages::Heartbeat`); the memory and disk figures below
-> are the `ResourceUsage` block [Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)
+> **Status:** ☐ Proposed, 2026-10-21; host room revised 2026-11-09 to the
+> operator's CPU-headroom decision of 2026-11-06. Nothing here is implemented.
+> Executors already report `load` and `free_slots` in their heartbeat
+> (`ah_connectivity::control_messages::Heartbeat`); the CPU counters, memory and
+> disk figures below are the `ResourceUsage` block
+> [Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)
 > specifies and the heartbeat does not carry yet. Account windows come from the
 > [Account Limits Dashboard](Account-Limits-Dashboard.md) store (AL1-AL21, planned).
 
@@ -39,28 +41,63 @@ to be known before work is steered to it.
 
 ## Non-Goals
 
-- Autoscaling or provisioning machines, or buying accounts. The signals recommend;
-  the operator acts.
+- Acting on the signals. This spec only signals. Comparing the three resources,
+  the remedies that add accounts, rent, buy or enroll executors and grow the
+  backlog, and the economics of buying, renting and retiring capacity are the
+  [Fleet Balance](Fleet-Balance/Fleet-Balance.md) suite (FBAL-AREQ1 to
+  FBAL-AREQ6, operator, 2026-11-09).
 - Showing money. Quota is shown as fractions of windows and reset times, as in the
-  [Account Limits Dashboard](Account-Limits-Dashboard.md), never as cost.
+  [Account Limits Dashboard](Account-Limits-Dashboard.md), never as cost, on
+  every surface of these signals. What the fleet costs, from the prices the
+  operator pays, is shown by [fleet economics](Fleet-Balance/Fleet-Economics.md),
+  and offer prices only where the operator decides on them
+  ([Remedies.md → Prices](Fleet-Balance/Remedies.md#prices)).
 - Scheduling inside one executor (slots, cgroups); `free_slots` stays the
   executor's own limit.
 
 ## Signal 1: Host Room
 
-Each executor's heartbeat carries `load` today. It is extended with the
-`ResourceUsage` fields of [Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)
-that this signal needs: memory available, and free space on the filesystems holding
-Agent Harbor's working data (workspaces, branch clones, build caches, snapshots),
-with the logical core count from `Hello`. The server keeps a 15-minute load average
-per executor from the heartbeats.
+This signal is the one definition of whether an executor can take more work.
+Every other judgement of host capacity reads it: placement (below), the
+[balance model](Fleet-Balance/Balance-Model.md#compute-supply-c) and the fix-now
+[capacity oracle](Agentic-Issue-Tracking.md#the-capacity-oracle).
 
-| Verdict   | Rule (all thresholds configurable)                                                             |
-| --------- | ---------------------------------------------------------------------------------------------- |
-| `room`    | 15-minute load under half the cores, more than 30% of memory available, more than 100 GiB free |
-| `full`    | 15-minute load over 90% of the cores, or under 10% of memory available, or under 50 GiB free   |
-| `ok`      | Neither                                                                                        |
-| `unknown` | No heartbeat within the liveness window, or a heartbeat without the figures                    |
+**No session cap.** How many sessions an executor runs never refuses work by
+itself. Room is decided by what the host's resources show. `free_slots` is
+reported only when the executor's owner has configured a cap, and then it bounds
+placement in addition to the verdict.
+
+**Measures.** The heartbeat carries cumulative counters
+([Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)), and
+the server derives from them, over `fleet.capacity.window` (default 6 hours):
+
+| Measure        | Definition                                                                                                                                          |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cpu_headroom` | The share of the window during which the host's cores were **not** all saturated (all cores at least 95% busy over a one-second sample)             |
+| `busy_cores`   | The mean number of busy cores over the window                                                                                                       |
+| `cpu_pressure` | The share of the window in which runnable tasks waited for a CPU (Linux PSI `cpu some`), measured in the cgroup the sessions run in, else host-wide |
+| `io_pressure`  | The same for I/O (PSI `io some`)                                                                                                                    |
+| `memory`       | Available memory as a share of total, from the latest heartbeat                                                                                     |
+| `disk`         | Free space on the filesystems holding Agent Harbor's working data (workspaces, branch clones, build caches, snapshots)                              |
+
+Headroom and busy cores come from per-mode CPU time, which Linux, macOS and
+Windows all report. Pressure exists only on Linux. Elsewhere the pressure terms
+are absent and the verdict uses the other measures.
+
+| Verdict   | Rule (all thresholds configurable)                                                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `full`    | `cpu_headroom` under 0.30, or `cpu_pressure` over 0.25, or `io_pressure` over 0.10, or under 10% of memory available, or under 50 GiB free |
+| `room`    | Not `full`, more than 30% of memory available, and more than 100 GiB free                                                                  |
+| `ok`      | Neither                                                                                                                                    |
+| `unknown` | No heartbeat within the liveness window, or the counters cover less than half the window and the fallback below has no answer either       |
+
+**Fallback.** An executor that does not yet send the CPU counters, or whose
+counters cover less than half the window, is judged on its load average instead.
+It is `full` when the minimum of its 1-minute load over the last hour exceeds its
+core count, and otherwise no better than `ok`. The verdict records its source
+(`cpu_source: headroom | load`). Load average is only a fallback because on
+Linux it also counts tasks blocked on I/O and tasks throttled by cgroup CPU
+limits, so it reports a host full when its cores are not.
 
 A `full` verdict caused by disk is also raised as **disk pressure** naming the
 executor and the largest Agent Harbor data roots on it
@@ -130,6 +167,11 @@ the running work) for `backlog-window` (default 2 hours). It names the bottlenec
 | some `room` | all `exhausted` or none `surplus` | quota: add accounts or capacity |
 | none `room` | none `surplus`                    | both                            |
 
+This signal covers only too much ready work. The opposite case, quota and
+executors idle for lack of ready work, is a backlog deficit in the
+[balance model](Fleet-Balance/Balance-Model.md#deficits), which compares the
+three resources in one unit for each capacity pool.
+
 ## Delivery
 
 Each signal is **level-triggered** ([Notification-Routing.md → Level-triggered notifications](Notification-Routing.md#level-triggered-condition-mirrored-notifications)):
@@ -150,8 +192,9 @@ updated in place while it holds and retracted when it clears.
 ah fleet capacity [OPTIONS]
 
 DESCRIPTION
-  The three capacity signals: one row per executor (cores, 15-minute load,
-  memory available, free space, sessions, verdict), one row per account
+  The three capacity signals: one row per executor (cores, CPU headroom,
+  busy cores, CPU and I/O pressure, memory available, free space, sessions,
+  verdict and its CPU source), one row per account
   (window, used, resets in, projected unused, verdict), and the backlog line
   (ready, running, bottleneck).
 
@@ -175,8 +218,10 @@ may enumerate. The fleet manager's envelope includes all of the operator's.
 
 | Key                                | Default  | Purpose                                          |
 | ---------------------------------- | -------- | ------------------------------------------------ |
-| `fleet.capacity.room-load`         | `0.5`    | Load per core under which an executor has room   |
-| `fleet.capacity.full-load`         | `0.9`    | Load per core over which it is full              |
+| `fleet.capacity.window`            | `6h`     | Window of the CPU measures                       |
+| `fleet.capacity.min-headroom`      | `0.30`   | CPU headroom under which an executor is full     |
+| `fleet.capacity.max-cpu-pressure`  | `0.25`   | CPU pressure over which it is full               |
+| `fleet.capacity.max-io-pressure`   | `0.10`   | I/O pressure over which it is full               |
 | `fleet.capacity.room-memory`       | `0.3`    | Available memory fraction for room               |
 | `fleet.capacity.full-memory`       | `0.1`    | Available memory fraction under which it is full |
 | `fleet.capacity.room-disk`         | `100GiB` | Free space for room                              |
@@ -192,6 +237,12 @@ Per [Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.m
 
 - **Verdicts.** Table-driven unit tests of the three verdict functions over
   synthetic heartbeats and windows, at every threshold boundary, with a test clock.
+- **Headroom over load.** A host whose load is ten times its cores while it was
+  saturated 7% of the window, with low pressure, has room. A host whose cores
+  were all busy for the whole window is full whatever its load. An executor
+  without CPU counters takes the load fallback and never reaches `room`. Many
+  sessions on a host with headroom do not refuse placement unless `free_slots`
+  is configured.
 - **Heartbeat to verdict.** A real executor daemon connected to a test hub, with its
   resource probe pointed at fixture values, asserting the REST verdict and the SSE
   event; a twin with a stale heartbeat asserting `unknown`.

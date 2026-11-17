@@ -132,8 +132,9 @@ have been failing, run just that test on `origin/agents` with
   (`vendor/`, patched in by path) selects the members whose locked graph
   reaches it, and nothing when no member compiles it. A selection of half the
   members clippy lints or more lints the whole workspace. The pre-push `clippy-workspace`
-  hook and CI lint the whole workspace, so a green commit can still be refused
-  at push; fix the lint, do not skip the hook. A push that changes no file a
+  hook and CI lint the whole workspace (a push of a branch registered with the
+  landing queue lints nothing: see "Landing on `agents`" below), so a green
+  commit can still be refused at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
   its build script reads) lints nothing; any other lints the whole
   workspace, which on a warm target directory re-checks only the crates
@@ -156,6 +157,55 @@ have been failing, run just that test on `origin/agents` with
   `docs/contributors/how-to-rebase-branches-and-resolve-conflicts.md`; in
   particular re-sync the `platform` submodule afterwards, or `cargo --locked`
   and the pre-push gate refuse the tree.
+
+## Landing on `agents`
+
+Two ways, chosen per branch. The policy is metacraft-dev-guidelines
+`policies/agents-landing-queue.md`.
+
+- **Registered branch (the landing queue).** Your launcher or manager ran
+  `python3 scripts/land_queue.py register --branch <b> --session <host>:<window>`.
+  You `git push origin <b>`, which runs only the changed-file checks, never the
+  whole-workspace lint. Each push of a registered branch asks the queue to land
+  that tip, so push work in progress to an unregistered `<b>-wip` instead (it
+  is gated like any unregistered push). The queue merges it into `agents` with
+  other branches (up to 4), gates the merged tree once with the full pre-push
+  gate, and pushes `agents`. Rules:
+  - Only fast-forward your branch: no rebase, no force push (R1).
+  - After a landing, merge `origin/agents` into your branch before your next
+    push (R2).
+  - A first landing needs a base under 24 h old (R3).
+  - One branch lands at most once per branch interval. It is normally zero; when the
+    queue falls behind it raises the interval, so a later push of your branch
+    waits and lands together with the pushes after it. It is deferred, not bounced.
+  - A landing comes back to your session as a notice naming the `agents`
+    commit, your merge and the gate time; merge `origin/agents` before your
+    next push, as it reminds you.
+  - A conflict or a red gate comes back to your session as a bounce message.
+    Fix it on your branch, merge `origin/agents` if asked, and push again.
+  - `just land-status --branch <b>` shows the last landing and the bounces.
+  - While the landing mode is `queue`, never push `agents` yourself: the
+    `landing-queue-check` hook refuses it.
+- **Unregistered branch (direct push, today's flow).** Push to `agents`
+  (`git push origin HEAD:agents`). The full pre-push gate runs on your host. A
+  push the remote moved past fails in seconds; fetch, rebase or merge, and push
+  again. While the landing queue gates, it holds `agents` (at most 30
+  minutes) and a direct push fails in seconds with "the landing queue is
+  landing on agents; retry in N min": wait, and push again.
+
+The queue runs as a service on the gate host (`scripts/land_queue.py run`, unit
+`scripts/land-queue.service`). Its tests are `just test-land-queue`.
+
+It is a **user** unit, `agent-harbor-land-queue.service` in the gate host
+user's service manager, not a system unit. On the gate host check it with
+`systemctl --user status agent-harbor-land-queue.service` and
+`journalctl --user -u agent-harbor-land-queue.service`: the system-level
+`systemctl is-active agent-harbor-land-queue` answers `inactive` while the
+queue runs. From any host, `just land-status` (without `--branch`) prints the
+queue's own health first, from the lease it publishes in the record store: the
+gate host, the unit and the `systemctl` level that shows it, since when it
+runs, its last heartbeat (`STALE` when the queue may be down), its depth and
+the last landing.
 
 ## 🧪 Testing Tips
 

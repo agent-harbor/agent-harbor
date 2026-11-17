@@ -306,6 +306,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
         egress_agent_software(AgentSoftware::Acp, Some("codex-acp --flag")),
         AgentSoftware::Codex
     );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
+        AgentSoftware::AntiGravity
+    );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
         egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),
@@ -3529,7 +3533,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     // A launch with nothing to keep is otherwise checked interactively, where
     // Codex shows its own login.
     let one_shot = case.expected != ExpectedCodexCaptureAuth::NothingToKeep;
-    let (cmd, wrapped) = prepare(parse(one_shot))
+    let (cmd, wrapped, _shield_secrets_file) = prepare(parse(one_shot))
         .await
         .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
 
@@ -3824,7 +3828,7 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
             };
             let agent =
                 local_agent_executor(software).unwrap_or_else(|| panic!("{case}: no executor"));
-            let (cmd, _wrapped) = match wrapper
+            let (cmd, _wrapped, _shield_secrets_file) = match wrapper
                 .args
                 .prepare_agent_command_with_optional_request_capture(
                     agent.as_ref(),
@@ -8201,6 +8205,7 @@ async fn test_mcp_config_tilde_expansion() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8211,6 +8216,8 @@ async fn test_mcp_config_tilde_expansion() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -8348,6 +8355,7 @@ async fn test_mcp_config_absolute_path() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8358,6 +8366,8 @@ async fn test_mcp_config_absolute_path() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -11668,6 +11678,7 @@ fn vm_orch_test_args(
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -11678,6 +11689,8 @@ fn vm_orch_test_args(
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -13689,7 +13702,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),
-        VersionProbeBehaviour::Reports("2.1.301"),
+        VersionProbeBehaviour::Reports("2.1.313"),
         VersionProbeBehaviour::Fails,
     ] {
         let agent = VersionProbeAgent::new(behaviour);
@@ -17486,4 +17499,287 @@ async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
     .await
     .expect("bootstrapped");
     assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
+}
+
+/// Issue 2026-11-14 (an executor-launched session's browser network ignores
+/// the Extras clamp): a sandboxed launch whose sandbox gives the browser no
+/// network (an Extras clamp, an egress allowlist, no network at all) tells
+/// the daemon, which reads the stored request. AQ6 review: it does so
+/// whatever the launch asked for, since a launch whose `--allow-network`
+/// disagrees with the stored request (which says the network) would
+/// otherwise leave the browser with the public network its agent lacks.
+/// Only a launch whose sandbox has the public network, or whose browser
+/// session is the direct one it started with its own network, reports
+/// nothing.
+#[test]
+fn an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less() {
+    let clamped = direct_browser_session_network(false, &[]);
+    let allowlisted = direct_browser_session_network(true, &["mcp.example.invalid".to_string()]);
+    let full = direct_browser_session_network(true, &[]);
+    assert!(executor_session_must_narrow_browser_network(clamped, false));
+    assert!(executor_session_must_narrow_browser_network(
+        allowlisted,
+        false
+    ));
+    assert!(!executor_session_must_narrow_browser_network(full, false));
+    // The direct session this launch started already has its sandbox's
+    // network.
+    assert!(!executor_session_must_narrow_browser_network(clamped, true));
+}
+
+/// AQ6 review: a direct launch's browser gets the public network only when
+/// its sandbox reaches the public network; a sandbox without the network, or
+/// whose network an egress allowlist restricts, gives its browser none.
+#[test]
+fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
+    assert!(direct_browser_session_network(true, &[]));
+    assert!(!direct_browser_session_network(false, &[]));
+    assert!(!direct_browser_session_network(
+        true,
+        &["mcp.example.invalid".to_string()]
+    ));
+}
+
+/// The launcher pins the conversation a Claude Code launch names itself,
+/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
+/// place, and a new one for a fork or any other agent.
+#[test]
+fn a_launch_keeps_the_conversation_its_arguments_name() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--session-id", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--resume", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session"])
+        ),
+        None
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
+        None
+    );
+}
+
+/// The Manager's feed stage reads Anthropic Messages only and runs in the
+/// capture proxy of a launch on this host, so a launch that names one is
+/// refused for any other agent, for a launch handed to a server, and for one
+/// in a devcontainer or VM, none of which could carry it.
+#[test]
+fn a_manager_feed_is_for_a_local_claude_code_launch_only() {
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+        r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
+    )
+    .expect("spec");
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), false, false).is_ok()
+    );
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, None, None, true, true).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Codex, None, None, false, false).is_ok());
+    for other in [
+        AgentSoftware::Codex,
+        AgentSoftware::Acp,
+        AgentSoftware::Goose,
+    ] {
+        let error =
+            manager_feed_launch_check(other, None, Some(&spec), false, false).expect_err("refused");
+        assert!(error.to_string().contains("Claude Code"), "{error}");
+    }
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), true, false).is_err()
+    );
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), false, true).is_err()
+    );
+}
+
+/// The prefix-normalization stage's rules are agy's (FM-AREQ37), and it runs
+/// in the capture proxy of a launch on this host: a launch that names one is
+/// refused for any other agent, for a launch handed to a server, and for one
+/// in a devcontainer or VM.
+#[test]
+fn a_prefix_normalization_is_for_a_local_agy_launch_only() {
+    let spec =
+        ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork();
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            false,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Claude, None, None, true, true).is_ok()
+    );
+    for other in [
+        AgentSoftware::Claude,
+        AgentSoftware::Acp,
+        AgentSoftware::Antigravity,
+    ] {
+        let error = prefix_normalization_launch_check(other, None, Some(&spec), false, false)
+            .expect_err("refused");
+        assert!(error.to_string().contains("agy"), "{error}");
+    }
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            false,
+            true
+        )
+        .is_err()
+    );
+}
+
+/// The long-lived ACP host's launches (inbox6, 2026-11-16): claude-code-acp
+/// is `--agent acp --acp-agent-cmd <claude adapter>` with a `--manager-feed`
+/// of role `host`, which is accepted for that launch only; roles `baseline`
+/// and `fork` stay `--agent claude` only. agy is `--agent acp --acp-agent-cmd
+/// 'agy acp …'` with `--prefix-normalization`, recognised through the adapter
+/// mapping, as a native `--agent agy` is.
+#[test]
+fn the_acp_host_launches_carry_their_stages() {
+    use ah_domain_types::manager_feed::ManagerFeedSpec;
+    let host = ManagerFeedSpec::from_json(r#"{"role":"host","state_dir":"/var/lib/ah/feed/h"}"#)
+        .expect("host spec");
+    let baseline = ManagerFeedSpec::from_json(
+        r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
+    )
+    .expect("baseline spec");
+    for adapter in [
+        "claude-code-acp",
+        "/nix/store/x/bin/claude-agent-acp --flag",
+    ] {
+        assert!(
+            manager_feed_launch_check(AgentSoftware::Acp, Some(adapter), Some(&host), false, false)
+                .is_ok(),
+            "{adapter}"
+        );
+        // Only role host is for the ACP client.
+        assert!(
+            manager_feed_launch_check(
+                AgentSoftware::Acp,
+                Some(adapter),
+                Some(&baseline),
+                false,
+                false
+            )
+            .is_err(),
+            "{adapter}"
+        );
+    }
+    // Role host is for claude-code-acp only: not a native Claude Code launch,
+    // another adapter or no adapter at all.
+    for (agent, adapter) in [
+        (AgentSoftware::Claude, None),
+        (AgentSoftware::Acp, None),
+        (AgentSoftware::Acp, Some("codex-acp")),
+        (AgentSoftware::Acp, Some("agy acp")),
+    ] {
+        let error = manager_feed_launch_check(agent, adapter, Some(&host), false, false)
+            .expect_err("refused");
+        assert!(error.to_string().contains("claude-code-acp"), "{error}");
+    }
+    assert!(
+        manager_feed_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&host),
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        manager_feed_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&host),
+            false,
+            true
+        )
+        .is_err()
+    );
+
+    let spec =
+        ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork();
+    let agy = "agy acp --disable-telemetry --log-file /tmp/agy-acp.log";
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Acp, Some(agy), Some(&spec), false, false)
+            .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::Acp,
+            Some("/nix/store/x/bin/agy acp"),
+            Some(&spec),
+            false,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&spec),
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Acp, Some(agy), Some(&spec), true, false)
+            .is_err()
+    );
+}
+
+/// `ah agent start --prefix-normalization <json>` takes the spec validated,
+/// and refuses one that names no rule or an unknown one at parse time.
+#[test]
+fn the_prefix_normalization_flag_parses_a_validated_spec() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parsed = Cli::try_parse_from([
+        "ah",
+        "--agent",
+        "agy",
+        "--prefix-normalization",
+        r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#,
+    ])
+    .expect("parses");
+    assert_eq!(
+        parsed.args.prefix_normalization,
+        Some(ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork())
+    );
+    for bad in [r#"{"rules":[]}"#, r#"{"rules":["codex_item_id"]}"#, "{"] {
+        assert!(
+            Cli::try_parse_from(["ah", "--agent", "agy", "--prefix-normalization", bad]).is_err(),
+            "{bad}"
+        );
+    }
 }

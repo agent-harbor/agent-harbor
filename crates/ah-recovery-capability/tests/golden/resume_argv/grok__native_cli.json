@@ -145,31 +145,39 @@
   },
   "key": "grok/native_cli@1.0.70..=1.0.70",
   "program": "grok",
-  "revision_id": "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d",
+  "revision_id": "grok/native_cli@1.0.70..=1.0.70#r3+sha256:89c8f573fc3a89dec4df45846a09dbd9ab518e3670bb57154e8dfa55dfe64c8b",
   "version_boundaries": {
     "above_max": {
       "refused": {
-        "key": "grok/native_cli@1.0.70..=1.0.70",
+        "key": "grok/native_cli@1.0.70..=1.0.70, grok/native_cli@0.2.82..=0.2.82",
         "refusal": "version_outside_range",
         "version": "1.0.71"
       },
       "version": "1.0.71"
     },
     "at_max": {
-      "selected": "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d",
+      "selected": "grok/native_cli@1.0.70..=1.0.70#r3+sha256:89c8f573fc3a89dec4df45846a09dbd9ab518e3670bb57154e8dfa55dfe64c8b",
       "version": "1.0.70"
     },
     "at_min": {
-      "selected": "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d",
+      "selected": "grok/native_cli@1.0.70..=1.0.70#r3+sha256:89c8f573fc3a89dec4df45846a09dbd9ab518e3670bb57154e8dfa55dfe64c8b",
       "version": "1.0.70"
     },
     "below_min": {
       "refused": {
-        "key": "grok/native_cli@1.0.70..=1.0.70",
+        "key": "grok/native_cli@1.0.70..=1.0.70, grok/native_cli@0.2.82..=0.2.82",
         "refusal": "version_outside_range",
         "version": "1.0.69"
       },
       "version": "1.0.69"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "grok/native_cli@1.0.70..=1.0.70, grok/native_cli@0.2.82..=0.2.82",
+        "refusal": "version_outside_range",
+        "version": "1.0.70-rc.1"
+      },
+      "version": "1.0.70-rc.1"
     }
   }
 }

@@ -315,7 +315,28 @@ fn translate_and_materialize(
     root: &Path,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
     for_launch: bool,
+    session_id: Option<&str>,
 ) -> Result<(Vec<MaterializedArtifact>, Vec<McpServerConfig>)> {
+    // Department SaaS Connectors operator decision C (2026-11-08): refuse a
+    // write-gated connector whose credential would reach the sandbox in
+    // cleartext, before anything is translated or written (as the CLI does).
+    ah_extras::gateway_launch::refuse_cleartext_write_gated_credentials(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?;
+    // Operator decision B: a write-gated call is held only for a session the
+    // daemon knows (the task's own session, which this path always has).
+    ah_extras::gateway_launch::require_session_for_write_gated(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        session_id,
+    )?;
+    // Department SaaS Connectors M7f (operator decision E): connector
+    // `shield_patterns` run only in the session's LLM proxy, and nothing on
+    // this path hands them to one, so a connector that declares any is refused
+    // before anything is written. The executor refuses the same set earlier,
+    // before the workspace is provisioned
+    // ([`refuse_unshielded_connector_shield_patterns`]); this check also covers
+    // a relaunch and every role set.
+    refuse_shield_patterns_on_server_launch(resolved)?;
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
@@ -326,6 +347,24 @@ fn translate_and_materialize(
     if for_launch {
         outcome = outcome.for_launch();
     }
+    // Department SaaS Connectors M3: a connector's MCP server runs behind the
+    // Connector Tool Gateway on this path too, so its `[connector_policy]` tiers
+    // are enforced whoever launched the task. Fail closed (before anything is
+    // written) when a connector server cannot be proxied or no `ah` can run the
+    // gateway.
+    let connectors = ah_extras::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extras::gateway_launch::gateway_executable()?;
+        ah_extras::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            session_id,
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        )?;
+    }
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
     let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
@@ -334,6 +373,92 @@ fn translate_and_materialize(
         Vec::new()
     };
     Ok((artifacts, launch_servers))
+}
+
+/// What routes a REST-server-launched session's LLM traffic around a
+/// shielding proxy, for the M7f refusal
+/// ([`ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
+///
+/// The server materializes the task's Extension set itself and launches the
+/// agent through `ah <agent>` / `ah acp client` / `ah agent start` (or hands
+/// the task to a remote REST executor or a delegated VM). None of those routes
+/// carries the server-resolved set's patterns to the session's `llm-api-proxy`:
+/// the launcher's capture wrapper receives only the patterns of the Extensions
+/// the launcher itself resolves (`specs/Department-SaaS-Connectors.md`
+/// § "Where the patterns run: the session's LLM proxy").
+pub const SERVER_LAUNCH_UNSHIELDED_WHY: &str = "the task was created through the REST server, which launches its agent without handing \
+     the task's connector shield patterns to the session's LLM proxy";
+
+/// Refuse `resolved` when any of its connectors declares `shield_patterns`
+/// (M7f, decision E); see [`SERVER_LAUNCH_UNSHIELDED_WHY`].
+fn refuse_shield_patterns_on_server_launch(resolved: &[ResolvedExtra]) -> Result<()> {
+    ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        SERVER_LAUNCH_UNSHIELDED_WHY,
+    )?;
+    Ok(())
+}
+
+/// Refuse a task whose effective Extension set — the task's session set and
+/// every role's set, resolved exactly as [`consume_task_extras_with_builtins`]
+/// resolves them — contains a connector declaring `shield_patterns`
+/// (Department SaaS Connectors M7f, operator decision E).
+///
+/// The executor calls this before the session's workspace is provisioned and
+/// before the launch is routed (local, remote REST executor or delegated VM),
+/// so a refused task has no side effect at all. Only this refusal is an
+/// error: a set that does not resolve returns `Ok`, and an Extension of it
+/// that does not load is skipped while the rest are still checked, because
+/// consumption, which runs next on a local launch, reports those with the
+/// established refusal (and its tests).
+pub async fn refuse_unshielded_connector_shield_patterns(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    request: &ExtrasRequest,
+    store: &ah_extras::builtin::InstalledWithBuiltins,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+) -> Result<()> {
+    let Ok(ResolvedSessionSet {
+        enablement: Some(enablement),
+        ..
+    }) = resolve_session_set(
+        db,
+        scope,
+        request,
+        store,
+        store.default_enablement_layer(),
+        entitlement,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
+    let mut names: Vec<String> = enablement.session_extras.clone();
+    for (role, selection) in role_selections(request) {
+        let role_set = resolve_role_extras(
+            &role,
+            &enablement.session_extras,
+            &selection.with,
+            &selection.without,
+            facts,
+        );
+        for name in role_set.effective {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    // Load each Extension on its own: one that does not load is consumption's
+    // to report, and must not hide a connector beside it that does load and
+    // declares patterns (a remote or delegated route never runs consumption
+    // here).
+    let resolved: Vec<ResolvedExtra> = names
+        .iter()
+        .filter_map(|name| load_resolved(std::slice::from_ref(name), store).ok())
+        .flatten()
+        .collect();
+    refuse_shield_patterns_on_server_launch(&resolved)
 }
 
 /// Pre-resolve the paid-SKU entitlement decisions the EX12 resolver would query,
@@ -465,6 +590,7 @@ pub async fn consume_task_extras(
         workspace_root,
         entitlement,
         secret_ref_resolver,
+        None,
     )
     .await
 }
@@ -484,6 +610,9 @@ pub async fn consume_task_extras_with_builtins(
     workspace_root: &Path,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+    // The task's session, recorded on every proposal a connector's gateway
+    // holds (`--session`).
+    session_id: Option<&str>,
 ) -> Result<Option<ConsumedExtras>> {
     consume_task_extras_in(
         db,
@@ -496,6 +625,7 @@ pub async fn consume_task_extras_with_builtins(
         workspace_root,
         entitlement,
         secret_ref_resolver,
+        session_id,
     )
     .await
 }
@@ -717,6 +847,7 @@ async fn consume_task_extras_in(
     // credential store — secret-refs are then left as references, deferred to
     // launch-time injection on the executor.
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+    session_id: Option<&str>,
 ) -> Result<Option<ConsumedExtras>> {
     let ResolvedSessionSet {
         merged, enablement, ..
@@ -738,7 +869,15 @@ async fn consume_task_extras_in(
     let (artifacts, launch_mcp_servers) = if resolved.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        translate_and_materialize(&resolved, agent, version, &root, &option_overrides, true)?
+        translate_and_materialize(
+            &resolved,
+            agent,
+            version,
+            &root,
+            &option_overrides,
+            true,
+            session_id,
+        )?
     };
 
     // EX14: resolve + materialize each per-role effective set against the task's
@@ -780,6 +919,7 @@ async fn consume_task_extras_in(
                 &role_root,
                 &role_option_overrides,
                 false,
+                session_id,
             )?
             .0
         };

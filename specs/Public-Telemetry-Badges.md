@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-16
 ---
 
 # Public Telemetry Badges
@@ -150,7 +150,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `timestamp`: Unix seconds at which the commit was observed (every `SessionEvent` carries one)
    - `SessionGitCommitPatchId`, emitted right after the `SessionGitCommitAttributed` it refines, for a commit that has a patch of its own (not for a merge or an empty commit). It is a separate event, not a field of the commit event, because runners send events to the daemon as SSZ and the commit event keeps the layout earlier builds decode ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7); a build that predates it drops it and still counts the commit:
      - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
-     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
+     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. The patch reaches `git patch-id` byte for byte, with no text conversion, so a patch of non-UTF-8 text has the id Git gives it; ids of non-UTF-8 patches recorded before 2026-11-14 were computed from a lossy UTF-8 conversion, so such a change recorded before that date and rebased or cherry-picked after it may count twice, once. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
      - `timestamp`: the commit event's
    - `SessionGitCommitMessageDigest`, emitted right after the commit event it refines (after its `SessionGitCommitPatchId`, when there is one), for every commit whose canonical message is not empty, merges and empty commits included. A separate event for the same reason as `SessionGitCommitPatchId`; a build that predates it drops it and still counts the commit:
      - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
@@ -338,13 +338,85 @@ or `/finalize`:
      of them opts out or is hidden, and one only an excluded organization observed does not.
 3. **Optional Forge Webhook Verification**:
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
-   `pull_request` (`action = closed`, `merged = true`) or `push` event computes
-   `repo_fingerprint` and looks up `(repo_fingerprint, pr_number)` or `(repo_fingerprint, commit_sha)`
-   in `badge_attributed_prs` / `badge_attributed_commits`:
+   `pull_request` (`action = closed`, `merged = true`) or `merge_request` (`action = merge`)
+   event computes `repo_fingerprint` and looks up `(repo_fingerprint, forge_kind, pr_number)`
+   in `badge_attributed_prs`, together with the merged head commit:
    - If a matching row **already exists** (meaning an Agent Harbor session created that commit or
      PR), the row is marked `forge_verified = true` and `status = 'merged'`.
    - If no matching row exists in the Agent Harbor session tables, the webhook event is **ignored**.
      General user commits or PRs created outside Agent Harbor are never inserted.
+
+   The rules of the confirmation (badge milestone M3):
+   - **Where deliveries arrive and how they are authenticated.** The forge confirmation rides on
+     the deliveries the Agent Harbor GitHub App and GitLab integration already send to
+     `POST /api/v1/chat/{github|gitlab}/webhook/{secret}`: no separate endpoint or secret is
+     registered. The handler resolves the install by the URL secret and verifies the delivery
+     against the install's signing secret before it reads anything else from it: GitHub's
+     `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the raw body under the App's webhook
+     secret), GitLab's `webhook-signature` (`t=<ts>,v1=` HMAC-SHA256 of `t=<ts>.<body>`, at most
+     5 minutes old) or legacy `X-Gitlab-Token` (the hook's secret token), each compared in
+     constant time. A missing or wrong signature is refused with `401` and writes nothing; a body
+     over 2 MiB is refused with `413` before the handler runs.
+     On the real-hosted plane the installs are stored in the PostgreSQL relation
+     `chat_org_installs` under the forced tenant floor
+     ([External-Conversation-Routing.md](External-Conversation-Routing.md#hosted-storage)), and
+     no delivery reaches the confirmation there: a multi-tenant server's tenant middleware answers
+     the route `401` before its handler (the route is not tenant-exempt), and the handler's
+     resolution by the URL secret alone, which names no organization, is refused by the hosted
+     install store. How the route is admitted and resolves its install on that plane is an open
+     decision
+     ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)); once it does, the
+     confirmation runs on the badge service pool, which the real-hosted server already opens.
+   - **Repository.** Every remote the payload names for the request's repository (GitHub
+     `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
+     `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
+     sessions canonicalize theirs (§1), so an SSH and an HTTPS spelling give one
+     `repo_fingerprint`. The remotes must agree, and the repository must be on the install's
+     forge host (the host of its `platform_base_url`, else `github.com` or `gitlab.com`), so a
+     self-managed instance cannot speak for another host's repositories. The canonical remote is
+     hashed at once: the repository name, its URLs and the request title are never stored or
+     logged.
+   - **Matching.** A row matches when its repository, forge and number are the event's (GitHub
+     `number`, GitLab `iid`) and the merged head (`pull_request.head.sha`,
+     `object_attributes.last_commit.id`) is a commit an Agent Harbor session of the row's user
+     produced or last saw on the request: the row's `latest_head_sha`, or a commit of the
+     user's commit ledger in that repository. A merge of a head no session of the user produced
+     or saw is ignored, as is a merge whose payload is malformed. The event confirms every
+     user's matching row (the forge's statement is about the request), and drops the
+     materialized rollups of the users whose rows changed, in the same transaction.
+   - **Merge time.** A confirmed row keeps the earliest of its own merge time and the forge's:
+     GitHub's `pull_request.merged_at`, never later than the delivery's receipt; GitLab's
+     payload carries none, so the receipt time.
+   - **Replays.** Confirming a confirmed row changes nothing, so a repeated or redelivered event
+     is idempotent; the install's delivery id is recorded after the ledger write, so a delivery
+     whose ledger write failed (answered `500`) is processed again when the forge redelivers it.
+   - **Answer.** A verified delivery is answered as the integration answers any other, whether
+     or not a row matched, so a webhook cannot probe the ledger.
+   - **`push` events** are not consumed: a commit row has no merge state to confirm, and nothing
+     on the badge counts a confirmed commit.
+   - **Ledger timing.** The ledger rows a confirmation matches are written at recording ingest,
+     when the session's attribution frames reach the server (`append` or `/finalize`, the
+     opening of this section), not when a badge rollup is next materialized; so a merge
+     delivered after the frames of the session that opened the request matches its row. A merge
+     delivered before any session's frames named the request matches nothing and, by the rule
+     above, is not kept for later. An `append` records the attribution events of its batch,
+     retransmitted frames included, and `/finalize` those of the whole recording before the
+     recording is marked finalized, so a commit and its patch id or message digest event that
+     two batches separated are joined at the latest then. The writes are the ledger's own
+     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
+     the same events would write. A failed ledger write answers the `append` or `/finalize`
+     with `500` after the frames are stored, so the client's resend redoes it. A session of an
+     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
+     organization: by the organization rule above its rows do not count while it stays hidden,
+     and they count once the owner shows it again, which the uploaded frames could not give back
+     later (they are not among the stored session events a materialization replays). Such an
+     observation takes no row over from another organization: a row moves only to a feeding
+     session's organization. A session of an organization that opted out of badges records
+     nothing. Events that reach the server other than
+     as recording frames (events the server records for a session it runs itself, such as
+     its own Git capture of the session's workspace) are written when
+     the owner's rollup is next materialized, which replays the owner's stored session events
+     through the same writes.
 
 ---
 
@@ -455,7 +527,13 @@ On the hosted platform the badge relations (`user_telemetry_badge_configs`,
 `org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
-([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B).
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the
+service lists the owner's sessions per organization — the organizations the platform's
+membership resolver (`user_memberships`) names for the owner and those the owner's ledger rows
+count under — in that organization's signed request transaction, and reads their events
+there; the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A
+session in an organization the owner has left and whose ledger names no row there is no
+longer listed.
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
@@ -484,8 +562,17 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
 }
 ```
 
+`require_forge_verified_commits` (default `false`) restricts the badge's request counters to
+requests a forge webhook confirmed merged (§2 item 3): when it is on, a request no webhook
+confirmed counts nowhere on the badge (neither opened nor merged, nor towards the active
+repositories); saving it invalidates the materialized rollup like any other setting.
+
 `hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
 Across Organizations"); it defaults to empty and is stored sorted and without duplicates.
+
+`handle` is 1 to 39 ASCII letters, digits, `-` and `_`, starting with a letter or digit (a
+GitHub login fits), and is stored lowercase: `Zah` and `zah` are one handle, so no user can
+hold a look-alike of another's badge address, and the handle is always one URL path segment.
 
 ### Privacy & Redaction Rules
 
@@ -496,8 +583,8 @@ Across Organizations"); it defaults to empty and is stored sorted and without du
    their badge disabled.
 2. **Per-Category Masking**:
    If a user enables the badge (`enabled = true`) but disables a specific category (for example,
-   `expose_git_throughput = false` or `expose_deep_research = false`), the server zeroes that
-   category in `telemetry-badge.json` and renders `— (private)` in the corresponding SVG card
+   `expose_git_throughput = false` or `expose_deep_research = false`), the server nulls that
+   category in `telemetry-badge.json` (`null`, never a `0` that would read as a real count) and renders `— (private)` in the corresponding SVG card
    slot rather than leaking the underlying numbers.
    The cached / input / output split (`expose_token_breakdown`) is shown only when
    `expose_token_counts` is also on, because the split sums to the total it would otherwise
@@ -545,6 +632,18 @@ Serves the rendered SVG card. Mounted on both the public/hosted router (`agent-h
 | `theme`   | `dark`, `light`    | User's `default_theme` (`dark`) | Selects the dark (`#0B0F19` slate) or light (`#F8FAFC` paper) palette |
 | `compact` | `true`, `false`    | `false`                         | When `true`, renders a single-row 880×128 compact card                |
 
+Any other value of a parameter is answered `400 Bad Request` before the handle is looked up,
+so the refusal says nothing about the handle. On the full card `window` outlines the cards of
+that window with the theme's accent (`7d`: Cards 1 and 5; `30d`: Cards 2, 3, 4 and 6; `90d`:
+Cards 7 and 8) and is named in the document's `<title>` and `aria-label`; the compact card
+shows that window alone: `LLM TOKENS (<window>)`, `AUTONOMOUS SESSIONS (<window>)`,
+`GIT THROUGHPUT (<window>)` and Card 8, laid out as Row 1.
+
+The handle is matched case-insensitively (handles are stored lowercase, § "Configuration
+Schema"). A handle that is not well formed, a handle nobody holds and a disabled badge get
+the same `404` (§ "Default-Off Gate"): one constant body per route, no `ETag`, and the same
+headers otherwise; the JSON route's constant body is `{"error":"telemetry badge unavailable"}`.
+
 **Response Headers (`200 OK`):**
 
 ```http
@@ -560,6 +659,16 @@ Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'
 
 - **Conditional Requests (`If-None-Match`)**:
   The `ETag` is computed deterministically over `(SCHEMA_VERSION, handle, window, theme, compact, rollup_bucket_5min, config_revision, metric_values)`. If the client or GitHub image proxy sends a matching `If-None-Match` header, the server returns `304 Not Modified` with an empty body in `< 1 ms`.
+  Concretely the tag is `"ah-badge-v<SCHEMA_VERSION>-<h>"`, where `<h>` is the first 16
+  hexadecimal digits of SHA-256 over those inputs, the metric values entering as the response
+  body itself (the rendered SVG, or the JSON of §2, both already redacted), so a tag is a
+  function of public values alone. `If-None-Match` is compared weakly against each listed tag
+  and `*` matches (RFC 9110 §13.1.2). The JSON route carries a tag of the same form (without
+  window, theme and layout) and the same caching headers.
+- **Header address**: the `<host>` of the header subtitle is the server's configured public
+  address (`public_base_url`, else the hosted canonical origin) without its scheme, and the
+  subtitle shows the bare path when neither is configured. It is never taken from the
+  request's `Host`, which the client chooses and an edge cache would then serve to everyone.
 - **Rate Limiting & Pre-Computed Materialization**:
   The per-user badge rollup is materialized in memory and in `badge_user_rollups` at most once
   every 5 minutes (or invalidated when the user updates `TelemetryBadgeConfig`), so repeated
@@ -584,6 +693,16 @@ no reported count (the total is then a lower bound) and `false` when every count
 reported one. When the total is unknown (no repository reported a count) both fields are absent;
 `tests` is never `0` for an unknown total.
 
+The body is `{schema_version, handle, default_window, evaluated_at, active_projects,
+active_repos, windows: {"7d", "30d", "90d"}, codebase}`; each window carries `tokens_total`,
+`tokens_cached`, `tokens_input`, `tokens_output`, `agent_families`, `autonomous_sessions`,
+`prevented_halts`, `deep_research_briefs`, `deep_research_providers`, `commits`,
+`lines_added`, `lines_removed`, `pull_requests_opened` and `pull_requests_merged`, and
+`codebase` carries `code_loc`, `doc_loc`, `tests` and `tests_partial`. A category the user
+keeps private is `null` (the whole `codebase` object for `expose_codebase_totals`), never `0`,
+so a reader can tell a hidden category from an empty one. `evaluated_at` is the start of the
+5-minute bucket the rollup was materialized in.
+
 ### 3. `GET /api/v1/user/telemetry-badge-config` & `PUT /api/v1/user/telemetry-badge-config`
 
 Authenticated endpoints allowing the logged-in user to read and update their `TelemetryBadgeConfig`,
@@ -592,6 +711,25 @@ preview their live SVG, or immediately flush their materialized badge cache.
 Organizations"); `PUT` accepts `hidden_org_ids`. An organization administrator sets the
 organization's opt-out through an authenticated organization-scoped endpoint of the same
 milestone.
+
+- Both answer `{...TelemetryBadgeConfig, revision, organizations, public_origin}`, where each
+  organization is `{org_id, included, hidden, opted_out}` and `public_origin` is the server's
+  public origin (`public_base_url`, else the hosted canonical origin) with its scheme and
+  without a trailing `/`, or `null` when neither is configured: the origin the embed snippet
+  names (§ "Embed Snippet"), so a client that reached the server at another address still
+  prints the one the badge is published at. The badge is the signed-in principal's (on a
+  single-user installation, the deployment owner's when the principal names no user); a
+  multi-tenant request that names no user is refused with `403`.
+- `PUT` replaces the whole configuration (an absent field takes its default). It refuses
+  with `400` a handle that is not well formed, an enabled badge without a handle, and more
+  than 256 hidden organizations or an id longer than 128 characters; a handle another user
+  holds is `409`. An empty handle means none. `hidden_org_ids` is stored sorted and without
+  duplicates.
+- `GET /api/v1/org/telemetry-badge-settings` answers `{"badges_opt_out": bool}` for the
+  request's organization to any authenticated member; `PUT` with the same body sets it and is
+  refused with `403` unless the caller is an administrator of that organization (role `owner`,
+  `admin` or `platform_admin`, or a role granting the executor-management permission: the
+  gate configuration changes use).
 
 ---
 
@@ -629,6 +767,21 @@ and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
      is unknown the sub-label omits the test part (`<doc_loc> doc LOC`) and
      `telemetry-badge.json` carries no test total; neither shows `0 tests`.
 
+Rendering rules: token and line counts use SI suffixes (`k`, `M`, `B`) with three significant
+digits, truncated rather than rounded so a badge never overstates (`999,999` is `999k`), and
+without trailing zeros; counts of things (runs, briefs, commits, requests, tests) are grouped by
+thousands (`4,180`), with the singular noun for one. `<PR>` on Cards 5 and 6 is the requests
+opened in the window. `<avg>` on Card 7 is the 90-day commit count divided by 90, rounded half
+up. A sub-label longer than 34 characters (the longest the reference design sets) is cut with
+an ellipsis; an empty agent-family or provider list shows `—`; providers show by name
+(`ChatGPT Pro`, `Gemini Deep Research`, `Claude Research`, `Perplexity`). A private category
+renders `— (private)` in each of its slots (value and sub-label); with
+`expose_project_and_repo_counts` off the header subtitle shows the address alone. Every text
+node and attribute is XML-escaped, the handle included. The light theme uses the dark theme's
+roles on a `#F8FAFC` → `#E2E8F0` ground: white cards with `#E2E8F0` outlines, `#0F172A`
+titles and values, and darker steps of the dark accents (`#0284C7`, `#0369A1`, `#4F46E5`,
+`#DB2777`, `#059669`).
+
 ---
 
 ## CLI Surface (`ah profile badge`)
@@ -638,7 +791,8 @@ and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
 ah profile badge --enable \
   --handle zah \
   --window 7d \
-  --theme dark
+  --theme dark \
+  --show-token-counts --show-git-throughput
 
 # Disable a specific metric category while keeping the badge live
 ah profile badge --hide-deep-research
@@ -648,4 +802,61 @@ ah profile badge --snippet
 
 # Export a static SVG snapshot to disk (for offline fallback in repository assets)
 ah profile badge --export docs/assets/zah-telemetry.svg
+
+# List the included organizations; hide one, show it again
+ah profile badge --orgs
+ah profile badge --hide-org <org-id>
+ah profile badge --show-org <org-id>
 ```
+
+Every category of `visibility` has a `--show-<name>` and a `--hide-<name>` flag, `<name>`
+being its `expose_<name>` key in kebab case (`--show-token-counts`, `--hide-deep-research`,
+`--show-project-and-repo-counts`, …). Because `PUT` replaces the whole configuration (§3), the
+command reads the settings, applies its flags and sends all of them back, and sends nothing
+when its flags change nothing. It refuses, before saving anything, `--show-org` of an
+organization that opted out (§ "Badge Scope Across Organizations"), an enabled badge without a
+handle and a malformed handle. `--export` fetches the badge from its public route with the
+owner's defaults and writes it atomically (a temporary file in the same directory renamed over
+the path); a disabled badge exports nothing. The invocation reference, output format and every
+flag are in [CLI/profile.md](CLI/profile.md).
+
+### Embed Snippet
+
+`ah profile badge --snippet` and the WebUI settings panel print one snippet. With `<U>` the
+badge address `<origin>/badges/users/<handle>/telemetry.svg` — `<origin>` being the settings
+response's `public_origin`, else the origin the client reached the server at (the CLI's server,
+the WebUI's own page) — and every attribute value XML-escaped, it is exactly:
+
+```html
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="<U>?theme=dark" />
+  <source media="(prefers-color-scheme: light)" srcset="<U>?theme=light" />
+  <img alt="Agent Harbor telemetry for @<handle>" src="<U>" />
+</picture>
+```
+
+GitHub renders this `<picture>` element in a README and picks the source that matches the
+reader's theme ([GitHub Docs: specifying the theme an image is shown to](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#specifying-the-theme-an-image-is-shown-to));
+the `<img>` fallback names no theme, so the owner's default theme applies. Every element is
+self-closed, so the snippet is also well-formed XML. `--snippet markdown` prints the plain
+Markdown image `![Agent Harbor telemetry for @<handle>](<U>)` for renderers that do not accept
+HTML. The snippet names the saved handle and needs one.
+
+## WebUI Badge Settings
+
+The WebUI user settings screen has a **Public Badge** tab with the badge configuration
+(enabled, handle, default window and theme, forge-verified pull requests only, and one switch
+per category, all off by default), saved with one `PUT` of the whole configuration; a `400` or
+`409` shows the server's reason. Below it:
+
+- **Live preview**: when the saved badge is enabled, the dark and light renderings side by
+  side, fetched from the public SVG route on the WebUI's own origin with the saved default
+  window and a cache-busting query value that changes with every save (the route ignores
+  unknown query parameters); before that, a note that the preview appears once the badge is
+  enabled and saved, because the public route serves only the unavailable card for a disabled
+  badge.
+- **Embed snippet**: the snippet of § "Embed Snippet" for the saved handle, with a button that
+  copies it to the clipboard in one click.
+- **Included organizations**: the included-organizations list, each marked included, hidden
+  or opted out by the organization, with a button that hides or shows it (saved with the
+  configuration); an opted-out organization's button is disabled and says it cannot be shown.

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: filed
+  :status: resolved
+  :resolved: 2026-11-17
   :recorded: 2026-11-02
   :observed_in: agent-harbor @ bfbb39a92 (agents, plus issue-only commits), nixos-ci-bare-003
   :area: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs, the hub's terminal WebSocket for direct sessions (Self-Hosted-Fleet M20)
@@ -75,3 +76,55 @@
 
   issues/2026-11-02-ah-session-prompt-cannot-reach-a-placed-session-that-attach-reaches.org
   (another hub-relayed path to a session on another machine).
+
+* Also blocks the prompt relay's end-to-end test (2026-11-17)
+
+  =a_prompt_through_the_hub_reaches_a_direct_session_on_another_machine=
+  (the daemon-channel =prompt= request,
+  issues/2026-11-02-ah-session-prompt-cannot-reach-a-placed-session-that-attach-reaches.org)
+  fails from this cause: the hub answers =503 origin_unreachable= with the
+  operation id on every attempt, as specified. Forcing
+  =daemon_is_isolated()= to =false= is not enough: the harness's daemon also
+  fails the other half of =holds_reverse_stream=, because its ACP socket lies
+  under its own =AH_SOCKET_DIR=, not =ah_acp_bridge::default_uds_path()=. With
+  =holds_reverse_stream= forced to =true= (a local, uncommitted change on
+  nixos-ci-bare-001), that test and
+  =participants_and_snapshots_of_a_watched_session_without_snapshots= both
+  pass. A fix therefore has to let the harness's daemon hold the stream
+  despite both its isolated state and its socket path.
+
+* Fix (2026-11-17)
+
+  Decided by agent-upgrades (2026-11-17): the harness marks its daemons
+  primary through an explicit test-support switch, and production's rule
+  stays as it is.
+
+  - =AH_TEST_DAEMON_IS_PRIMARY= (=ah_server::direct_upstream::TEST_DAEMON_IS_PRIMARY_ENV=,
+    =test_daemon_is_primary=). The daemon holds the reverse stream when it
+    is set (any non-empty value but =0=), whatever its isolation and its
+    ACP socket path, i.e. both halves of =holds_reverse_stream=. It is read
+    only in a build with the =ah-server= feature
+    =test-daemon-primary-switch=, which only =ah-cli='s dev-dependencies
+    enable. It is kept apart from =test-support=, which a workspace member
+    enables as a normal dependency, so a =cargo build= of the workspace,
+    a release or a package ignores it.
+  - =crates/ah-cli/src/daemon/runtime.rs= ORs it with the unchanged
+    =holds_reverse_stream=. The m20 harness (=Machine::ah=) sets it for
+    every machine.
+  - With the stream held, three tests that left their session running
+    (=direct_launch_is_identified_on_the_hub_by_host_agent_and_description=,
+    =direct_launch_files_file_and_file_diff_are_answered_through_the_hub=,
+    =a_slow_first_capture_says_so_through_the_hub_and_on_the_host=) let its
+    recorder start the daemon again after the test stopped it. The suite's
+    daemon check failed the run on those three. They now end their sessions
+    (=end_sessions=: =QUIT=, wait for the hub to see the end, stop the
+    daemon).
+
+  Result on nixos-ci-bare-001: =just test-rust-package-focused ah-cli --test
+  direct_sessions_reach_hub_m20= runs 12 tests, 12 passed, no daemon
+  outlives its test. The four entries this issue names are off
+  =milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt=.
+
+  Still open, and not decided here: whether =AH_HOME= alone should make a
+  production daemon secondary (the "may also reach production" note above).
+  The fleet's daemons run without =AH_HOME=.

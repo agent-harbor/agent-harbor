@@ -1,7 +1,7 @@
 ---
 title: Account Onboarding — One Capability Descriptor, CLI and WebUI Renderers
 status: Draft
-last_updated: 2026-10-30
+last_updated: 2026-11-15
 ---
 
 # Account Onboarding — One Capability Descriptor, CLI and WebUI Renderers
@@ -32,11 +32,12 @@ renders), [Fleet-Account-Repo-Policy.md](Fleet-Account-Repo-Policy.md) (the poli
   change here is **additive** (one new optional list); that spec's fields keep their meaning. The
   owner can adopt a pointer to this section.
 
-| Overlap                 | Today                                                                                                                        | This spec proposes                                                                                                    |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Add-account entry point | `ah credentials` verbs per acquisition mechanism                                                                             | `ah accounts add <provider>` dispatches to them from the descriptor; `ah credentials` stays the lower-level mechanism |
-| Key-shaped onboarding   | per-agent one-offs: Amp no-echo prompt (`crates/ah-cli/src/credentials/amp.rs`), env-only keys for cursor/goose/qwen/copilot | one descriptor-driven `api_key` path; the one-offs stay until they are migrated onto it                               |
-| Provider catalog        | fanned out over `AgentSoftware`, `ProviderKind`, `LimitProvider`, `canonical_provider`                                       | unchanged in this spec; the fan-out is recorded as a defect (see "Provider catalog")                                  |
+| Overlap                 | Today                                                                                                                                     | This spec proposes                                                                                                                                      |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add-account entry point | `ah credentials` verbs per acquisition mechanism                                                                                          | `ah accounts add <provider>` dispatches to them from the descriptor; `ah credentials` stays the lower-level mechanism                                   |
+| Key-shaped onboarding   | per-agent one-offs: Amp no-echo prompt (`crates/ah-cli/src/credentials/amp.rs`), env-only keys for cursor/goose/qwen/copilot              | one descriptor-driven `api_key` path; the one-offs stay until they are migrated onto it                                                                 |
+| Account standing        | `ah credentials note` (host-local free text, no state); `AccountStatus` has no reason, no `since`, no source; a vault mark with no reason | `ah accounts disable\|enable` record and clear a synced standing (below); `MAS-AREQ8` and `MRP16` own the automatic sources and the selection exclusion |
+| Provider catalog        | fanned out over `AgentSoftware`, `ProviderKind`, `LimitProvider`, `canonical_provider`                                                    | unchanged in this spec; the fan-out is recorded as a defect (see "Provider catalog")                                                                    |
 
 ## Definitions
 
@@ -170,6 +171,8 @@ ah accounts add <provider> [--label <name>] [--method <kind>]
 ah accounts list [--json]
 ah accounts show <label> [--json]
 ah accounts remove <label> [--json]
+ah accounts disable <label> [--reason <state>] [--detail <text>] [--json]
+ah accounts enable <label> [--force] [--from-vault] [--json]
 ```
 
 - **`add`** fetches the descriptor (from the local daemon when it runs; from the same pure function
@@ -283,6 +286,167 @@ window, and the command prints `no 5h cap` for it instead of its superseded 5-ho
 account. An account held at a limit whose reset is still ahead is listed among the excluded while
 another account is free, as launch-time selection treats it.
 
+### `ah accounts disable` and `ah accounts enable` (milestones OB9 to OB11)
+
+```text
+ah accounts disable <label> [--reason <state>] [--detail <text>] [--json]
+ah accounts enable  <label> [--force] [--from-vault] [--dry-run] [--json]
+```
+
+Two verbs to take an account out of use with a recorded reason and to put it back. They are the
+operator source of the **standing record** that
+[Credentials-Management.md](Credentials-Management.md) `MAS-AREQ8` requires; this spec adds the
+verbs, the record's storage and the restore path, and does **not** define the automatic sources
+(the provider's usage body, a `403` fault, the second-channel check) or the selection exclusion,
+which are `MAS-AREQ8`, `MAS-INV30` and milestone `MRP16` of the
+[Model Access and Reserve Planning plan](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org).
+`ah credentials disable` and `ah credentials enable` are the same two verbs (the lower-level
+mechanism keeps its names for what it owns, as for `remove`); `ah credentials standing` is not
+added. Gap found 2026-11-15: neither command group could do this, a vault mark carried no reason,
+and `ah accounts list` showed an account the provider had suspended as `active`.
+
+**The standing record.** One record per account, stored beside the registry entry and carried in
+the account's vault object, so every device and the hub read the same record
+(`MAS-INV29`: the hub keeps no standing that is not in its database):
+
+| Field    | Meaning                                                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `state`  | `active`, `suspended`, `payment_expired`, `disabled`, `credential_revoked` or `unknown` (the `MAS-AREQ8` set)                        |
+| `detail` | A secret-free line of at most 500 characters, on one line, control characters refused; shown on every surface that shows the account |
+| `since`  | When the state began (Unix ms, the device clock for the operator, the proxy's health clock for an automatic source)                  |
+| `source` | `operator`, `usage_body`, `fault_403`, `second_channel` or `restore`                                                                 |
+| `actor`  | For `operator`: the device name and the OS user (`<device>/<user>`); otherwise empty                                                 |
+
+- **`disable`** sets the state to `--reason` (one of `suspended`, `payment_expired`, `disabled`,
+  `credential_revoked`; default `disabled`; `active` and `unknown` are refused, they are not
+  reasons) with `source = operator`. `--detail` is optional and is the place for the human reason
+  ("card expired, owner renews by the 20th"). It stores no secret and refuses a value that looks
+  like one. It never deletes a credential, never touches a credential object of the vault (the
+  record is sealed into the account entry only, see "Where the record lives") and never logs a
+  session out: a bound session keeps running (`MAS-INV3`), and only new bindings skip the account.
+- **`enable`** sets the state to `active` with `source = operator`, `since` now, and clears the
+  detail. It **refuses** while the latest automatic read (within one health window) still says
+  `suspended`, `payment_expired`, `disabled` or `credential_revoked`, naming the source and its
+  time; `--force` overrides and records `source = operator, detail = "forced over <state>"`, and
+  the next automatic read may set the state again. Clearing is otherwise never done by anything
+  but an `active` answer from the provider after `since`, or by this command. _Decided while
+  implementing ASC3 (2026-11-16):_ the record holds only the latest read, so "the latest automatic
+  read within one health window" is a record whose `source` is `usage_body`, `fault_403` or
+  `second_channel`, whose state is not `active`, and whose `since` is at most one hour old (a
+  `since` ahead of the device clock counts as live). One hour is the proxy's default re-check
+  interval of an account its provider refuses, so an older read has not been confirmed by the
+  latest check (`ah_credentials::standing::LIVE_AUTOMATIC_READ_WINDOW`). An `enable` of an account
+  that is already `active` is a no-op with or without `--force`, and leaves a `forced over …`
+  detail in place until the state changes again.
+- **Idempotent.** `disable` to the state already held, with the same detail, and `enable` of an
+  active account, succeed with `"changed": false` and change nothing (no new `since`, no event).
+  A `disable` of a different reason or detail replaces the record and keeps one history line.
+  _Decided while implementing ASC3 (2026-11-16):_ the history line is the change's audit event
+  (below); the record itself keeps no history. A change of the detail alone is an event whose
+  `from` and `to` are the same state. A no-op contacts no hub and seals nothing.
+- **Synchronised.** The record is a field of the account object, so `ah credentials sync`, `push`
+  and `pull` carry it, and the hub stores it with the account. Writes are versioned; the later
+  `since` wins, and on equal `since` the non-`active` state wins (the safe direction). A device
+  that cannot reach the hub applies the change locally, prints that it is not yet shared and exits
+  with the code below; it syncs on the next contact.
+- **Where the record lives (OB9, decided while implementing ASC2, 2026-11-15).** In the registry it
+  is the account entry's `[accounts.standing]` table; absent means `active` with no source, and
+  the default record is never written, so a registry or vault object from before the record reads
+  unchanged. In the vault it is `account.standing` of the account entry
+  `acct_<name>_<agent>`, which any device may rewrite for the standing alone (as any device may
+  retire an account), so a device that holds no secret of the account still publishes it. The hub
+  is the account-limits sync server the device already names
+  (`credentials.account-limits.sync-server`); it stores the record in its database table
+  `account_standings` and exchanges records through `POST /api/v1/account-limits/standings`: the
+  device sends every non-default record it holds and receives every record the hub stores. Sending
+  every record on every contact (each `ah credentials sync` and each verb that changes a record)
+  is what makes a change made while the hub was unreachable reach it at the next contact. A verb
+  that changes a record also seals it into the account's entry of this device's vault at once when
+  the vault opens without a prompt that has no terminal to answer it (`AH_VAULT_PASSPHRASE`, the OS
+  keystore, or the prompt on a terminal, as `ah credentials retire` asks); the entry is uploaded by
+  the next push or sync, as a retire's is. A locked vault, or an account with no entry yet, leaves
+  the record in the registry, and the next unlocked publish seals it (decided while implementing
+  ASC3, 2026-11-16). Every place that meets two
+  copies (the registry reading the vault, a device sealing over the vault's copy, two concurrent
+  vault versions, the hub's row) applies one merge: the later `since`, on an equal `since` the
+  non-`active` state, and beyond that a fixed order over the remaining fields, so every copy
+  converges whatever the order. A write's `since` is the device clock, raised to one millisecond
+  after the record it replaces when that clock reads earlier, so a write always wins against the
+  record it replaced. A device whose configuration names no hub has nothing to share and does not
+  exit with `3`; its record still travels in the vault.
+- **Shown.** `ah accounts list|show` and `ah credentials list|status` print the state and its
+  reason (`payment_expired since Nov 14, by operator: card expired`), `--json` adds `standing`
+  (`state`, `detail`, `since_ms`, `source`, `actor`). An account whose state is not `active` is never
+  shown as available and has no "available in" time (`MAS-AREQ8` measure c). `ah credentials note`
+  stays: it is a host-local free-text note and has no state; `standing.detail` is the shared,
+  structured one. _Decided while implementing ASC3 (2026-11-16):_ the date is UTC, with the year
+  when it is not the current one. Every `standing` object carries all five keys, `null` where the
+  record has none (an account with no record reads `state: "active"`). In `ah accounts list|show`
+  a non-active account's `status` is its standing state (text and `--json`, which also adds
+  `standingLine`), so it never reads `active`. In `ah credentials list` the state line replaces the
+  status word (the compact form shows the state alone); its `--json` keeps the registry's `status`
+  beside `standing`. In `ah credentials status` the AVAILABLE cell, and the single view's
+  `Available` line, read `no: <the line>`, the single view adds a `Standing` line for any record
+  ever written, and `--json` gives such an account `availability`
+  `{"state": "unavailable", "available_at_ms": null, "reason": "<state>", "stale": false}`.
+- **Audit.** Every change appends one event `account.standing.changed` (`account`, `from`, `to`,
+  `source`, `actor`, `at`, no detail text) to the event log; a no-op appends nothing. _Decided
+  while implementing ASC3 (2026-11-16):_ the event log is `account-events.jsonl` in the credentials
+  directory (mode `0600`), one JSON object per line with exactly the keys
+  `event`, `account` (`<agent>:<name>`), `from`, `to`, `source`, `actor` and `at` (Unix ms, the
+  writer's clock). The library's write (`set_standing`) appends it after the registry is written,
+  so every source's change is logged, the automatic ones of `MRP16` included; a record merged in
+  from the vault or the hub is another device's change and appends nothing here. An append that
+  fails is reported as a warning and does not undo the change.
+- **Exit codes.** `0` done or already so; `1` usage error or unknown account; `2` refused (a
+  retired account, an `enable` over a live provider answer without `--force`, a missing vault
+  object for `--from-vault`); `3` applied on this device but not yet shared with the hub.
+  _Decided while implementing ASC3 (2026-11-16):_ a `--reason` that is not one of the four reasons
+  (`active`, `unknown` or any other word) and a refused `--detail` are usage errors (`1`); an
+  argument the command-line parser itself rejects (a missing label, an unknown flag) exits `2`, as
+  for every `ah` command. With `--json` the one object on stdout is
+  `{"account", "action", "changed", "standing", "previous", "vault", "hub"}` (`vault`: `sealed`,
+  `unchanged`, `locked`, `not_in_vault`, `no_vault` or `failed`; `hub`: `shared`,
+  `not_yet_shared`, `no_hub` or `not_contacted` for a no-op), and for a failure
+  `{"account", "changed": false, "error": {"code", "message"}}`; the message is also on stderr and
+  never echoes a refused detail. The operator's `actor` is the device name a login enrolls
+  (`AH_DEVICE_NAME`, else the host name) and the OS user (`USER`, `USERNAME` on Windows).
+
+**Restore from the vault (`enable --from-vault`).** The case of 2026-11-15: an account whose sealed
+account and credential objects are in this device's vault
+(`credentials/vault/objects/acct_<name>_<agent>.json` and its `cred_*` objects) but which no
+device registry lists, so `ah accounts list` does not show it and nothing can enable it.
+`ah accounts enable <label> --from-vault` re-registers it without acquiring anything again:
+
+- It needs the vault unlocked (the passphrase comes from the prompt or `AH_VAULT_PASSPHRASE`,
+  never from a flag, as `ah credentials pull` does), reads the sealed objects, and writes the
+  registry entry with the kind and provider the object states, `state = active`,
+  `source = restore`, `since` now and `detail = "restored from vault"`. It prints no secret.
+- It refuses (`2`) when the vault holds no object of that name (and names `ah credentials pull`,
+  the bulk path that re-adds every synced account and shares this implementation), when the object
+  is retired (a retired account comes back only through a new login), or when the identity read
+  from the object's claims differs from an existing registry entry of the same name.
+- `--dry-run` prints what it would register and changes nothing; with a locked vault it asks for
+  the unlock and does not guess.
+- It does not change the provider's view: if the provider still suspends the account, the next
+  automatic read sets the standing again (that is the point of a recorded source).
+
+**Verification** (hermetic, in `ah-cli` and `ah-credentials`, temp credentials root, a fake hub):
+`ASC-T-1` disable records every field and `enable` clears them; `ASC-T-2` idempotence
+(`changed: false`, no event); `ASC-T-3` a refused reason (`active`, `unknown`, a secret-looking
+detail) changes nothing; `ASC-T-4` `enable` refuses over a live automatic `suspended` and `--force`
+overrides with its own source; `ASC-T-5` the record round-trips through sync to a second device
+and the hub, later `since` wins, equal `since` keeps the non-active state; `ASC-T-6` `list|show`
+and `--json` show state and reason and never "available" for a non-active account; `ASC-T-7` the
+audit event for a change and none for a no-op; `ASC-T-8` `--from-vault` re-registers an account
+whose objects are sealed and unlisted (the `account-A` fixture shape), prints no secret, and
+refuses a missing, a retired and an identity-mismatched object; `ASC-T-9` a locked vault is not
+guessed. Falsifying mutations: `ASC-MUT-1` (disable deletes or rotates the credential), `ASC-MUT-2`
+(the record is local only and not synced), `ASC-MUT-3` (`enable` ignores a live automatic state),
+`ASC-MUT-4` (equal `since` lets `active` win), `ASC-MUT-5` (`--from-vault` writes the entry
+without reading the sealed object, or accepts a retired one), `ASC-MUT-6` (the audit event stores
+the detail text).
+
 ## Probe-then-seal
 
 Before sealing, `add` probes the provider with the supplied credential, **at the endpoint that
@@ -390,17 +554,20 @@ yet" 400 that `cli_login` and `browser_session` still answer.
 
 ## Milestones
 
-| ID  | Deliverable                                                                                                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OB0 | This spec                                                                                                                                                                                                     | Spec committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| OB1 | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                                                                                                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                                                                                                                                                                                                                                                              |
-| OB2 | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29                                                                                 | That milestone's tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| OB3 | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                                                                                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret                                                                                                                                                                                                                                           |
-| OB4 | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                                                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                                                                                                                                                                                                                                                                       |
-| OB5 | `POST /api/v1/accounts`                                                                                                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                                                                                                                                                                                                                                                               |
-| OB6 | WebUI api-key control, de-hardcoded provider list                                                                                                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| OB7 | Moonshot's two Kimi products as two providers, with the Anthropic-compatible key check                                                                                                                        | Recipe tests (the two products share no origin or console; every recipe can check a key); key-check verdict and request-shape tests; onboarding tests on a loopback provider: a membership key is checked on its own Messages API and never reaches the platform's balance endpoint, a 401 there names the Kimi Code console, a 400 still proves the key, a platform key still reads the balance; the descriptor's two providers point at their own consoles                            |
-| OB8 | `ah accounts add claude --method setup-token` mints through the `mint.rs` seam; `POST /api/v1/accounts` stores a pasted setup token and never spawns the ceremony; `ah credentials reauth` preserves the kind | `ah-cli` tests with a fake `claude` binary: the mint stores a shared `LongLivedIssuedToken` (registry kind equals the payload's classification), an occupied label is refused before a mint, a failed/cancelled/token-less mint stores nothing, reauth re-mints a setup token and needs `--allow-kind-change` (with a warning) for a regular login, no token in any output; REST: the status table, a pasted token round-trip, and a fake `claude` on `PATH` that records no invocation |
+| ID   | Deliverable                                                                                                                                                                                                   | Verification (hermetic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| OB0  | This spec                                                                                                                                                                                                     | Spec committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| OB1  | `onboardingMethods` on the contract; the matrix gains `kimi`, `zai`, `minimax` from the coding-plan recipes                                                                                                   | Contract serde round-trip; absent field reads as empty; custody always equals `CredentialKind::scope()`; exactly one `preferred` per provider; MiniMax requires `group_id`                                                                                                                                                                                                                                                                                                              |
+| OB2  | MiniMax across the provider seams (`LimitProvider`, collector, `account_ref`); see Account-Limits-Dashboard.md milestone AL29                                                                                 | That milestone's tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| OB3  | `ah accounts add/list/show/remove` with probe-then-seal, `--json`, `--no-probe`, idempotence                                                                                                                  | CLI tests on a temp credentials root against a loopback provider: MiniMax key + group seals; a dud key is refused (401) and not sealed; a missing group is refused before any request; the `--json` output round-trips and contains no secret                                                                                                                                                                                                                                           |
+| OB4  | `--only` (after Fleet-Account-Repo-Policy FP1 and FP3)                                                                                                                                                        | `add minimax --only open-source --scope org` writes the policy, then seals; `--only` without `--scope` is refused                                                                                                                                                                                                                                                                                                                                                                       |
+| OB5  | `POST /api/v1/accounts`                                                                                                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                                                                                                                                                                                                                                                               |
+| OB6  | WebUI api-key control, de-hardcoded provider list                                                                                                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| OB7  | Moonshot's two Kimi products as two providers, with the Anthropic-compatible key check                                                                                                                        | Recipe tests (the two products share no origin or console; every recipe can check a key); key-check verdict and request-shape tests; onboarding tests on a loopback provider: a membership key is checked on its own Messages API and never reaches the platform's balance endpoint, a 401 there names the Kimi Code console, a 400 still proves the key, a platform key still reads the balance; the descriptor's two providers point at their own consoles                            |
+| OB8  | `ah accounts add claude --method setup-token` mints through the `mint.rs` seam; `POST /api/v1/accounts` stores a pasted setup token and never spawns the ceremony; `ah credentials reauth` preserves the kind | `ah-cli` tests with a fake `claude` binary: the mint stores a shared `LongLivedIssuedToken` (registry kind equals the payload's classification), an occupied label is refused before a mint, a failed/cancelled/token-less mint stores nothing, reauth re-mints a setup token and needs `--allow-kind-change` (with a warning) for a regular login, no token in any output; REST: the status table, a pasted token round-trip, and a fake `claude` on `PATH` that records no invocation |
+| OB9  | The standing record (`state`, `detail`, `since`, `source`, `actor`) beside the registry entry and in the vault account object, versioned and carried by sync, push, pull and the hub (`MAS-INV29`)            | `ASC-T-5`, `ASC-MUT-2`, `ASC-MUT-4`: the record round-trips to a second device and the hub; a local-only record turns the test red                                                                                                                                                                                                                                                                                                                                                      |
+| OB10 | `ah accounts disable` and `enable` (and the same verbs on `ah credentials`), `list                                                                                                                            | show`and`--json` standing, the audit event, exit codes                                                                                                                                                                                                                                                                                                                                                                                                                                  | `ASC-T-1`..`ASC-T-4`, `ASC-T-6`, `ASC-T-7`, `ASC-MUT-1`, `ASC-MUT-3`, `ASC-MUT-6` |
+| OB11 | `enable --from-vault`: re-register an account whose sealed objects are in the vault and in no registry; shares its implementation with `ah credentials pull`                                                  | `ASC-T-8`, `ASC-T-9`, `ASC-MUT-5`: the `account-A` fixture shape is re-registered and no secret is printed                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Status
 

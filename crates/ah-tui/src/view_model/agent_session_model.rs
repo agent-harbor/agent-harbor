@@ -267,6 +267,11 @@ pub struct AgentSessionViewModel {
 
     /// The live recorder's relay notice, shown at the left of the footer while
     /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
     relay_notice: Option<String>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. The footer no longer
@@ -299,6 +304,11 @@ pub enum AgentSessionMouseAction {
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
     /// the switchable session draws over either view.
     OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
+    /// switchable session runs the action the widget's plugin declared.
+    ContributedWidget(usize),
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -390,6 +400,8 @@ impl AgentSessionViewModel {
             fs_snapshot_mode: Default::default(),
             acp_info_label: String::new(),
             relay_notice: None,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
             show_shortcut_help: false,
         }
     }
@@ -451,6 +463,36 @@ impl AgentSessionViewModel {
     /// Set the live recorder's relay notice (`None` clears it).
     pub fn set_relay_notice(&mut self, notice: Option<String>) {
         self.relay_notice = notice;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// `template-activity`, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
     }
 
     /// The live recorder's relay notice, if the relay is degraded.
@@ -656,6 +698,33 @@ impl AgentSessionViewModel {
         self.usage.cost_segment()
     }
 
+    /// The usage source behind [`Self::context_breakdown`], with the state of
+    /// the endpoint the breakdown's further rows come from (LRC-AREQ4): what the
+    /// popup and the sidebar draw.
+    pub fn context_usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
+    }
+
+    /// Ask `source` for the context breakdown whenever the popup or the
+    /// sidebar opens (LRC-AREQ4).
+    pub fn set_context_source(
+        &mut self,
+        source: std::sync::Arc<dyn crate::view_model::context_endpoint::ContextBreakdownSource>,
+    ) {
+        self.usage.set_context_source(source);
+    }
+
+    /// The operator opened the popup or the sidebar: ask for the breakdown of
+    /// the request the figure describes, unless it is already kept.
+    pub fn open_context_breakdown(&self) {
+        self.usage.open_context();
+    }
+
+    /// `r`: ask for the breakdown again.
+    pub fn refresh_context_breakdown(&self) {
+        self.usage.refresh_context();
+    }
+
     pub fn scroll_up(&mut self, delta: usize) {
         self.scroll = self.scroll.saturating_sub(delta);
         // Dock the hero card when scrolling up and it goes out of view.
@@ -815,6 +884,11 @@ impl AgentSessionViewModel {
 
     pub fn toggle_context_sidebar(&mut self) {
         self.context_sidebar_visible = !self.context_sidebar_visible;
+        if self.context_sidebar_visible {
+            // Opening the sidebar asks the endpoint for the files and parts
+            // (LRC-AREQ4); the usage rows are drawn at once.
+            self.usage.open_context();
+        }
     }
 
     pub fn context_sidebar_visible(&self) -> bool {
@@ -1480,11 +1554,15 @@ impl AgentSessionViewModel {
             SwitchUi => Some(AgentSessionMsg::ToggleAgentActivityUi),
             OpenContextBreakdown => {
                 self.context_sidebar_visible = true;
+                // A click on `N% ctx` opens the sidebar: ask the endpoint
+                // (LRC-AREQ4).
+                self.usage.open_context();
                 None
             }
-            // The cost popup belongs to the switchable session, which takes
-            // the click before the model sees it.
-            OpenCostPopup => None,
+            // The cost popup and the contributed widgets' actions belong to
+            // the switchable session, which takes the click before the model
+            // sees it.
+            OpenCostPopup | ContributedWidget(_) => None,
         }
     }
 

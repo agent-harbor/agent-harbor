@@ -855,6 +855,160 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     assert_eq!(tables, 1, "the reader created or migrated nothing");
 }
 
+/// `MAS-AREQ7` (`specs/Credentials-Management.md` § Expiry-weighted ordering,
+/// "Observation"): `ah credentials status` shows an account's weekly reset, the
+/// unspent share of its weekly quota and whether the weekly reset ordering
+/// decided its latest binding, and `--json` is unchanged.
+///
+/// The windows are written with the real `AccountLimitStore` and the proxy's
+/// latest bindings with the real `ah_credentials::account_bindings` writer the
+/// proxy uses, and read back through the real
+/// offline reader of the `ah` binary. The 5-hour window resets in an hour: it
+/// must never stand in for the weekly reset. The latest binding comes from the
+/// proxy host's store file, so no API payload gains a field (the operator's
+/// no-wire-change rule for EWS5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_shows_the_weekly_reset_the_unspent_share_and_the_latest_binding() {
+    let mut log = TestLog::new("expiry");
+    let fixture = Fixture::new("ah-ews5-").await;
+    let now = now_ms();
+    // claude:work-a: 30 % of its week used, the week resets in 3d12h10m; its
+    // 5-hour window resets in an hour. The proxy bound it 30 minutes ago and
+    // the weekly reset ordering decided that binding.
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 72.0,
+            reset_at_ms: now + HOUR_MS,
+            observed_at_ms: now - 3 * MINUTE_MS,
+        })
+        .await;
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Ok,
+            used_percent: 30.0,
+            reset_at_ms: now + 3 * DAY_MS + 12 * HOUR_MS + 10 * MINUTE_MS,
+            observed_at_ms: now - 3 * MINUTE_MS,
+        })
+        .await;
+    // codex:work-b: 95 % of its week used, resetting in 20 hours; its latest
+    // binding was a load fallback the ordering did not decide.
+    fixture
+        .record(Window {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Ok,
+            used_percent: 95.0,
+            reset_at_ms: now + 20 * HOUR_MS,
+            observed_at_ms: now - 3 * MINUTE_MS,
+        })
+        .await;
+    // The proxy host's record of each account's latest binding, written as the
+    // proxy writes it (`record_binding`): in its store, on no wire.
+    for (account_id, reason, decided, at) in [
+        ("claude:work-a", "policy", true, now - 30 * MINUTE_MS),
+        ("codex:work-b", "load_fallback", false, now - 2 * HOUR_MS),
+    ] {
+        ah_credentials::account_bindings::record_account_binding(
+            &fixture_store(&fixture),
+            account_id,
+            ah_account_limits::LatestBinding {
+                reason: reason.to_string(),
+                reset_ordering_decided: decided,
+                at_ms: at,
+            },
+        )
+        .await
+        .expect("record a binding in the store");
+    }
+
+    // The value of a detail line of the single-account view.
+    let detail = |text: &str, key: &str| -> String {
+        text.lines()
+            .find_map(|line| line.trim_start().strip_prefix(key))
+            .unwrap_or_else(|| panic!("no {key:?} line in\n{text}"))
+            .trim()
+            .to_string()
+    };
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+
+    let work_a = fixture
+        .run_command(offline(&["claude:work-a"]), &["claude:work-a"], &mut log)
+        .await;
+    assert!(
+        work_a.success,
+        "the single-account view failed; see {}",
+        log.path.display()
+    );
+    let reset = detail(&work_a.stdout, "Weekly reset");
+    assert!(
+        reset.ends_with("(in 3d12h)"),
+        "the weekly reset, not the 5-hour one: {reset}"
+    );
+    assert_eq!(detail(&work_a.stdout, "Unspent"), "70% of the weekly quota");
+    let binding = detail(&work_a.stdout, "Last binding");
+    assert!(
+        binding.starts_with("policy 3")
+            && binding.ends_with("m ago, decided by the weekly reset ordering"),
+        "{binding}"
+    );
+    assert!(
+        !work_a.stdout.contains("binding/"),
+        "a binding report is no window: {}",
+        work_a.stdout
+    );
+
+    let work_b = fixture
+        .run_command(offline(&["codex:work-b"]), &["codex:work-b"], &mut log)
+        .await;
+    assert!(work_b.success);
+    assert_eq!(detail(&work_b.stdout, "Unspent"), "5% of the weekly quota");
+    let binding = detail(&work_b.stdout, "Last binding");
+    assert!(
+        binding.starts_with("load_fallback 2h")
+            && binding.ends_with(" ago, not decided by the weekly reset ordering"),
+        "{binding}"
+    );
+
+    // The table lists no binding report as a window either.
+    let table = fixture.run_command(offline(&[]), &[], &mut log).await;
+    assert!(table.success);
+    assert!(!table.stdout.contains("binding"), "{}", table.stdout);
+
+    // `--json` stays the list shape: no new field, no binding report as a window.
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(json.success);
+    let raw: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    assert!(
+        raw["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .all(|account| account.get("expiry").is_none() && account.get("last_binding").is_none()),
+        "no field was added to the account limits answer"
+    );
+    let list: AccountLimitsList = serde_json::from_str(&json.stdout).expect("the list shape");
+    assert!(
+        list.accounts
+            .iter()
+            .all(|account| { account.windows.iter().all(|window| window.window_kind != "other") })
+    );
+}
+
 /// Decision Q95 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Account
 /// health; `specs/CLI/credentials.md` § `ah credentials status`): on a proxy
 /// host, the health file the remote LLM proxy keeps in the store
@@ -1608,7 +1762,9 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
         }
         extra.retain(|key| !matches!(key.as_str(), "five_hour_limit" | "plan"));
         // AL28 adds the pacing (the dashboard's default order) and the
-        // registry account's creation time; AL44 the ETA to each limit.
+        // registry account's creation time; AL44 the ETA to each limit;
+        // ASC3 the account's standing record (`specs/Account-Onboarding.md`
+        // § Shown), for every account of this host's registry.
         assert_eq!(
             extra,
             [
@@ -1616,6 +1772,7 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
                 "credential_summary",
                 "limit_eta",
                 "pacing",
+                "standing",
                 "vault_credentials"
             ],
             "only additions: {account}"

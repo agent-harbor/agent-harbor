@@ -72,6 +72,7 @@ async fn spawn_export_server(
     let chat_room_bindings_for_test =
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let state = AppState {
+        context_asks: Default::default(),
         onboarding: None,
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
@@ -79,6 +80,7 @@ async fn spawn_export_server(
         session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
+        badge_service_pool: None,
         config: config.clone(),
         session_store: Arc::clone(&store),
         background_session_store: Arc::clone(&store),
@@ -107,9 +109,14 @@ async fn spawn_export_server(
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer,
+        browser_hosts: None,
+        direct_sessions: Default::default(),
+        handoff_hosts: Default::default(),
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),
         data_access: Default::default(),
+        person_credentials: Default::default(),
+        approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),

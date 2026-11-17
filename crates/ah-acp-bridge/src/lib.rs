@@ -172,6 +172,31 @@ pub fn session_event_to_notification(
             "[proxy rate-limit absorbed] {} attempts, {} ms",
             evt.attempts, evt.cumulative_wait_ms
         )),
+        ApiSessionEvent::SpendWarning(evt) => agent_chunk(&format!(
+            "[spend warning] {} {} at {}% of {} {} (spent {})",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            evt.soft_warn_percent,
+            bytes_to_string(&evt.unit),
+            evt.limit,
+            evt.spent
+        )),
+        ApiSessionEvent::BudgetCircuitBreakerTripped(evt) => agent_chunk(&format!(
+            "[paused by budget] {} {} {} limit {} reached (spent {})",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            bytes_to_string(&evt.unit),
+            evt.limit,
+            evt.spent
+        )),
+        ApiSessionEvent::BudgetOverrideApproved(evt) => agent_chunk(&format!(
+            "[budget approved] {} {} {} +{} by {}",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            bytes_to_string(&evt.unit),
+            evt.delta,
+            bytes_to_string(&evt.approved_by)
+        )),
         ApiSessionEvent::DispatcherRestarted(evt) => agent_chunk(&format!(
             "[dispatcher restarted] campaign {} seq {}",
             bytes_to_string(&evt.campaign_id),
@@ -1376,6 +1401,40 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
             "attempts": evt.attempts,
             "cumulativeWaitMs": evt.cumulative_wait_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SpendWarning(evt) => json!({
+            "type": "spend_warning",
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
+            "limit": evt.limit,
+            "spent": evt.spent,
+            "softWarnPercent": evt.soft_warn_percent,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::BudgetCircuitBreakerTripped(evt) => json!({
+            "type": "budget_circuit_breaker_tripped",
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
+            "limit": evt.limit,
+            "spent": evt.spent,
+            "hardLimitPercent": evt.hard_limit_percent,
+            "suggestedTopUp": evt.suggested_top_up,
+            "trippedAtMs": evt.tripped_at_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::BudgetOverrideApproved(evt) => json!({
+            "type": "budget_override_approved",
+            "overrideId": bytes_to_string(&evt.override_id),
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
+            "delta": evt.delta,
+            "newLimit": evt.new_limit,
+            "approvedBy": bytes_to_string(&evt.approved_by),
+            "reason": bytes_to_string(&evt.reason),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::DispatcherRestarted(evt) => json!({

@@ -46,8 +46,8 @@ use ah_core::communication::{ConversationContext, InboundMessage};
 use ah_local_db::{
     ChannelMessageDirection, ChannelMessageFilter, ChannelMessageRecord, ChannelMessageStore,
     Database, EmailAgentMessages, EmailSuppressions, EmailThreadOwner, EmailThreadOwnerKind,
-    NewAgentMessage, StoredAgentMessage, StoredDispatch, Suppression, SuppressionReason,
-    TenantContext, TenantId,
+    EmailThreads, NewAgentMessage, SentOnThread, StoredAgentMessage, StoredDispatch, Suppression,
+    SuppressionReason, TenantContext, TenantId,
 };
 use tracing::{debug, warn};
 
@@ -149,6 +149,10 @@ pub enum BounceOutcome {
 #[derive(Clone)]
 pub struct AgentThreads {
     db: Arc<Database>,
+    /// The server state, when the threads run inside a server: what a reply
+    /// needs to withdraw the reminder it made stale (the approval machinery).
+    /// Without it a reply still cancels the follow-up and is recorded.
+    state: Option<AppState>,
 }
 
 /// The tenant of `org_id`.
@@ -180,7 +184,36 @@ pub fn referenced_message_ids(parsed: &ParsedEmail) -> Vec<String> {
 impl AgentThreads {
     /// The threads recorded in `db`.
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self { db, state: None }
+    }
+
+    /// The threads recorded in `state`'s database, with the server's
+    /// approval machinery at hand ([`Self::receive_reply`] uses it).
+    pub fn for_state(state: &AppState) -> Self {
+        Self {
+            db: Arc::clone(&state.db),
+            state: Some(state.clone()),
+        }
+    }
+
+    /// A reply that reached the thread `thread_id` of the mailbox `install`
+    /// (EML-AREQ3): it becomes a `new` reply of the thread's record, the
+    /// thread is on our turn, and the pending follow-up is cancelled. See
+    /// [`crate::email_correspondence::receive_reply`].
+    pub async fn receive_reply(
+        &self,
+        install: &ChatOrgInstall,
+        thread_id: &str,
+        reply: &ParsedEmail,
+    ) -> anyhow::Result<ah_local_db::ReplyReceipt> {
+        crate::email_correspondence::receive_reply(
+            &self.db,
+            self.state.as_ref(),
+            &install.org_id,
+            thread_id,
+            reply,
+        )
+        .await
     }
 
     /// The thread an inbound message replies to, when its `In-Reply-To` or
@@ -248,6 +281,43 @@ impl AgentThreads {
             },
         )
         .await?;
+        // The thread's record (EML-AREQ3): a message that starts a thread opens
+        // it, and one in a recorded thread puts it back on the counterparty's
+        // turn. A reply to a bound user's chat message (it answers a message
+        // no agent sent) is a conversation with a person, not correspondence.
+        if thread.is_some() || mail.in_reply_to.is_none() {
+            let root = EmailAgentMessages::get(
+                tx.as_mut(),
+                &install.org_id,
+                &install.channel_id,
+                &stored.thread_id,
+            )
+            .await?;
+            let counterparty = root
+                .as_ref()
+                .map(|root| root.recipients.as_str())
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .chain(mail.to.iter().map(String::as_str))
+                .find(|address| !address.is_empty())
+                .unwrap_or("(unknown)")
+                .to_string();
+            EmailThreads::record_sent(
+                tx.as_mut(),
+                &install.org_id,
+                &SentOnThread {
+                    thread_id: &stored.thread_id,
+                    channel_id: &install.channel_id,
+                    message_id: &stored.message_id,
+                    counterparty: &counterparty,
+                    subject: &stored.subject,
+                    owner,
+                },
+                true,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(SentAgentMessage {
             message_id: stored.message_id,

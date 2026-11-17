@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `marketing-operations` practice
+# (specs/Enabled-Practices.md, "The Standard Practice Set"; operator
+# decision K of the Department SaaS Connectors milestones, M5).
+#
+# Packages the marketing operating loop of ah-lib/skills/Marketing-Operations.md
+# (monitor, draft, approve, post, learn) as one skill, so that the
+# `marketing-suite` preset and the workspace templates that bundle this
+# practice (`solo-full-company`, `marketing-and-docs`, `zero-human-company`)
+# resolve it. The payload `skills/marketing-operations.md` is that file with
+# its repository-relative links re-rooted for this directory; a test in
+# crates/ah-extensions/src/builtin.rs keeps the two identical otherwise.
+#
+# It is opt-in (no `default_enabled`), takes no slot and has no options.
+name = "marketing-operations"
+title = "Marketing operations"
+version = "1.0.0"
+description = "Continuous, human-approved marketing and PR: monitor channels, draft content from the product knowledge base, and post only what a person approves."
+readme = "README.md"
+categories = ["practice"]
+
+[[skills]]
+path = "skills/marketing-operations.md"
