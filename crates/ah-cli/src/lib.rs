@@ -729,7 +729,7 @@ pub enum AgentCommands {
     Workspace(agent::workspace::WorkspaceArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
-    AccessPoint(Box<agent::access_point::AccessPointArgs>),
+    AccessPoint(Box<agent::access_point::AgentAccessPointArgs>),
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
