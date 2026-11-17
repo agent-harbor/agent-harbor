@@ -2643,9 +2643,11 @@ name = "ah-git-materializer"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-execution-profiles",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-test-paths",
  "ci-skip-tracker",
  "nix 0.30.1",

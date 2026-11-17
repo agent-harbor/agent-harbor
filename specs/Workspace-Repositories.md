@@ -371,9 +371,10 @@ the admitted execution contract releases (`CredentialRelease`: the references
 and a `CredentialSource` that holds their secrets). The preparer scopes each
 reference to the URLs of the repositories that need it — for `materialize`, the
 authorized plan's repositories naming it; for `resolve`, which reads the
-membership itself, the caller's `ResolveScope` (on a server, the admitted
-contract's closure, planned from the recorded snapshot), never a URL the
-materializer names. When `credentials.repository` is granted and something is
+membership itself, the caller's `ResolveScope`, never a URL the materializer
+names. (A server does not resolve at dispatch: it materializes the snapshot the
+admitted contract recorded; see "Server-side preparation under the admitted
+contract".) When `credentials.repository` is granted and something is
 in scope, a broker serves the confined Git's credential requests over a Unix
 socket in a private `0700` directory that the sandbox reaches read-only (a
 socket on a read-only mount can be connected to, not bound, replaced or
@@ -602,9 +603,18 @@ or scanning the repositories it does not use.
    regardless of repository size.
 4. Add the parking directory to the session sandbox's `hidden_paths`
    ([Sandbox Spec](Sandboxing/Sandbox-Spec.md) `FilesystemPolicy`), which covers it
-   with an empty mount on Linux and denies it on macOS and Windows. The path-class
-   contract is already verified on all three platforms by
-   `crates/ah-cli/tests/sandbox_path_classes.rs`.
+   with an empty mount on Linux and denies it on macOS and Windows. On Linux the
+   parked directory's hiding is met through the session sandbox the executor
+   launches the session in (`e2e_wa3_hosted_selection_hides_every_copy` and the
+   other session-sandbox tests in `crates/ah-session-view/tests/`). The
+   standalone `ah sandbox` path-class cell for Linux is a measured gap (measured
+   2026-11-16): `ah sandbox` without `--static` does not enforce the path classes
+   there, so `test_parked_directory_is_hidden_on_every_platform` in
+   `crates/ah-cli/tests/sandbox_path_classes.rs` fails for it, as do four other
+   path-class tests of that file (issue
+   `issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org`,
+   owned by the Sandbox Profiles track). macOS and Windows are not yet measured
+   for this test.
 5. Verify the layout and publish the session root before the first sandboxed
    command starts. Hidden paths are applied by path each time a sandboxed command
    starts, and a path that does not exist then is skipped. A command started
@@ -633,6 +643,95 @@ On a provider without same-filesystem copy-on-write clones, fall back to
 materializing only the selected closure into a fresh directory and report the
 slower path; never copy and then delete excluded repositories. The session reports
 the path it took (`clone`, with the provider, or `fallback`, with the reason).
+
+**Server-side preparation under the admitted contract.** A server prepares a
+session's workspace from its admitted execution contract at dispatch: after the
+contract's grants are re-checked and before the working copy is provisioned
+(`ah_rest_server::contract_preparation`, called from the executor's dispatch). It
+applies to a top-level session whose contract pins a dependency closure; a contract
+without a closure launches as before, and a sub-session works where its spawner
+placed it (its parent's workspace, or a sub-session workspace derived from it).
+A session is a sub-session here when the contract it launches under was narrowed
+from a parent contract — its stored caller kind is `sub-session` (an SDK
+`spawnSession` or a task-graph node) or `operation` (a GW1 durable operation's
+session), or it records a `parent_contract_id` — whether or not its spawn named
+`parentSessionIds`, or when it names parent sessions
+(`ah_rest_server::executor::is_sub_session_for_preparation`). Only a positive
+record counts: any other caller kind, including one the server cannot read, is a
+top-level session, and a session whose contract cannot be read is refused at
+dispatch rather than taken for a sub-session. (Decided 2026-11-15 for WA3: the
+first implementation recognised sub-sessions by `parentSessionIds` alone, so a
+sub-session spawned without them was prepared into a closure directory of its
+own instead of working where its spawner placed it. A task admitted with a
+contract of its own and a `parent_session_id` for event fan-out still counts as a
+sub-session by its parent; whether it should be prepared from its own contract is
+open.)
+A session is bound to its task, and so to the task's contract, from the moment it
+becomes runnable: the task handler creates it with the task's identity in its first
+durable row and in the session store's task binding
+(`SessionStore::create_task_sessions`), never by associating it afterwards. A
+session the executor could claim before that association would find no task and no
+contract, and would launch unprepared and without the grant re-check.
+
+- The closure is materialized through the confined preparer of the trust model
+  above: `materialize` runs in the session sandbox, never unconfined. Only the
+  built-in plain Git materializer runs, the one admission plans closures with; a
+  closure planned by another materializer is refused.
+- The server does not resolve the workspace again. It materializes the snapshot
+  the contract recorded (`ContractClosure::snapshot_id`, read from the preparer's
+  snapshot record and verified against its content address; a missing or
+  changed record refuses the launch). The snapshot's source commit must be the
+  contract's, and the plan of the contract's projects from it must be exactly
+  the contract's closure, each repository at its pinned commit; otherwise the
+  launch is refused. `materialize` fetches only the closure's repositories, each
+  at its pinned commit, and the result is verified against the plan (each
+  repository's `HEAD` at its pinned commit), so a pinned commit the remote no
+  longer serves refuses the launch rather than materializing anything else. A
+  repository outside the closure is never fetched, so it needs no credential:
+  a contract admitted as complete (every credential its closure needs released,
+  `credential-not-released` otherwise; [Execution
+  Profiles](Execution-Profiles.md) § "Admission") can be prepared whatever
+  the other repositories of the membership require. (Decided 2026-11-14 for WA3: the
+  earlier design re-resolved the whole membership with `resolve_scoped`, which
+  fetches every member repository, so a credentialed repository outside the
+  closure failed the launch.)
+- The preparer's `CredentialRelease` holds exactly the contract's
+  materialization credentials, and the broker scopes each released reference to
+  the authorized plan's repositories that name it. A closure repository whose
+  reference the contract does not release gets no credential: the broker refuses
+  the request, and the launch's error reports the refusal.
+- The secrets behind the released references come from the server's
+  **repository credential store**: one directory per organization,
+  `<project-materializer-dir>/credentials/<org-id>/`, holding
+  `<reference>.json` files (`{"username": "...", "secret": "..."}`) that the
+  operator provisions. A reference must be a plain name
+  (`[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 128 bytes). The files and the directory
+  must belong to the server's user and grant no group or other permissions, and a
+  symbolic link is refused (`DirectoryCredentialSource`). The store is read only
+  for a released reference, when the broker answers a request in scope.
+- A single-tenant server lets the confined fetch read the closure's local
+  remotes (absolute paths and `file://` URLs of the closure's repositories in the
+  recorded plan, with the absolute object directories their alternates name). A
+  multi-tenant server never does: a tenant's `file://` URL would read the
+  server's own files.
+- The workspace is materialized at
+  `<project-materializer-dir>/sessions/<org-id>/<session-id>/` and becomes the
+  session's workspace path; the working-copy mode applies to it. A failed
+  preparation refuses the launch with the reason in the session's events and
+  publishes nothing.
+- **Reclaiming a prepared directory.** It is released with the session's
+  workspace, at the points where the server releases a provisioned workspace: a
+  launch that fails or is withdrawn before its agent starts, and the task owner's
+  stop or cancel (a session that ended on its own keeps its workspace for
+  inspection until then, as a provisioned one does). The release removes exactly
+  `<project-materializer-dir>/sessions/<org-id>/<session-id>/` (a real directory,
+  never followed through a symbolic link), and only when no other session that has
+  not ended works inside it (a continuation that inherited the workspace), as the
+  organization's durable session records show it, whichever server replica runs
+  that session; that
+  session's own release then reclaims it. The materializer's cache, its state
+  (snapshot and invocation records) and the credential store are never removed,
+  and a prepared clone is self-contained, so no shared object store is reached.
 
 **What a narrowed selection guarantees** depends on where the session runs. The
 sandbox model is that the filesystem is readable by default and sensitive paths are
