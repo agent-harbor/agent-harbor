@@ -1,0 +1,71 @@
+#+TITLE: The brain bench accepts a turn the adapter failed for an account refusal (oauth_org_not_allowed) as an unanswered result, and does not stop at a refused warm-up
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-17
+  :fixed_by: fix(voice-poc): fail a brain turn the provider refused for the account
+  :recorded: 2026-11-17
+  :observed_in: VMP-M11 cloud brain bench on m1-mini (macOS, arm64), 2026-11-17 16:25 EET, run =20261117-m1-gemini-brain-brain-early-facts-branch-r1= (=latency/run.sh brain --host-mode m1-mini --cloud gemini --brain-ah-acp-server --variants early-facts=); claude-agent-acp 0.52.0 with Claude Code 2.1.272; code read at agent-harbor =agents= @ 72886df1aa
+  :area: PoC/voice-mode/brain/brain.py (=LIMIT_ERROR_KINDS=, =usage_limit=, =turn_limit=), PoC/voice-mode/latency/brain_bench.py (=run_one= warm-up check, =run_limit=, =measurement_reasons=, =EXIT_PROVIDER_LIMIT=)
+  :END:
+
+* Observed
+
+  - The brain's warm-up failed: the brain's trace records
+    =stop_reason= =error=, the JSON-RPC error -32603 "Internal error: Your
+    organization has disabled Claude subscription access for Claude Code ·
+    Use an Anthropic API key instead, or ask your admin to enable access",
+    and the adapter's =errorKind= =oauth_org_not_allowed=. The warm-up's
+    =limit= is null, so the bench went on to the measured turn.
+  - The measured turn failed the same way. The bench recorded the run as
+    =accepted=, with no rejection reason and =limit= null, "answered False",
+    and the note it measured is the refusal text. The Gemini Live talker
+    then spoke that text to the user as the brain's finding.
+  - =brain.usage_limit= recognises only =errorKind= =rate_limit=
+    (=LIMIT_ERROR_KINDS=) and the "You've hit your … limit" notice. Its own
+    comment lists the Claude Agent SDK's other failure kinds
+    (='authentication_failed' | 'oauth_org_not_allowed' | 'billing_error' |
+    …=), none of which is treated as a failed turn.
+
+* Expected
+
+  - The m1-mini rule (decided 2026-11-04 by Zahary Karadjov; brain_bench.py's
+    docstring): only runs that fail outright are discarded, and a turn the
+    provider refused "is not an answer and not an unanswered result: the run
+    failed outright". A turn refused because the account may not use Claude
+    Code at all is such a run, as a usage-limit refusal is, and it will not
+    clear within the bench either. So the warm-up check and =run_limit=
+    should reject it with its reason and stop the bench (as
+    =EXIT_PROVIDER_LIMIT= does, or with an exit of its own), and the checker
+    should refuse an export that accepted one.
+
+* Notes
+
+  - Recorded first as not fixed in that task (the brief asked for the minimal change pairing
+    =--brain= with the Gemini talker). A fix would add the account-refusal
+    kinds (=oauth_org_not_allowed=, =authentication_failed=, =billing_error=)
+    to what =usage_limit= (or a sibling, since they are not usage limits)
+    reports, with tests in =latency/tests/test_brain_limit.py= driving
+    =fake_acp_agent.py='s =limit= rule with =error_kind=
+    =oauth_org_not_allowed=.
+  - The run's report, redacted brain log and conductor log are with the
+    VMP-M11 agent's results (=evidence/=; not in the repository).
+
+* Resolution
+
+  =brain.py= =account_refusal= recognises a refusal of the account itself:
+  =errorKind= =authentication_failed=, =oauth_org_not_allowed= or
+  =billing_error=, or, without one, the organization notice "Your
+  organization has disabled Claude subscription access ..." anchored at the
+  start of the text; =turn_refusal= returns it (=kind= =account=) or a
+  usage-limit refusal (=kind= =usage_limit=), and the warm-up's =limit=
+  carries either. =brain_bench.run_limit= uses =turn_refusal=, so a refused
+  warm-up stops the bench before any measured turn, a refused turn is a
+  rejected run (=measurement_reasons=), never an accepted unanswered one,
+  and the bench stops with exit 6 (=EXIT_ACCOUNT_REFUSED=), writing no
+  export; a resume runs such a run again and the export and the checker
+  count an accepted one as rejected. A turn that fails for another reason
+  (=overloaded=) is unchanged. Tests: =latency/tests/test_brain_limit.py=,
+  five new (the fake agent refuses the warm-up and every turn, =on: all=, as
+  on 2026-11-17).

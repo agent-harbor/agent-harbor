@@ -71,6 +71,11 @@ pub struct WebFramePayload {
     pub html: String,
     /// How to morph: `outer` (default) or `inner`.
     pub morph: String,
+    /// The box's placement hint, passed through verbatim from the frame (absent
+    /// when the frame has none). The browser's client runtime applies `"row"`
+    /// and ignores any other value, so the relay does not filter it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<serde_json::Value>,
 }
 
 /// Relay a `panel/web/frame` into an SSE event for the shared fan-out.
@@ -79,6 +84,7 @@ pub fn web_frame_to_sse(params: &PanelWebFrameParams) -> SseEvent {
         contribution_id: params.contribution_id.clone(),
         html: params.html.clone(),
         morph: params.morph.clone().unwrap_or_else(|| "outer".to_string()),
+        span: params.span.clone(),
     };
     SseEvent {
         event: WEB_FRAME_EVENT.to_string(),
@@ -341,6 +347,52 @@ mod tests {
         let payload: TuiFramePayload =
             serde_json::from_str(&tui_frame_to_sse(&params).data).unwrap();
         assert_eq!(payload.ansi, "");
+    }
+
+    fn web_frame(span: Option<serde_json::Value>) -> PanelWebFrameParams {
+        PanelWebFrameParams {
+            contribution_id: "promotion-monitor:promotions".to_string(),
+            viewer: Some("fixed-viewer".to_string()),
+            html: "<div class=\"ahpm\"></div>".to_string(),
+            morph: Some("outer".to_string()),
+            span,
+            extra: Default::default(),
+        }
+    }
+
+    /// The SSE relay carries a frame's `span` into the browser's payload beside
+    /// `contributionId`, `html` and `morph` (PF-AREQ1): the browser never sees
+    /// the manifest, so this field is the only way the hint reaches the box.
+    #[test]
+    fn web_frame_to_sse_carries_span() {
+        let ev = web_frame_to_sse(&web_frame(Some(serde_json::json!("row"))));
+        assert_eq!(ev.event, WEB_FRAME_EVENT);
+        let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(data["span"], "row", "payload: {}", ev.data);
+        assert_eq!(data["contributionId"], "promotion-monitor:promotions");
+        let payload: WebFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.span, Some(serde_json::json!("row")));
+    }
+
+    /// A frame without `span` relays a payload without the key (not `null`), so
+    /// the client runtime leaves the box in one cell.
+    #[test]
+    fn web_frame_to_sse_omits_absent_span() {
+        let ev = web_frame_to_sse(&web_frame(None));
+        let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+        assert!(data.get("span").is_none(), "payload: {}", ev.data);
+    }
+
+    /// A value this minor does not understand is passed through, not dropped or
+    /// rejected: the client runtime is the one consumer and ignores it, and a
+    /// later minor's value reaches a browser that understands it unchanged.
+    #[test]
+    fn web_frame_to_sse_passes_unknown_span_through() {
+        for span in [serde_json::json!("column"), serde_json::json!(2)] {
+            let ev = web_frame_to_sse(&web_frame(Some(span.clone())));
+            let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+            assert_eq!(data["span"], span, "payload: {}", ev.data);
+        }
     }
 
     /// `slot_frame_to_sse` emits the frozen slot event name and a payload carrying

@@ -97,17 +97,17 @@
 
   | account (proxy pool)         | last =200=        | =403= since       |
   |------------------------------+-------------------+-------------------|
-  | =samiulkaramfilov-gmail-com= | 2026-11-02 12:27Z | 2026-11-06 21:59Z |
-  | =simeon-paunov=              | 2026-11-04 14:22Z | 2026-11-06 22:02Z |
-  | =nedymd-metacraft-labs-com=  | 2026-11-07 15:08Z | 2026-11-07 15:10Z |
+  | account-A                    | 2026-11-02 12:27Z | 2026-11-06 21:59Z |
+  | account-B                    | 2026-11-04 14:22Z | 2026-11-06 22:02Z |
+  | account-C                    | 2026-11-07 15:08Z | 2026-11-07 15:10Z |
 
   The proxy's =/status= reports all 29 Claude accounts =healthy= with 0
   failures, so none was ever marked. At 20:57Z a fresh Claude Code launch on
   nixos-ci-bare-002 started on the weekly-limited default account, was
   switched through nine more weekly-limited accounts on =rate_limit=, and
-  stopped on =nedymd-metacraft-labs-com=, whose =403= reached the agent:
+  stopped on account-C, whose =403= reached the agent:
   "Your organization has disabled Claude subscription access". Launches that
-  land on =simeon-paunov= show the same thing.
+  land on account-B show the same thing.
 
   Cause: the fault body is classified as the raw bytes upstream sent.
   =buffer_fault_body= (=mitm.rs=) reads the body without decoding it, and the

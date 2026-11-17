@@ -1081,6 +1081,7 @@ impl EncryptedChatHistoryStore {
             keys: ChatHistoryKeyHierarchy::from_master_key(master_key, db_salt),
             _db_keeper: None,
             open_report: std::sync::Arc::new(OpenMaintenanceReport::default()),
+            scope: super::HistoryScope::single_user(),
         })
     }
 

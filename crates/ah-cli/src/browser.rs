@@ -1857,6 +1857,16 @@ pub(crate) struct BrowserScriptOptions {
     /// sandbox, where a path the script names would be read with the
     /// daemon's rights, not the session's ([`daemon_hosted_run`]).
     pub(crate) refuse_file_inputs: bool,
+    /// `ah browser real-sites sign-in` only: the site whose `read-only`
+    /// mode the Electron host lifts to `agent` for the requests of this
+    /// run's page while its handoff waits on the person (`personSignIn` to
+    /// the host; Browser-Command.md § The real-site suite, Consoles).
+    /// Private to this module: the one place that sets it is
+    /// [`run_person_sign_in`], which sends it only to an Electron host it
+    /// launched itself, over that host's stdio link. No flag, environment
+    /// variable or session request reaches it, and the durable instance
+    /// host refuses it (`browser_host`).
+    person_sign_in_site: Option<String>,
 }
 
 /// The environment variable the daemon sets for the `ah browser` helpers it
@@ -1882,7 +1892,86 @@ fn script_options_json(timeout: Duration, options: &BrowserScriptOptions) -> Val
     if options.refuse_file_inputs {
         value["fileInputs"] = json!("refused");
     }
+    if let Some(site) = options.person_sign_in_site.as_deref() {
+        value[PERSON_SIGN_IN_OPTION] = json!({ "site": site });
+    }
     value
+}
+
+/// The `sessionEvalScript` option of a sign-in run
+/// ([`BrowserScriptOptions::person_sign_in_site`]).
+pub(crate) const PERSON_SIGN_IN_OPTION: &str = "personSignIn";
+
+/// Run the script of `ah browser real-sites sign-in` on `profile`: a fresh
+/// instance of the profile, served by an Electron host this process starts
+/// for the run alone (never a durable instance's host, which other
+/// commands reach), with the run told that `site`'s `read-only` mode turns
+/// to `agent` while its `ah.requestHumanAttention` waits on the person
+/// (Browser-Command.md § The real-site suite, Consoles).
+///
+/// Nothing is written to the profile: the widening exists only in that
+/// Electron host's memory, for that page, during the handoff. Every other
+/// `ah browser` command on the profile, at any moment, reads and is held to
+/// the configured modes, and a sign-in that dies leaves nothing widened.
+/// The run's instance is removed when the run ends.
+pub(crate) async fn run_person_sign_in(
+    profile: &str,
+    site: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<BrowserScriptExecution> {
+    if crate::browser_session::SessionBrowserClient::from_env()?.is_some() {
+        bail!("a sign-in does not run inside an agent session");
+    }
+    let registry = Registry::open(EntityKind::Browser)?;
+    if let Some(existing) = alive_for_profile(&registry, profile)? {
+        bail!(
+            "browser profile '{profile}' already has an alive instance ({}); kill it \
+             (`ah browser instance kill {}`) before signing in",
+            display_entity_name(&existing),
+            existing.id
+        );
+    }
+    let instance = create_instance(CreateInstanceOptions {
+        profile: profile.to_string(),
+        name: None,
+        idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        headed: false,
+        durable: false,
+        viewport: BrowserViewport::default(),
+    })
+    .await?;
+    let outcome = async {
+        let run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "run-script",
+            profile: Some(profile.to_string()),
+            service: None,
+            instance: Some(instance.id.clone()),
+            new_instance: false,
+            headed: false,
+            timeout,
+            viewport: None,
+            acts_on_current_page: false,
+            exact_name: None,
+        })
+        .await?;
+        let local = match &run.target {
+            RunTarget::Local(local) if local.host.is_none() && local.instance.id == instance.id => {
+                (**local).clone()
+            }
+            _ => bail!("the sign-in runs only in a browser this command starts itself"),
+        };
+        let options = BrowserScriptOptions {
+            person_sign_in_site: Some(site.to_string()),
+            ..Default::default()
+        };
+        execute_browser_script_electron(&run, &local, script, options).await
+    }
+    .await;
+    if let Err(error) = kill_one(&registry, &instance.id) {
+        tracing::warn!(instance = %instance.id, %error, "could not remove the sign-in's instance");
+    }
+    outcome
 }
 
 #[derive(Debug, Clone)]
@@ -1912,6 +2001,7 @@ impl Default for BrowserScriptOptions {
                 .and_then(|raw| raw.parse().ok())
                 .unwrap_or(256 * 1024 * 1024),
             refuse_file_inputs: daemon_hosted_run(),
+            person_sign_in_site: None,
         }
     }
 }
@@ -3563,6 +3653,12 @@ fn validate_profile(
     expected_name: &str,
     profile_dir: &Path,
 ) -> Result<agent_browser_profiles::DiscoveredProfile> {
+    // Fail closed: a real-site sign-in that died while its site was widened
+    // to `agent` has its configured mode put back before anything drives
+    // the profile (Browser-Command.md § The real-site suite, Consoles).
+    crate::browser_real_sites::restore_interrupted_sign_in(profile_dir).with_context(|| {
+        format!("restoring the site modes of browser profile '{expected_name}'")
+    })?;
     let profile = agent_browser_profiles::load_profile(profile_dir)
         .with_context(|| format!("loading browser profile '{expected_name}'"))?;
     if profile.name != expected_name {

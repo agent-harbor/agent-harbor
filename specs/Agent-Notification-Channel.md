@@ -2295,6 +2295,14 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   the one that commits second sees the other: a claim that won is skipped by the
   monitor, and a record that won makes the claim lose. This holds however long
   either side stalls; it does not depend on the heartbeat being fresh;
+- a record the monitor cannot confirm (the endpoint failed or refused, the
+  write lock stayed held past the busy timeout) writes **nothing**: the monitor
+  keeps its position and records again at its next poll, and gives up on those
+  events, with an error, only once the session has ended and 30 seconds of
+  retries failed; until a record succeeds the note may still deliver them.
+  Only a monitor no route can ever record for — no endpoint, and a database
+  that refuses its every write — streams on the note's position read on its
+  own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
   position, read the same way.
 
@@ -2574,7 +2582,11 @@ resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
 nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
 monitor logs that it records through its endpoint (`info`), an unreachable one
 (`debug`, then the database) and a failed exchange (`warn` once) under
-`operation = "agent_monitor"`; the endpoint logs each recorded delivery
+`operation = "agent_monitor"`. A delivery record it cannot confirm withholds
+every event the session queues meanwhile, so a run of them is `warn` at its
+first record and at most once a minute while it lasts, with the events withheld,
+how long, and the attempts since the previous warning; every other retry is
+`debug`, and a record confirmed again after such a warning is `info`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ### TUI injection (`inject-next-turn`, `inject-mid-turn`)

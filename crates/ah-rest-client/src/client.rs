@@ -24,6 +24,12 @@ use crate::team::{
 };
 use std::sync::Arc;
 
+mod telemetry_badge;
+pub use telemetry_badge::{
+    ORG_TELEMETRY_BADGE_SETTINGS_PATH, TELEMETRY_BADGE_CONFIG_PATH, TelemetryBadgeSvgQuery,
+    telemetry_badge_svg_path,
+};
+
 const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
@@ -1974,6 +1980,47 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The session a reference names (`GET /api/v1/sessions/resolve`,
+    /// `specs/Session-Handles.md` SH-AREQ7): an exact id, a full or short
+    /// handle, or an id prefix, read by the server.
+    ///
+    /// A `404` is [`SessionResolution::NotFound`] and a `409` with the
+    /// ambiguity body is [`SessionResolution::Ambiguous`]; every other
+    /// failure is an error.
+    pub async fn resolve_session_reference(
+        &self,
+        reference: &str,
+    ) -> RestClientResult<SessionResolution> {
+        let mut url = self.base_url.join("/api/v1/sessions/resolve")?;
+        url.query_pairs_mut().append_pair("ref", reference);
+        let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(SessionResolution::NotFound);
+        }
+        let text = response.text().await?;
+        if status == StatusCode::CONFLICT {
+            // The ambiguity body is not a problem document, so it is read
+            // here whole rather than through the error path, which keeps
+            // only a bounded excerpt of a body it cannot parse.
+            if let Ok(ambiguous) =
+                serde_json::from_str::<ah_rest_api_contract::AmbiguousSessionReference>(&text)
+            {
+                return Ok(SessionResolution::Ambiguous(ambiguous.candidates));
+            }
+        }
+        if !status.is_success() {
+            return Err(error_for_status(status, text));
+        }
+        let resolved: ah_rest_api_contract::ResolvedSession =
+            serde_json::from_str(&text).map_err(|error| {
+                RestClientError::UnexpectedResponse(format!(
+                    "the session resolver answered a body that is not a session: {error}"
+                ))
+            })?;
+        Ok(SessionResolution::Found(Box::new(resolved)))
+    }
+
     /// Get a specific session together with its lifecycle liveness state.
     pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
         let url = format!("/api/v1/sessions/{}", session_id);
@@ -2096,6 +2143,94 @@ impl RestClient {
             Some(&body),
         )
         .await
+    }
+
+    /// Raise the tripped spend ceiling a session is paused on and resume it
+    /// (`POST /api/v1/sessions/{id}/approve-budget`,
+    /// `specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+    /// `approver_token` is the local approver credential an unauthenticated
+    /// local owner presents (`X-AH-Proposal-Approver`); a signed-in caller
+    /// passes `None`. A refusal is a [`RestClientError::ServerError`] whose
+    /// detail starts with the refusal's code (`spend_envelope_exceeded: …`).
+    pub async fn approve_session_budget(
+        &self,
+        session_id: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        self.approve_budget(
+            &format!(
+                "/api/v1/sessions/{}/approve-budget",
+                path_component(session_id)
+            ),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    /// [`Self::approve_session_budget`] for the ceiling a task's paused
+    /// sessions stand on (`POST /api/v1/tasks/{taskId}/approve-budget`).
+    pub async fn approve_task_budget(
+        &self,
+        task_id: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        self.approve_budget(
+            &format!("/api/v1/tasks/{}/approve-budget", path_component(task_id)),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    async fn approve_budget(
+        &self,
+        path: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = approver_token {
+            let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
+                RestClientError::Auth("the approver credential is not a header value".to_string())
+            })?;
+            value.set_sensitive(true);
+            headers.insert("x-ah-proposal-approver", value);
+        }
+        match self.request_json_with_headers(Method::POST, path, headers, Some(request)).await {
+            Err(RestClientError::ServerError { status, details }) => {
+                // The refusal's own body (`SpendApprovalErrorBody`) is not a
+                // problem document: keep its code and the next approver in
+                // the detail a caller reads.
+                let body = serde_json::from_str::<ah_rest_api_contract::SpendApprovalErrorBody>(
+                    &details.detail,
+                );
+                let details = match body {
+                    Ok(body) => {
+                        let mut detail = format!("{}: {}", body.error, body.detail);
+                        if let Some(next) = &body.next_approver {
+                            detail.push_str(&format!(" (ask {}", next.role));
+                            if !next.people.is_empty() {
+                                detail.push_str(&format!(": {}", next.people.join(", ")));
+                            }
+                            detail.push(')');
+                        }
+                        Box::new(ProblemDetails {
+                            problem_type: format!("about:{}", body.error),
+                            title: body.error,
+                            status: Some(status.as_u16()),
+                            detail,
+                            errors: Default::default(),
+                        })
+                    }
+                    Err(_) => details,
+                };
+                Err(RestClientError::ServerError { status, details })
+            }
+            other => other,
+        }
     }
 
     /// What the account picker lists for `agent`
@@ -3480,11 +3615,13 @@ impl RestClient {
         }
     }
 
+    /// `params` as a query string, each value form-encoded
+    /// (<https://url.spec.whatwg.org/#urlencoded-serializing>), so a value
+    /// holding `&`, `#`, `+` or a space (a handle filter, a status with
+    /// spaces) reaches the server as one value.
     fn build_query_params<T: serde::Serialize>(&self, params: &T) -> String {
-        let mut pairs = Vec::new();
-        let value = serde_json::to_value(params).unwrap();
-
-        if let serde_json::Value::Object(map) = value {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(params) {
             for (key, val) in map {
                 if !val.is_null() {
                     let val_str = match val {
@@ -3493,13 +3630,24 @@ impl RestClient {
                         serde_json::Value::Bool(b) => b.to_string(),
                         _ => val.to_string().trim_matches('"').to_string(),
                     };
-                    pairs.push(format!("{}={}", key, val_str));
+                    query.append_pair(&key, &val_str);
                 }
             }
         }
-
-        pairs.join("&")
+        query.finish()
     }
+}
+
+/// What the server's resolver answered for a session reference
+/// ([`RestClient::resolve_session_reference`]).
+#[derive(Debug, Clone)]
+pub enum SessionResolution {
+    /// The one session it names, as `GET /api/v1/sessions/{id}` shows it.
+    Found(Box<ah_rest_api_contract::ResolvedSession>),
+    /// It names several sessions (`409`): each candidate's id and handle.
+    Ambiguous(Vec<ah_rest_api_contract::SessionReferenceCandidate>),
+    /// It names no session the caller may address (`404`).
+    NotFound,
 }
 
 /// Why [`RestClient::get_context_breakdown`] failed: the server refused (its
@@ -3940,12 +4088,12 @@ mod tests {
         let filters = FilterQuery {
             status: Some("running".to_string()),
             agent: Some("claude-code".to_string()),
-            project_id: None,
-            org_id: None,
-            task_id: None,
             page: Some(2),
             per_page: Some(25),
-            offset: None,
+            handle: Some("host-a:term@mgr".to_string()),
+            manager: Some("a&b c".to_string()),
+            parent_session_id: Some("s-1".to_string()),
+            ..FilterQuery::default()
         };
 
         let params = client.build_query_params(&filters);
@@ -3953,6 +4101,14 @@ mod tests {
         assert!(params.contains("agent=claude-code"));
         assert!(params.contains("page=2"));
         assert!(params.contains("perPage=25"));
+        assert!(params.contains("parentSessionId=s-1"), "{params}");
+        let decoded: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(params.as_bytes()).into_owned().collect();
+        assert_eq!(
+            decoded.get("handle").map(String::as_str),
+            Some("host-a:term@mgr")
+        );
+        assert_eq!(decoded.get("manager").map(String::as_str), Some("a&b c"));
     }
 
     #[derive(Clone, Debug)]

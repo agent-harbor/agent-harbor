@@ -2938,16 +2938,45 @@ pub(crate) fn with_monitor_bootstrap_args(
 /// with nowhere to put the spec is an error, because a baseline launched
 /// without its stage would make model turns.
 pub(crate) fn with_manager_feed_args(
-    mut wrapper_args: Vec<String>,
+    wrapper_args: Vec<String>,
     spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> anyhow::Result<Vec<String>> {
+    with_required_stage_args(wrapper_args, "--manager-feed", "Manager feed", spec)
+}
+
+/// Add the Manager's prefix-normalization stage (FM-AREQ37) to a
+/// transparent-capture wrapper command line, as `--prefix-normalization
+/// <json>` before the `--` that starts the child command. It fails closed like
+/// [`with_manager_feed_args`]: the Manager asked for the stage, and a fork run
+/// without it pays its prefix on every event.
+pub(crate) fn with_prefix_normalization_args(
+    wrapper_args: Vec<String>,
+    spec: &ah_domain_types::prefix_normalization::PrefixNormalizationSpec,
+) -> anyhow::Result<Vec<String>> {
+    with_required_stage_args(
+        wrapper_args,
+        "--prefix-normalization",
+        "prefix-normalization",
+        spec,
+    )
+}
+
+/// Put `flag <spec as JSON>` before the `--` that starts the child command of
+/// a wrapper command line, or fail when it has none: a stage the launch
+/// requires (`what`) is never dropped silently.
+fn with_required_stage_args(
+    mut wrapper_args: Vec<String>,
+    flag: &str,
+    what: &str,
+    spec: &impl serde::Serialize,
 ) -> anyhow::Result<Vec<String>> {
     let separator = wrapper_args.iter().position(|arg| arg == "--").ok_or_else(|| {
         anyhow::anyhow!(
-            "the capture wrapper command has no child command to give the Manager feed spec to"
+            "the capture wrapper command has no child command to give the {what} spec to"
         )
     })?;
     let json = serde_json::to_string(spec)?;
-    wrapper_args.splice(separator..separator, ["--manager-feed".to_string(), json]);
+    wrapper_args.splice(separator..separator, [flag.to_string(), json]);
     Ok(wrapper_args)
 }
 
@@ -4090,6 +4119,9 @@ impl AgentLaunch {
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
             terminal_status: None,
+            // The live viewer's version item and popup name this binary's
+            // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+            ah_version: Some(crate::version::long_version_string()),
             passthrough: false,
             cmd: None,
             // The runner serves its viewers a follower socket whose snapshot
@@ -8666,5 +8698,33 @@ from-env = ["DATABASE_URL"]
         assert_eq!(parsed, spec);
         assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
         assert!(with_manager_feed_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
+    }
+
+    /// The prefix-normalization spec goes to the capture wrapper before the
+    /// child command, and a wrapper command line with nowhere to put it is an
+    /// error, as for the Manager feed spec (FM-AREQ37).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_prefix_normalization_goes_to_the_wrapper_and_fails_closed_without_one() {
+        let spec =
+            ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork();
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_prefix_normalization_args(args.clone(), &spec).expect("spliced");
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--prefix-normalization");
+        assert_eq!(
+            ah_domain_types::prefix_normalization::PrefixNormalizationSpec::from_json(&spliced[4]),
+            Ok(spec.clone())
+        );
+        assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
+        assert!(with_prefix_normalization_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
     }
 }

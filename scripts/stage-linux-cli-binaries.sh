@@ -7,6 +7,8 @@
 # which it gets from the portable Nix output (nix/linux-background.nix) for the
 # build channel this build selects (specs/Local-State-Channels.md § Build
 # channels), so it agrees with the channel of every other bundled binary.
+# `oq` is the bundled Org query/schema CLI, built beside the cargo outputs by
+# scripts/build-oq-from-cargo-lock.py at Cargo.lock's oq-core pin.
 #
 # Usage: stage-linux-cli-binaries.sh <x64|arm64> [--print-derivation]
 # --print-derivation prints the selected helper output and its .drv without
@@ -59,7 +61,7 @@ fi
 
 source_dir="${CARGO_TARGET_DIR:-$root/target}/$target/release"
 destination="$root/target/$target/release"
-for binary in ah ah-fs-snapshots-daemon llm-api-proxy; do
+for binary in ah ah-fs-snapshots-daemon llm-api-proxy oq; do
   if [[ ! -x "$source_dir/$binary" ]]; then
     echo "Missing executable Cargo output: $source_dir/$binary" >&2
     exit 1
@@ -77,7 +79,7 @@ python3 "$root/scripts/linux-background-package.py" stage --package "$package" \
   --arch "$architecture" --destination "$root/target/electron-linux/$architecture/ah-background"
 
 mkdir -p "$destination"
-for binary in ah ah-fs-snapshots-daemon llm-api-proxy; do
+for binary in ah ah-fs-snapshots-daemon llm-api-proxy oq; do
   if [[ ! "$source_dir/$binary" -ef "$destination/$binary" ]]; then
     cp -f "$source_dir/$binary" "$destination/$binary"
   fi

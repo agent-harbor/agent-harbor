@@ -70,8 +70,9 @@ Extend `.ah-workspace` with an `id` and an explicit workspace source declaration
   workspace.
 - **Trusted enrollment.** Enrollment is performed by an authenticated principal
   with workspace-administration permission on the owning team. It records the
-  workspace source (below), the accepted source revision, and the enrolling
-  principal. Only an enrolled workspace's accepted revision may install
+  workspace source (below), the accepted source revision, the project
+  materializer the workspace names (below, "Tracked branches"), and the
+  enrolling principal. Only an enrolled workspace's accepted revision may install
   server-side contributions (trigger listeners, owned schedules, persistent agents).
   `ah workspace unenroll` revokes that authority without deleting history.
   Checking out a repository, or fetching a new revision of it, never enrolls it.
@@ -565,28 +566,101 @@ accepted revision as a commit and not the source's location, so the server
 plans from the resolution snapshot its preparer recorded for that commit (as a
 [pure preview](Execution-Profiles.md#pure-preview) does) rather than resolving
 it; a workspace whose accepted commit was never resolved into the server's
-project materializer directory has nothing to sweep yet. Nothing records which
-materializer a workspace uses yet, so the server plans with the built-in plain
-Git materializer, the one previews select too: a workspace whose accepted
-commit only another materializer resolved has no plain Git snapshot and is not
-swept. Planned (WA2b): the workspace names its materializer, and the sweep and
-previews plan through that one, reporting a workspace whose materializer the
-server cannot run instead of skipping it.
+project materializer directory has nothing to sweep yet. The workspace
+names its materializer: the enrollment records its `id` (`plain-git`,
+`reprobuild`, …) beside the accepted source and revision
+(`AcceptedSource::materializer`, the `workspaces.source_materializer` column,
+`materializer` of the enrollment request and of the catalog's source, `ah
+workspace enroll --materializer`), and an enrollment that names none uses the
+built-in plain Git materializer. The id is only a name: the server looks it up in
+its **own** registry (the built-in adapter and the trusted
+`[project-materializers.<id>]` entries of the workspace's database
+configuration), so a workspace never chooses what runs on the server. The sweep plans each
+workspace from the snapshot _its_ materializer recorded for the accepted commit,
+and execution profile previews plan through the same one
+(`ah_rest_server::workspace_materializers`). A workspace that names a
+materializer the server cannot run (not registered, or registered but unable to
+start) is logged and is part of the sweep's report
+(`TrackedDeclarations::unswept`, returned by
+`CommitProducer::sweep_declarations`) with the reason, and is never planned through
+another materializer: planning a Reprobuild workspace with the plain Git adapter
+would read the wrong membership file and silently follow nothing. ✓ Implemented by
+WA2b. Not covered: the server's contract preparation (WA3,
+`ah_rest_server::contract_preparation`) still prepares with the built-in plain Git
+materializer.
 
-**Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
-lock records through Reprobuild commands, without duplicating its metadata parser
-in AH and without mutating the user's active project set or the host-wide clones
-cache. Reprobuild does not yet offer the commands this needs; the adapter waits for
-them rather than working around them (recorded upstream in reprobuild-pm):
+**Reprobuild adapter.** ✓ Implemented by WA2b (conformance verified on macOS except
+`plan-is-pure`, which needs the Linux sandbox; the Linux run is pending)
+(`crates/ah-reprobuild-materializer`, the standalone `ah-reprobuild-materializer`
+executable, registered like any materializer and named `reprobuild`). It maps
+Reprobuild's projects, repo-sets, repo fragments and lock records onto the
+protocol through Reprobuild commands, without a parser of Reprobuild's metadata in
+AH and without mutating the user's active project set or the host-wide clones
+cache. The workspace source is the workspace's **metadata repository**
+(`projects/`, `repo-sets/`, `repos/`, `url-prefixes/`, `snapshots/`). The
+commands it runs (`reprobuild-pm/spec/CLI/workspace.md`), and the upstream
+requirements they close (reprobuild-pm issues, deleted when fixed):
 
-- [Machine-readable closure for a requested project set](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-machine-readable-closure-for-a-requested-project-set.md)
-- [Reading workspace metadata at a git revision](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-metadata-is-readable-only-from-a-working-tree.md)
-- [Materializing a project set at its lock pins](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-command-materializes-a-project-set-at-its-lock-pins.md)
-- [Opting out of the host-shared clones pool](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-clones-cannot-opt-out-of-the-host-shared-pool.md)
-- [`repro ws enable --dry-run` records membership](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-enable-dry-run-records-membership.md)
+| Need                                                                                   | Command                                                                                                                                   |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| the projects a metadata revision defines (the protocol's catalog)                      | `repro ws projects list --json` in a checkout of the revision the adapter makes in its cache                                              |
+| the repositories of one project, in union order, with `fetchUrl`, `revision`, `branch` | `repro ws projects resolve --at=<commit> --json <name>` in the bare metadata repository of the cache (no working tree)                    |
+| a project at recorded pins                                                             | `repro ws restore <metadata checkout> <scratch> --projects=<name> --at=<commit> (--snapshot=<name> \| --record=<key> [--record-store=…])` |
 
-Planned (WA2b): the adapter reports each repository's `track` as the one branch its
-repo fragment declares (`branch`), and as empty when the fragment declares none.
+Registered through trusted configuration
+([`[project-materializers.<id>]`](Configuration.md#project-materializersid-sections)),
+for a user's `ah workspace materialize --materializer reprobuild` and, in an
+organization, team or workspace database layer, for a server's workspaces that
+name it:
+
+```toml
+[project-materializers.reprobuild]
+argv = ["/opt/agent-harbor/bin/ah-reprobuild-materializer"]
+protocol-version = 1
+required-capabilities = ["network.fetch"]
+config = { repro = "/opt/reprobuild/bin/repro", pins = { web = { snapshot = "release" } } }
+```
+
+- **Closure and reasons.** A project and a repo-set are one namespace in
+  Reprobuild (`sets list`), so the catalog lists both. Resolving each name gives
+  its closure; the plan's reasons are the projects that reach a repository (a
+  repo-set shared by two projects puts each of its repositories in the closure
+  once, with a reason per project). A repo fragment declares identity and
+  placement, never dependencies (`reprobuild-pm/spec/Workspace-Manifests.md`
+  §"`repos/<repo>.toml`"), so no repository `depends_on` another.
+- **Pins.** A repository is pinned to the tip of the branch its fragment declares
+  (or the commit its fragment pins), fetched into the cache like the plain Git
+  adapter does. The descriptor's configuration (`describe` publishes its schema)
+  may instead name, per project, a lock source: `pins = { web = { snapshot =
+"rel" } }` or `{ record = "PROJECT/REPO@SHA", record-store = …,
+record-store-at = … }`. `resolve` then runs `repro ws restore` into a scratch
+  directory of the cache and pins each repository to the commit `repro` checked
+  out and verified; a source `repro` refuses (a missing snapshot, a record that
+  does not pin a member) fails `resolve`. `materialize` clones each planned
+  repository at its pinned commit, as the plain Git adapter does: the plan, which
+  the preparer has authorized, already carries Reprobuild's answer.
+- **No host state.** Every `repro` runs with a clone pool the preparer owns
+  (`REPRO_WORKSPACE_CLONES` set under the cache), never the host's, argv only and
+  without terminal prompts. The commands used create no workspace membership:
+  `ws projects list|resolve` only read, and `ws restore` writes its membership
+  into the scratch destination. The user's `.repro/`, the clones cache's refs and
+  its borrower list are unchanged by `resolve`, `plan` and `materialize`
+  (`e2e_wa2b_reprobuild_preparation_leaves_host_state_untouched`).
+- **Tracked branches.** A repository's `track` is the one branch its fragment
+  declares (`branch` in the resolve report: the fragment's `mainline`, directly or
+  through its profile) and is empty when the report carries none. Reprobuild
+  resolves a mainline for every valid fragment, so today every repository has one
+  (the older notion of a fragment with no branch does not exist; recorded in
+  reprobuild-pm issue `2026-11-17-mainline-false-is-accepted-and-reported-as-the-branch-false`).
+- **Reprobuild version.** The adapter needs Reprobuild 0.2.13 or newer (the first
+  release with `ws projects resolve --at` and `ws restore`); the dev shell pins
+  the `repro` its tests use (the `repro-pin` flake input) and the tests refuse an
+  older one.
+- **Remaining upstream gap.** Reprobuild cannot list the projects of a metadata
+  revision without a working tree
+  (reprobuild-pm issue `2026-11-17-projects-list-cannot-read-the-projects-of-a-metadata-revision`),
+  so `resolve` runs `projects list` in a content-addressed checkout of the
+  revision it makes in its cache and switches to `--at` when that exists.
 
 AH owns the protocol and authorization; materializers own their membership and
 build conventions. A conformance suite, runnable against any materializer

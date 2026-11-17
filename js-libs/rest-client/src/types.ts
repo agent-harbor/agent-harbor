@@ -736,6 +736,59 @@ export interface BudgetPauseState {
 }
 
 /**
+ * The body of `POST /api/v1/sessions/{id}/approve-budget` and
+ * `POST /api/v1/tasks/{taskId}/approve-budget`
+ * (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+ * `amount` is microdollars for `usd`, tokens for `tokens`; `add` raises the
+ * tripped ceiling by it, `set` makes it the new ceiling.
+ */
+export interface ApproveBudgetRequest {
+  unit: 'usd' | 'tokens';
+  mode: 'add' | 'set';
+  amount: number;
+  reason?: string;
+}
+
+/** One session an approval resumed. */
+export interface BudgetResumedSession {
+  sessionId: string;
+  status: SessionStatus;
+  woken: boolean;
+  detail?: string;
+}
+
+/** The answer of a recorded budget approval. */
+export interface ApproveBudgetResponse {
+  overrideId: string;
+  scope: string;
+  window: string;
+  unit: string;
+  delta: number;
+  newLimit: number;
+  spent: number;
+  approvedBy: string;
+  resumed: BudgetResumedSession[];
+}
+
+/** The next role of the `spend.approve` escalation chain. */
+export interface SpendNextApprover {
+  role: string;
+  people: string[];
+}
+
+/**
+ * The body of a refused approval: `spend_approval_forbidden` or
+ * `spend_envelope_exceeded` (403), `not_paused_by_budget`,
+ * `spend_approval_ambiguous`, `spend_pause_already_approved` or
+ * `session_paused_by_budget` (409), `spend_top_up_invalid` (422).
+ */
+export interface SpendApprovalErrorBody {
+  error: string;
+  detail: string;
+  nextApprover?: SpendNextApprover;
+}
+
+/**
  * Starting-point selection mode exposed by REST sessions.
  */
 export type StartingPointSelectionKind = 'image-backed' | 'filesystem';
@@ -3185,6 +3238,8 @@ export interface WorkspaceSourceRef {
   repository?: string;
   /** Workspace file relative to that repository */
   path?: string;
+  /** The project materializer the workspace names (default: the built-in plain Git one) */
+  materializer?: string;
 }
 
 /** A workspace's enrollment record (`WorkspaceEnrollment` in the REST contract). */

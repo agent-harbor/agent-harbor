@@ -1971,6 +1971,9 @@ impl Server {
                 "/sessions/:id/resume",
                 post(handlers::sessions::resume_session),
             )
+            // Spend Circuit-Breakers M5: raise a tripped ceiling and resume
+            // the sessions it paused. See `budget_approval.rs`.
+            .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
                 post(handlers::sessions::prompt_session),
@@ -4609,6 +4612,24 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The budget-approval routes, relative to `/api/v1`
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// Built here, not in `build_app`'s route chain, whose frame in an
+/// unoptimized build is already close to a test thread's stack (see
+/// [`ServerFuture`]).
+#[inline(never)]
+fn budget_approval_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/approve-budget",
+            post(crate::budget_approval::approve_session_budget),
+        )
+        .route(
+            "/tasks/:id/approve-budget",
+            post(crate::budget_approval::approve_task_budget),
+        )
+}
+
 /// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
 /// Summary): the one-shot read and its own SSE stream, which is never part of
 /// the session event stream. Built in a function of its own, like
@@ -5514,14 +5535,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep when this host has the
-    /// `ah` executable that serves the built-in materializer (without it the
-    /// server does not start the sweep).
+    /// `names`, plus the workspace feed's commit sweep, which starts whenever
+    /// the server has a project materializer directory (both callers give it
+    /// one of their own, so the sweep never reads this user's).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
-        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
-            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
-        }
+        expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.sort_unstable();
         expected
     }

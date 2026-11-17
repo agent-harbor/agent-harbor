@@ -34,6 +34,13 @@
  * when the agent enabled it) and focus reports are xterm.js's own encoding of
  * the modes the snapshot restored. The terminal takes focus when it opens
  * interactive.
+ *
+ * Predictive local echo (specs/WebUI-PRD.md, "Live Terminal: Predictive Local
+ * Echo"): over a slow link a live, writable panel draws typed characters dim
+ * before the agent echoes them. Every server chunk is reconciled with the
+ * prediction before it is written, so the agent's bytes stay the record of the
+ * screen. It is on by default and toggled per viewer; the choice is kept in
+ * this browser only. Recordings, read-only and observer views never predict.
  */
 
 import { Present } from '../../lib/Present';
@@ -52,11 +59,19 @@ import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import { createViewerReporter } from '@agent-harbor/webui-shared/lib/terminal-viewer';
-import type { BufferLike, CellRange } from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
+import type {
+  BufferLike,
+  BufferLineLike,
+  CellRange,
+} from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
 import {
   TerminalAnchorTracker,
   terminalGridLinksForBufferLine,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
+import {
+  LocalEchoPredictor,
+  type LocalEchoCursor,
+} from '@agent-harbor/webui-shared/lib/terminal-local-echo';
 
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
 import {
@@ -112,7 +127,9 @@ interface TerminalInstance {
    * The active buffer (main or alternate screen): the cursor's absolute line
    * for the anchor tracker, and the rows the smart links read.
    */
-  buffer?: { active: { baseY: number; cursorY: number; viewportY?: number } & Partial<BufferLike> };
+  buffer?: {
+    active: { baseY: number; cursorY: number; cursorX?: number; viewportY?: number } & Partial<BufferLike>;
+  };
   /** Visible rows; present on real xterm. */
   rows?: number;
   /** Visible columns; present on real xterm. */
@@ -267,6 +284,36 @@ function stringToBase64(text: string): string {
   return btoa(binary);
 }
 
+/** localStorage key for this browser's predictive-local-echo choice (LECHO-AREQ2). */
+const LOCAL_ECHO_STORAGE_KEY = 'ah.terminal.localEcho';
+
+/** True when no printed character sits at or after `col` on `line`. */
+function nothingPrintedFrom(line: BufferLineLike | undefined, col: number): boolean {
+  if (line === undefined) return true;
+  for (let x = col; x < line.length; x += 1) {
+    const chars = line.getCell(x)?.getChars() ?? '';
+    if (chars.trim() !== '') return false;
+  }
+  return true;
+}
+
+/** This viewer's stored choice. On when nothing is stored or storage is unavailable. */
+function readLocalEchoPreference(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(LOCAL_ECHO_STORAGE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+function writeLocalEchoPreference(on: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(LOCAL_ECHO_STORAGE_KEY, on ? 'on' : 'off');
+  } catch {
+    /* storage blocked: the choice lasts for this page only */
+  }
+}
+
 /**
  * The session's `/pty` SSE URL, derived from its `/events` URL so it carries
  * the same base and team scoping (`getSessionEventsUrl`).
@@ -358,6 +405,10 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
   // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
   const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
+  // Predictive local echo: on by default, toggled per viewer and kept in this
+  // browser only (LECHO-AREQ2). The setter is wired once the terminal exists.
+  const [localEchoOn, setLocalEchoOn] = createSignal(readLocalEchoPreference());
+  let setLocalEchoEnabled: (on: boolean) => void = () => {};
 
   // Terminal links (specs/WebUI-Terminal-Links.md): the hovered link's
   // tooltip, the open menu (the keyboard list, or the files a path matches),
@@ -544,6 +595,33 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         return active ? active.baseY + active.cursorY : 0;
       });
 
+      // Every write to the live terminal goes through here, so the panel knows
+      // when xterm is still parsing. The cursor it reads is only current once
+      // the queue has drained.
+      let pendingWrites = 0;
+      const writeLive = (data: string | Uint8Array, done?: () => void) => {
+        pendingWrites += 1;
+        term.write(data, () => {
+          pendingWrites -= 1;
+          done?.();
+        });
+      };
+
+      // Where the cursor is, for the predictor. It predicts only at the end of
+      // the line's text, with no write still pending (LECHO-AREQ4): a mid-line
+      // or repainting cursor could be moved by the server's own bytes.
+      const echoCursor = (): LocalEchoCursor => {
+        const active = term.buffer?.active;
+        const col = active?.cursorX ?? 0;
+        const row = active ? active.baseY + active.cursorY : 0;
+        return {
+          col,
+          cols: term.cols ?? cols,
+          atLineEnd:
+            pendingWrites === 0 && nothingPrintedFrom(active?.getLine?.(row), col),
+        };
+      };
+
       // The links overlay (specs/WebUI-Terminal-Links.md). Two sources feed
       // one provider: the executor's terminal link spans (FM4), positioned by
       // `anchor_byte`, and — when the page supplies a resolver — the smart
@@ -709,11 +787,33 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         ),
       );
 
+      // Predictive local echo (WebUI-PRD LECHO-AREQ1..7). Only this live panel
+      // predicts: a recording, a read-only view and an observer never reach
+      // `localEcho.input` below.
+      const localEcho = new LocalEchoPredictor({ enabled: localEchoOn() });
+      const echoDecoder = new TextDecoder();
+      setLocalEchoEnabled = on => {
+        writeLocalEchoPreference(on);
+        setLocalEchoOn(on);
+        const rollback = localEcho.setEnabled(on);
+        if (rollback) writeLive(rollback);
+      };
+      // Expiry needs a clock, not an event: a keystroke the server never echoes
+      // is rolled back once it is old enough.
+      const expiryTimer = setInterval(() => {
+        const rollback = localEcho.expire(performance.now());
+        if (rollback) writeLive(rollback);
+      }, 250);
+
       if (props.readOnly !== true) {
         term.onData((data: string) => {
           reporter.activity();
           if (grantedReadOnly() !== null) return;
           if (props.inputEnabled === false) return;
+          // Drawn before the server echoes it, dim. Only the keystroke below
+          // reaches the agent; the drawn text never does.
+          const shown = localEcho.input(data, performance.now(), echoCursor());
+          if (shown) writeLive(shown);
           try {
             socket?.send(
               JSON.stringify({ type: 'input', encoding: 'base64', data: stringToBase64(data) }),
@@ -797,13 +897,30 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               // not PTY output: write it as is, then count PTY offsets from
               // where it stands.
               const offset = typeof frame['offset'] === 'number' ? frame['offset'] : undefined;
-              anchorTracker.paintSnapshot(base64ToBytes(data), offset, (segment, done) =>
-                term.write(segment, done),
+              // A repaint replaces the screen, so drop any drawn prediction first,
+              // and learn whether the snapshot is on the alternate screen.
+              const rollback = localEcho.reset();
+              if (rollback) writeLive(rollback);
+              const snapshot = base64ToBytes(data);
+              localEcho.observeRepaint(new TextDecoder().decode(snapshot));
+              anchorTracker.paintSnapshot(snapshot, offset, (segment, done) =>
+                writeLive(segment, done),
               );
             } else if (typeof data === 'string') {
+              const bytes = base64ToBytes(data);
+              // Predictions are reconciled with these bytes: a drawn prediction is
+              // rolled back before the server's text, and any still unconfirmed
+              // is drawn again after it (LECHO-AREQ4).
+              const { prefix, suffix } = localEcho.output(
+                echoDecoder.decode(bytes, { stream: true }),
+                performance.now(),
+                echoCursor(),
+              );
+              if (prefix) writeLive(prefix);
               // Feed through the anchor tracker (which writes to xterm split at
               // line boundaries) so `anchor_byte` → buffer-line stays accurate.
-              anchorTracker.feed(base64ToBytes(data), (segment, done) => term.write(segment, done));
+              anchorTracker.feed(bytes, (segment, done) => writeLive(segment, done));
+              if (suffix) writeLive(suffix);
             }
             break;
           }
@@ -816,13 +933,21 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               nextCols > 0 &&
               nextRows > 0
             ) {
+              // The grid is changing under any drawn prediction: roll it back first.
+              const rollback = localEcho.reset();
+              if (rollback) writeLive(rollback);
               term.resize(nextCols, nextRows);
               props.onGrid?.({ cols: nextCols, rows: nextRows });
             }
             break;
           }
           case 'exit': {
-            term.write('\r\n\x1b[2m[process exited]\x1b[0m\r\n');
+            // Roll back any drawn prediction while the cursor is still on the
+            // prompt line, before the banner moves it, and stop predicting: the
+            // agent is gone, and the page may not have switched to read-only yet.
+            const rollback = localEcho.setEnabled(false);
+            if (rollback) writeLive(rollback);
+            writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n');
             // The agent is gone: the next attach would be refused with 409
             // (the session has ended), so the drop that follows is final.
             closedForGood = true;
@@ -848,6 +973,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           document.removeEventListener('visibilitychange', onVisibility);
         }
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+        clearInterval(expiryTimer);
         try {
           socket?.close();
         } catch {
@@ -882,6 +1008,22 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           role="status"
         >
           {readOnlyReason()}
+        </div>
+      </Show>
+      {/* Per-viewer predictive local echo (LECHO-AREQ2): shown only where a
+          viewer can type. The choice is this browser's alone. */}
+      <Show when={!readOnly() && props.recordingUrl === undefined}>
+        <div class="flex shrink-0 justify-end bg-[#0b0f14] px-2 pt-1.5">
+          <button
+            type="button"
+            data-testid="terminal-local-echo-toggle"
+            aria-pressed={localEchoOn()}
+            title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
+            onClick={() => setLocalEchoEnabled(!localEchoOn())}
+            class="rounded border border-bdr bg-surface-card px-2 py-0.5 text-xs text-secondary"
+          >
+            Local echo: {localEchoOn() ? 'on' : 'off'}
+          </button>
         </div>
       </Show>
       <div

@@ -69,7 +69,8 @@ use ah_rest_api_contract::{
     DAEMON_CHANNEL_REQUEST_EVENT, DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER,
     DaemonChannelHello, DaemonDiffAnswer, DaemonFileContent, DirectSessionRegistration,
     ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest,
-    RecordingFinalizeRequest, SessionFileDiffQuery, SessionFileQuery, SessionStatus,
+    RecordingFinalizeRequest, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
+    SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
@@ -117,6 +118,14 @@ pub trait LocalSessions: Send + Sync {
         _session_id: &str,
         _query: &ListSessionFsSnapshotsQuery,
     ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Deliver `request` to the session, a message a server relays: the
+    /// status and body this machine's own `POST /api/v1/sessions/{id}/prompt`
+    /// answers it with for a local caller that presents no credential. The
+    /// default serves none.
+    async fn prompt(&self, _session_id: &str, _request: SessionPromptRequest) -> DaemonDiffAnswer {
         not_served()
     }
 
@@ -223,6 +232,44 @@ pub trait LocalSessions: Send + Sync {
     async fn adopt_name(&self, _session_id: &str, _name: &SessionName) -> Result<bool, String> {
         Ok(false)
     }
+}
+
+/// Environment variable that makes a daemon of a `test-support` build hold
+/// its machine's reverse stream even though its state and ACP socket are its
+/// own (`specs/Auto-Daemonization.md` § Daemon as local proxy, "Only the
+/// primary daemon holds it").
+///
+/// A test that stands up several machines on one host gives each its own
+/// `AH_HOME` and `AH_SOCKET_DIR`, and each has its own device id; by the
+/// production rule none of them is a primary daemon, so no server could reach
+/// their sessions. This marks such a daemon primary on purpose. Any non-empty
+/// value but `0` turns it on. Only a build with the
+/// `test-daemon-primary-switch` feature reads it, and only `ah-cli`'s
+/// dev-dependencies enable that feature, so a `cargo build` of the workspace,
+/// a release and every package ignore it: the production rule is unchanged.
+pub const TEST_DAEMON_IS_PRIMARY_ENV: &str = "AH_TEST_DAEMON_IS_PRIMARY";
+
+/// Whether [`TEST_DAEMON_IS_PRIMARY_ENV`] marks this daemon primary: only in a
+/// `test-daemon-primary-switch` build, and only when it is set to a value that
+/// turns it on.
+pub fn test_daemon_is_primary() -> bool {
+    #[cfg(feature = "test-daemon-primary-switch")]
+    {
+        switch_is_on(std::env::var(TEST_DAEMON_IS_PRIMARY_ENV).ok().as_deref())
+    }
+    #[cfg(not(feature = "test-daemon-primary-switch"))]
+    {
+        false
+    }
+}
+
+/// Whether a test switch's value turns it on: set, non-empty and not `0`.
+#[cfg_attr(
+    not(any(test, feature = "test-daemon-primary-switch")),
+    allow(dead_code)
+)]
+fn switch_is_on(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// The answer of a [`LocalSessions`] that does not serve a request.
@@ -733,8 +780,32 @@ fn next_channel_backoff(current: Duration, config: &DirectUpstreamConfig) -> Dur
 enum Pass {
     /// Nothing more to do now.
     Done,
-    /// The server could not be reached (or answered `5xx`): try later.
+    /// The server could not be reached: try later. Every other session would
+    /// fail the same way, so the pass stops here.
     Retry,
+    /// The server answered this session `5xx`: try it later, but go on to the
+    /// next session. The server is up, and an answer about one session says
+    /// nothing about the others; a pass that stopped at it kept every session
+    /// sorted after it from the server for as long as it lasted (issue
+    /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
+    RetrySession,
+}
+
+/// How to retry a request that failed with `err`. A `5xx` answer the server
+/// itself gave about this session is [`Pass::RetrySession`]. Anything else is
+/// about the server ([`Pass::Retry`]): a connection that failed or timed out,
+/// an answer this daemon could not read, and `502`, `503` and `504`, which a
+/// server or the proxy in front of it gives for every request alike.
+fn retry_after(err: &RestClientError) -> Pass {
+    match status_of(err) {
+        Some(
+            reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ) => Pass::Retry,
+        Some(status) if status.is_server_error() => Pass::RetrySession,
+        _ => Pass::Retry,
+    }
 }
 
 /// What the worker remembers of a session within one connection.
@@ -759,6 +830,14 @@ struct Sent {
     upload_failing: bool,
     /// What the recording said of the session when it was last read.
     recorded: Option<RecordedLifecycle>,
+    /// The server answered this session `5xx` ([`Pass::RetrySession`]): it
+    /// is not sent again before this, so a server that refuses many sessions
+    /// is not asked about each of them on every pass, while the other
+    /// sessions go on.
+    retry_at: Option<Instant>,
+    /// The wait before [`Self::retry_at`], doubling with each answer of the
+    /// streak up to the configured `max_backoff`.
+    retry_backoff: Duration,
 }
 
 /// Forget what was sent on a connection that ended or was replaced, so
@@ -1114,11 +1193,25 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                 continue;
             }
             let entry = sent.entry(session_id.clone()).or_default();
+            if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
+                continue;
+            }
             match pay_session(&inner, &client, &server, &session_id, outbox, entry).await {
-                Pass::Done => {}
+                Pass::Done => {
+                    entry.retry_at = None;
+                    entry.retry_backoff = Duration::ZERO;
+                }
                 Pass::Retry => {
                     failed = true;
                     break;
+                }
+                Pass::RetrySession => {
+                    entry.retry_backoff = (entry.retry_backoff * 2)
+                        .max(Duration::from_millis(500))
+                        .min(inner.config.max_backoff);
+                    // The session waits out its own window; the others, and
+                    // the server's next pass, do not wait for it.
+                    entry.retry_at = Some(Instant::now() + entry.retry_backoff);
                 }
             }
         }
@@ -1518,7 +1611,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }
@@ -1609,7 +1702,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }
@@ -1671,7 +1764,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }
@@ -2148,6 +2241,25 @@ fn handle_request(
         DaemonChannelRequest::AttachClose { id } => {
             lock(inputs).remove(&id);
         }
+        DaemonChannelRequest::Prompt {
+            id,
+            session_id,
+            request,
+        } => {
+            // A delivery, not a read: not run as a relayed read, which only
+            // shortens inspection waits. Only a session this machine sends to
+            // this server, as for `sessionDeleted`: a server may write only to
+            // what it was given, or any server in this machine's catalog could
+            // drive any of its sessions.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "prompt", async move {
+                prompt_for_server(sent_there, async move {
+                    local.prompt(&session_id, request).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2157,6 +2269,26 @@ fn handle_request(
             });
         }
     }
+}
+
+/// Answer a server's `prompt` (specs/REST-Service/API.md, daemon-channel kind
+/// `prompt`): `deliver` for a session this machine sends to that server
+/// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
+/// is not delivered. The answer does not say whether the session exists here.
+async fn prompt_for_server(
+    sent_there: bool,
+    deliver: impl std::future::Future<Output = DaemonDiffAnswer>,
+) -> DaemonDiffAnswer {
+    if !sent_there {
+        return DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::json!({
+                "code": "session_not_found",
+                "message": "this machine does not send this session to this server",
+            }),
+        };
+    }
+    deliver.await
 }
 
 /// Whether this machine uploads `session_id` to the server whose catalog
@@ -2696,6 +2828,26 @@ impl LocalSessions for AppStateLocalSessions {
         .await
     }
 
+    /// Delivered by this machine's own prompt route, without its relay: a
+    /// server relays to the session's origin, and this is the origin. The
+    /// caller presents no credential here, so `from` is authorized as a local
+    /// caller's (specs/REST-Service/API.md § Send Prompt to Existing Session,
+    /// "A direct session").
+    async fn prompt(&self, session_id: &str, request: SessionPromptRequest) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::prompt_session_here(
+                &ah_local_db::TenantContext::default(),
+                &ah_rest_server::middleware::tenant::RequestPrincipal(None),
+                &self.state,
+                session_id.to_string(),
+                request,
+            )
+            .await
+            .map(axum::response::IntoResponse::into_response),
+        )
+        .await
+    }
+
     async fn fs_snapshots(
         &self,
         session_id: &str,
@@ -2864,6 +3016,39 @@ impl LocalSessions for AppStateLocalSessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_is_delivered_only_for_a_session_sent_to_that_server() {
+        let delivered = std::sync::atomic::AtomicBool::new(false);
+        let deliver = || async {
+            delivered.store(true, std::sync::atomic::Ordering::SeqCst);
+            DaemonDiffAnswer {
+                status: 200,
+                body: serde_json::json!({"accepted": true}),
+            }
+        };
+
+        let refused = prompt_for_server(false, deliver()).await;
+        assert_eq!(refused.status, 404);
+        assert_eq!(refused.body["code"], "session_not_found");
+        assert!(
+            !delivered.load(std::sync::atomic::Ordering::SeqCst),
+            "a session not sent to the asking server must not be delivered"
+        );
+
+        let answered = prompt_for_server(true, deliver()).await;
+        assert_eq!(answered.status, 200);
+        assert!(delivered.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_primary_test_switch_is_on_only_for_a_value_that_says_so() {
+        assert!(switch_is_on(Some("1")));
+        assert!(switch_is_on(Some("yes")));
+        assert!(!switch_is_on(Some("0")));
+        assert!(!switch_is_on(Some("")));
+        assert!(!switch_is_on(None));
+    }
 
     #[test]
     fn a_server_is_sent_no_working_directory_or_prompt() {

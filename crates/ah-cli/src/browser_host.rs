@@ -610,6 +610,9 @@ impl LiveHost {
                     timeout_ms,
                     host_calls: _,
                 } = *request;
+                if let Some(refusal) = eval_options_refusal(&options) {
+                    return refusal;
+                }
                 if site_modes != self.config.site_modes {
                     return HostResponse::failure(
                         "PROFILE_NOT_READY",
@@ -680,6 +683,25 @@ impl LiveHost {
             }
         }
     }
+}
+
+/// Refuse an eval whose options name the sign-in widening
+/// (`crate::browser::PERSON_SIGN_IN_OPTION`). Only `ah browser real-sites
+/// sign-in` sends it, and only to the Electron host it launched itself over
+/// that host's stdio link (`crate::browser::run_person_sign_in`). This host
+/// takes evals from any command that reads the instance's token, so it never
+/// passes the option on: a durable instance's page is never widened.
+fn eval_options_refusal(options: &Value) -> Option<HostResponse> {
+    options.get(crate::browser::PERSON_SIGN_IN_OPTION).map(|_| {
+        HostResponse::failure(
+            "INVALID_ARGUMENT",
+            format!(
+                "{} is accepted only from `ah browser real-sites sign-in` on the browser it \
+                 starts itself, never through an instance's host",
+                crate::browser::PERSON_SIGN_IN_OPTION
+            ),
+        )
+    })
 }
 
 fn page_was_closed(value: &Value) -> bool {
@@ -1034,6 +1056,28 @@ mod tests {
         let options = durable_session_options(&config);
         assert_eq!(options["headless"], true);
         assert_eq!(options["siteModes"]["default"], "agent");
+    }
+
+    /// The sign-in widening never passes through a durable instance's host:
+    /// any command that reads the instance's token reaches it, so an eval
+    /// naming the option is refused before anything runs, whatever its
+    /// value; every other eval is not.
+    #[test]
+    fn an_eval_asking_for_the_sign_in_widening_is_refused() {
+        for value in [
+            json!({ "site": "console.localhost" }),
+            json!(null),
+            json!("x"),
+        ] {
+            let options = json!({ "timeoutMs": 5, "personSignIn": value });
+            let refusal = eval_options_refusal(&options).expect("refused");
+            assert!(!refusal.ok);
+            let error = refusal.error.expect("an error");
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("personSignIn"), "{}", error.message);
+        }
+        let plain = json!({ "timeoutMs": 5, "fileInputs": "refused", "includeBody": true });
+        assert!(eval_options_refusal(&plain).is_none());
     }
 
     #[test]

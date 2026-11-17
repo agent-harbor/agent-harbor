@@ -263,8 +263,11 @@ CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,a
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
-# (`ah` serves the same adapter itself as its built-in `plain-git`.)
-CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-project-materializer"
+# (`ah` serves the same adapter itself as its built-in `plain-git`.) The
+# Reprobuild materializer (WA2b) is a standalone executable only: the
+# ah-reprobuild-materializer tests spawn it, and the ah-rest-server workspace
+# feed test registers it as the server's materializer for a workspace.
+CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-reprobuild-materializer -p ah-project-materializer"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
@@ -4789,6 +4792,10 @@ test-stage-homebrew-cask:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Validate that the bundled oq is built from Cargo.lock's oq-core pin.
+test-build-oq-from-cargo-lock:
+    @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
+
 # Package and import the real Playwright dependency closure with production rules.
 [positional-arguments]
 test-electron-playwright-package *cases:
@@ -4995,8 +5002,10 @@ test-git-hook-install:
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
 
-# What the landing queue did with your registered branch: its last landing
-# and recent bounces, read from the workspace record store.
+# The landing queue's own health (gate host, user unit, running since,
+# heartbeat, depth, last landing) and, per registered branch, its last landing
+# and recent bounces, read from the workspace record store. `--branch <b>`
+# shows that branch only, without the queue's health.
 land-status *args:
     cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 
@@ -8154,6 +8163,12 @@ verify-portable-ah binary_path="result-ah-portable":
 #   just verify-portable-ah-fs-snapshots-daemon
 #   # Tests the binary in an Ubuntu container without Nix
 
+# The bundled oq (static musl, the oq-core pin of Cargo.lock) for the portable
+# tarballs; `ah` finds it beside itself and names it in AH_OQ_BIN.
+build-portable-oq:
+    {{nix}} build .#oq-portable -o result-oq-portable
+    @echo "Portable oq binary built: result-oq-portable/bin/oq"
+
 # Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
     {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
@@ -8498,6 +8513,7 @@ build-cli-darwin-current-arch:
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
     cargo build --release --target "$TRIPLE" --package ah-background; \
+    python3 ./scripts/build-oq-from-cargo-lock.py --target "$TRIPLE"; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
@@ -8509,10 +8525,12 @@ build-cli-darwin-universal:
     @echo "Building CLI binaries for macOS arm64..."
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     cargo build --release --target aarch64-apple-darwin --package ah-background
+    python3 ./scripts/build-oq-from-cargo-lock.py --target aarch64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     cargo build --release --target x86_64-apple-darwin --package ah-background
+    python3 ./scripts/build-oq-from-cargo-lock.py --target x86_64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
@@ -8523,6 +8541,7 @@ build-cli-darwin-arm64:
     fi
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     cargo build --release --target aarch64-apple-darwin --package ah-background
+    python3 ./scripts/build-oq-from-cargo-lock.py --target aarch64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
@@ -8533,6 +8552,7 @@ build-cli-darwin-x64:
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     cargo build --release --target x86_64-apple-darwin --package ah-background
+    python3 ./scripts/build-oq-from-cargo-lock.py --target x86_64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
@@ -8604,17 +8624,20 @@ build-ai-agents-darwin:
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
-# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy}
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy,oq}
+# (oq at Cargo.lock's oq-core pin, scripts/build-oq-from-cargo-lock.py)
 build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
     cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
     cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
 # Build CLI binaries for Windows x64
@@ -8624,6 +8647,8 @@ build-cli-linux-arm64:
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
+#   - oq.exe                           (Org query/schema CLI at Cargo.lock's oq-core
+#                                       pin; scripts/build-oq-from-cargo-lock.py)
 # The interpose DLL is required for sandbox sessions per
 # specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 #
@@ -8642,6 +8667,7 @@ build-cli-linux-arm64:
 # build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
@@ -8652,8 +8678,10 @@ build-cli-windows-x64:
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
+#   - oq.exe                           (Org query/schema CLI; see build-cli-windows-x64)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 

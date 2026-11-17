@@ -826,10 +826,16 @@ ah-remote-session-daemon = { workspace = true }
 ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
 # test-support null task manager, for the thin client to talk to.
-ah-server = { workspace = true, features = ["test-support"] }
+ah-server = { workspace = true, features = [
+  "test-support",
+  "test-daemon-primary-switch",
+] }
 # `session_supervision_registry_single_source` checks the capability report
 # against the recovery capability registry.
 ah-session-supervision = { path = "../ah-session-supervision" }
+# Spend Circuit-Breakers M5: the approve-budget test asks the production turn
+# gate whether the resumed session's next turn is admitted.
+ah-spend-gate = { workspace = true }
 # Build-cache sharing, like `ah-core` above: `ah-rest-server` enables it too.
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by
@@ -898,6 +904,9 @@ pbkdf2 = "0.12"
 pem = "3"
 prost = "0.14"
 prost-types = "0.14"
+# Public-Telemetry-Badges M5: `profile_badge_cli` parses the README snippet and
+# the exported badge as XML. Same version as ah-rest-server, so no new lockfile entry.
+roxmltree = "0.20"
 serde_yaml = "0.9"
 serial_test = "3"
 sha1 = "0.10"

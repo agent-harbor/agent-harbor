@@ -76,7 +76,11 @@ has. The Justfile variable `SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS` names them;
 the CI recipe excludes exactly that list, the job prints it as run annotations
 ("Not run here"), and `just test-sandbox-repository-boundary-zfs` runs it on a
 ZFS host (`just create-test-filesystems`, `just start-ah-fs-snapshots-daemon`),
-through the same `in-delegated-cgroup.sh` wrapper. The list below is checked
+through the same `in-delegated-cgroup.sh` wrapper. That daemon is the
+checkout's test daemon: the test runner selects it (`AH_DEV_MODE=1`), the dev
+shell does not, so an `ah branch create` typed in the dev shell outside a test
+reaches the production daemon instead
+(`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode"). The list below is checked
 against the variable by `tests/agents_branch_ci_contract.py`:
 
 - `w6f_zfs_whole_workspace_is_writable`

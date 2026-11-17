@@ -306,6 +306,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
         egress_agent_software(AgentSoftware::Acp, Some("codex-acp --flag")),
         AgentSoftware::Codex
     );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
+        AgentSoftware::AntiGravity
+    );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
         egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),
@@ -8213,6 +8217,7 @@ async fn test_mcp_config_tilde_expansion() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -8362,6 +8367,7 @@ async fn test_mcp_config_absolute_path() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -11684,6 +11690,7 @@ fn vm_orch_test_args(
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -17571,18 +17578,208 @@ fn a_manager_feed_is_for_a_local_claude_code_launch_only() {
         r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
     )
     .expect("spec");
-    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, false).is_ok());
-    assert!(manager_feed_launch_check(AgentSoftware::Claude, None, true, true).is_ok());
-    assert!(manager_feed_launch_check(AgentSoftware::Codex, None, false, false).is_ok());
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), false, false).is_ok()
+    );
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, None, None, true, true).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Codex, None, None, false, false).is_ok());
     for other in [
         AgentSoftware::Codex,
         AgentSoftware::Acp,
         AgentSoftware::Goose,
     ] {
         let error =
-            manager_feed_launch_check(other, Some(&spec), false, false).expect_err("refused");
+            manager_feed_launch_check(other, None, Some(&spec), false, false).expect_err("refused");
         assert!(error.to_string().contains("Claude Code"), "{error}");
     }
-    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), true, false).is_err());
-    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, true).is_err());
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), true, false).is_err()
+    );
+    assert!(
+        manager_feed_launch_check(AgentSoftware::Claude, None, Some(&spec), false, true).is_err()
+    );
+}
+
+/// The prefix-normalization stage's rules are agy's (FM-AREQ37), and it runs
+/// in the capture proxy of a launch on this host: a launch that names one is
+/// refused for any other agent, for a launch handed to a server, and for one
+/// in a devcontainer or VM.
+#[test]
+fn a_prefix_normalization_is_for_a_local_agy_launch_only() {
+    let spec =
+        ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork();
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            false,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Claude, None, None, true, true).is_ok()
+    );
+    for other in [
+        AgentSoftware::Claude,
+        AgentSoftware::Acp,
+        AgentSoftware::Antigravity,
+    ] {
+        let error = prefix_normalization_launch_check(other, None, Some(&spec), false, false)
+            .expect_err("refused");
+        assert!(error.to_string().contains("agy"), "{error}");
+    }
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::AntiGravity,
+            None,
+            Some(&spec),
+            false,
+            true
+        )
+        .is_err()
+    );
+}
+
+/// The long-lived ACP host's launches (inbox6, 2026-11-16): claude-code-acp
+/// is `--agent acp --acp-agent-cmd <claude adapter>` with a `--manager-feed`
+/// of role `host`, which is accepted for that launch only; roles `baseline`
+/// and `fork` stay `--agent claude` only. agy is `--agent acp --acp-agent-cmd
+/// 'agy acp …'` with `--prefix-normalization`, recognised through the adapter
+/// mapping, as a native `--agent agy` is.
+#[test]
+fn the_acp_host_launches_carry_their_stages() {
+    use ah_domain_types::manager_feed::ManagerFeedSpec;
+    let host = ManagerFeedSpec::from_json(r#"{"role":"host","state_dir":"/var/lib/ah/feed/h"}"#)
+        .expect("host spec");
+    let baseline = ManagerFeedSpec::from_json(
+        r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
+    )
+    .expect("baseline spec");
+    for adapter in [
+        "claude-code-acp",
+        "/nix/store/x/bin/claude-agent-acp --flag",
+    ] {
+        assert!(
+            manager_feed_launch_check(AgentSoftware::Acp, Some(adapter), Some(&host), false, false)
+                .is_ok(),
+            "{adapter}"
+        );
+        // Only role host is for the ACP client.
+        assert!(
+            manager_feed_launch_check(
+                AgentSoftware::Acp,
+                Some(adapter),
+                Some(&baseline),
+                false,
+                false
+            )
+            .is_err(),
+            "{adapter}"
+        );
+    }
+    // Role host is for claude-code-acp only: not a native Claude Code launch,
+    // another adapter or no adapter at all.
+    for (agent, adapter) in [
+        (AgentSoftware::Claude, None),
+        (AgentSoftware::Acp, None),
+        (AgentSoftware::Acp, Some("codex-acp")),
+        (AgentSoftware::Acp, Some("agy acp")),
+    ] {
+        let error = manager_feed_launch_check(agent, adapter, Some(&host), false, false)
+            .expect_err("refused");
+        assert!(error.to_string().contains("claude-code-acp"), "{error}");
+    }
+    assert!(
+        manager_feed_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&host),
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        manager_feed_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&host),
+            false,
+            true
+        )
+        .is_err()
+    );
+
+    let spec =
+        ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork();
+    let agy = "agy acp --disable-telemetry --log-file /tmp/agy-acp.log";
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Acp, Some(agy), Some(&spec), false, false)
+            .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::Acp,
+            Some("/nix/store/x/bin/agy acp"),
+            Some(&spec),
+            false,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        prefix_normalization_launch_check(
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
+            Some(&spec),
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        prefix_normalization_launch_check(AgentSoftware::Acp, Some(agy), Some(&spec), true, false)
+            .is_err()
+    );
+}
+
+/// `ah agent start --prefix-normalization <json>` takes the spec validated,
+/// and refuses one that names no rule or an unknown one at parse time.
+#[test]
+fn the_prefix_normalization_flag_parses_a_validated_spec() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parsed = Cli::try_parse_from([
+        "ah",
+        "--agent",
+        "agy",
+        "--prefix-normalization",
+        r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#,
+    ])
+    .expect("parses");
+    assert_eq!(
+        parsed.args.prefix_normalization,
+        Some(ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork())
+    );
+    for bad in [r#"{"rules":[]}"#, r#"{"rules":["codex_item_id"]}"#, "{"] {
+        assert!(
+            Cli::try_parse_from(["ah", "--agent", "agy", "--prefix-normalization", bad]).is_err(),
+            "{bad}"
+        );
+    }
 }

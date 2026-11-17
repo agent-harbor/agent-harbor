@@ -135,8 +135,10 @@ fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError>
         .map_err(|e| ProtocolError::new(ErrorCode::InvalidRequest, format!("snapshot data: {e}")))
 }
 
-/// The cache bare repository for `url` under `cache_dir`.
-fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
+/// The cache bare repository for `url` under `cache_dir`, in the sub-directory
+/// `kind`. Public so another adapter that fetches the same way (the Reprobuild
+/// adapter) names its cache repositories identically.
+pub fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
     let digest = ah_project_materializer::canonical::sha256_address(url.as_bytes());
     cache_dir.join(kind).join(format!("{}.git", &digest["sha256:".len()..][..32]))
 }

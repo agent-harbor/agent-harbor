@@ -1180,7 +1180,8 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
 /// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
-/// agent's.
+/// agent's. The `--resume S` is rendered from the recovery capability
+/// registry ([`manager_feed_resume_selection`]).
 ///
 /// `launched_by_manager` is whether the execution contract the session
 /// launches under was admitted for the launch caller `manager`. This is the
@@ -1195,6 +1196,22 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
 fn manager_feed_cli_args(
+    session: &Session,
+    launched_by_manager: bool,
+    resumes_branch: bool,
+) -> anyhow::Result<Vec<String>> {
+    manager_feed_cli_args_in(
+        ah_recovery_capability::registry(),
+        session,
+        launched_by_manager,
+        resumes_branch,
+    )
+}
+
+/// [`manager_feed_cli_args`] with the resume rendered from `registry`, so a
+/// test can change the registry's recipe and see the launch follow it.
+fn manager_feed_cli_args_in(
+    registry: &ah_recovery_capability::Registry,
     session: &Session,
     launched_by_manager: bool,
     resumes_branch: bool,
@@ -1218,13 +1235,39 @@ fn manager_feed_cli_args(
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
     let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
-    args.extend(launch.cli_args());
+    args.extend(
+        launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
+    );
     // Every launch of the conversation starts with its MCP servers fixed
     // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
     // for the session, never a user-level or project server, which could
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// The words that resume Claude Code conversation `conversation`, as an
+/// `ah claude` launcher hands them to the agent after `--`: the passthrough
+/// rendering of the resume recipe of Claude Code's native CLI entry in
+/// `registry` (`ResumeRecipe::passthrough_args`), the spelling every resume of
+/// Claude Code uses (`specs/Agent-Session-Supervision.md` §6, "argument
+/// construction").
+///
+/// The entry is the registry's classification of Claude Code
+/// (`Registry::native_resume`), chosen without probing the installed
+/// version: the managerFeed launch runs whatever `claude` the launcher finds,
+/// as it did before its resume came from the registry, and selecting a
+/// version-tested entry here would refuse a version no entry tests yet.
+fn manager_feed_resume_selection(
+    registry: &ah_recovery_capability::Registry,
+    conversation: &str,
+) -> anyhow::Result<Vec<String>> {
+    let resume = registry
+        .native_resume(AgentSoftware::Claude)
+        .context("settings.managerFeed: Claude Code has no native resume recipe")?;
+    resume.passthrough_args(conversation).with_context(|| {
+        format!("settings.managerFeed: Claude Code cannot resume conversation {conversation:?}")
+    })
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -5188,6 +5231,82 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// The configuration scope a session's Extensions resolve in: its own
+    /// configuration scopes (WA1), its team's and its workspace's DB layers on
+    /// top of the organization's. An unreadable scope falls back to the
+    /// organization alone, logged.
+    async fn extras_config_scope(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> ah_local_db::SessionConfigScope {
+        let org_id = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        match crate::config::session_config_scope(&self.db, &org_id, session_id).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) => ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: None,
+                workspace_uid: None,
+                repo_key: None,
+            },
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "could not read the session's configuration scope; resolving the \
+                     organization's layer only"
+                );
+                ah_local_db::SessionConfigScope {
+                    org_id: org_id.clone(),
+                    team_id: None,
+                    workspace_uid: None,
+                    repo_key: None,
+                }
+            }
+        }
+    }
+
+    /// The installed Extensions with the built-ins of the server's ah-lib
+    /// (packaged or embedded) beneath them: built-ins are installed by default
+    /// and contribute their default enablement (Enabled-Practices EP1).
+    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extras::store::extras_store_roots(),
+        )
+    }
+
+    /// Department SaaS Connectors M7f (operator decision E): refuse a session
+    /// whose task's Extension set has a connector declaring `shield_patterns`,
+    /// before its workspace is provisioned and before its launch is routed
+    /// (local, a remote REST executor or a delegated VM). No route from this
+    /// server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
+    /// whose task named no Extensions is not consumed and so not checked.
+    async fn refuse_unshielded_connector_shield_patterns(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<()> {
+        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+            // No request, or an unreadable one (consumption refuses that).
+            return Ok(());
+        };
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+            &self.db,
+            &scope,
+            &request,
+            &Self::extras_store_with_builtins(),
+            &self.entitlement_source,
+        )
+        .await
+        .with_context(|| format!("refusing to launch session {session_id}"))
+    }
+
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
     /// ([`crate::extras_consume::consume_task_extras`]).
@@ -5213,47 +5332,10 @@ impl TaskExecutor {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
-        let org_id = internal_session
-            .session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        // The session's own configuration scopes (WA1): its team's and its
-        // workspace's DB layers apply on top of the organization's. An
-        // unreadable scope falls back to the organization alone, logged —
-        // this path is best-effort as a whole.
-        let scope = match crate::config::session_config_scope(&self.db, &org_id, session_id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) => ah_local_db::SessionConfigScope {
-                org_id: org_id.clone(),
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-            Err(error) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "could not read the session's configuration scope; resolving the \
-                     organization's layer only"
-                );
-                ah_local_db::SessionConfigScope {
-                    org_id: org_id.clone(),
-                    team_id: None,
-                    workspace_uid: None,
-                    repo_key: None,
-                }
-            }
-        };
+        let scope = self.extras_config_scope(session_id, internal_session).await;
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
-        // The installed Extensions with the built-ins of the server's ah-lib
-        // (packaged or embedded) beneath them: built-ins are installed by
-        // default and contribute their default enablement (Enabled-Practices
-        // EP1).
-        let store = ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
-        );
+        let store = Self::extras_store_with_builtins();
         // EX9: consult the INJECTED entitlement source. Production wires the real
         // platform HTTP client (`with_entitlement_source`); a paid Extra is
         // materialized only when the org positively holds the SKU and refused
@@ -5934,6 +6016,36 @@ impl TaskExecutor {
                 return Err(error);
             }
         };
+
+        // Department SaaS Connectors M7f (decision E): a task whose
+        // connectors declare `shield_patterns` cannot run from this server,
+        // whichever way it would be routed below; it is refused before its
+        // workspace is provisioned, and its own record says why.
+        if let Err(error) = self
+            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
+            .await
+        {
+            error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::error(
+                        format!("{error:#}"),
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+            self.fail_task_start_after_workspace_error(
+                session_id,
+                &mut internal_session,
+                &working_copy_mode_str,
+                false,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
 
         if let Some(contract) = &launch_context.contract {
             info!(

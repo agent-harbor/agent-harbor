@@ -900,18 +900,30 @@ impl AwsEc2Orchestrator {
         idempotency_token: Option<&str>,
         launch: &AwsLaunchOptions,
     ) -> Result<VmId, VmError> {
-        // 1. Render the BI1 carrier for AWS (UserData, base64).
+        // 1. Render the BI1 carrier for AWS (UserData, base64). This runs
+        // before any EC2 request: AWS launches are in band only and a payload
+        // over the 8 KiB in-band limit (`RenderError::InBandPayloadTooLarge`)
+        // is refused here, before `DescribeImages` and `RunInstances`
+        // (Cloud-VM-Bootstrap-Wire.md §3, AWS note).
         let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let user_data_b64 = match &cp.carrier {
             BootstrapCarrier::UserData { .. } => cp.carrier.user_data_base64().unwrap_or_default(),
-            BootstrapCarrier::SecondStageDescriptor { json_bytes, .. } => {
-                ah_cloud_bootstrap::base64_encode(json_bytes)
-            }
+            // A second-stage descriptor is not a carrier AWS accepts: the AWS
+            // platform spec does not support second-stage pickup, so the
+            // renderer never emits one; refuse rather than ship it if it did.
+            // Only the variant is named: a descriptor's bytes hold a token.
             other => {
+                let kind = match other {
+                    BootstrapCarrier::SecondStageDescriptor { .. } => "a second-stage descriptor",
+                    BootstrapCarrier::NoCloudIso { .. } => "a NoCloud ISO",
+                    BootstrapCarrier::VirtioFsShare { .. } => "a virtio-fs share",
+                    BootstrapCarrier::FwCfgBlob { .. } => "an fw_cfg blob",
+                    BootstrapCarrier::K8sSecretNoCloud { .. } => "a Kubernetes Secret",
+                    BootstrapCarrier::UserData { .. } => "UserData",
+                };
                 return Err(VmError::OperationFailed(format!(
-                    "AWS expects UserData carrier; got {:?}",
-                    other
+                    "AWS expects an in-band UserData carrier; the renderer produced {kind}"
                 )));
             }
         };

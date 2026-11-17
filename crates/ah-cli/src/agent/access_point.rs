@@ -2113,6 +2113,67 @@ pub struct FleetServerIdentityArgs {
 /// `--server-token-key` is absent (Self-Hosted-Fleet.md §3.3).
 const DEFAULT_TOKEN_SIGNING_KEY_FILE: &str = "token-signing.key";
 
+/// The token-signing key file a server given no `--server-token-key` uses, or
+/// `None` when it has none: an API-key hub with no `AH_JWT_SECRET` uses
+/// [`default_token_signing_key_path`], so its exchanged sessions are signed
+/// with a key that survives restarts (Self-Hosted-Fleet.md §3.3); a server
+/// with no API-key authentication gets no file. Shared with `ah daemon
+/// serve`, the on-demand spawn, so that it signs as `ah server start
+/// --no-access-point-loop` does.
+fn implicit_token_signing_key_path() -> Result<Option<PathBuf>> {
+    if crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
+        || !crate::daemon::runtime::api_key_auth_configured_from_env()
+    {
+        return Ok(None);
+    }
+    default_token_signing_key_path().map(Some)
+}
+
+/// The token-signing key of a per-user daemon started with no identity
+/// options (`ah daemon serve`, the on-demand spawn): the one `ah server start
+/// --no-access-point-loop` loads with the same environment
+/// ([`implicit_token_signing_key_path`], generated when absent).
+pub(crate) async fn per_user_daemon_token_signing_key()
+-> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
+    load_token_signing_key_at(
+        implicit_token_signing_key_path()?,
+        ah_rest_server::enrollment::persistent::GenerationPolicy::GenerateIfAbsent,
+    )
+    .await
+}
+
+/// Load the token-signing key at `path` (generating it under `policy`), or
+/// none when there is no `path`.
+async fn load_token_signing_key_at(
+    path: Option<PathBuf>,
+    policy: ah_rest_server::enrollment::persistent::GenerationPolicy,
+) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
+    use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
+
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let (key, origin) = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || TokenSigningKey::load_or_generate(&path, policy)
+    })
+    .await
+    .context("join token-signing key loader")?
+    .with_context(|| {
+        format!(
+            "token-signing key {} could not be loaded or generated; pass \
+             --server-token-key <PATH> to use another file",
+            path.display()
+        )
+    })?;
+    if origin == MaterialOrigin::Generated {
+        info!(path = %path.display(), "generated a persistent token-signing key (first start)");
+    } else {
+        info!(path = %path.display(), "loaded the persistent token-signing key");
+    }
+    Ok(Some(Arc::new(key)))
+}
+
 /// The default token-signing key path: [`DEFAULT_TOKEN_SIGNING_KEY_FILE`] in
 /// the agent-harbor state directory, resolved by the same
 /// `ah_domain_types::ah_state_base_dir` that places the state database
@@ -3800,13 +3861,10 @@ impl AccessPointArgs {
         if let Some(path) = self.fleet_identity.server_token_key.clone() {
             return Ok(Some(path));
         }
-        if self.fleet_identity.require_existing_identity
-            || crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
-            || !crate::daemon::runtime::api_key_auth_configured_from_env()
-        {
+        if self.fleet_identity.require_existing_identity {
             return Ok(None);
         }
-        default_token_signing_key_path().map(Some)
+        implicit_token_signing_key_path()
     }
 
     /// Whether this process idles out (Auto-Daemonization.md §_Activity and
@@ -3837,31 +3895,11 @@ impl AccessPointArgs {
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
-        use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
-
-        let Some(path) = self.token_signing_key_path()? else {
-            return Ok(None);
-        };
-        let policy = self.fleet_identity.generation_policy();
-        let (key, origin) = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || TokenSigningKey::load_or_generate(&path, policy)
-        })
+        load_token_signing_key_at(
+            self.token_signing_key_path()?,
+            self.fleet_identity.generation_policy(),
+        )
         .await
-        .context("join token-signing key loader")?
-        .with_context(|| {
-            format!(
-                "token-signing key {} could not be loaded or generated; pass \
-                 --server-token-key <PATH> to use another file",
-                path.display()
-            )
-        })?;
-        if origin == MaterialOrigin::Generated {
-            info!(path = %path.display(), "generated a persistent token-signing key (first start)");
-        } else {
-            info!(path = %path.display(), "loaded the persistent token-signing key");
-        }
-        Ok(Some(Arc::new(key)))
     }
 
     async fn build_server_tls(
