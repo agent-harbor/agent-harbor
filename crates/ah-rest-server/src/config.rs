@@ -789,6 +789,12 @@ pub struct ServerConfig {
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
 
+    /// The command of the ACP agent the Manager runs (`manager.acp-command`,
+    /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
+    /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
+    /// Mechanism selection follows the session UI style). `None` by default.
+    pub manager_acp_command: Option<String>,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1502,6 +1508,7 @@ impl Default for ServerConfig {
             inbox_claims: Default::default(),
             manager_spawn: None,
             manager_account: None,
+            manager_acp_command: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

@@ -398,6 +398,12 @@ pub enum TuiSubcommands {
         /// integration with LocalTaskManager or RestTaskManager
         #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
         task_manager_socket: Option<std::path::PathBuf>,
+
+        /// Hand the agent this process's stdin and stdout instead of driving
+        /// it as an ACP client: the caller speaks ACP to the agent directly.
+        /// Used by `ah agent start --acp-stdio`.
+        #[arg(long = "stdio-bridge", conflicts_with = "prompt")]
+        stdio_bridge: bool,
     },
 }
 
@@ -678,6 +684,7 @@ impl TuiArgs {
                 output_format,
                 session_home,
                 task_manager_socket,
+                stdio_bridge,
             }) => {
                 let acp_command =
                     ah_domain_types::AcpLaunchCommand::from_command_string(&acp_agent_cmd)
@@ -691,6 +698,7 @@ impl TuiArgs {
                     output_format,
                     session_home,
                     task_manager_socket,
+                    stdio_bridge,
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
