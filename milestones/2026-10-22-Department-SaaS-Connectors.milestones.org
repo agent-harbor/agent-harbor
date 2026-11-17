@@ -1384,17 +1384,17 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Paths that cannot shield refuse"); Key Integration Tests
       summary: Only the local `ah <agent>` launch hands the patterns to the proxy. A task the REST server launches (local, remote REST executor or delegated VM) and a launch on a remote executor (devcontainer or vm, local or cloud orchestrator) refuse a connector declaring patterns, before the workspace is provisioned or the executor booted, naming the connectors, the patterns' union and the reason in one shared wording; item 3 no longer says those paths are open. Key Integration Tests lists the REST and remote-executor refusal tests.
-      commits: <uncommitted>
+      commits: d58525f73c
       approval: pending
     - spec: specs/Outbound-Secret-Shielding.md
       sections: Department pattern registry; Key Integration Tests
       summary: The REST server's task launch and remote executors refuse pattern-declaring connectors before any side effect, since only the local launch hands the patterns to the proxy. Key Integration Tests lists the unscannable-body and over-8-MiB blocking tests.
-      commits: <uncommitted>
+      commits: d58525f73c
       approval: pending
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
       summary: The refused unshielded launches include every task the REST server launches and every launch on a remote executor.
-      commits: <uncommitted>
+      commits: d58525f73c
       approval: pending
 
 *** Implementation Details
