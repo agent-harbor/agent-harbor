@@ -6967,21 +6967,83 @@ mod tests {
 
     /// The monitor's tick is the auto-termination watchdog: a taken-over tree
     /// left without interaction for `[anti_halting.interactive_background]
-    /// timeout` is terminated while the session is still running.
+    /// timeout` is terminated while the session is still running, and a tick
+    /// inside that timeout leaves it alone.
+    ///
+    /// CAREFUL: the two halves need opposite clocks, so each gets its own
+    /// tree. This used to prove both on one tree with `timeout = 200ms`:
+    /// adopt, `check()` (expect still managed), sleep 300ms, `check()`
+    /// (expect terminated). The first `check()` is then racing a 200ms wall
+    /// clock that starts at adoption, and everything in between -- the
+    /// takeover request, the queue write, `conclude` -- is real work on a
+    /// shared runner. On 2026-11-17's `Rust tests | x86_64-linux` (run
+    /// 44090513974, job 134106945951, gpu-server-002 carrying the whole
+    /// 22147-test suite) it lost that race: `assertion left == right failed:
+    /// a tick before the timeout leaves it running, left: 0, right: 1` -- the
+    /// tree had already expired before the tick that was meant to spare it. A
+    /// timeout generous enough for the first half can never expire for the
+    /// second, hence the split: the spared half gets a timeout no contended
+    /// host can outrun, and the expiring half keeps the short one, where
+    /// oversleeping is harmless because more elapsed time only makes the
+    /// expiry surer. Counts move only inside `check()`, so the adoption
+    /// assertions that precede it are not on this clock at all.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
         use ah_test_process_tree::ProcessTree;
 
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        // Half one: a tick inside the timeout leaves the tree running.
+        let mut spared_tree = ProcessTree::new("live_inband_watchdog_spared");
+        let spared = spared_tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+            .expect("spawn a real stand-in command");
+        let spared_pid = spared.id();
+        let (mut spared_live, _spared_queue) = in_band_monitor(
+            spared_pid,
+            Some(StubTakeover::new(Some(spared_pid))),
+            InteractiveBackgroundSettings {
+                timeout: Duration::from_secs(600),
+                ..InteractiveBackgroundSettings::default()
+            },
+            &store,
+        )
+        .await;
+        spared_live.started(
+            u64::from(spared_pid),
+            spared_pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut spared_live);
+        assert_eq!(
+            spared_live.background.taken_over_count(),
+            1,
+            "the tree is adopted"
+        );
+        spared_live.check();
+        assert_eq!(
+            spared_live.background.taken_over_count(),
+            1,
+            "a tick before the timeout leaves it running"
+        );
+        assert!(
+            !pid_terminated(spared_pid),
+            "still running before its timeout"
+        );
+        spared_live.finish().await;
+
+        // Half two: the tick after the timeout terminates it.
         let mut tree = ProcessTree::new("live_inband_watchdog");
         let child = tree
             .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
             .expect("spawn a real stand-in command");
         let pid = child.id();
-        let directory = tempfile::tempdir().expect("queue dir");
-        let store = queue_store(directory.path()).await;
-
         let interactive = InteractiveBackgroundSettings {
             timeout: Duration::from_millis(200),
             ..InteractiveBackgroundSettings::default()
@@ -6998,13 +7060,6 @@ mod tests {
         );
         conclude(&mut live);
         assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
-        live.check();
-        assert_eq!(
-            live.background.taken_over_count(),
-            1,
-            "a tick before the timeout leaves it running"
-        );
-        assert!(!pid_terminated(pid), "still running before its timeout");
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         live.check();

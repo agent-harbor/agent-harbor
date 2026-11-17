@@ -2708,9 +2708,57 @@ mod tests {
             warnings >= 2,
             "a persistent failure is warned about more than once ({warnings} warnings, {retries} quiet retries):\n{log}"
         );
-        assert!(
-            retries > warnings,
-            "retries within an interval stay at debug ({warnings} warnings, {retries} quiet retries)"
+        // CAREFUL: this used to assert `retries > warnings`, which is a claim
+        // about the attempt *density*, not about the throttle. `poll_interval`
+        // here is 1ms, so the cadence is whatever one refused endpoint
+        // exchange costs on the host: on an idle machine that is hundreds of
+        // attempts inside a 1s warning interval, and on 2026-11-17's
+        // `Rust tests | x86_64-linux` (run 44090513974, job 134106945951,
+        // gpu-server-002 carrying the whole 22147-test suite) it was ~875ms --
+        // 4 attempts in the 3500ms window, which the policy correctly split
+        // into 2 warnings and 2 quiet retries, and the test failed on
+        // `2 > 2`. Nothing was wrong with the monitor; one attempt per
+        // interval is not a defect, it is a slow host.
+        //
+        // What the policy actually promises is accounting, and it is provable
+        // without any assumption about speed: `UnconfirmedRun::unconfirmed`
+        // increments `attempts` first and then takes exactly one branch, so
+        // attempt N is logged exactly once -- at WARN carrying `attempts=N`
+        // when its interval has passed, at DEBUG carrying `attempt=N`
+        // otherwise. A warning twice for one attempt, a silent attempt, or a
+        // skipped one all break the sequence below, on a fast host and a
+        // starved one alike.
+        /// The attempt number `field` names on `line` (`attempts=4` on a
+        /// warning, `attempt=5` on a quiet retry). Matched whole, so
+        /// `attempts_since_warning=2` is not read as `attempts`.
+        fn numbered(line: &str, field: &str) -> Option<u32> {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix(field)?.strip_prefix('=')?.parse().ok())
+        }
+        let mut logged = log
+            .lines()
+            .filter_map(|line| {
+                if line.contains("WARN") && line.contains("the delivery record is not confirmed") {
+                    numbered(line, "attempts")
+                } else if line.contains("DEBUG")
+                    && line.contains("the delivery record was not confirmed")
+                {
+                    numbered(line, "attempt")
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged.len(),
+            warnings + retries,
+            "every unconfirmed record names its attempt number ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+        logged.sort_unstable();
+        assert_eq!(
+            logged,
+            (1..=u32::try_from(logged.len()).expect("attempts fit a u32")).collect::<Vec<_>>(),
+            "each attempt is logged exactly once, at warning or at debug ({warnings} warnings, {retries} quiet retries):\n{log}"
         );
     }
 

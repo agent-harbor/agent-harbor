@@ -1560,7 +1560,9 @@ fn a_killed_reaper_takes_the_root_with_it() {
 /// exited — not merely the root: here a grandchild holding 1.5 GiB takes a
 /// while to exit after `SIGKILL` (the kernel frees every page), while the
 /// root (`sleep`) is gone at once. Right at the confirmation neither may
-/// still run.
+/// still run. A kill the reaper could not prove dead inside
+/// [`serve::SETTLE`] answers `Unconfirmed` instead, which is a report and not
+/// a leak -- retirement leaves nothing of the tree either way.
 #[test]
 fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
     logged(
@@ -1601,15 +1603,41 @@ fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
             reap(&reaper, log)?;
             ensure!(
                 log,
-                (killed == KillAck::Confirmed) == provable(),
-                "the kill answered {killed:?} on a host whose /proc is provable: {}",
-                provable()
+                killed != KillAck::NoAnswer,
+                "the reaper did not answer the kill"
             );
+            // The direction that matters, and the one a defect would break:
+            // the reaper may call a kill confirmed only once nothing it
+            // signalled is alive.
+            if killed == KillAck::Confirmed {
+                ensure!(
+                    log,
+                    running.is_empty(),
+                    "{running:?} still ran when the kill was acknowledged"
+                );
+            }
             ensure!(
                 log,
-                running.is_empty(),
-                "{running:?} still ran when the kill was acknowledged"
+                provable() || killed == KillAck::Unconfirmed,
+                "the kill answered {killed:?} where /proc cannot prove a tree dead"
             );
+            // CAREFUL: the other direction -- that a provable host always
+            // answers `Confirmed` here -- is NOT asserted, and that is not an
+            // oversight. `serve::SETTLE` gives the reaper 2s to prove the tree
+            // dead, deliberately well under the owner's 5s command timeout,
+            // while this fixture's grandchild holds 1.5 GiB that the kernel
+            // must free before the process disappears. How long that takes is
+            // the host's business, not the reaper's: on 2026-11-17's
+            // `Rust tests | x86_64-linux` (run 44090513974, job 134106945951,
+            // gpu-server-002 carrying the whole 22147-test suite) it ran past
+            // the settle window and the reaper answered `Unconfirmed` while
+            // pid 3060551 was still exiting -- the honest answer, and the test
+            // failed on `(killed == Confirmed) == provable()`. An unconfirmed
+            // kill is a report, not a leak, so what the test owes the reader
+            // is that the tree is gone afterwards either way.
+            wait_until("every member of the tree is gone", log, || {
+                !tree.iter().any(|(pid, start)| same_alive(*pid, *start))
+            })?;
             Ok(())
         },
     );

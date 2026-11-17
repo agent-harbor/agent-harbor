@@ -567,6 +567,30 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+# ── the one-source-of-truth walk over every source file ──────────────────
+# `ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth`
+# parses the whole tree -- 4946 `.rs` files, 145 MB -- with `syn` to prove no
+# model id is declared outside the module. That is the work: the test already
+# reads each file exactly once (the comment in `model_defaults.rs` records the
+# 2026-10-30 run where a two-pass version went out at 60s, and the single pass
+# that fixed it), so there is nothing left to make it cheaper.
+#
+# It passes inside the default budget only on a quiet host, and not by much.
+# Measured on the x86_64-linux leg of two consecutive draws of this branch:
+#
+#   * run 43884234831, job on gpu-server-002-agent-harbor-002, 02:38Z --
+#     `SLOW [ 39.729s]` and passed: already past the 30s slow mark, with 20s
+#     left to the 60s kill.
+#   * run 44090513974, job 134106945951 on gpu-server-002-agent-harbor-001,
+#     the host carrying the whole 22147-test suite -- `TIMEOUT [ 60.055s]`.
+#
+# A 50% slower host is all it takes, and a shared runner is routinely that.
+# 120s x 2 puts the slow mark at three times the measured passing time and
+# still bounds a genuine hang, at 240s.
+[[profile.default.overrides]]
+filter = 'package(=ah-domain-types) & test(/^model_defaults::tests::default_model_ids_have_one_source_of_truth$/)'
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
