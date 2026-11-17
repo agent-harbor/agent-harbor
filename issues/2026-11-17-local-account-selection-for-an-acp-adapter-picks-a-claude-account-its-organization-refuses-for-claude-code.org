@@ -1,0 +1,49 @@
+#+TITLE: Local account selection for an ACP adapter picks a Claude account whose organization refuses Claude Code subscription access, and the session sits at the refusal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: m1-mini (macOS, arm64), 2026-11-17 16:25 EET, ssh session (not the desktop's): the voice brain's agent started through =ah agent access-point --acp-agent-cmd claude-code-acp= relayed by =ah acp server --daemonize disabled= (PoC/voice-mode/brain/ah-acp-agent.sh), =ah= 0.6.17-dev from =/nix/store/lkrl2wd7rvjwxa8gdvvw7wf0yvcbg0vb-agent-harbor-cli-0.6.17= (contains 63e0503de0's ACP-server account selection; its exact commit is not recorded), local mode; claude-agent-acp 0.52.0 with Claude Code 2.1.272
+  :area: crates/ah-cli/src/agent/launch_credentials.rs, crates/ah-cli/src/agent/account_resolution.rs (the local scored policy), crates/ah-credentials/src/account_health.rs (=ORGANIZATION_REFUSED_CLASS=)
+  :END:
+
+* Observed
+
+  - The access point's selection printed "claude accounts: refreshed 0 of 22
+    stale or missing readings before choosing (within 6s); the others count
+    as unknown, not full", listed 28 Claude accounts (6 full), and "starting
+    on '<an operator account>' (stale, unknown: weekly 45%, read 2d22h ago …)".
+  - Every turn of that session, the warm-up included, failed in about half a
+    second with errorKind =oauth_org_not_allowed=: "Your organization has
+    disabled Claude subscription access for Claude Code · Use an Anthropic
+    API key instead, or ask your admin to enable access". Nothing moved the
+    session to another account, and nothing in the log says the account was
+    marked.
+  - The same refusal on the remote proxy is recorded and fixed there
+    (=issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org=:
+    the first such answer marks the account unhealthy with class
+    =oauth_org_not_allowed= and the session is switched). This launch was in
+    local mode, where no proxy sees the answer.
+
+* Expected
+
+  - =specs/ACP.md= § "Credentials" (approved 2026-11-12 by Zahary Karadjov):
+    an ACP server runs the same account selection as every other launch.
+    =specs/Remote-LLM-Proxy-Account-Selection.md= § "The organization
+    refusal" says an account its organization refuses is unhealthy at once
+    and is not handed out again until verified. A local launch should not
+    choose such an account either, or should learn the refusal from the
+    adapter's first failed turn and stop choosing it; a selection made
+    entirely on stale readings ("refreshed 0 of 22") should say why no
+    reading could be refreshed.
+
+* Notes
+
+  - Whether the account's refusal was known to Agent Harbor before this
+    launch (an =account_health= mark on m1-mini) was not checked: reading
+    the credential store needs =ah credentials …=, which this task was not
+    allowed to run. The account's name went to the manager, not into this
+    record.
+  - Effect: the VMP-M11 cloud brain bench stopped after its first run; the
+    brain's answer spoken on the cloud path is still not measured.
