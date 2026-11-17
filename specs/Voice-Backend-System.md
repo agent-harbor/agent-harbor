@@ -195,6 +195,16 @@ not replace the local ASR/TTS pipeline. Even when a browser voice dialogue is
 enabled, Agent Harbor should keep local ASR/TTS available for fallback,
 transcript verification, regression tests, and accessibility modes.
 
+A local speech-to-speech live responder has not been measured. The voice
+prototypes have one (LFM2.5-Audio-1.5B on MLX). Its one latency run on the
+operator's desktop was stopped after the first turn, because loading the
+model left the desktop short of memory and macOS grew its swap. Before a
+local live responder is offered, its time from the end of speech to the
+first audible reply is measured as the self-hosted and cloud paths were, on
+a host that can hold the model.
+
+_From the voice prototypes' findings (SP9 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
 The detailed local backend implementation plan is tracked in
 [Voice Local Backends Milestones](../milestones/Voice-Local-Backends.milestones.md).
 
