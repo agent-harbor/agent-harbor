@@ -1377,7 +1377,7 @@ Each session object includes:
 - `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. An `interrupted` session carries the same field whatever lost its execution: it is the first error that execution recorded, so one lost another way shows the exit its recorder reported when it reported one (`agent exited with status 143 (SIGTERM)` after a reboot's `SIGTERM`), and none when nothing was recorded (a daemon's startup mark). Absent for every other status, and cleared where a later execution starts or the session shows it recovered: a `queued`, `provisioning`, `resuming`, `running` or `paused` status, a `session_resumed` event or a local resume attempt (the one definition of an execution's start, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), so an earlier execution's reason never explains a later one's end. It is the first error the session recorded since then: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. A tool's output is never the reason, although the daemon logs a tool's stderr at error level: a log that names the tool execution it belongs to (`tool_execution_id`) is the tool's, not the session's. An agent whose recorder reports a non-zero exit status `N` gives its session the reason `agent exited with status N`, whether the session ends `interrupted` (a crash, as above) or `failed`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. A recorder that reports no exit status (the passthrough recorder) records no such error; on a single-user server the session detail then reads the reason of a `failed` or `interrupted` session from the launch's stored report (`ah session report`), when it has one and that report was finished after the session's latest start (a resume does not rewrite the report, so a resumed session later interrupted with no error of its own does not show the earlier execution's failure). An earlier error stays the reason, because it is the more specific one.
-- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; this field and its freshness are `[status:proposed]`, below): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. `[status:proposed]` It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card. Its freshness between reloads comes from the `card` level of a per-session watch stream ([Session watch streams](#session-watch), `[status:proposed]`), which carries the same `cost` for that card.
+- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; its freshness is the `card` level of the session watch stream, [Session watch streams](#session-watch-streams), approved 2026-11-17): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card. Between reloads it is refreshed by the `card` level of the session watch stream ([Session watch streams](#session-watch-streams)), which carries the same `cost` for that card.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -2160,145 +2160,126 @@ caller of another tenant and a session that does not exist get `404`; `503`
 `holder_unreachable` as there. The summary is computed per caller and request
 and is never shared between streams or tenants.
 
-**The list's compact cost** `[status:proposed]`. A task card or list row shows
-one cost figure
+**The list's compact cost.** A task card or list row shows one cost figure
 ([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)),
 which comes from the session list and opens no stream: each item of
 `GET /api/v1/sessions` ([List Sessions](#list-sessions)) carries a `cost`
-field. A card's figure changes between reloads through the `card` level of its
-per-session watch stream ([Session watch streams](#session-watch), `[status:proposed]`); a
-list-level stream of its own was rejected by the operator on 2026-11-17.
+field. Between reloads a card's figure changes through the `card` level of its
+per-session watch stream ([Session watch streams](#session-watch-streams), approved 2026-11-17).
 
-<a id="session-watch"></a>
+#### Session watch streams
 
-##### Session watch streams `[status:proposed]`
-
-Proposed on 2026-11-17 and not approved: the operator has not decided the
-questions at the end of this section. A component of a WebUI page opens a
-stream for one session at the monitoring level its own place on the page needs.
-A card that is on screen asks for `card`, the details page asks for `detail`,
-and a session nothing shows has no stream.
+Approved by the operator on 2026-11-17, with the answers recorded in each part
+below. A component of a WebUI page opens a stream for one session at the
+monitoring level its own place on the page needs: a card that is on screen asks
+for `card`, the details page asks for `detail`, and a session nothing shows has
+no stream. Over HTTP/2 these streams are the way cards and the details page
+follow their sessions; over HTTP/1.1 the WebUI falls back as described below.
 
 **Route.** `GET /api/v1/sessions/{id}/watch?level=card` or `?level=detail` (SSE,
 `text/event-stream`). The level is required; any other value is `400`.
 
 - `card`: the session's `status`, `awaitsInput` and `cost`, the figures of its
-  item in [`GET /api/v1/sessions`](#list-sessions). `cost` is
-  `SessionListCost`, absent when the caller may not read the usage records or
-  the session has no usage source, and then a card shows no chip.
+  item in [`GET /api/v1/sessions`](#list-sessions). `cost` is `SessionListCost`,
+  absent when the caller may not read the usage records or the session has no
+  usage source, and then a card shows no chip.
 - `detail`: everything `card` carries, and `summary`, the session's
   `SessionUsageSummary`. The usage-summary stream is this level
-  (see [The usage-summary stream](#session-usage-summary-stream)).
+  ([The usage-summary stream](#session-usage-summary-stream)), until that stream is removed.
 
-**Frames.** The first frame is a snapshot; later frames are coalesced changes.
+**Frames.** The first frame is a snapshot; later frames are changes.
 
 - `event: snapshot`, sent at once when the stream opens, whatever the session is
   doing: the complete object at the requested level.
-- `event: change`: for `card`, the complete `card` object, which is small; for
-  `detail`, the `summary`'s top-level fields that changed (`asOfMs` always),
-  each replacing the client's field whole, as the usage-summary stream defines a
-  change. A change is sent only when something differs from the last frame
-  sent on this stream.
+- `event: change`. For `card`, the complete `card` object, sent only when the
+  figure the card displays changes: its status, its awaits-input state, or its
+  displayed cost figure (the figure the Show real cost choice selects, with its
+  `~` mark). A record that changes no displayed figure sends nothing. For
+  `detail`, the `summary`'s top-level fields that changed (`asOfMs` always), each
+  replacing the client's field whole, as the usage-summary stream defines a change.
 - `data` is a JSON object: `{"sessionId": "...", "level": "card" | "detail", ...}`
   with the fields above. Frames carry no `id`, `Last-Event-ID` is ignored, and a
   reconnect starts with a new snapshot, so a client never reconciles missed
   frames.
-- A `: keep-alive` comment every 15 s by default, as the usage-summary stream
-  (`watch.keep-alive-millis`, [Configuration.md](../Configuration.md)).
+- A `: keep-alive` comment every 15 s by default (`watch.keep-alive-millis`,
+  [Configuration.md](../Configuration.md)).
 
-**Not part of the session event stream, never persisted.** As for the
-usage-summary stream: the server derives each frame from the session's current
-state when it sends it, never publishes it on the session's event broadcaster,
-never passes it to the `AhrEventWriterRegistry`, never writes it to
-`events.ahr`, a session record or an export, and keeps no backlog.
+**Not part of the session event stream, never persisted.** The server derives
+each frame from the session's current state when it sends it. It never publishes
+a frame on the session's event broadcaster, never passes one to the
+`AhrEventWriterRegistry`, never writes one to `events.ahr`, a session record or
+an export, and keeps no backlog. The task-level event stream
+(`GET /api/v1/tasks/{id}/events`) is unchanged by this section.
 
 **Authorization and tenant.** Exactly those of
 `GET /api/v1/sessions/{id}/usage-summary`, checked when the stream opens: no
 credential is `401`; a caller who may not read the session and a session that
 does not exist both get `404`, so a caller cannot tell them apart; `503`
 `holder_unreachable` as there. A frame is computed per caller and stream and is
-never shared between streams or tenants. A `card` for a session the caller may
-not read is never sent, so no `cost` reaches a caller who may not read it.
+never shared between streams or tenants. No `cost` is sent for a session the
+caller may not read.
 
-**Coalescing (proposed values).** Per stream, as the usage-summary stream:
+**Coalescing.** Per stream, as the usage-summary stream: at most one `change`
+per 2 s. A change inside the interval is sent when it ends, with the figures of
+that moment; the latest wins and none is queued. A `card` is recomputed when the
+session's status or `awaitsInput` changes and when a usage record is counted; a
+`detail` follows the usage-summary rules.
 
-- At most one `change` per 2 s. A change inside the interval is sent when it ends,
-  with the figures of that moment; the latest wins and none is queued.
-- A `card` is recomputed when the session's status or `awaitsInput` changes and
-  when a usage record is counted; a `detail` follows the usage-summary rules.
+**The usage-summary alias.** `GET /api/v1/sessions/{id}/usage-summary/stream`
+(landed in M12a) keeps its existing names, `event: summary` and `event: end`,
+and its behaviour, until it is removed. It is removed once the details page
+uses `?level=detail`. Its frames are the `detail` frames under those names.
 
-**Usage-summary stream becomes level `detail`.** `GET /api/v1/sessions/{id}/usage-summary/stream`
-(landed in M12a) stays as an alias of `?level=detail` with its existing frames
-(`event: summary`, `event: end`), so the details page as landed keeps working.
-The details page moves to `?level=detail` when it is next changed, and the alias
-is removed or kept as an open question below. No change to the alias's behaviour
-is proposed.
-
-**Deployment: TLS and HTTP/2.** A stream is one HTTP response, so the browser's
-six-connections-per-origin limit over HTTP/1.1 caps how many a page can hold.
-Over HTTP/2 each stream is one of up to 128 concurrent streams on a connection
-(nginx's default), and the limit does not bind.
+**Deployment: TLS and HTTP/2.** A stream is one HTTP response, so over HTTP/1.1 a
+browser's six-connections-per-origin limit caps how many a page can hold. Over
+HTTP/2 each stream is one of up to 128 concurrent streams on a connection
+(nginx's default).
 
 - The WebUI is supported over TLS with HTTP/2 only. The fleet hub is reached
   through [`ah-load-balancer`](../../nix/nixos-modules/ah-load-balancer.nix),
-  which already serves `listen 443 ssl http2`, and proxies each request to the
-  hub over HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
-- What the fleet hub needs: its public name served through that front on 443 with
-  a valid certificate, and TLS 1.3 as the front already requires
-  (`ssl_protocols TLSv1.3`). Nothing changes in the hub itself.
-- A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1.
-  The WebUI does not use watch streams there (see the fallback).
+  which serves `listen 443 ssl http2` and proxies each request to the hub over
+  HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
+- The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
+  enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
+  dev root CA. Once it deploys the WebUI is served at
+  `https://macbook-2012.home.arpa`, and port 39030 stays open for executors.
+  M12a's tests do not wait for that deploy: they run on their own fixtures.
+- A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1,
+  and the WebUI uses the fallback there.
 
 **Fallback over HTTP/1.1.** The client learns the protocol from the first watch
 response: `nextHopProtocol` in its Resource Timing entry (`h2` or `http/1.1`).
 Until the first answer it assumes HTTP/1.1.
 
-- Over HTTP/2: the component opens its streams as described above. The client
-  caps its own concurrent streams at 64 per page, below the connection's 128.
-- Over HTTP/1.1: today's behaviour, unchanged. The dashboard keeps four live
-  slots for per-session event streams, the cards without a slot show status and
+- Over HTTP/2 the component opens its streams as described above.
+- Over HTTP/1.1 the behaviour is today's: the dashboard keeps four live slots for
+  per-session event streams, the cards without a slot show status and
   awaits-input from the session list refreshed every 30 seconds
-  (WDASH-AREQ1, WebUI-PRD.md),
-  and the details page keeps its usage-summary stream. The card chip's figure
-  comes from the list's `cost` field at that 30-second refresh.
+  (WDASH-AREQ1, WebUI-PRD.md), and the details page keeps its usage-summary
+  stream. The card chip's figure comes from the list's `cost` field at that
+  30-second refresh.
 
-**Cost and limits on the server.** Each open stream is one subscription in the
-hub, which reads the session's ledger and status when a change is due and holds
-the last frame it sent. Through nginx each stream holds one client connection
-(HTTP/2 stream) and one upstream HTTP/1.1 connection for its life. The
-`keepalive 32` upstream pool is an idle pool, not a cap on streams. nginx's
-`worker_connections 4096` bounds the sockets of each worker, two per stream.
-Proposed limits: 16 open streams per credential, 8 per session, and `429` with
-`Retry-After` above them; the client's own cap of 64 keeps a page below the first.
+**Limits and server cost.** Each open stream is one subscription in the hub,
+which reads the session's ledger and status when a change is due and holds the
+last frame it sent. Through nginx each stream holds one client connection (an
+HTTP/2 stream) and one upstream HTTP/1.1 connection for its life; the
+`keepalive 32` upstream pool is idle, not a cap. nginx's `worker_connections 4096`
+bounds the sockets of each worker, two per stream.
+
+- At most **64** open streams per credential, and **8** per session. Above either,
+  `429` with `Retry-After`.
+- The client caps its own streams at **64** per page, the same as the credential
+  limit, below the 128 an HTTP/2 connection allows.
 
 **Head-of-line blocking.** HTTP/2 flow control is per stream: a slow reader of one
 stream does not stop the others at the HTTP level. TCP is not per stream, so
 packet loss on the one connection still delays every stream on it. Each stream
 has its own upstream connection, so the nginx-to-hub leg has no shared queue.
-Whether a slow client stalls its other streams in nginx's writes is to be
-measured in the deployment test, not assumed.
+Whether a slow client stalls its other streams in nginx's writes is measured in
+the deployment test.
 
-**HTTP/3 over QUIC.** A later step, for the same loss case. The front has no QUIC
-listener, so nothing here depends on it.
-
-**The task-level event stream.** `GET /api/v1/tasks/{id}/events` is the existing
-multiplexed stream of a task's sessions. This draft does not change it.
-
-**Open questions for the operator.**
-
-1. The task-level event stream: keep it multiplexed, or move the task's sessions
-   onto per-session streams like the watch?
-2. Limits: 16 streams per credential, 8 per session, the client cap of 64. Confirm
-   or give values.
-3. The frame names: `snapshot` and `change` for the watch, while the usage-summary
-   alias keeps `summary`. Unify them, or keep both?
-4. The usage-summary alias: keep it permanently, or remove it once the details
-   page uses `?level=detail`?
-5. Deployment: is the fleet hub's public name served only through
-   `ah-load-balancer` on 443 for the WebUI, with `listen 80` left for other
-   clients? Confirm, or name another path that must be supported on HTTP/1.1.
-6. The card's `cost`: a `change` whenever a record is counted, or only when the
-   displayed figure changes? The proposal is the second.
+**HTTP/3 over QUIC.** A later step for the same loss case. The front has no QUIC
+listener, and nothing here depends on it.
 
 #### Update Session
 
