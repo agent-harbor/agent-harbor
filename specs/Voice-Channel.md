@@ -1255,7 +1255,16 @@ by Zahary Karadjov.
 
 ### Stage 1: Automatic Speech Recognition (ASR)
 
-Raw audio to text. The ASR engine produces the best-effort transcription without domain knowledge.
+Raw audio to text. The ASR engine produces the best-effort transcription.
+When screen context is captured, the identifiers on screen are passed as the
+transcription `prompt` ([`TranscriptionOptions`](#abstract-transcriptionprovider-trait)),
+so that identifiers the user reads aloud come back as written. In the voice
+prototypes this cut the exact-identifier word error rate from 0.74 to 0.49 on
+40 identifier-heavy utterances, with no measurable latency (0.261 s without
+the prompt, 0.262 s with it); identifiers from another screen changed
+nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
+
+_From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 ### Stage 2: Domain Error Correction
 
