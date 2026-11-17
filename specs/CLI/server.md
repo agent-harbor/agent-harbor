@@ -2653,7 +2653,8 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     is unaffected; the parent sees the signal without the core flag. Under
     `ah agent record` the command supervisor reports a signal death as
     `128 + N`, and the recorder reports a non-zero code as
-    `Process exited with non-zero status: N` and exits 1 itself.
+    `Process exited with non-zero status: N` and exits 1 itself, unless the
+    recorder was asked to stop the run (REC-AREQ1, below).
   - **The agent dies with the launch.** On Linux the agent is spawned with
     `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
     exited, so killing the launch outright (`SIGKILL`) kills the agent, as
@@ -2705,6 +2706,46 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
     Seatbelt profile, leaves the row to the startup sweep
     (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+
+##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
+
+Decision of the operator, 2026-11-17. When `ah session stop` reaches a
+session's recorder over its task-manager connection (a
+`TaskManagerMessage::Signal`), `ah agent record` reports the run as
+interrupted and exits with the conventional status of the signal the stop
+carried: `128 + N`, 143 for `SIGTERM` (what `ah session stop` sends), 129 for
+`SIGHUP`, 137 for `SIGKILL`, and 130 for a `SIGINT`. It prints
+`Process interrupted by a requested stop (SIGTERM): exit status 143` (with
+that signal's name and code) on stderr. Before the decision it exited 0
+whatever the launch exited with, and no spec said what it exits with.
+
+- **The code is the stop signal's, not the agent's.** An agent may trap the
+  signal and exit with a code of its own, 0 included, or be killed by the
+  supervisor's `SIGKILL` when its 2 s grace runs out; neither says why the run
+  ended. The first signal of the request decides: a `SIGTERM` that the task
+  manager escalates to `SIGKILL` is still 143. Today a `SIGINT` from the task
+  manager is the dashboard's Stop button, which the recorder types into the
+  agent's terminal as Ctrl-C rather than stopping the run, so it does not
+  reach this rule.
+- **An exit is still required.** A recorder that never saw its agent exit
+  reports `Process did not exit cleanly` (exit 1), as before; a person who
+  closed the recorder (`Esc` after the agent exited) still ends it with 0.
+- **The session's status is not decided by the code.** An operator's `stopped`
+  is kept ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), and the recorder's own terminal status for a requested stop
+  stays `stopped`. A launch that settles its row after its recorder returns
+  reads the requested stop as no failure of its own: the stop's message is
+  not the run's failure cause.
+- **Scope.** The native recorder (`ah agent record` without
+  `--passthrough --headless`). The passthrough recorder takes no stop over a
+  task-manager connection; a `SIGINT` to its own process (a person's Ctrl-C)
+  reports the agent's exit as before.
+
+Check: `requested_stop_reports_the_stop_signals_conventional_code` and
+`requested_stop_still_requires_an_observed_exit` (`crates/ah-tui/src/record.rs`),
+`a_requested_stop_is_no_failure_of_the_run` (`crates/ah-cli/src/detach.rs`),
+and `e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop`
+(`tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs`).
 
 **Examples:**
 
@@ -3113,6 +3154,7 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 - **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
+- **Exit status**: 0 when the recorded command exits 0; 1, with `Process exited with non-zero status: N` on stderr, when it exits non-zero; and `128 + N` when the recorder was asked to stop the run with signal `N` over its task-manager connection (`ah session stop`: 143), whatever the command then exited with ([REC-AREQ1](#rec-areq1-a-recorder-asked-to-stop-its-run-exits-as-interrupted-with-the-stop-signals-conventional-code-statusapproved), operator decision of 2026-11-17).
 
 ### ah show-sandbox-execution
 
