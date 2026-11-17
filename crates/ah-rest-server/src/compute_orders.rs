@@ -12,8 +12,8 @@
 //! - **Preparing** ([`build_order`], [`order_step`], [`order_evidence`]): pure
 //!   functions from the recommendation, the organization's compute acquisition
 //!   document and the order's expiry to the order and the approval step a
-//!   person (or a session holding the payment capability, within its caps)
-//!   completes. The delivery or hosting details are read from the acquisition
+//!   person completes, or a session holding the payment capability (and, for
+//!   a contract or a lease, the signing capability), within their caps. The delivery or hosting details are read from the acquisition
 //!   document by the server ([`AcquisitionDocument::parse`]), never taken from
 //!   the agent, so an agent that pays under a grant cannot choose where the
 //!   machine goes.
@@ -394,9 +394,11 @@ pub fn order_evidence(order: &PreparedOrder) -> Vec<ApprovalEvidence> {
 /// checkout page: completed by the person's confirmation, or, for an order
 /// that needs `spend.approve` alone and names its confirmation page, by Agent
 /// Harbor verifying that the surface reached that page (Compute-Remedies.md
-/// § 7). The verified completion records no person's decision, so an order
-/// that also needs `legal.approve` cannot name one; nor can an order without
-/// a checkout page, which has no surface to reach it.
+/// § 7). The verified completion records no person's decision and no grant's,
+/// and reaching a page is not `legal.approve`, so an order that also needs
+/// `legal.approve` cannot name one, whatever the session's grants (a `sign`
+/// grant covers it on the grant's own authority, not on a page reached); nor
+/// can an order without a checkout page, which has no surface to reach it.
 pub fn order_surface(
     recommendation: &AcquisitionRecommendation,
 ) -> Result<Option<ApprovalSurface>, String> {

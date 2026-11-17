@@ -2817,6 +2817,11 @@ pub(crate) struct RemoteAccounts {
     /// LRC-AREQ4). Set once, when the proxy answers the hub's asks; unset, no
     /// body is kept.
     pub(crate) context: std::sync::OnceLock<Arc<crate::context_breakdown::ContextHolder>>,
+    /// The cold-cache loss counters and the account cache ledger they derive
+    /// from (`crate::cold_cache_loss`, LOSS-AREQ3). Every inference exchange
+    /// of every capture session is recorded in it; `serve-remote` opens it on
+    /// a file in its state directory so a restart rebuilds the counters.
+    pub(crate) cold_cache: Arc<crate::cold_cache_loss::ColdCacheFeed>,
 }
 
 impl RemoteAccounts {
@@ -3210,6 +3215,55 @@ impl ConnectionInjection {
                     .cloned()
             })
             .unwrap_or_else(|| self.credential())
+    }
+
+    /// Record the finished inference exchange in the account cache ledger and
+    /// count it if it was a cold-cache loss (LOSS-AREQ3,
+    /// `crate::cold_cache_loss`).
+    ///
+    /// The turn belongs to the AH session, which outlives the capture
+    /// sessions a relay reopens and the accounts a runtime switch moves it
+    /// between, so a switch shows up as the account changing within one
+    /// session. The account is the one the last attempt was presented as (a
+    /// detour's, decision Q95), the one whose cache the provider served. The
+    /// upstream partition fingerprint is the account itself: two accounts of
+    /// one organization may share a cache, but nothing here says so, and
+    /// naming them apart errs toward the `account_switch` cause the ledger
+    /// records, never toward inventing a loss. A ledger write that fails is
+    /// logged and never affects the exchange.
+    fn record_cold_cache(
+        &self,
+        capture: &MitmCapture,
+        request_body: &[u8],
+        response_body: &[u8],
+        detour: Option<&str>,
+    ) {
+        let credential = self.attempt_credential(detour);
+        let account = credential.account_name();
+        let resolved = crate::account_cache::ResolvedCredential {
+            id: account.to_string(),
+            upstream_account_fingerprint: format!("{}:{account}", credential.agent().cli_arg()),
+            source: crate::account_cache::CredentialSource::Launcher,
+            rewritten_headers: Vec::new(),
+        };
+        let record = self.session.record();
+        let exchange = crate::account_cache::ObservedExchange {
+            session_id: &record.ah_session_id,
+            credential: &resolved,
+            origin_host: &capture.origin_host,
+            method: &capture.method,
+            // The path without its query: the ledger names the dialect by it
+            // and keeps nothing else of the target.
+            path: capture.path.split(['?', '#']).next().unwrap_or(""),
+            status: capture.status,
+            request_body,
+            response_body,
+            retry_after: None,
+            latency_ms: capture.timing.latency_ms,
+        };
+        if let Err(error) = self.accounts.cold_cache.record(exchange) {
+            tracing::warn!(%error, "cannot record the exchange in the account cache ledger");
+        }
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -4293,6 +4347,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
         response_body: &[u8],
         detour: Option<&str>,
     ) {
+        self.record_cold_cache(capture, request_body, response_body, detour);
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
         if sink.is_none() && holder.is_none() {
@@ -5242,6 +5297,7 @@ mod tests {
             bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
+            cold_cache: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5658,6 +5714,7 @@ mod tests {
             bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
+            cold_cache: Default::default(),
         };
         (session, accounts)
     }

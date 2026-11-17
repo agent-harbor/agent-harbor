@@ -93,6 +93,7 @@ export default defineConfig(
             'crates/ah-cli/src/browser_local_runtime.js',
             'crates/ah-cli/src/browser_playwright_runtime.js',
             'crates/ah-cli/src/browser_usage_runtime.js',
+            'crates/ah-cli/src/browser_real_sites_flow.js',
             // A workload a Rust test feeds to node inside a seccomp sandbox, so
             // it belongs to no tsconfig and the project service refused to
             // parse it at all: `0:0 Parsing error: ... was not found by the

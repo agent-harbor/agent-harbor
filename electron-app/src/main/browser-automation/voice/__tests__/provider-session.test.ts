@@ -560,11 +560,36 @@ test.describe('provider voice session steps', () => {
       await browser.close();
     }
   });
+});
+
+// The controls are plain data: these run on every platform, unlike the
+// session steps above, whose fixtures need macOS's `say`.
+test.describe('the observed provider voice-mode controls', () => {
+  test('the ChatGPT controls carry the voice-mode controls observed on 2026-11-17', () => {
+    const chatgpt = voiceModeControlsFor('chatgpt');
+    // Observed 2026-11-17; the help-article candidates stay as fallbacks.
+    expect(chatgpt.start[0]).toBe('button[aria-label="Start Voice"]');
+    expect(chatgpt.start).toContain('button[data-testid="composer-speech-button"]');
+    expect(chatgpt.stop[0]).toBe('button[aria-label="End Voice"]');
+    expect(chatgpt.stop).toContain('button[aria-label="End voice mode"]');
+    expect(chatgpt.composer?.[0]).toBe('[role="textbox"][aria-label="Type"]');
+    // The composer outside voice mode stays a fallback.
+    expect(chatgpt.composer).toContain('[role="textbox"][aria-label*="Chat with ChatGPT"]');
+    // "Dictate" is speech-to-text, not voice mode: no candidate may match it.
+    expect(chatgpt.start.some(s => /dictat/i.test(s))).toBe(false);
+    // Seen, but still unverified as a whole: no transcript, and the side channel failed.
+    expect(chatgpt.verification).toMatchObject({ status: 'unverified', observedAt: '2026-11-17' });
+  });
 
   test('the Grok controls carry the observed voice-mode composer and overlays', () => {
     const grok = voiceModeControlsFor('grok');
-    expect(grok.start[0]).toBe('button[aria-label^="Enter voice mode"]');
-    expect(grok.composer?.[0]).toBe('textarea[aria-label="How can Grok help?"]');
+    // Observed 2026-11-15; the 2026-11-03 controls stay as fallbacks.
+    expect(grok.start[0]).toBe('button[data-composer-action="voice"]');
+    expect(grok.start).toContain('button[aria-label^="Enter voice mode"]');
+    expect(grok.composer?.[0]).toBe('textarea[aria-label^="Ask, create images"]');
+    expect(grok.composer).toContain('textarea[aria-label="How can Grok help?"]');
+    // Driven again on 2026-11-17 (the m1-mini rerun and side channel).
+    expect(grok.verification).toMatchObject({ status: 'verified', observedAt: '2026-11-17' });
     expect(grok.dismiss).toEqual([
       'button:has-text("Reject All")',
       'button:has-text("No, thank you")',

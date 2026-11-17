@@ -1205,3 +1205,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# The release configuration without the release build's link-time cost, for
+# tests that must judge what a RELEASE build of a crate contains (WA3's
+# `test_preparation_abort_points_absent_from_release_builds` scans a program
+# linking `ah-session-view` for the test-only abort points). It inherits every
+# setting that decides what is compiled in — `debug-assertions = false` (the
+# `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
+# `panic = "abort"`, no overflow checks — and changes only how the code is
+# optimized across units: no LTO and the default parallel code generation,
+# which do not change any `cfg` or feature, and cut a cold build of the
+# preparer's ~830 crates to what a setup script can afford. Its artifacts live
+# in `<target>/release-check/`, apart from real release builds.
+[profile.release-check]
+inherits = "release"
+lto = false
+codegen-units = 16
