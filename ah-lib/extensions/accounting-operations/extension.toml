@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `accounting-operations` practice
+# (specs/Enabled-Practices.md, "The Standard Practice Set"; operator
+# decision K of the Department SaaS Connectors milestones, M4).
+#
+# Packages the accounting operating loop of ah-lib/skills/Accounting-Operations.md
+# (acquire, reconcile, report, approve, file, learn) as one skill, so that the
+# `finance-suite` preset and the workspace templates that bundle this practice
+# (`solo-full-company`, `finance-and-legal`, `zero-human-company`) resolve it.
+# The payload `skills/accounting-operations.md` is that file with its
+# repository-relative links re-rooted for this directory; a test in
+# crates/ah-extensions/src/builtin.rs keeps the two identical otherwise.
+#
+# It is opt-in (no `default_enabled`), takes no slot and has no options.
+name = "accounting-operations"
+title = "Accounting operations"
+version = "1.0.0"
+description = "A continuous, human-approved bookkeeping function: acquire source documents, keep a reconciled double-entry ledger, and propose filings and payments for approval."
+readme = "README.md"
+categories = ["practice"]
+
+[[skills]]
+path = "skills/accounting-operations.md"
