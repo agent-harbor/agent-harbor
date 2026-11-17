@@ -221,6 +221,31 @@
       =payment_expired= overflows it; the live-read check of =enable= reads the record before
       =set_standing= takes the registry lock, so an automatic read written in between is
       overridden without =--force= (MRP16 writes the automatic sources).
+    - Review follow-up (2026-11-17): both residual concerns above are resolved.
+      - The =enable= race: the decision moved into the library, under the registry lock it
+        writes under. =ah_credentials::standing::enable_standing= (the operator's =enable=)
+        and =set_standing= share one write path (the private =edit_standing=, which runs a
+        decision on the record read inside =storage::edit_registry_document=); over a live
+        automatic read without =force= it refuses with the typed
+        =Error::LiveAutomaticRead(LiveAutomaticRead)= and writes nothing, with =force= it
+        records =detail = "forced over <state>"=, and an active account is a no-op as before.
+        The CLI calls it and maps that error to exit =2= with the same message; the audit
+        event is unchanged (appended by the one write path for a real change).
+        =clear_standing= stays unconditional, for an automatic source's =active= answer.
+        Tests (=crates/ah-credentials/tests/account_standing_concurrency.rs=):
+        =standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorded= (the refusal leaves
+        =accounts.toml= and the event log byte-for-byte; the forced record and its event; the
+        no-op; a read older than the window) and, on Linux,
+        =standing_enable_decides_on_the_record_written_while_it_waited_for_the_lock=: the test holds
+        the registry lock, starts the enable, waits until the enable holds its own descriptor
+        of the lock file (=/proc/self/fd=), lands the automatic write and releases the lock;
+        the enable must refuse. Mutation: a pre-lock =load_registry= check in
+        =enable_standing= (the old shape) turns it red (the enable overrides =suspended=).
+      - The list column: =ah accounts list= sizes each text column to its widest cell
+        (=accounts::list_lines=, never narrower than the old 32/10), so =payment_expired= and
+        =credential_revoked= rows stay aligned. =test_standing_shown_by_list_show_and_json=
+        adds a =credential_revoked= account and asserts the three columns start at the same
+        place on every row; the fixed =10= width turns it red.
 
 ** ASC4: =enable --from-vault=, the restore of an account in the vault and in no registry (OB11)
    :PROPERTIES:
