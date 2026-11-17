@@ -1061,6 +1061,32 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         let _ = team;
         self.create_session(request).await
     }
+    /// Create the sessions of task `task_id` (whose row exists), bound to it
+    /// from the moment they are runnable: the task is in each session's first
+    /// durable row and in the store's task binding before the session becomes
+    /// visible to the executor.
+    ///
+    /// Binding afterwards (`associate_session_with_task`) left a window in
+    /// which the executor could claim the queued session, find no task and so
+    /// no execution contract, and launch it without the grant re-check and
+    /// without the workspace its contract pins (`TaskExecutor`'s
+    /// `task_launch_context`; `specs/Workspace-Repositories.md` § "Server-side
+    /// preparation under the admitted contract"). The database store
+    /// overrides this; the default, for in-memory test stores whose sessions
+    /// the executor does not claim from a durable queue, associates each
+    /// session after creating it.
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let session_ids = self.create_session_for_team(request, team).await?;
+        for session_id in &session_ids {
+            self.associate_session_with_task(session_id, task_id).await?;
+        }
+        Ok(session_ids)
+    }
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>>;
     async fn get_session_for_tenant(
         &self,
@@ -4151,85 +4177,16 @@ where
     publication.get_or_try_init(publish).await.map(|_| ())
 }
 
-#[async_trait::async_trait]
-impl SessionStore for DatabaseSessionStore {
-    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
-        self.event_observers.add(observer);
-        true
-    }
-
-    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
-        Some(self.lifecycle.clone())
-    }
-
-    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| self.db.pool().clone())
-    }
-
-    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        Some(match self.database_access {
-            SessionDatabaseAccess::Request => {
-                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
-            }
-            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
-        })
-    }
-
-    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
-    }
-
-    async fn publish_delivered_inbound_message(
-        &self,
-        operation: &ah_local_db::SessionDeliveryOperation,
-    ) {
-        let Some(publisher) = self.inbound_messages.as_ref() else {
-            return;
-        };
-        let org_id = operation.org_id.clone();
-        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
-            publisher,
-            operation,
-            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
-        )
-        .await;
-        match outcome {
-            Ok(Some(event)) => debug!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                event_id = event.id,
-                kind = %event.kind,
-                "published a class-3 pointer for a finalized delivery"
-            ),
-            Ok(None) => {}
-            Err(error) => warn!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                "could not publish the class-3 pointer for a finalized delivery: {error}"
-            ),
-        }
-    }
-
-    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
-        self.create_session_for_team(request, None).await
-    }
-
-    async fn create_session_for_team(
+impl DatabaseSessionStore {
+    /// [`SessionStore::create_session_for_team`], with each session bound to
+    /// `task_id` (when given) from its first durable row and before it is
+    /// visible in the cache the executor claims from
+    /// ([`SessionStore::create_task_sessions`]).
+    async fn create_sessions_bound(
         &self,
         request: &CreateTaskRequest,
         team: Option<&ah_local_db::TeamId>,
+        task_id: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         // Backstop for the handlers' own refusal: a create-task request is a
         // CALLER's label map, and the server-owned launch/workspace labels are
@@ -4370,6 +4327,16 @@ impl SessionStore for DatabaseSessionStore {
                     session_id.clone(),
                     owning_team.as_ref().map(|team| team.as_str().to_string()),
                 );
+                // The task binding, likewise before the cache row: the
+                // executor claims queued sessions from the cache, and one it
+                // claimed before knowing the task would launch without the
+                // task's execution contract (`create_task_sessions`).
+                if let Some(task_id) = task_id {
+                    self.session_task_ids
+                        .write()
+                        .await
+                        .insert(session_id.clone(), task_id.to_string());
+                }
                 {
                     let mut sessions = self.sessions.write().await;
                     self.deleted_sessions.write().await.remove(&session_id);
@@ -4401,7 +4368,10 @@ impl SessionStore for DatabaseSessionStore {
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
-                        task_id: None, // TODO: Link to parent task
+                        // The task (its row exists) is in the first durable
+                        // row, written together with the launch parameters
+                        // that make the session runnable.
+                        task_id: task_id.map(str::to_string),
                         role: session_role_from_labels(&request.labels),
                         project_id: request.project_id.clone(),
                         repo_id: None,
@@ -4500,6 +4470,99 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(session_ids)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
+    }
+
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| self.db.pool().clone())
+    }
+
+    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        Some(match self.database_access {
+            SessionDatabaseAccess::Request => {
+                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+            }
+            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
+        })
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+    }
+
+    async fn publish_delivered_inbound_message(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return;
+        };
+        let org_id = operation.org_id.clone();
+        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
+            publisher,
+            operation,
+            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
+        )
+        .await;
+        match outcome {
+            Ok(Some(event)) => debug!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                event_id = event.id,
+                kind = %event.kind,
+                "published a class-3 pointer for a finalized delivery"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                "could not publish the class-3 pointer for a finalized delivery: {error}"
+            ),
+        }
+    }
+
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, None).await
+    }
+
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, Some(task_id)).await
     }
 
     async fn insert_session(

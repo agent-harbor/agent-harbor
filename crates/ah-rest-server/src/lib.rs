@@ -52,6 +52,7 @@ pub mod compute_orders;
 pub mod config;
 pub mod connected_servers;
 pub mod context_asks;
+pub mod contract_preparation;
 pub mod conversation_dispatch;
 pub mod conversation_export;
 pub mod credentials_provider;

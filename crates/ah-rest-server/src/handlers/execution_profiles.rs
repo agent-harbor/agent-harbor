@@ -64,7 +64,12 @@ use std::sync::Arc;
 
 /// The tenancy launches through this server have.
 fn tenancy(state: &AppState) -> Tenancy {
-    match state.config.deployment_mode {
+    tenancy_of(&state.config)
+}
+
+/// The tenancy launches through a server configured by `config` have.
+pub(crate) fn tenancy_of(config: &crate::config::ServerConfig) -> Tenancy {
+    match config.deployment_mode {
         DeploymentMode::MultiTenant => Tenancy::MultiTenant,
         _ => Tenancy::SingleTenant,
     }
@@ -74,9 +79,14 @@ fn tenancy(state: &AppState) -> Tenancy {
 /// a single-tenant server) this user's, which `ah workspace materialize`
 /// records into. A multi-tenant server has one only when it is configured.
 pub(crate) fn preparer_base(state: &AppState) -> Option<std::path::PathBuf> {
+    preparer_base_of(&state.config)
+}
+
+/// [`preparer_base`] of a server configured by `config`.
+pub(crate) fn preparer_base_of(config: &crate::config::ServerConfig) -> Option<std::path::PathBuf> {
     match (
-        &state.config.execution.project_materializer_dir,
-        tenancy(state),
+        &config.execution.project_materializer_dir,
+        tenancy_of(config),
     ) {
         (Some(dir), _) => Some(dir.clone()),
         (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir(),
@@ -160,6 +170,9 @@ impl ServerPlanner {
                 PreparerEffect::Resolve | PreparerEffect::Materialize => {
                     counters.record(SideEffect::Clone)
                 }
+                // A refusal is not a side effect of its own: the fetch it
+                // belongs to was already counted.
+                PreparerEffect::CredentialsRefused(_) => {}
             })),
             ..PreparerOptions::default()
         };
