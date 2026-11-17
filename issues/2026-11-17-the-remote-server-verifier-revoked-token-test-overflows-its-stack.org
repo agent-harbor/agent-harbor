@@ -1,0 +1,27 @@
+#+TITLE: The remote-server verifier test for a revoked token aborts with a stack overflow
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= =ad46d9264b6= (clean detached worktree, no local change), =just test-rust-package-focused llm-api-proxy -E 'test(serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca)'=, exit 100
+  :area: =crates/llm-api-proxy/tests/server_introspection_verifier.rs=, test =serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca=
+  :END:
+
+* Expected
+
+  A test of the verifier passes or fails with an assertion. Not specified
+  which frame recurses; proposed: find the recursion (a test-thread stack that
+  is too small for the serve path, or an unbounded recursion in the serve path
+  itself) and fix it where it lives rather than raising the stack size.
+
+* Observed
+
+  #+begin_example
+  SIGABRT [ 9.691s] llm-api-proxy::server_introspection_verifier serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca
+  thread 'serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  Reproduces alone on the clean tree above, so it is not caused by any
+  unrelated change under review at the time.
