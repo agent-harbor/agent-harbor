@@ -478,22 +478,53 @@ async fn list(config: &ConfigResult, json: bool) -> Result<()> {
             "No accounts. Add one with `ah accounts add <provider>`."
         )?;
     } else {
-        for view in &views {
-            let mut line = format!(
-                "{:<32} {:<10} {}",
-                view["accountId"].as_str().unwrap_or_default(),
-                view["status"].as_str().unwrap_or_default(),
-                view["credentialKind"].as_str().unwrap_or("-")
-            );
-            // A standing other than `active` says why, on the account's line.
-            if view["standing"]["state"].as_str() != Some("active") {
-                line.push_str("  ");
-                line.push_str(view["standingLine"].as_str().unwrap_or_default());
-            }
+        for line in list_lines(&views) {
             writeln!(std::io::stdout(), "{line}")?;
         }
     }
     Ok(())
+}
+
+/// The text lines of `ah accounts list`, one per [`account_view`]: the
+/// account id, the status and the credential kind in columns, then the
+/// standing line of an account whose standing is not `active`.
+///
+/// Each column is as wide as its widest cell (and at least as wide as the
+/// fixed widths this table used to have, so a short list reads as before):
+/// a status such as `credential_revoked` is wider than any registry status,
+/// and a fixed width would push that row's later columns out of line. The
+/// kind is padded only on a line that has a standing after it, so no line
+/// ends in spaces.
+fn list_lines(views: &[serde_json::Value]) -> Vec<String> {
+    // In characters, as `format!`'s width pads.
+    let width = |key: &str, minimum: usize| {
+        views
+            .iter()
+            .map(|view| view[key].as_str().unwrap_or("-").chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(minimum)
+    };
+    let id_width = width("accountId", 32);
+    let status_width = width("status", 10);
+    let kind_width = width("credentialKind", 1);
+    views
+        .iter()
+        .map(|view| {
+            let id = view["accountId"].as_str().unwrap_or_default();
+            let status = view["status"].as_str().unwrap_or_default();
+            let kind = view["credentialKind"].as_str().unwrap_or("-");
+            // A standing other than `active` says why, on the account's line.
+            if view["standing"]["state"].as_str() == Some("active") {
+                format!("{id:<id_width$} {status:<status_width$} {kind}")
+            } else {
+                format!(
+                    "{id:<id_width$} {status:<status_width$} {kind:<kind_width$}  {}",
+                    view["standingLine"].as_str().unwrap_or_default()
+                )
+            }
+        })
+        .collect()
 }
 
 async fn show(config: &ConfigResult, label: &str, json: bool) -> Result<()> {

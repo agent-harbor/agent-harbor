@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -275,6 +275,14 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
     // (see `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES` and
     // `discover_platform_pgcrypto_mutation_targets`). The product's `ah-migrate`
     // library keeps only unit tests, none of which open a database.
+    PgcryptoMutationTarget {
+        // FSA12: the chat history's sync state under the request login. Its
+        // one fixture prepares a database with `run_migration`.
+        source: "crates/ah-rest-server/tests/chat_history_sync_state_tenant_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "chat_history_sync_state_tenant_pg"],
+        nextest_target: "ah-rest-server::chat_history_sync_state_tenant_pg",
+    },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
         package: "ah-rest-server",

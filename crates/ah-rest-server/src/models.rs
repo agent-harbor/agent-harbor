@@ -1111,6 +1111,39 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    /// Move `session_id` to `to` only if its status is one of `from`, and
+    /// append the status event when it moved. Returns whether this call moved
+    /// it.
+    ///
+    /// The status transitions that must not lose a race use it: the budget
+    /// pause (`crate::budget_pause`) and the approval that resumes it
+    /// (`crate::budget_approval`). A read-modify-write through
+    /// [`Self::update_session`] would write back a status another writer
+    /// changed in between (a stop, a terminal status, a second approver).
+    /// The database store decides it in one conditional `UPDATE`; this
+    /// default, for stores with no concurrent writers (tests, mocks), reads
+    /// and writes the session.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let Some(mut session) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if !from.contains(&session.session.status) {
+            return Ok(false);
+        }
+        session.session.status = to.clone();
+        self.update_session(session_id, &session).await?;
+        self.add_session_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
+    }
     /// Change a session's user-set priority (`specs/Inbox-Prioritization.md`)
     /// and return the level it had, or `None` when the store holds no record of
     /// the session that could carry a level.
@@ -1814,6 +1847,38 @@ impl SessionStore for InMemorySessionStore {
             self.lifecycle.session_updated(&session.session, Some(&previous), Some(None));
         }
         Ok(())
+    }
+
+    /// [`SessionStore::transition_session_status`] decided under the
+    /// sessions lock, so no other writer of this store interleaves.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let moved = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) if from.contains(&session.session.status) => {
+                    let previous = session.session.status.clone();
+                    session.session.status = to.clone();
+                    session.touch();
+                    Some((session.session.clone(), previous))
+                }
+                _ => None,
+            }
+        };
+        let Some((session, previous)) = moved else {
+            return Ok(false);
+        };
+        self.lifecycle.session_updated(&session, Some(&previous), Some(None));
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn update_session(
@@ -4858,6 +4923,61 @@ impl SessionStore for DatabaseSessionStore {
             self.lifecycle.session_updated(&published, Some(&previous_status), team);
         }
         Ok(())
+    }
+
+    /// [`SessionStore::transition_session_status`] as one conditional
+    /// `UPDATE` of the durable row (`ah_local_db::SessionStore::compare_and_set_status`),
+    /// then the cached copy and the status event. A writer that changed the
+    /// status between the read and the update makes it a no-op.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        if from.is_empty() || self.deleted_sessions.read().await.contains(session_id) {
+            return Ok(false);
+        }
+        let Some(current) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&current)).await?;
+        let expected: Vec<String> = from
+            .iter()
+            .map(|status| Self::session_status_to_string(status.clone()))
+            .collect();
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let moved = self
+            .db_session_store(&tenant)
+            .compare_and_set_status(
+                session_id,
+                &expected,
+                &Self::session_status_to_string(to.clone()),
+            )
+            .await?;
+        if !moved {
+            return Ok(false);
+        }
+        let updated = {
+            let mut sessions = self.sessions.write().await;
+            sessions.get_mut(session_id).map(|session| {
+                let previous = session.session.status.clone();
+                session.session.status = to.clone();
+                session.touch();
+                (session.session.clone(), previous)
+            })
+        };
+        if let Some((session, previous)) = updated {
+            log_terminal_transition(session_id, Some(&previous), &session.status);
+            let team = self.lifecycle_team_scope(session_id).await;
+            self.lifecycle.session_updated(&session, Some(&previous), team);
+        }
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn update_session(

@@ -832,6 +832,9 @@ ah-server = { workspace = true, features = [
 # `session_supervision_registry_single_source` checks the capability report
 # against the recovery capability registry.
 ah-session-supervision = { path = "../ah-session-supervision" }
+# Spend Circuit-Breakers M5: the approve-budget test asks the production turn
+# gate whether the resumed session's next turn is admitted.
+ah-spend-gate = { workspace = true }
 # Build-cache sharing, like `ah-core` above: `ah-rest-server` enables it too.
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by

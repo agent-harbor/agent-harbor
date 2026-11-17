@@ -1,0 +1,40 @@
+#+TITLE: browser_handoff_timeout_and_decline_are_recorded fails its decline under load and passes alone
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 1737e24c94
+  :area: crates/ah-cli/tests/browser_handoff.rs (browser_handoff_timeout_and_decline_are_recorded), the remote view's decline path (electron-app/src/main/browser-automation/remote-view.ts)
+  :END:
+
+* Observed
+
+  In one run of the AQ6 browser test set on a macOS host
+  (=just test-rust-package-focused ah-cli --lib --test browser_real_sites
+  --test browser_site_modes --test browser_handoff -E ...=, 72 tests, with
+  other sessions building on the host), this test failed: the second handoff,
+  which the test's person declines through the remote view, did not end as
+  =HANDOFF_DECLINED= in time (reported by that run's agent as "timed out its
+  decline under load"; its log was not kept). It then passed alone. In the
+  review of the same change it passed in the full 76-test run and in three
+  runs alone (=-E 'test(=browser_handoff_timeout_and_decline_are_recorded)'=,
+  16 s each). The same test is listed as failing on clean =origin/agents=
+  on a Linux host in =milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt=.
+
+* Expected
+
+  Not yet investigated. The test should pass on a loaded host as it does on
+  an idle one.
+
+* Evidence
+
+  The command above on a loaded host; no failing log was kept. The change
+  under review at the time (AQ6 sign-in follow-up) adds only code that runs
+  when =options.personSignIn= is set, which this test never sets.
+
+* Related
+
+  - milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt (the Linux
+    baseline listing).
+  - milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org, AQ6.

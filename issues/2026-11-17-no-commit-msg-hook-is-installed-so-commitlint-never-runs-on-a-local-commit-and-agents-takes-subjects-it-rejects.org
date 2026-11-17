@@ -1,0 +1,93 @@
+#+TITLE: No commit-msg hook is installed, so commitlint never runs on a local commit and =agents= takes commit subjects it rejects
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 72886df1aa in =~/ah/vmp-land= on home-pc (Linux; hooks from =scripts/install-git-hooks.sh= behind reprobuild's dispatchers, prek 0.3.11, =repro= 0.2.24); also =~/ah/voice-campaign/agent-harbor= on m4 (macOS), whose hooks were listed read-only
+  :area: =.pre-commit-config.yaml= (=default_install_hook_types=, the =commitlint= hook), the =reinstall-pre-commit-hooks= recipe in =Justfile=, =scripts/install-git-hooks.sh=
+  :END:
+
+* Observed
+
+  =.pre-commit-config.yaml= defines =commitlint= with =stages: [commit-msg]=,
+  but installs only two hook types:
+
+  #+begin_example
+  # `prek install` installs both: the pre-push stage carries the release-tag
+  # warning of migrations-release-tags (specs/Database-Promotion-Gates.md).
+  default_install_hook_types: [pre-commit, pre-push]
+  #+end_example
+
+  The dev shell's installer (=nix/devshell.nix= runs
+  =scripts/install-git-hooks.sh --install-hooks=) takes its hook types from
+  that key, and =just reinstall-pre-commit-hooks= passes =--hook-type
+  pre-commit --hook-type pre-push= explicitly. Nothing installs =commit-msg=,
+  so no git commit runs commitlint:
+
+  - =~/ah/vmp-land/agent-harbor/.git/hooks= (home-pc): =pre-commit=,
+    =pre-push=, =post-commit=, =post-checkout=, =post-merge= (reprobuild's
+    dispatchers), their =.repro-managed= parts, =pre-commit.repro-local= and
+    =pre-push.repro-local= (the wrapped prek shims). No =commit-msg=, only
+    =commit-msg.sample=.
+  - =~/ah/voice-campaign/agent-harbor/.git/hooks= (m4): the wrapped prek
+    shims =pre-commit= and =pre-push= only. No =commit-msg=.
+  - reprobuild's dispatcher does not manage =commit-msg= either: its hooks
+    are =pre-commit=, =pre-push=, =post-commit=, =post-checkout= and
+    =post-merge=, and the reprobuild-pm specs do not mention =commit-msg=.
+    So this gap is agent-harbor's configuration, not repro's.
+
+  This has held since the hooks moved to a hand-maintained config
+  (=d17aa4fe79=, 2026-02-13): the recipe passed only =--hook-type pre-commit=
+  until =f8b940017c= (2026-10-26) added =pre-push=.
+
+  The result is on =agents=. =yarn run -T commitlint= on the message of
+  =a56862d70f= ("spec(voice): provider runs use an ordinary end-user browser
+  (Q16)", 2026-11-16) exits 1:
+
+  #+begin_example
+  ✖   type must be one of [feat, fix, refactor, revert, ci, build, perf, update, improve, config, style, docs, test, chore] [type-enum]
+  ⚠   subject must be sentence-case [subject-case]
+
+  ✖   found 1 problems, 1 warnings
+  #+end_example
+
+  (That commit was made in a checkout with no prek hooks at all; see Related.
+  The hooks of a fully set-up checkout would not have checked its message
+  either.) Over the 2542 non-merge commits in =3b2706cd9e..72886df1aa= (=agents= since
+  2026-11-01), =yarn run -T commitlint --from 3b2706cd9e --to origin/agents=
+  reports errors on 138 commits, 137 of them =type-enum= (subjects typed
+  =spec=, =specs=, =issues=, =milestones=, =wip=, =poc= and others).
+
+* Expected
+
+  The config defines a commit-msg gate, so a commit should run it. =agents=
+  has no CI and its quality gates are the repository's local pre-commit checks
+  (metacraft-dev-guidelines =policies/branching-policy.md=, "=agents= Has No
+  CI: Local Gates Only"). CI's =commitlint= job runs only on pull requests and
+  is not a required check (=.github/workflows/ci.yml=, the job's comment), so
+  without the local hook nothing holds a commit on =agents= to
+  =.commitlintrc.mjs=.
+
+  Proposed: add =commit-msg= to =default_install_hook_types= and to the
+  =--hook-type= list of =reinstall-pre-commit-hooks=, and check that
+  =scripts/install-git-hooks.sh= wraps the new shim like the other two (a
+  hook type with no reprobuild dispatcher in its slot). The docs that state
+  the installed stages (=docs/contributors/how-to-fix-pre-commit-issues.md=,
+  lines 8-9) change with it. Published history stays as it is; the hook only
+  holds new commits.
+
+* Evidence
+
+  - =ls .git/hooks= in both checkouts (2026-11-17).
+  - =git log -S default_install_hook_types= and the =Justfile= recipe at
+    =f8b940017c^= (history above).
+  - =git log -1 --format=%B a56862d70f | yarn run -T commitlint= inside the
+    dev shell (=direnv exec .=), exit 1; the range run above, exit 1.
+
+* Related
+
+  - issues/2026-11-17-prek-hooks-are-not-installed-in-a-repro-created-landing-workspace-so-git-commit-runs-none-of-agent-harbors-pre-commit-hooks.org (the checkout =a56862d70f= was made in)
+  - issues/2026-11-17-commitlint-clippy-eslint-and-webui-type-check-skip-themselves-when-a-nix-develop-shell-runs-them-under-env-u-in-nix-shell.org
+  - issues/2026-10-29-the-promotion-pr-is-the-first-ci-these-126-commits-have-seen.org (the CI job's first findings)
+  - issues/2026-11-04-ah-hook-installer-leaves-a-missing-local-chain-behind-repro-dispatchers.org

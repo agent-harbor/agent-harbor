@@ -406,7 +406,11 @@ so no adapter invents its own:
    because §3 allows a secret to be stored only as a reference. Recovery of
    the session reads the entry through the reference. The entry is deleted
    automatically when the session is cleaned up, so no key outlives its
-   session. When the entry is gone or cannot be read, recovery reports the
+   session. A launch with a one-off key is refused, before anything starts,
+   when the vault is locked; the error asks the owner to unlock it. Retaining
+   a one-off key for recovery needs its own permit, separate from the checks
+   that govern the launch, which an organisation can switch off. When the
+   entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.

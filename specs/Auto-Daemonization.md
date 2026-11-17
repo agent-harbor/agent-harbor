@@ -220,7 +220,14 @@ that is down, slow or refusing; the daemon reconnects in the background.
 
 When this machine is connected to more than one upstream server, AD-AREQ1 to
 AD-AREQ4 hold for each of them independently: one server being down, slow or
-refusing delays nothing that goes to another. Each session goes to the one
+refusing delays nothing that goes to another. Within one server, likewise,
+a session the server keeps answering `5xx` about (any `5xx` but `502`, `503`
+and `504`) is retried after a backoff of its own, doubling up to the
+upstream's maximum, and delays nothing else that goes to that server: the
+daemon goes on to its other sessions. A server that cannot be reached, does
+not answer in time, or answers `502`, `503` or `504` stops the pass and is
+tried again after the server's backoff, since every session would fail the
+same way. Each session goes to the one
 server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
 daemon shows the sessions of every server (SR-AREQ3).
 
@@ -429,10 +436,16 @@ and its reports name it
   recorder-IPC UDS (`task_manager_socket_path()` in
   [`task_manager_wire.rs:156`](../crates/ah-core/src/task_manager_wire.rs)).
   Foreground agent processes (recorders) write
-  `TaskManagerMessage::SessionEvent`/`PtyData`/… here. AH-managed
-  auto-spawn paths that use an AH_HOME-scoped daemon must also set a
-  private `AH_SOCKET_DIR` so the task-manager socket does not collide
-  with the normal per-user daemon.
+  `TaskManagerMessage::SessionEvent`/`PtyData`/… here. When `AH_HOME` is
+  set and `AH_SOCKET_DIR` is not, the default task-manager socket is
+  `$AH_HOME/task-manager.sock`, joined like `$AH_HOME/daemon.sock`,
+  matching the AH_HOME-scoped PID file and
+  control socket, so an AH_HOME-scoped daemon and the recorders started
+  in its environment never use the normal per-user daemon's socket.
+  `AH_SOCKET_DIR`, when set, still names the directory. (Until
+  2026-11-17 the default ignored `AH_HOME`; a recorder's auto-spawned
+  daemon then took over the per-user socket, issue
+  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).)
 - **ACP socket** (`acp_sock`): the existing
   `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
   IDEs/CLIs; behavior is unchanged from today's
@@ -483,6 +496,23 @@ Unix-domain socket path it binds and unlinks the path on shutdown only if that
 path still points at the same socket entry. This prevents an older daemon's
 drop guard from unlinking a newer daemon's replacement socket after a stale
 PID/socket recovery.
+
+A daemon with a state root of its own (a non-empty `AH_HOME` or
+`AH_SOCKET_DIR`) unlinks an existing socket path before binding it only when nothing
+serves it: the path is missing or not a socket, or the connection is refused.
+A path another process accepts a connection on, or keeps one pending on for
+2 s, is not stale: the daemon refuses to start, naming the path and the
+serving process's pid, rather than taking it over. The instance lock keeps the
+daemons of one PID file apart, but not a daemon of another PID file that names
+the same socket. The user's own daemon still reclaims its default paths from
+whatever serves them (a stray daemon an older build left there), and a
+hot-upgrade successor rebinds the sockets its drained predecessor hands over.
+The check runs before the startup work that precedes binding; a daemon that
+binds the path in between is not detected. A daemon
+of a dev-mode worktree with no such root still binds the per-user
+task-manager socket on Unix and is not refused
+([Local-State-Channels.md](Local-State-Channels.md) § State roots places its
+socket under `ah-dev/<checkout>/`, which is not implemented yet).
 
 ## Daemon lifecycle
 

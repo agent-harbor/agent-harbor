@@ -129,8 +129,33 @@
     Details, "Gemini: why the copied session reads as signed out
     (2026-11-17, read-only)". It was not run; the choice is the operator's.
 
+* Update 2026-11-17 (VMP-M7 O1): a same-browser sign-in of a whole profile reads as signed in
+
+  Under option O1 (decided 2026-11-17 by Zahary Karadjov) the operator
+  signed a new managed profile, =gemini=, in to gemini.google.com in the
+  installed Google Chrome 157 on its own directory, with the mock keychain
+  and =--password-store=basic=, keeping the whole profile. A read-only probe
+  then ran the voice browser (the same installed Chrome, end-user posture)
+  on a per-run copy, made by =copyManagedSessionStore=: login
+  =authenticated=, 0 sign-in controls, 1 account button, with no click and
+  no navigation to accounts.google.com. The profile's
+  =Device Bound Sessions= database holds 0 sessions.
+
+  So the 2026-11-16 signed-out result is tied to how that session was made:
+  a cookies-only copy of a sign-in in Chrome for Testing 147. Either the
+  change of browser or the skipped passive sign-in step can explain it, and
+  a server-side revocation is not excluded. Which of them it was is not
+  established: the discriminating experiments (E1, E2) were not run, and
+  the operator chose O1 instead.
+
+  The issue stays open. The backend still reports a bare
+  =not_authenticated= for a signed-out page whose copy holds Google session
+  cookies (proposal 1), and neither spec yet says what persisting a session
+  means (proposals 2 and 3).
+
 * Related
 
   - issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org
   - issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org
   - issues/2026-11-17-macos-has-no-supported-flow-to-sign-a-managed-browser-profile-in-to-google-so-the-voice-browser-can-use-the-session.org
+  - issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-path-refuses-it.org
