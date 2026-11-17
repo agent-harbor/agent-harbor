@@ -733,8 +733,32 @@ fn next_channel_backoff(current: Duration, config: &DirectUpstreamConfig) -> Dur
 enum Pass {
     /// Nothing more to do now.
     Done,
-    /// The server could not be reached (or answered `5xx`): try later.
+    /// The server could not be reached: try later. Every other session would
+    /// fail the same way, so the pass stops here.
     Retry,
+    /// The server answered this session `5xx`: try it later, but go on to the
+    /// next session. The server is up, and an answer about one session says
+    /// nothing about the others; a pass that stopped at it kept every session
+    /// sorted after it from the server for as long as it lasted (issue
+    /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
+    RetrySession,
+}
+
+/// How to retry a request that failed with `err`. A `5xx` answer the server
+/// itself gave about this session is [`Pass::RetrySession`]. Anything else is
+/// about the server ([`Pass::Retry`]): a connection that failed or timed out,
+/// an answer this daemon could not read, and `502`, `503` and `504`, which a
+/// server or the proxy in front of it gives for every request alike.
+fn retry_after(err: &RestClientError) -> Pass {
+    match status_of(err) {
+        Some(
+            reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ) => Pass::Retry,
+        Some(status) if status.is_server_error() => Pass::RetrySession,
+        _ => Pass::Retry,
+    }
 }
 
 /// What the worker remembers of a session within one connection.
@@ -759,6 +783,14 @@ struct Sent {
     upload_failing: bool,
     /// What the recording said of the session when it was last read.
     recorded: Option<RecordedLifecycle>,
+    /// The server answered this session `5xx` ([`Pass::RetrySession`]): it
+    /// is not sent again before this, so a server that refuses many sessions
+    /// is not asked about each of them on every pass, while the other
+    /// sessions go on.
+    retry_at: Option<Instant>,
+    /// The wait before [`Self::retry_at`], doubling with each answer of the
+    /// streak up to the configured `max_backoff`.
+    retry_backoff: Duration,
 }
 
 /// Forget what was sent on a connection that ended or was replaced, so
@@ -1114,11 +1146,25 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                 continue;
             }
             let entry = sent.entry(session_id.clone()).or_default();
+            if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
+                continue;
+            }
             match pay_session(&inner, &client, &server, &session_id, outbox, entry).await {
-                Pass::Done => {}
+                Pass::Done => {
+                    entry.retry_at = None;
+                    entry.retry_backoff = Duration::ZERO;
+                }
                 Pass::Retry => {
                     failed = true;
                     break;
+                }
+                Pass::RetrySession => {
+                    entry.retry_backoff = (entry.retry_backoff * 2)
+                        .max(Duration::from_millis(500))
+                        .min(inner.config.max_backoff);
+                    // The session waits out its own window; the others, and
+                    // the server's next pass, do not wait for it.
+                    entry.retry_at = Some(Instant::now() + entry.retry_backoff);
                 }
             }
         }
@@ -1518,7 +1564,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }
@@ -1609,7 +1655,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }
@@ -1671,7 +1717,7 @@ async fn pay_session(
                     outbox.acked,
                     &err,
                 );
-                return Pass::Retry;
+                return retry_after(&err);
             }
         }
     }

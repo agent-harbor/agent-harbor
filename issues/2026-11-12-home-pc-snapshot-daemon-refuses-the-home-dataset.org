@@ -26,6 +26,36 @@
   configuration change followed by a system switch and a daemon restart, which
   needs the operator (root).
 
+* Operator clarification and evidence (2026-11-17)
+
+  The operator's intent: the workspace-specific daemon that the agent-harbor
+  devshell selects is a test-purpose daemon. It exists to run the test suite and
+  must be used only by the scripts and commands that run tests; every other use
+  of =ah= (an agent session, =ah branch create=) must reach the production
+  daemon. The scripts that run the test suite are the place to select the test
+  daemon, so every way of running a single test or the whole suite must set it.
+
+  Evidence gathered on home-pc:
+
+  - =nix/devshell.nix= (line 973) exports =AH_DEV_MODE=1= for every command run in
+    the devshell. =AH_DEV_MODE=1= makes =ah= use a per-worktree daemon socket
+    (=/run/user/<uid>/agentharborfsd/agent-harbor-<hash>/=), and
+    =scripts/start-ah-fs-snapshots-daemon.sh= starts that daemon with only
+    =<pool>/test_dataset= allowed. So a session started inside the devshell talks
+    to the test daemon unless it unsets the variable.
+  - The refusal recorded above came from the system daemon, not from a per-worktree
+    one: the only =ah-fs-snapshots-daemon= running on home-pc has
+    =--socket-path /run/agentharborfsd/ah-fs-snapshots-daemon= and
+    =--allowed-zfs-dataset rpool/AH_test_zfs/test_dataset=, set by
+    =allowedZfsDatasets= in =machines/home-pc/configuration.nix= (dotfiles).
+  - Both therefore need a fix: the devshell must stop exporting =AH_DEV_MODE=1=
+    globally and the test entry points must set it (agent-harbor), and the
+    production daemon on home-pc must allow the datasets agent sessions work on
+    (dotfiles; root).
+
+  Owner: none yet. It is not part of the supervision plan; it belongs to the
+  agent-harbor development environment.
+
 * Related
 
   =docs/old-school-tmux-home-fleet-development.md= "Workspaces from Agent Harbor
