@@ -134,13 +134,14 @@ other type becomes an `Unknown` event, so format drift is visible.
 
 ### The conversation
 
-| Record (`payload_type` → `payload.kind` / `event.kind`)      | Event                                                                                                                                                                                                           |
-| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runtime.session.metadata` (first one)                       | `SessionHeader`: session id = `stream.id`, cwd = `record.workspace_root`, metadata = `record` (`provider_id`, `build.sha`, `build.semver`, `web_search_mode`, `tool_surface_version`)                           |
-| `runtime.session` → `run` / `started`                        | `UserMessage` (`prompt`)                                                                                                                                                                                        |
-| `runtime.session` → `run` / `assistant_message_committed`    | `AgentMessage` (`text`; `phase: "commentary"` marks a message sent beside tool calls, still an agent message)                                                                                                   |
-| `runtime.session` → `run` / `assistant_tool_calls_committed` | one `ToolUse` per `tool_calls[]`: `name`, `tool_id` = `call_id` (the provider's function-call id; `id` is the provider item id `fc_…`, used only when `call_id` is missing), `args` parsed from the JSON string |
-| `runtime.session` → `run` / `tool_result_batch_committed`    | one `ToolResult` per `results[]`: `tool_id` = `tool_call_id`, `content` = `text`, `is_error` (below)                                                                                                            |
+| Record (`payload_type` → `payload.kind` / `event.kind`)       | Event                                                                                                                                                                                                           |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runtime.session.metadata` (first one)                        | `SessionHeader`: session id = `stream.id`, cwd = `record.workspace_root`, metadata = `record` (`provider_id`, `build.sha`, `build.semver`, `web_search_mode`, `tool_surface_version`)                           |
+| `runtime.session` → `run` / `started`                         | `UserMessage` (`prompt`)                                                                                                                                                                                        |
+| `runtime.session` → `run` / `assistant_message_committed`     | `AgentMessage` (`text`; `phase: "commentary"` marks a message sent beside tool calls, still an agent message)                                                                                                   |
+| `runtime.session` → `run` / `assistant_tool_calls_committed`  | one `ToolUse` per `tool_calls[]`: `name`, `tool_id` = `call_id` (the provider's function-call id; `id` is the provider item id `fc_…`, used only when `call_id` is missing), `args` parsed from the JSON string |
+| `runtime.session` → `run` / `tool_result_batch_committed`     | one `ToolResult` per `results[]`: `tool_id` = `tool_call_id`, `content` = `text`, `is_error` (below)                                                                                                            |
+| `runtime.session` → `run` / `reasoning_committed` with `text` | thinking `AgentMessage` (`text`); without text (only `encrypted_content`) no event, `unreadable-reasoning` (1.4.8+, FSA2m)                                                                                      |
 
 Tool calls of one model step are committed together, before they run, and
 their results together, after the whole batch — so a `ToolUse` always precedes
@@ -184,6 +185,29 @@ session), `runtime.session.route_facts`, `runtime.session.capture_selection`,
 `runtime.session.permission_profile_committed` (the resolved filesystem and
 network rules), `runtime.session.permission_command_settled`,
 `runtime.approval_reconfigure`.
+
+### Seen first on m1-mini (FSA2m, 1.4.8 and 1.4.14)
+
+The m1-mini audit of 2026-11-16 found three records the 1.4.8 catalogue did
+not have (structure read in place: key paths and value kinds):
+
+- `command.invoked` (`payload.kind: "command_invoked"`, `payload.record`:
+  `command`, `session_id`, `schema_version`): a slash command the user ran
+  in the TUI, by name only (all 103 on m1-mini were `/usage`); no
+  arguments and no reply are logged. A local UI command, like Claude
+  Code's `system/local_command`: `ui-notice`. A session that only ran it
+  holds its header and its own records, so it is an empty session; before
+  FSA2m the record was `Unknown` and the import refused those 103 sessions.
+- `session.resource_pressure.observed` (`payload.kind:
+"resource_pressure"`, `payload.record`: `level`,
+  `load_avg_1m_hundredths`, `rss_tree_bytes`, `session_id`): the host's
+  load and the session's memory when they crossed a threshold:
+  `telemetry`.
+- `runtime.session` → `run` / `reasoning_committed` (`message_id`,
+  `provider_item_id`, `response_id`, `encrypted_content`, `text`): the
+  model's reasoning item. On m1-mini every one had empty `text` and an
+  encrypted body: `unreadable-reasoning`. One with text converts to a
+  thinking `AgentMessage`.
 
 ### Input queue (`queue-log`)
 
