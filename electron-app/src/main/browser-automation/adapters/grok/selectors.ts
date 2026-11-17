@@ -379,6 +379,12 @@ export const grokFeatureSelectors = {
 export const grokVoiceModeSelectors = {
   /** Candidates for the button that starts voice mode, tried in order. */
   start: [
+    // Observed 2026-11-15 (m1-mini, headless): the composer's icon button,
+    // aria-label="Voice mode" (no shortcut in the label; aria-keyshortcuts
+    // "Meta+Shift+O") with data-composer-action="voice". The label is matched
+    // exactly, so "Exit voice mode" never matches.
+    'button[data-composer-action="voice"]',
+    'button[aria-label="Voice mode" i]',
     // Observed 2026-11-03: the label carries the shortcut, "Enter voice mode (⌘⇧O)".
     'button[aria-label^="Enter voice mode"]',
     grokFeatureSelectors.voiceModeButton,
@@ -397,5 +403,11 @@ export const grokVoiceModeSelectors = {
    * The text box voice mode shows in place of the composer (observed
    * 2026-11-03; the composer "Ask Grok anything" is hidden while voice is on).
    */
-  composer: ['textarea[aria-label="How can Grok help?"]'],
+  composer: [
+    // Observed 2026-11-15 (m1-mini): while voice is on, the text box is a
+    // textarea labelled "Ask, create images, or build anything…" (the composer
+    // "Message Grok", a contenteditable, is replaced).
+    'textarea[aria-label^="Ask, create images"]',
+    'textarea[aria-label="How can Grok help?"]',
+  ],
 };

@@ -643,6 +643,46 @@ storage or inspection path.
 > **survives restart**. One model serves both agent-affecting and UI-surface
 > Extensions.
 
+#### 13. ☐ Tenant-scoped history store (FSA12)
+
+The encrypted chat and session history follows the tenant rule of this
+document. In the implemented schema the tenant column is `org_id`, not
+`tenant_id`. The design is in
+[Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12).
+In summary:
+
+- **Tenant zero is the single-user case, not a special case.**
+  - A `single_user` deployment's history is tenant zero's history, and its
+    one user owns all of it. Its key is the daemon's history master key, so
+    an OSS installation keeps its data and its key as they are.
+  - A `multi_tenant` deployment holds one history per organization. Within
+    it, each member sees only their own chats; coding sessions follow the
+    team filter.
+- **One PostgreSQL database per tenant.** This is an operator requirement
+  of 2026-11-17, not yet implemented
+  ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)).
+  Once built, it supersedes this document's premise of one shared database with
+  `tenant_id` on every table and app-level sharding by tenant. Inside a
+  tenant's database `org_id` stays as a constant column, so that one schema
+  serves the shared database, a tenant database and SQLite alike.
+- **Every history table that holds tenant rows carries `org_id`**, and
+  every member's table also carries `owner_user_id`.
+  - On PostgreSQL the two are the first columns of every key.
+  - On SQLite they are defaulted columns (tenant zero, and `''` for the
+    one user), and the existing keys stay as they are
+    ([Database-Migrations.md](../docs/Database-Migrations.md) rule 8).
+  - This covers the sync-state tables (`chat_backfill_cursors`,
+    `chat_sync_*`, `chat_accounts`, `chat_session_aliases`), which today
+    exist only on SQLite.
+- **Search on PostgreSQL is PostgreSQL's own full-text search.** It uses
+  `tsvector` and `tsquery` with GIN indexes, and `pg_trgm` for substrings.
+  This was decided on 2026-11-17, as the counterpart of SDS3's FTS5 in
+  `history.sqlite`, and is built after SDS3.
+- **Moving a tenant between deployments** is specified in
+  [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft). Between OSS and the
+  commercial platform it keeps the tenant's ids and re-seals its history;
+  between commercial deployments it lifts the tenant's database.
+
 ### Dropped Tables
 
 The following tables from the current schema are **dropped**:

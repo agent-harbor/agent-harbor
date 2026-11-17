@@ -1,0 +1,126 @@
+#+TITLE: The cargo-target sweep evicts the targets of checkouts in use when the sweep or the checkout predates the in-use holds: each dev shell runs its own revision's sweep over every checkout's target
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: home-pc (Linux, ZFS =/home=, 16 to 34 agent-harbor checkouts in =~/ah= over the period), =~/.cache/ah/cargo-target/.lru-sweep/sweep.log= (2026-11-05 to 2026-11-17); script read at agent-harbor =origin/agents= @ b5c6700972
+  :area: =nix/devshell.nix= (the sweep launch: =$_ah_repo_root/scripts/sweep-cargo-target-lru.sh=), =scripts/sweep-cargo-target-lru.sh= (the holds), =scripts/lib/cargo-target-root.sh= (=ah_target_dir_checkout=), =specs/Cargo-Target-Lifetime.md= CTL-AREQ10, =docs/contributors/Cargo-Target-Disk-Policy.md= § 6
+  :END:
+
+* What the sweep deletes, and when
+
+  Entering agent-harbor's dev shell runs, detached, niced and at most hourly
+  (every 5 minutes below the floor),
+  =scripts/sweep-cargo-target-lru.sh --background --max-idle-days=3
+  --keep="$CARGO_TARGET_DIR"= (=nix/devshell.nix=; off under
+  =GITHUB_ACTIONS= or with =AH_CARGO_TARGET_LRU=0=). At =origin/agents= it
+  deletes whole directories directly under =~/.cache/ah/cargo-target/=,
+  every checkout's target and not only this one's:
+  - every directory last written 3 or more days ago (=--max-idle-days=3=);
+  - and, oldest first, directories written more than 6 h ago until the root
+    is within its cap (40 % of the volume) and the volume has its free-space
+    floor (100 GiB here); below the floor the 6 h gate drops to 1 h.
+
+  It never deletes the launching shell's own target, nor one that is held:
+  a live process has its cwd, exe, an open file or a mapping in it, names it
+  in =CARGO_TARGET_DIR= or its argv, or holds its =.cargo-lock=; or its
+  checkout is in use (CTL-AREQ10): a live process has its cwd in the
+  checkout and the target was written within 72 h, or the checkout's git
+  index, =HEAD= or reflog changed within 72 h. For the git rule the
+  checkout is found only through the =.ah-checkout= file the dev shell
+  writes into the target (=ah_target_dir_checkout=).
+
+  All of this is documented and intended (=Cargo-Target-Disk-Policy.md= § 6,
+  CTL-AREQ6, CTL-AREQ10). The defect is that the holds do not protect
+  checkouts in two cases, both caused by the same fact: the sweep that runs
+  is the one in the entering checkout's own revision
+  (=$_ah_repo_root/scripts/=), and it acts on every checkout's target.
+
+* Observed
+
+  The git rule and the marker came in with =e87ebac9a5= (2026-11-13
+  15:02:30 +0200, "fix(cargo-target): a relative floor, active checkouts
+  held, a gate below it"), together with the 1 h idle gate below the floor.
+  Before it, below the floor the sweep's idle gate was off.
+
+  On home-pc the sweep evicted 50 targets between 2026-11-05 and 2026-11-17.
+  For 25 of them the owning checkout still exists and its reflog had an
+  entry less than 72 h before the eviction, so CTL-AREQ10 says they were in
+  use:
+
+  1. *An older sweep, run from a checkout on an older revision.* Two runs
+     print the pre-=e87ebac9a5= header (="BELOW FLOOR: idle gate off"=, no
+     floor source) and hold nothing by git activity:
+     - 2026-11-14 00:09:19, pid 1982002: =ca879380ce9b0237= 74.8 GiB
+       (=~/ah/fixes/ingest-summary/agent-harbor=, last reflog entry 33 h
+       before) and an empty one;
+     - 2026-11-15 05:32:48, pid 2014749: 15 targets, 60.1 GiB, 11 of them
+       with a reflog entry 26-54 h before; 10 of those 11 had been "held:
+       checkout … (git)" by the current sweep at 2026-11-14 07:45:17 (for
+       example =eb7f562f22956ec8=, 17.0 GiB,
+       =~/ah/browser-durable-instances=).
+  2. *The current sweep, on a target with no =.ah-checkout=.* Runs that
+     printed "(git)" holds for other targets still evicted the targets of
+     checkouts whose revision predates =e87ebac9a5=, because their own dev
+     shells never wrote the marker: 12 targets, 311 GiB, among them
+     =98c9bf7b947b2924= 153.0 GiB at 2026-11-14 07:45:17
+     (=~/ah/templates-saas/agent-harbor=: commits and merges up to
+     2026-11-13 04:47:36, 27 h before, at =d94a0cf6f9b=, which lacks
+     =e87ebac9a5=; resumed 2026-11-16 00:10), =e4b2981eb048dff3= 62.7 GiB
+     (=~/ah/fixes/ah-startup/agent-harbor=, 33 h), =0e7a929dada84354= 28.1
+     GiB (=~/ah/fixes/ingest-base/agent-harbor=, 50 h),
+     =c9723d3d557d7579= 27.6 GiB (=~/ah/fixes/ah-ask-profile/agent-harbor=,
+     33 h) and =e58913389db7c21c= 27.2 GiB
+     (=~/ah/fixes/hub-tail-build/agent-harbor=, 60 h).
+
+  The policy names the second gap: "A target whose dev shell has not been
+  entered since this change has no =.ah-checkout= yet, so only the cwd rule
+  covers it until then." It is not transitional for a checkout that stays on
+  an older revision: entering that checkout's dev shell runs its older
+  =devshell.nix=, which writes no marker, and also runs its older sweep (case
+  1). On 2026-11-17 one of the 16 targets under the root
+  (=0de52d12fb8407c7=, 86 GiB) still has no marker; it is held only because
+  a cargo process has it open.
+
+* Expected
+
+  =specs/Cargo-Target-Lifetime.md= CTL-AREQ10: the sweep "holds every
+  directory named after a checkout's workspace id … while … the checkout's
+  git index, =HEAD= or =HEAD= reflog changed within
+  =--active-checkout-hours=". It states no exception for a checkout whose
+  revision, or whose sweep, predates the rule.
+
+  Proposed, for a human to decide:
+  - A sweep acts only on what its own revision understands: either it
+    evicts only its own checkout's targets unless it is at least as new as
+    a version stamp the root records (written by the newest sweep that ran),
+    or the sweep is run from one shared, versioned location (the
+    =cargo-target-prune= flake package that =nix/packages.nix= already
+    builds) instead of =$_ah_repo_root/scripts/=.
+  - When a target has no valid =.ah-checkout=, the sweep finds its checkout
+    another way and verifies it by the id before trusting it, for example
+    from the absolute source paths in the target's dep-info files
+    (=debug/deps/*.d=, the method
+    =issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org=
+    used to map ids to owners), hashing each candidate checkout root with
+    =ah_workspace_id=.
+
+* Evidence
+
+  - =~/.cache/ah/cargo-target/.lru-sweep/sweep.log= on home-pc: the runs
+    named above, with their headers, =evicted= lines and the "(git)" held
+    lines of 2026-11-14 07:45:17 (pid 2705482).
+  - Each evicted id mapped to a checkout by hashing every
+    =~/ah/*/agent-harbor*=, =~/ah/*/*/agent-harbor*=, =~/ah/*= and =~/m/*/ah=
+    checkout root with the dev shell's formula, and each checkout's last
+    reflog entry before the eviction read with =git reflog --date=unix=
+    (read-only).
+  - =git merge-base --is-ancestor e87ebac9a5 d94a0cf6f9b=: exit 1.
+  - The =.ah-checkout= of each of the 16 targets on 2026-11-17: 15 present,
+    =0de52d12fb8407c7= missing.
+
+* Related
+
+  - issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org
+  - issues/2026-10-21-cargo-target-sweep-cannot-see-repro-sibling-workspaces-so-owned-only-reaches-one-checkout.org

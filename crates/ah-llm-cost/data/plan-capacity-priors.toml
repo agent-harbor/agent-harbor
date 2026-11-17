@@ -3,7 +3,8 @@
 
 # Subscription plan capacity priors (`specs/Credentials-Management.md`
 # § "Plan cost and the dollar capacity K", anchor `mas-plan-cost`).
-# PROPOSED DATA, awaiting operator approval of that section.
+# Approved by the operator on 2026-11-05 (milestone 2026-11-04-Status-Row-And-
+# Cost-Meter, deliverables of the 2026-11-05 approval).
 #
 # Each row gives K_prior: the API-EQUIVALENT USD (list prices of
 # `price-table.toml`, cache-aware) that ONE FULL WINDOW of the plan holds,

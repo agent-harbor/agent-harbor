@@ -1042,14 +1042,30 @@ Also run and passing 2026-11-15 (not named above):
   lists =step.details=, the evidence, the amount, the category and the
   expiry). A contract, a lease or a colocation (or a purchase flagged
   =contract=) also carries =alsoRequires: [legal.approve]=: the decider must
-  hold every required category, and such a request is never covered by a
-  capability grant, so a person decides it (QUESTION in the AQ8 review
-  report: FBAL-AREQ9 lets a session holding the payment capability complete
-  an order, and APR-AREQ4 grants one capability per kind of step, with =sign=
-  for a contract; whether =pay= and =sign= together cover a lease is not
-  said, so this stays the stricter reading).
+  hold every required category. The QUESTION in the AQ8 review report
+  (whether =pay= and =sign= together cover a lease) was answered by the
+  manager on 2026-11-16, yes within its grants: =Fleet-Economics.md= (agents
+  =02ad9e518=) says a person completes an order or lease unless the operator
+  granted the session payment and, for a contract or lease, signing; retiring
+  a machine stays a person's step. Implemented in the AQ8 follow-up
+  (=aq8-lease-openapi=): =reserve_covers= (=session_capabilities.rs=) covers a
+  request only when a grant covers each required category, =pay= within its
+  caps and payees on the payment step and =sign= on the same step judged as a
+  contract (same counterparty, site, amount and currency, so the =sign=
+  grant's own limits apply); one uncovered category gives back the uses
+  already reserved and a person decides. The step waits the longest of the
+  grants' cancel windows; =coveredBy= is the =pay= grant (the one a vault
+  fill is authorized by), =alsoCoveredBy= / =pendingGrant.alsoGrantIds= name
+  the =sign= grant, a cancellation, rejection or expiry gives back every
+  grant's use, and each grant audits its use. No route retires a machine, so
+  no grant covers one. Tests (=crates/ah-rest-server/tests/compute_orders.rs=):
+  =a_lease_with_pay_and_sign_completes_on_the_grants=,
+  =a_lease_with_only_pay_waits_for_a_person=,
+  =a_lease_with_only_sign_waits_for_a_person=,
+  =a_lease_over_the_pay_cap_waits_for_a_person=.
 - Completion: the person's confirmation on the decision route, a session's
-  payment grant within its caps, or, for an order needing =spend.approve=
+  payment grant within its caps (with its signing grant too for a contract,
+  lease or colocation), or, for an order needing =spend.approve=
   alone that names =confirmationUrl= (with =checkoutUrl=), AQ4's verified
   confirmation page (=page_url_starts_with=, Compute-Remedies.md § 7). An
   order that also needs =legal.approve= cannot name one: reaching a page is no
@@ -1116,9 +1132,21 @@ Also run and passing 2026-11-15 (not named above):
   org-context provider, which the gateway's database never has (read from
   =crates/ah-local-db/src/connection.rs=; the hosted test below shows the
   order left unverified with that path restored).
-- Limits. (1) The compute-order routes have no OpenAPI path entry (the approval routes
-  have none either) and no JS client wrapper:
-  =issues/2026-11-14-compute-order-routes-have-no-openapi-paths-and-no-js-client-wrapper.org=.
+- Limits. (1) Resolved in the AQ8 follow-up (=aq8-lease-openapi=), issue file
+  deleted: the compute-order routes and the core approval-request routes
+  (raise, list, read, decision, withdraw) have =utoipa= path entries in the
+  served document (=handlers/openapi.rs=, tags =approval-requests= and
+  =compute-orders=, checked by
+  =test_openapi_spec_documents_the_approval_capability_and_compute_order_routes=),
+  the compute-order request and response schemas are in the published golden
+  (=public-repo/api/openapi.json=, which lists schemas, not paths), and
+  =js-libs/rest-client= has =createComputeOrder= / =getComputeOrder=
+  (=tests/compute-orders.test.ts=). The approval-surface routes (surface,
+  heartbeat, actions, verify) and the capability policy and grant routes
+  (tag =capability-grants=) were documented in the same follow-up's review,
+  checked by the same test; no route of the substrate is left without a path
+  entry (the interim issue =2026-11-17-approval-surface-and-capability-routes-have-no-openapi-paths.org=
+  was deleted with it).
   (2) The surface-driven completion (the person on the prepared page, the
   vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
   =origin/agents= tree too (reproduced 2026-11-15:

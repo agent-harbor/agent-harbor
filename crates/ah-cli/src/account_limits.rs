@@ -35,6 +35,10 @@ use crate::config::ConfigResult;
 use crate::credentials::hub_view::HubArgs;
 use crate::credentials::status::{HistoryRequest, LimitsSort, StatusOptions, run_status};
 
+/// The verb `ah account-limits plan-worth [--json]` (AL-AREQ12). It is read in
+/// the account position, which no account id can take: account ids hold `:`.
+pub const PLAN_WORTH_VERB: &str = "plan-worth";
+
 /// `ah account-limits [ACCOUNT]`.
 #[derive(Debug, Clone, Args)]
 pub struct AccountLimitsArgs {
@@ -132,10 +136,70 @@ impl AccountLimitsArgs {
 
     /// Run the command.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        if self.account.as_deref() == Some(PLAN_WORTH_VERB) {
+            return run_plan_worth(config, self.json).await;
+        }
         let credentials = crate::credentials::commands::credentials_config_for(config)?;
         let options = self.options(chrono::Utc::now().timestamp_millis())?;
         run_status(&credentials, options).await
     }
+}
+
+/// `ah account-limits plan-worth [--json]`: each priced Claude plan's worth a
+/// month, from the server's `GET /api/v1/account-limits/plan-worth`. A row whose
+/// tier is only assumed (a bare `max`) is marked `assumed tier`, in the table
+/// and in the JSON.
+async fn run_plan_worth(config: &ConfigResult, json: bool) -> Result<()> {
+    use ah_rest_server::account_limits::plan_worth::PlanWorthList;
+    use std::io::Write as _;
+    let target = crate::rest_cli::RestTargetArgs::default()
+        .client_or_observe_local_daemon(&config.config)
+        .await?;
+    let list: PlanWorthList = target.get_json("/api/v1/account-limits/plan-worth").await?;
+    let mut out = std::io::stdout();
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&list)?)?;
+    } else {
+        write!(out, "{}", plan_worth_table(&list))?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// The plan-worth listing as text: one line per row.
+pub fn plan_worth_table(
+    list: &ah_rest_server::account_limits::plan_worth::PlanWorthList,
+) -> String {
+    let mut out = String::from(
+        "ACCOUNT                  PLAN            STATE     K USD/week   K 90% INTERVAL      WORTH/MONTH   PRICE/MO   WORTH/$  OBS\n",
+    );
+    if list.rows.is_empty() {
+        out.push_str("(no priced plan: no account has a Claude plan tier with an estimate)\n");
+    }
+    for row in &list.rows {
+        let plan = if row.assumed_tier {
+            format!("{} (assumed tier)", row.plan)
+        } else {
+            row.plan.clone()
+        };
+        let per_dollar = row
+            .worth_per_dollar
+            .map_or_else(|| "-".to_string(), |value| format!("{value:.2}"));
+        out.push_str(&format!(
+            "{:<24} {:<26} {:<9} {:>10.0}   {:>6.0}-{:<6.0}   {:>12.0}   {:>8.0}   {:>6}  {:>3}\n",
+            row.account_id,
+            plan,
+            row.state,
+            row.k_usd,
+            row.k_interval_90_usd.0,
+            row.k_interval_90_usd.1,
+            row.worth_month_usd,
+            row.plan_price_usd_month,
+            per_dollar,
+            row.observations,
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -396,5 +460,50 @@ mod tests {
         assert!(spec.contains("(default 120,\n                                1-3600)"));
         assert_eq!(defaults["limit"], "1000");
         assert!(spec.contains("(1-5000, default 1000)"));
+    }
+
+    #[test]
+    fn plan_worth_is_the_account_position_verb_with_json() {
+        let parsed = parse(&["plan-worth", "--json"]);
+        assert_eq!(parsed.account.as_deref(), Some(PLAN_WORTH_VERB));
+        assert!(parsed.json);
+        assert!(!parse(&["claude:work"]).json);
+    }
+
+    #[test]
+    fn plan_worth_table_marks_the_assumed_tier_and_says_when_no_plan_is_priced() {
+        use ah_rest_server::account_limits::plan_worth::{PlanWorthList, PlanWorthRow};
+        let empty = PlanWorthList {
+            now_ms: NOW_MS,
+            rows: Vec::new(),
+        };
+        assert!(plan_worth_table(&empty).contains("no priced plan"));
+
+        let row = |assumed_tier: bool| PlanWorthRow {
+            account_id: "claude:work".into(),
+            plan: "claude-max".into(),
+            assumed_tier,
+            model_class: "opus".into(),
+            window: "weekly".into(),
+            plan_price_usd_month: 100.0,
+            k_usd: 775.0,
+            k_interval_90_usd: (520.0, 1316.0),
+            state: "prior".into(),
+            observations: 0,
+            worth_month_usd: 775.0 * 30.45 / 7.0,
+            worth_per_dollar: Some(33.7),
+        };
+        let assumed = plan_worth_table(&PlanWorthList {
+            now_ms: NOW_MS,
+            rows: vec![row(true)],
+        });
+        assert!(assumed.contains("claude-max (assumed tier)"), "{assumed}");
+        assert!(assumed.contains("prior"), "{assumed}");
+        assert!(assumed.contains("33.70"), "{assumed}");
+        let stated = plan_worth_table(&PlanWorthList {
+            now_ms: NOW_MS,
+            rows: vec![row(false)],
+        });
+        assert!(!stated.contains("assumed tier"), "{stated}");
     }
 }
