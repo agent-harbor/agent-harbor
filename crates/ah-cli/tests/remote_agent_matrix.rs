@@ -169,6 +169,24 @@
 //!     that cell's ignore reason.
 //!   * **opencode-local** SIGILLs (CPU baseline).
 //!
+//! **macOS trust path for goose and codex (SRS-AREQ4).** Both verify TLS with
+//! a verifier that does not read `SSL_CERT_FILE` on macOS, so the per-session
+//! capture CA reaches each through the agent's own CA-file variable:
+//! `GOOSE_CA_CERT_PATH` for goose (decision Q53) and `CODEX_CA_CERTIFICATE`
+//! for codex. The PRODUCTION capture wrapper sets them
+//! (`llm_api_proxy::trust_env::TrustEnvFlags::for_agent`, which an `--agent
+//! acp` launch applies for the agent its `--acp-agent-cmd` names); this file
+//! deliberately does not (`agent_ca_injection_env`), so a passing goose or
+//! codex cell proves the production trust path. The connect redirect carries
+//! both to the capture; no `SecTrust` hook and no login-keychain item is
+//! involved.
+//!
+//! **Mocks.** The only mock in the real-agent cells is the model: the
+//! scripted `llm-api-proxy test-server` backend the capture routes the
+//! agents' provider requests to. A real provider cannot be called from a test
+//! (no credentials, nondeterministic output, cost), and the cells exist to
+//! prove the launch, capture, SSH and routing path, which all run for real.
+//!
 //! **Why the native-TUI cells use a mock agent.** The native-TUI cells
 //! (`remote_agent_matrix_native_tui_*`) need an agent that makes a model turn
 //! through the capture and runs the declared command itself, deterministically
@@ -187,7 +205,13 @@
 //! A real-agent cell runs only when its agent, in its launch shape, has been
 //! shown hermetic on this OS (no developer agent state read, no real provider
 //! reached; `real_agent_launch_is_hermetic`), and then with a throwaway home on
-//! both the local and the remote side (`hermetic_agent_home_env`). Every other
+//! both the local and the remote side (`hermetic_agent_home_env`; the agent's
+//! own `HOME` is a per-cell temporary directory too, and the developer's
+//! agent-home variables and provider endpoint variables are removed from what
+//! the chain inherits, `apply_isolated_home`). Every capture chain refuses a
+//! connect its redirect does not cover (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`,
+//! `request_capture_process_env`), and the socket watcher fails the cell on
+//! any non-loopback socket. Every other
 //! real-agent cell is a tracked `ci_skip_tracker` skip citing
 //! `REAL_AGENT_HERMETICITY_ISSUE`. Otherwise a cell is skipped only when the
 //! agent binary is genuinely absent on this host (real `which`-based
@@ -1582,25 +1606,27 @@ fn request_capture_process_env(
 /// `ah agent start --agent-flags`): points the agent's TLS trust at the
 /// per-session MITM CA so it accepts the loopback MITM leaf while dialing its
 /// REAL provider host. Belt-and-suspenders alongside the `raw-tls-mitm-launch`
-/// `--inject-*-ca` the launcher performs (which the generic ACP launch does not
-/// specialize per agent). All values are whitespace-free (safe as `--agent-flags`
-/// tokens).
-fn agent_ca_injection_env(agent: AgentType, out_dir: &Path) -> Vec<(String, String)> {
+/// `--inject-*-ca` the launcher performs, for the generic variables only: the
+/// agent-specific ones (`CODEX_CA_CERTIFICATE`, `GOOSE_CA_CERT_PATH`) are left
+/// to the production launcher, which sets them for the agent an ACP launch
+/// names (SRS-AREQ4), so a cell that passes proves production sets them. All
+/// values are whitespace-free (safe as `--agent-flags` tokens).
+fn agent_ca_injection_env(out_dir: &Path) -> Vec<(String, String)> {
     let ca = capture_ca_pem(out_dir).to_string_lossy().into_owned();
     let bundle = capture_ca_bundle(out_dir).to_string_lossy().into_owned();
-    let mut env: Vec<(String, String)> = Vec::new();
-    // Node clients (opencode, qwen, gemini, copilot, claude-code CLI) read
-    // NODE_EXTRA_CA_CERTS.
-    env.push(("NODE_EXTRA_CA_CERTS".into(), ca.clone()));
-    // Rust/Go/curl clients read SSL_CERT_FILE / CURL_CA_BUNDLE. Use the augmented
-    // bundle so system roots remain trusted too.
-    env.push(("SSL_CERT_FILE".into(), bundle.clone()));
-    env.push(("CURL_CA_BUNDLE".into(), bundle));
-    // Codex additionally honors CODEX_CA_CERTIFICATE.
-    if matches!(agent, AgentType::Codex) {
-        env.push(("CODEX_CA_CERTIFICATE".into(), ca));
-    }
-    env
+    // Not `CODEX_CA_CERTIFICATE` or `GOOSE_CA_CERT_PATH`: the only variables
+    // codex's and goose's macOS verifiers honour come from the production
+    // capture wrapper (`TrustEnvFlags::for_agent`), and a cell must fail if it
+    // stops setting them.
+    vec![
+        // Node clients (opencode, qwen, gemini, copilot, claude-code CLI) read
+        // NODE_EXTRA_CA_CERTS.
+        ("NODE_EXTRA_CA_CERTS".into(), ca),
+        // Rust/Go/curl clients read SSL_CERT_FILE / CURL_CA_BUNDLE. Use the
+        // augmented bundle so system roots remain trusted too.
+        ("SSL_CERT_FILE".into(), bundle.clone()),
+        ("CURL_CA_BUNDLE".into(), bundle),
+    ]
 }
 
 /// Build the `--acp-agent-cmd` string that launches the REAL agent targeting its
@@ -1747,11 +1773,11 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Goose => {
-            // Goose dials its REAL OpenAI host (OPENAI_HOST defaults to
-            // https://api.openai.com); the shim redirects the connect.
+            // Goose dials its REAL OpenAI host: `OPENAI_HOST` is left unset, so
+            // goose uses its default `https://api.openai.com` (SRS-AREQ1: no
+            // provider host or base-URL variable in the agent's environment).
             env.push(("GOOSE_PROVIDER".into(), "openai".into()));
             env.push(("GOOSE_MODEL".into(), "gpt-4o".into()));
-            env.push(("OPENAI_HOST".into(), "https://api.openai.com".into()));
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
             // GOOSE_MODE governs goose's tool-approval behaviour. The default marker
@@ -1946,7 +1972,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
 
     // Process-scoped CA injection so the agent trusts the loopback MITM leaf
     // while dialing its REAL provider host (see `agent_ca_injection_env`).
-    env.extend(agent_ca_injection_env(agent, out_dir));
+    env.extend(agent_ca_injection_env(out_dir));
 
     // Bare `<bin> <acp-args…> <extra-args…>` — NO `env` wrapper (see the doc
     // comment). The provider env is returned separately for `--agent-flags`.
@@ -2247,10 +2273,13 @@ enum RealAgentLaunch {
 
 /// Whether `agent` launched as `launch` has been shown hermetic on this OS.
 ///
-/// Only macOS has evidence (2026-11-08, m3, the issue's "State after the fix"
-/// table): the grok ACP cell and the cursor ACP consent cell made no
-/// non-loopback connection and read no developer agent directory under a
-/// Seatbelt profile that denied both. Nothing has been shown on Linux, where
+/// Only macOS has evidence (m3, recorded in the issue). 2026-11-08: the grok
+/// ACP cell and the cursor ACP consent cell made no non-loopback connection
+/// and read no developer agent directory under a Seatbelt profile that denied
+/// both. 2026-11-17 (SRS-AREQ4): the goose and codex ACP cells, with the
+/// fail-closed connect redirect on, redirected every connect they made to the
+/// capture (none refused, none outside it) and the socket watcher saw no
+/// non-loopback socket on their process trees. Nothing has been shown on Linux, where
 /// the capture redirect works differently (`LD_PRELOAD` connect redirect, and
 /// proxy variables for the static grok), so every cell skips there until it is.
 /// Extend this list only with the same kind of evidence, recorded in the issue.
@@ -2258,7 +2287,10 @@ fn real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) -> b
     cfg!(target_os = "macos")
         && matches!(
             (agent, launch),
-            (AgentType::Grok, RealAgentLaunch::Acp) | (AgentType::CursorCli, RealAgentLaunch::Acp)
+            (AgentType::Grok, RealAgentLaunch::Acp)
+                | (AgentType::CursorCli, RealAgentLaunch::Acp)
+                | (AgentType::Goose, RealAgentLaunch::Acp)
+                | (AgentType::Codex, RealAgentLaunch::Acp)
         )
 }
 
@@ -2347,9 +2379,18 @@ fn hermetic_agent_home_env(root: &Path) -> anyhow::Result<Vec<(String, String)>>
 
 /// Give `cmd` (the local `ah agent record` of a real-agent cell) the throwaway
 /// home: set `isolated_home_env` and drop [`DEVELOPER_AGENT_HOME_OVERRIDES`].
+/// It also drops every provider endpoint variable the developer's environment
+/// carries ([`is_provider_endpoint_variable`]), so none reaches the agent
+/// through inheritance (SRS-AREQ1); the cell's own agent environment is
+/// checked separately ([`provider_endpoint_override`]).
 fn apply_isolated_home(cmd: &mut Command, isolated_home_env: &[(String, String)]) {
     for key in DEVELOPER_AGENT_HOME_OVERRIDES {
         cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_provider_endpoint_variable) {
+            cmd.env_remove(&key);
+        }
     }
     cmd.envs(isolated_home_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 }
@@ -2387,7 +2428,10 @@ fn only_launches_shown_hermetic_run_real_agents() {
         for launch in [RealAgentLaunch::Acp, RealAgentLaunch::NativeTui] {
             let expected = cfg!(target_os = "macos")
                 && launch == RealAgentLaunch::Acp
-                && matches!(agent, AgentType::Grok | AgentType::CursorCli);
+                && matches!(
+                    agent,
+                    AgentType::Grok | AgentType::CursorCli | AgentType::Goose | AgentType::Codex
+                );
             assert_eq!(
                 real_agent_launch_is_hermetic(agent, launch),
                 expected,
@@ -2484,6 +2528,10 @@ fn run_real_agent_recorded(
         session_id,
         force_goose_gate,
     );
+    // SRS-AREQ1: no provider base-URL or host override reaches the agent.
+    if let Some((key, value)) = provider_endpoint_override(&provider_env) {
+        anyhow::bail!("{agent:?}: the agent environment overrides its provider: {key}={value}");
+    }
 
     // Pre-create the isolated ACP HOME the production launch will spawn the agent
     // with. `ah agent start --agent acp --home-isolation isolated` computes the
@@ -2871,6 +2919,175 @@ struct RealAgentOutcome {
     /// A real ACP permission request with Cursor's one-shot allow option was
     /// observed in the recording before the marker was produced.
     permission_request_observed: bool,
+    /// `captures.ndjson` of the capture wrapper's out-dir: one line per HTTP
+    /// exchange the MITM terminated (SRS-AREQ1's "model requests in the
+    /// capture log").
+    capture_log: String,
+    /// The port of the scripted scenario backend the capture routed to.
+    backend_port: u16,
+}
+
+/// Assert SRS-AREQ1's capture evidence for a real-agent cell: the capture log
+/// holds at least one request the agent made to one of its REAL provider hosts
+/// ([`capture_route_hosts`], not a base-URL override), answered with `200` by
+/// the scripted backend on `outcome.backend_port`.
+fn assert_capture_holds_model_requests(agent: AgentType, outcome: &RealAgentOutcome) {
+    let backend = format!("http://127.0.0.1:{}/", outcome.backend_port);
+    let hosts = capture_route_hosts(agent);
+    let answered = outcome
+        .capture_log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| {
+            entry["origin_host"]
+                .as_str()
+                .is_some_and(|host| hosts.contains(&host) && !capture_host_is_forward_only(host))
+                && entry["status"] == 200
+                && entry["upstream_url"].as_str().is_some_and(|url| url.starts_with(&backend))
+        })
+        .count();
+    assert!(
+        answered >= 1,
+        "{agent:?}: the capture log must hold the agent's model requests to its real provider \
+         host ({hosts:?}), answered by the scripted backend {backend}; got:\n{}",
+        outcome.capture_log
+    );
+}
+
+/// The first variable in `env` that would point an agent at a provider
+/// endpoint of the test's choosing ([`is_provider_endpoint_variable`]).
+/// SRS-AREQ1 forbids them in a real-agent cell: the agent dials its real
+/// provider host and the capture takes the connection, so a cell passes only
+/// through the production capture path.
+fn provider_endpoint_override(env: &[(String, String)]) -> Option<&(String, String)> {
+    env.iter().find(|(key, _)| is_provider_endpoint_variable(key))
+}
+
+/// Whether `key` names a provider endpoint: a base URL, API base or path, API
+/// URL, host or endpoint (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
+/// `OPENAI_API_BASE`, `OPENAI_BASE_PATH`, `COPILOT_API_URL`, `OPENAI_HOST`,
+/// `GH_HOST`, `CURSOR_API_ENDPOINT`, `CODE_ASSIST_ENDPOINT`, …), the
+/// spellings the agents' own routing variables use
+/// (`crates/ah-cli/src/agent/remote_llm_proxy.rs`, the `*_REMOTE_ROUTING_REMOVALS`
+/// lists). Agent Harbor's own variables (an `AH_` component, such as
+/// `AH_REST_BASE_URL`) name its services, not a provider, and are excluded.
+fn is_provider_endpoint_variable(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    if key.starts_with("AH_") || key.contains("_AH_") {
+        return false;
+    }
+    [
+        "_BASE_URL",
+        "_API_BASE",
+        "_BASE_PATH",
+        "_API_URL",
+        "_HOST",
+        "_ENDPOINT",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+#[test]
+fn real_agent_provider_env_carries_no_endpoint_override() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("capture");
+    for agent in AgentType::real_agents() {
+        let home = tmp.path().join(format!("{agent:?}"));
+        std::fs::create_dir_all(&home).expect("create agent home");
+        let (_cmd, env) = real_agent_acp_cmd(
+            agent,
+            Path::new("/nonexistent/agent"),
+            &out_dir,
+            &home,
+            "session",
+            false,
+        );
+        assert_eq!(
+            provider_endpoint_override(&env),
+            None,
+            "{agent:?}: the agent environment must not override its provider endpoint"
+        );
+    }
+    let overridden = [(
+        "OPENAI_HOST".to_string(),
+        "https://example.test".to_string(),
+    )];
+    assert_eq!(
+        provider_endpoint_override(&overridden),
+        Some(&overridden[0])
+    );
+    // Every provider routing variable the remote-proxy launches remove is
+    // caught, whatever its spelling.
+    for key in [
+        "OPENAI_BASE_URL",
+        "openai_base_url",
+        "OPENAI_API_BASE",
+        "OPENAI_BASE_PATH",
+        "OPENAI_HOST",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        "CODE_ASSIST_ENDPOINT",
+        "CURSOR_API_ENDPOINT",
+        "CURSOR_API_BASE_URL",
+        "DASHSCOPE_PROXY_BASE_URL",
+        "COPILOT_API_URL",
+        "COPILOT_PROVIDER_BASE_URL",
+        "COPILOT_GH_HOST",
+        "GH_HOST",
+        "CODEX_API_BASE",
+        "GROK_API_BASE_URL",
+    ] {
+        assert!(is_provider_endpoint_variable(key), "{key}");
+    }
+    // Credentials, homes, models, CA files and Agent Harbor's own service
+    // addresses are not endpoints.
+    for key in [
+        "CODEX_HOME",
+        "HOME",
+        "OPENAI_API_KEY",
+        "GOOSE_PROVIDER",
+        "GOOSE_MODEL",
+        "SSL_CERT_FILE",
+        "GOOSE_CA_CERT_PATH",
+        "CODEX_CA_CERTIFICATE",
+        "OPENCODE_CONFIG",
+        "AH_REST_BASE_URL",
+        "AH_REST_HOST",
+        "GEMINI_CLI_AH_NOTIFICATION_ENDPOINT",
+        "HOSTNAME",
+    ] {
+        assert!(!is_provider_endpoint_variable(key), "{key}");
+    }
+}
+
+/// SRS-AREQ4: the test never hands an agent its agent-specific CA variable,
+/// so the goose and codex cells pass only if the production capture wrapper
+/// sets it (`ah_cli::agent_launchers::request_capture_trust_flags`, unit-tested
+/// there).
+#[test]
+fn agent_specific_ca_variables_come_from_production_not_the_test() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("capture");
+    for agent in AgentType::real_agents() {
+        let home = tmp.path().join(format!("{agent:?}"));
+        std::fs::create_dir_all(&home).expect("create agent home");
+        let (_cmd, env) = real_agent_acp_cmd(
+            agent,
+            Path::new("/nonexistent/agent"),
+            &out_dir,
+            &home,
+            "session",
+            false,
+        );
+        for key in ["CODEX_CA_CERTIFICATE", "GOOSE_CA_CERT_PATH"] {
+            assert!(
+                !env.iter().any(|(k, _)| k == key),
+                "{agent:?}: the test must not set {key}: {env:?}"
+            );
+        }
+    }
 }
 
 const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
@@ -3618,6 +3835,10 @@ async fn run_real_agent_cell_inner(
     }
     let remote_marker_bytes =
         remote_marker_result.expect("remote marker is probed when no local leak was captured")?;
+    // The out-dir `run_real_agent_recorded` gave the capture wrapper (the path
+    // is a function of the session id and this process).
+    let capture_log = std::fs::read_to_string(capture_out_dir(&session_id).join("captures.ndjson"))
+        .unwrap_or_default();
 
     Ok(RealAgentOutcome {
         recording_sig,
@@ -3625,6 +3846,8 @@ async fn run_real_agent_cell_inner(
         remote_marker_bytes,
         exec_nonce,
         permission_request_observed,
+        capture_log,
+        backend_port: proxy_port,
     })
 }
 
@@ -3686,6 +3909,8 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
         !outcome.recording_sig.trim().is_empty(),
         "{agent:?}: recording must be non-empty"
     );
+    // SRS-AREQ1: the model turn went through the production capture.
+    assert_capture_holds_model_requests(agent, &outcome);
 }
 
 /// `remote_agent_matrix_claude_real_agent_over_ssh` (M12 / Layer 3): the REAL
@@ -4426,6 +4651,7 @@ async fn e2e_goose_consent_round_trip() {
             !outcome.recording_sig.trim().is_empty(),
             "goose: the recording must be non-empty for a genuine round-trip"
         );
+        assert_capture_holds_model_requests(AgentType::Goose, &outcome);
         return;
     }
 
@@ -5065,6 +5291,9 @@ async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
         !outcome.recording_sig.trim().is_empty(),
         "codex recording must be non-empty"
     );
+    // SRS-AREQ1/SRS-AREQ4: codex's model requests went to api.openai.com
+    // through the capture.
+    assert_capture_holds_model_requests(AgentType::Codex, &outcome);
 }
 
 /// `remote_agent_matrix_codex_native_exec_routing_is_decisive` (M12 /
@@ -5294,7 +5523,7 @@ fn run_native_tui_recorded(
     let agent_flags = interpose_env
         .iter()
         .cloned()
-        .chain(agent_ca_injection_env(AgentType::Codex, out_dir))
+        .chain(agent_ca_injection_env(out_dir))
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(" ");
@@ -5896,7 +6125,7 @@ fn native_agent_provider_env(
     }
     // Process-scoped CA injection so the native agent trusts the loopback MITM
     // leaf while dialing its REAL provider host.
-    env.extend(agent_ca_injection_env(agent, out_dir));
+    env.extend(agent_ca_injection_env(out_dir));
     env
 }
 
