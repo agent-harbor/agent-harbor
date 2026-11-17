@@ -57,9 +57,17 @@ at once, because the limit will not clear within the run: exit 5
 (EXIT_PROVIDER_LIMIT), printing the provider's reset time when it gave one,
 and writing no export. The warm-up is checked the same way, right after each
 brain starts, so a limit already hit stops the bench before its first
-measured turn. Exit codes: 0 done, 2 another bench holds the lock, 3 the
-hosts did not become ready (or m1-mini's memory pressure turned critical),
-4 a run was rejected --attempts times, 5 the provider's usage limit.
+measured turn. A turn or warm-up the provider refused for the account
+itself (brain.account_refusal: the adapter's errorKind
+"authentication_failed", "oauth_org_not_allowed" or "billing_error", or the
+organization's "Your organization has disabled Claude subscription access
+for Claude Code" notice; seen 2026-11-17, when the account Agent Harbor
+chose was refused by its organization) is the same kind of failure: the run
+is rejected and the bench stops with exit 6 (EXIT_ACCOUNT_REFUSED), writing
+no export, since no retry on that account clears it. Exit codes: 0 done, 2
+another bench holds the lock, 3 the hosts did not become ready (or
+m1-mini's memory pressure turned critical), 4 a run was rejected --attempts
+times, 5 the provider's usage limit, 6 the provider refused the account.
 
 With --cloud gemini (VMP-M11, Q2, decided 2026-11-17 by Zahary Karadjov:
 the brain's answer spoken on the cloud path) the conversation's talker is
@@ -96,7 +104,7 @@ HERE = Path(__file__).resolve().parent
 BRAIN_RUN = HERE.parent / "brain" / "run.sh"
 sys.path.insert(0, str(HERE.parent / "brain"))
 sys.path.insert(0, str(bench.CONDUCTOR))
-from brain import head_branch, usage_limit  # noqa: E402  (the brain's reading of a branch and of a limit refusal)
+from brain import head_branch, turn_refusal, usage_limit  # noqa: E402,F401  (the brain's reading of a branch and of a refusal)
 from transcripts import normalize  # noqa: E402
 SCHEMA = "voice-poc.latency.brain.v1"
 
@@ -113,6 +121,9 @@ WORKSPACE = Path.home() / "ah" / "dev"
 # The bench's exit when the provider refused a turn for its usage limit
 # (bench_runs); 2-4 are taken (main, bench_runs).
 EXIT_PROVIDER_LIMIT = 5
+# The bench's exit when the provider refused the brain's account
+# (brain.account_refusal): it does not clear by waiting.
+EXIT_ACCOUNT_REFUSED = 6
 
 
 def expected_answer(utt, workspace):
@@ -257,14 +268,15 @@ def stop_brain(proc):
 
 def fetch_trace(url, part="requests"):
     """GET /v1/brain/trace: its "requests" (each request's trace) or its
-    "warmup" (the warm-up turn's outcome, with brain.usage_limit's "limit")."""
+    "warmup" (the warm-up turn's outcome, with brain.turn_refusal's "limit")."""
     with urllib.request.urlopen(url + "/v1/brain/trace", timeout=30) as r:
         return json.loads(r.read()).get(part)
 
 
 def run_limit(trace, requests=()):
-    """The provider's usage-limit refusal among a run's brain requests, or
-    None (brain.usage_limit). From the brain's trace when it has one: the
+    """The provider's refusal among a run's brain requests, or None
+    (brain.turn_refusal: the usage limit, or the account). From the brain's
+    trace when it has one: the
     turn's reply text and its ACP error (message and errorKind); otherwise,
     and for a request missing from it, from the note the conductor got."""
     traced = set()
@@ -272,18 +284,27 @@ def run_limit(trace, requests=()):
         traced.add(t.get("id"))
         result = next((e for e in reversed(((t.get("turn") or {}).get("trace")) or [])
                        if e.get("what") == "prompt_result"), {})
-        found = usage_limit(t.get("raw") or t.get("note"), result.get("error_kind"), result.get("error"))
+        found = turn_refusal(t.get("raw") or t.get("note"), result.get("error_kind"), result.get("error"))
         if found:
             return dict(found, request=t.get("id"))
     for r in requests or []:
         if r.get("id") not in traced:
-            found = usage_limit(r.get("note"))
+            found = turn_refusal(r.get("note"))
             if found:
                 return dict(found, request=r.get("id"))
     return None
 
 
+def is_account_refusal(limit):
+    """Whether a refusal (run_limit, a record's "limit") is of the account;
+    one recorded before refusals had a kind is a usage limit."""
+    return (limit or {}).get("kind") == "account"
+
+
 def limit_reason(limit):
+    if is_account_refusal(limit):
+        return (f"the provider refused the brain's account ({limit.get('error_kind') or 'its notice'}): "
+                f"{limit['message']!r}")
     resets = f", resets {limit['resets']}" if limit.get("resets") else ""
     return f"the provider refused the brain's turn for its usage limit{resets}: {limit['message']!r}"
 
@@ -328,14 +349,16 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
         proc = None
     if proc is not None:
         # The warm-up turn is part of the brain's start: refused for the
-        # provider's usage limit, the run is not measured at all.
+        # provider's usage limit or for the account, the run is not measured
+        # at all.
         try:
             record["warmup"] = fetch_trace(url, "warmup")
             warm_limit = (record["warmup"] or {}).get("limit")
         except OSError as e:
             record["warmup_error"] = str(e)
         if warm_limit:
-            record["rc"] = "provider usage limit at the warm-up"
+            record["rc"] = ("account refused at the warm-up" if is_account_refusal(warm_limit)
+                            else "provider usage limit at the warm-up")
             stop_brain(proc)
             proc = None
     if proc is not None:
@@ -452,9 +475,10 @@ def measure(data, trace, expected):
 
 def accepted_runs(out, stamp):
     """name -> report of every accepted run of `stamp`. A run the bench
-    accepted although the provider refused its turn for its usage limit (a
-    bench before EXIT_PROVIDER_LIMIT accepted those) is not one: resuming
-    the stamp runs it again."""
+    accepted although the provider refused its turn, for its usage limit or
+    for the account (a bench before EXIT_PROVIDER_LIMIT accepted the first,
+    one before EXIT_ACCOUNT_REFUSED the second), is not one: resuming the
+    stamp runs it again."""
     found = {}
     for path in sorted((out / "runs").glob(f"{stamp}-brain-*.json")):
         data = json.loads(path.read_text())
@@ -518,9 +542,16 @@ def bench_runs(args):
             limit = data["bench"].get("limit")
             if limit:
                 # Rejected (measurement_reasons), and not worth another
-                # attempt or another run: the limit holds until it resets.
+                # attempt or another run: the limit holds until it resets,
+                # and an account refusal until another account is used.
                 reject(args.out, name, attempt)
                 print(f"  rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
+                if is_account_refusal(limit):
+                    print(f"STOPPED: the provider refused the brain's account ({limit['request']}, "
+                          f"{limit.get('error_kind') or 'its notice'}): {limit['message']!r}. Not an unanswered "
+                          f"result: the run failed. Rerun on an account the provider accepts "
+                          f"(exit {EXIT_ACCOUNT_REFUSED}).", flush=True)
+                    return EXIT_ACCOUNT_REFUSED
                 print(f"STOPPED: the provider's usage limit ({limit['request']}): {limit['message']!r}; "
                       f"{'resets ' + limit['resets'] if limit.get('resets') else 'no reset time given'}. "
                       f"Rerun when it has reset (exit {EXIT_PROVIDER_LIMIT}).", flush=True)
@@ -628,7 +659,8 @@ def export(args, stem):
     for path in sorted((args.out / "runs" / "rejected").glob(f"{args.stamp}-brain-*.json")):
         rejected.append(run_line(path.stem, json.loads(path.read_text())))
     # A run accepted by a bench that did not yet recognise the provider's
-    # usage-limit refusal counts as rejected (run_limit), as on a resume.
+    # refusal (its usage limit, or the account) counts as rejected
+    # (run_limit), as on a resume.
     for r in runs:
         limit = r["accepted"] and run_limit(r["brain_trace"], r["brain_requests"])
         if limit:
@@ -849,6 +881,11 @@ def main():
         if args.export:
             print(f"not exported: the bench stopped on the provider's usage limit; resume with the same --stamp "
                   "once it has reset", flush=True)
+        return rc
+    if rc == EXIT_ACCOUNT_REFUSED:
+        if args.export:
+            print("not exported: the bench stopped because the provider refused the brain's account; resume with "
+                  "the same --stamp on an account it accepts", flush=True)
         return rc
     if args.export:
         print("exported", *export(args, args.export))

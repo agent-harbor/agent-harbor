@@ -30,9 +30,10 @@ It fails (exit 1, one line per problem) unless:
   facts;
 - every answering turn has model telemetry, and its model, tool, hook and
   other times add up to its wall time;
-- no run's brain turn is a provider usage-limit refusal
-  (brain_bench.run_limit, by way of brain_bench.measurement_reasons): such a
-  run failed outright, it is not an unanswered result;
+- no run's brain turn is a provider refusal, for its usage limit or for
+  the account (brain_bench.run_limit, by way of
+  brain_bench.measurement_reasons): such a run failed outright, it is not
+  an unanswered result;
 - an export whose brain route (brain_bench.brain_route) is
   brain_bench.AH_ACP_ROUTE, Agent Harbor's ACP server, records how: the
   brain agent argv (`brain_agent_argv`, carrying --ah-acp-server, and every
