@@ -11,6 +11,8 @@ import type {
   ContextBodyUnavailableReason,
   ContextBreakdownErrorCode,
   ContextBreakdownRefusal,
+  SpendApprovalErrorCode,
+  SpendNextApprover,
 } from './types.js';
 
 // =============================================================================
@@ -59,6 +61,50 @@ export function readContextBreakdownRefusal(error: unknown): ContextBreakdownRef
   if (latest !== undefined) refusal.latestRequestId = latest;
   const retry = body['retryAfterSeconds'];
   if (typeof retry === 'number' && Number.isFinite(retry)) refusal.retryAfterSeconds = retry;
+  return refusal;
+}
+
+/**
+ * A refused budget approval as the client reads it
+ * (`POST /api/v1/sessions/{id}/approve-budget` and
+ * `POST /api/v1/tasks/{taskId}/approve-budget`; specs/Spend-Circuit-Breakers.md
+ * § "Authority Check and Audit Trail"): the HTTP status, and from the body
+ * (`SpendApprovalErrorBody`) its `error` code, `detail` and the
+ * `nextApprover` to ask. An error that is not an `ApiClientError` (the
+ * request never got an answer) is status `0` with no code.
+ */
+export interface SpendApprovalRefusal {
+  status: number;
+  code?: SpendApprovalErrorCode;
+  detail?: string;
+  nextApprover?: SpendNextApprover;
+}
+
+/** Reads a budget approval's refusal from `error` ({@link SpendApprovalRefusal}). */
+export function readSpendApprovalRefusal(error: unknown): SpendApprovalRefusal {
+  if (!(error instanceof ApiClientError)) return { status: 0 };
+  // The refusal body is `{ error, detail, nextApprover? }`, not Problem+JSON;
+  // `fromResponse` keeps the parsed body, whose members are checked here
+  // before they are trusted.
+  const body = (error.apiError ?? {}) as unknown as Record<string, unknown>;
+  const refusal: SpendApprovalRefusal = { status: error.status };
+  const code = body['error'];
+  if (typeof code === 'string' && code !== '') refusal.code = code;
+  const detail = body['detail'];
+  if (typeof detail === 'string' && detail !== '') refusal.detail = detail;
+  const next = body['nextApprover'];
+  if (next && typeof next === 'object') {
+    const role = (next as Record<string, unknown>)['role'];
+    const people = (next as Record<string, unknown>)['people'];
+    if (typeof role === 'string') {
+      refusal.nextApprover = {
+        role,
+        people: Array.isArray(people)
+          ? people.filter((person): person is string => typeof person === 'string')
+          : [],
+      };
+    }
+  }
   return refusal;
 }
 

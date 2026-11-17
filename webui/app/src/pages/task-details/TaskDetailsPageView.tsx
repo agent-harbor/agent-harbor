@@ -26,6 +26,7 @@ import { ModifiedFiles } from '../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
+import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
@@ -819,6 +820,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               active={active()}
             />
           )}
+        </Show>
+
+        {/* Spend Circuit-Breakers M5: a session paused by budget shows its
+            banner, breakdown, cache countdown and approval actions. */}
+        <Show when={focusedSessionStatus() === 'paused_by_budget' && focusedSessionId()} keyed>
+          {sessionId => <SessionBudgetPause sessionId={sessionId} />}
         </Show>
 
         {/* Semantic search panel overlay */}

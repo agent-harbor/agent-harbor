@@ -31,7 +31,17 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
-import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
+import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  InboxItem,
+  SessionPriority,
+} from '@agent-harbor/rest-client';
+import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
+import {
+  approvalTarget,
+  budgetItemFor,
+} from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
 import {
   InboxNavigator,
   type InboxDegradedServer,
@@ -76,6 +86,21 @@ export interface InboxContextValue {
   setPriority: (sessionId: string, priority: SessionPriority) => Promise<SessionPriority>;
   /** Re-read the order now. */
   refresh: () => void;
+  /**
+   * The `budget_approval_required` item holding `sessionId`'s budget pause:
+   * its own, or the campaign's item it is a sibling in.
+   */
+  budgetItemFor: (sessionId: string) => InboxItem | null;
+  /**
+   * Approve a budget top-up for `sessionId`'s pause and resume every session
+   * paused on it (specs/Spend-Circuit-Breakers.md § "Authority Check and
+   * Audit Trail"), then re-read the order and the session list. A refusal
+   * rejects with the client's error (`readSpendApprovalRefusal` reads it).
+   */
+  approveBudget: (
+    sessionId: string,
+    request: ApproveBudgetRequest,
+  ) => Promise<ApproveBudgetResponse>;
 }
 
 export const InboxContext = createContext<InboxContextValue>();
@@ -336,6 +361,46 @@ export function InboxProvider(props: { children: JSX.Element }) {
       return session.priority ?? priority;
     },
     refresh,
+    budgetItemFor: sessionId => read(() => budgetItemFor(navigator.items(), sessionId) ?? null),
+    approveBudget: async (sessionId, request) => {
+      const item = budgetItemFor(navigator.items(), sessionId);
+      const target = approvalTarget(item, sessionId);
+      const done = () => {
+        sessions?.requestSessionsRefresh();
+        refresh();
+      };
+      try {
+        // A campaign's pause of several sessions is approved on the campaign
+        // (`POST /tasks/{taskId}/approve-budget`), which resumes them all.
+        const response =
+          target.kind === 'task'
+            ? await apiClient.approveTaskBudget(target.taskId, request, currentRequestScope())
+            : await apiClient.approveSessionBudget(
+                target.sessionId,
+                request,
+                currentRequestScope(),
+              );
+        done();
+        return response;
+      } catch (error) {
+        // The campaign's sessions stand on more than one ceiling: this
+        // session's pause is still approvable on its own, which resumes the
+        // sessions paused on the same ceiling.
+        if (
+          target.kind === 'task' &&
+          readSpendApprovalRefusal(error).code === 'spend_approval_ambiguous'
+        ) {
+          const response = await apiClient.approveSessionBudget(
+            sessionId,
+            request,
+            currentRequestScope(),
+          );
+          done();
+          return response;
+        }
+        throw error;
+      }
+    },
   };
 
   // The item on screen holds its place with the Manager while the tab is

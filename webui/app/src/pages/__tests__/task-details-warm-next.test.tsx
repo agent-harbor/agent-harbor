@@ -88,6 +88,10 @@ function stubInbox(
     serverNow: () => Date.now(),
     setPriority: async (_id, priority) => priority,
     refresh: () => undefined,
+    budgetItemFor: () => null,
+    approveBudget: async () => {
+      throw new Error('no budget approval in this test');
+    },
     nextSessionId: neighbours.next,
     openingSessionId: neighbours.opening,
     prevSessionId: neighbours.prev,

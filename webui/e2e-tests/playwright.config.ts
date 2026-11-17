@@ -208,6 +208,10 @@ export default defineConfig({
         '**/agent-question-m6-inbox-on-stop.spec.ts',
         // Inbox Prioritization M5: the server's order, Prev / Next, chips.
         '**/inbox-prioritization.spec.ts',
+        // Spend Circuit-Breakers M5: the budget approval card of a session
+        // paused by budget, in the bell's list and on its page, over the
+        // mock's real inbox, spend ledger and approve-budget handler.
+        '**/spend-m5-budget-approval.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
         // Platform-Analytics PM2: commercial (platform-only) Analytics views —
