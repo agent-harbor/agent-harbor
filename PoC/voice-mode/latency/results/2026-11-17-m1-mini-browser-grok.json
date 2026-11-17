@@ -1,0 +1,1122 @@
+{
+ "schema": "voice-poc.latency.browser.v1",
+ "kind": "measurement",
+ "service": "grok",
+ "stamp": "20261117-m1-browser-grok",
+ "repeat": 3,
+ "created": "2026-11-17T03:39:37+0200",
+ "host": "m1-mini",
+ "host_mode": "m1-mini",
+ "max_load": 16.0,
+ "criterion": {
+  "audible_rms_int16": 300,
+  "audible_window_s": 0.02,
+  "microphone_label_prefix": "Fake ",
+  "silent_output_args": [
+   "--mute-audio",
+   "--disable-audio-output"
+  ],
+  "local_reply_min_correlation": 0.8,
+  "stage_tolerance_s": 0.0015
+ },
+ "threshold": {
+  "load_fraction": null,
+  "memory_pressure": null,
+  "feed_lag_max": null,
+  "server_load_fraction": null,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1,
+  "mode": "m1-mini-everyday",
+  "host": "m1-mini",
+  "stop_memory_pressure": "critical"
+ },
+ "utterances": {
+  "smalltalk": "How are you doing today?",
+  "question": "Which branch is the platform repo on?",
+  "long": "I would like you to look at the conductor in the voice mode prototype, find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user."
+ },
+ "local_page": null,
+ "note": "measurement, m1-mini everyday load: runs within guard.EverydayThreshold on the conductor host (m1-mini's load and memory pressure recorded before and after every run, no limit)",
+ "runs": [
+  {
+   "name": "20261117-m1-browser-grok-grok-smalltalk-r1",
+   "service": "grok",
+   "utt": "smalltalk",
+   "repeat": 1,
+   "attempt": 2,
+   "rc": 0,
+   "wall": 20.27,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794879556.066,
+    "loadavg": [
+     7.06,
+     6.35,
+     5.88
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 44,
+    "swap_used_mb": 9078.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794879576.334,
+    "loadavg": [
+     5.86,
+     6.13,
+     5.82
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 9054.2
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794879565.574,
+    "input_onset": 1794879567.057,
+    "true_speech_end": 1794879568.297,
+    "input_last_audible": 1794879568.297,
+    "reply_first_audible": 1794879569.377,
+    "reply_last_audible": 1794879573.597
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.08,
+    "reply_last_audible": 5.3
+   },
+   "reply_audible_s": 4.22,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouHow are you doing today?",
+    "assistant": "GrokDoing well, thanks for asking. It's a quiet hour on your end of the world right now."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 81,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-smalltalk-r1-a2/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-smalltalk-r2",
+   "service": "grok",
+   "utt": "smalltalk",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 21.42,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794877791.456,
+    "loadavg": [
+     8.98,
+     9.9,
+     6.87
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 33,
+    "swap_used_mb": 9313.7
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794877812.881,
+    "loadavg": [
+     7.69,
+     9.55,
+     6.81
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 9289.7
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794877799.483,
+    "input_onset": 1794877800.965,
+    "true_speech_end": 1794877802.205,
+    "input_last_audible": 1794877802.185,
+    "reply_first_audible": 1794877803.525,
+    "reply_last_audible": 1794877808.245
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 1.32,
+    "reply_last_audible": 6.04
+   },
+   "reply_audible_s": 4.72,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouHow are you doing today?",
+    "assistant": "GrokDoing well, thanks for asking. It's a quiet hour — good time for whatever's on your mind."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 86,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-smalltalk-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-smalltalk-r3",
+   "service": "grok",
+   "utt": "smalltalk",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 20.66,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794877813.055,
+    "loadavg": [
+     7.69,
+     9.55,
+     6.81
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 9289.7
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794877833.709,
+    "loadavg": [
+     11.53,
+     10.37,
+     7.17
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 9457.2
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794877820.875,
+    "input_onset": 1794877822.347,
+    "true_speech_end": 1794877823.587,
+    "input_last_audible": 1794877823.587,
+    "reply_first_audible": 1794877824.647,
+    "reply_last_audible": 1794877829.107
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.06,
+    "reply_last_audible": 5.52
+   },
+   "reply_audible_s": 4.46,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouHow are you doing today?",
+    "assistant": "GrokDoing well, thanks for asking. It's still early where you are — anything on your mind?"
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 83,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-smalltalk-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-question-r1",
+   "service": "grok",
+   "utt": "question",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 30.31,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794877834.836,
+    "loadavg": [
+     11.53,
+     10.37,
+     7.17
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 9457.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794877865.145,
+    "loadavg": [
+     9.57,
+     9.99,
+     7.14
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 39,
+    "swap_used_mb": 9688.5
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794877842.31,
+    "input_onset": 1794877843.714,
+    "true_speech_end": 1794877845.934,
+    "input_last_audible": 1794877845.934,
+    "reply_first_audible": 1794877847.514,
+    "reply_last_audible": 1794877860.494
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.58,
+    "reply_last_audible": 14.56
+   },
+   "reply_audible_s": 12.98,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouWhich branch is the platform repo on?",
+    "assistant": "GrokI don't have that repo in front of me,so I can't tell you the branch offhand. If you've got GitHub hooked up for automations, I could at least pull up the repo list to help you spot it — otherwise a quick git branch in the local clone is your fastest bet."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 128,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-question-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-question-r2",
+   "service": "grok",
+   "utt": "question",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 25.38,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794878225.824,
+    "loadavg": [
+     4.23,
+     6.41,
+     6.38
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 43,
+    "swap_used_mb": 9552.4
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794878251.192,
+    "loadavg": [
+     7.27,
+     6.94,
+     6.57
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 49,
+    "swap_used_mb": 10306.4
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794878235.265,
+    "input_onset": 1794878236.729,
+    "true_speech_end": 1794878238.949,
+    "input_last_audible": 1794878238.949,
+    "reply_first_audible": 1794878240.269,
+    "reply_last_audible": 1794878246.229
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.32,
+    "reply_last_audible": 7.28
+   },
+   "reply_audible_s": 5.96,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouWhich branch is the platform repo on?",
+    "assistant": "GrokI don't have that repo in front of me, so I can't see its current branch. Is it on GitHub or somewhere else I could check?"
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 96,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-question-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-question-r3",
+   "service": "grok",
+   "utt": "question",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 40.77,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794879332.767,
+    "loadavg": [
+     8.69,
+     5.38,
+     5.51
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9422.3
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794879373.538,
+    "loadavg": [
+     7.07,
+     5.46,
+     5.54
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 9390.3
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1794879342.935,
+    "input_onset": 1794879344.409,
+    "true_speech_end": 1794879346.629,
+    "input_last_audible": 1794879346.649,
+    "reply_first_audible": 1794879347.809,
+    "reply_last_audible": 1794879368.849
+   },
+   "from_true_end": {
+    "input_last_audible": 0.02,
+    "reply_first_audible": 1.18,
+    "reply_last_audible": 22.22
+   },
+   "reply_audible_s": 21.04,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouWhich branch is the platform repo on?",
+    "assistant": "GrokI don't have that repo in front of me.The only GitHub-related access I found is through Automations,which can list branches but can't read a live checkout. GitHub itself isn't connected on your account, so there's no way for me to check. Easiest fix is git branch --show-current in that repo's directory, or connecting GitHub here if you want me to handle it going forward."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 175,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-question-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-long-r1",
+   "service": "grok",
+   "utt": "long",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 40.18,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794879374.65,
+    "loadavg": [
+     7.07,
+     5.46,
+     5.54
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 9390.3
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794879414.828,
+    "loadavg": [
+     5.59,
+     5.29,
+     5.47
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9294.2
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794879383.455,
+    "input_onset": 1794879384.947,
+    "true_speech_end": 1794879396.427,
+    "input_last_audible": 1794879396.407,
+    "reply_first_audible": 1794879398.067,
+    "reply_last_audible": 1794879410.127
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 1.64,
+    "reply_last_audible": 13.7
+   },
+   "reply_audible_s": 12.06,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouI would like you to look at the conductor in the voice mode prototype. Find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user.",
+    "assistant": "GrokNo bots are set up on your side, so I'll dig into this myself.The connectors only cover automations, nothing for code. If you can paste the conductor file or give me a repo URL, I can read through it right away."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 173,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-long-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-long-r2",
+   "service": "grok",
+   "utt": "long",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 55.26,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794879414.984,
+    "loadavg": [
+     5.59,
+     5.29,
+     5.47
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 9294.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794879470.244,
+    "loadavg": [
+     4.79,
+     5.14,
+     5.41
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 42,
+    "swap_used_mb": 9206.2
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794879423.198,
+    "input_onset": 1794879424.689,
+    "true_speech_end": 1794879436.169,
+    "input_last_audible": 1794879436.149,
+    "reply_first_audible": 1794879437.449,
+    "reply_last_audible": 1794879465.329
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 1.28,
+    "reply_last_audible": 29.16
+   },
+   "reply_audible_s": 27.88,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouI would like you to look at the conductor in the voice mode prototype. Find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user.",
+    "assistant": "GrokNo bots are set up yet, so this is something I'd need to dig into the prototype code for.The connectors I found are only for scheduling automations,not file access. I also scanned the local workspace and the only file present is the Python REPL itself — no prototype code, no conductor module. So I can't see where brain notes get scheduled or what the grace period is.If you paste the conductor's scheduling logic here, or give me a repo URL, I can go straight to that question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 244,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-long-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261117-m1-browser-grok-grok-long-r3",
+   "service": "grok",
+   "utt": "long",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 58.17,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794879470.43,
+    "loadavg": [
+     4.79,
+     5.14,
+     5.41
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 42,
+    "swap_used_mb": 9206.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794879528.594,
+    "loadavg": [
+     8.87,
+     6.54,
+     5.93
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 9110.2
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1794879478.916,
+    "input_onset": 1794879480.388,
+    "true_speech_end": 1794879491.868,
+    "input_last_audible": 1794879491.868,
+    "reply_first_audible": 1794879493.648,
+    "reply_last_audible": 1794879523.708
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 1.78,
+    "reply_last_audible": 31.84
+   },
+   "reply_audible_s": 30.06,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouI would like you to look at the conductor in the voice mode prototype. Find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user.",
+    "assistant": "GrokNo bots are set up yet, so I'll check the workspace files directly.Just one file so far.That's just a Python REPL harness, nothing about a conductor.Trying a name-based search across common project folders.The only project file on this box is that REPL script, so there's no conductor or brain-note scheduler anywhere I can reach. It may live in a repo or branch that isn't mounted here. If you can point me at the right directory or paste the scheduling function, I can tell you straight whether that grace period is load-bearing or just conservative."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 257,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-long-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [],
+   "accepted": true
+  }
+ ],
+ "rejected": [
+  {
+   "name": "20261117-m1-browser-grok-grok-smalltalk-r1",
+   "service": "grok",
+   "utt": "smalltalk",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 13.82,
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794877777.452,
+    "loadavg": [
+     9.96,
+     10.12,
+     6.89
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 42,
+    "swap_used_mb": 9202.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794877791.272,
+    "loadavg": [
+     9.59,
+     10.04,
+     6.9
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 32,
+    "swap_used_mb": 9313.7
+   },
+   "ok": true,
+   "problems": [],
+   "login": "authenticated",
+   "profile_source": {
+    "kind": "managed",
+    "store": "root"
+   },
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1794877786.865,
+    "input_onset": 1794877788.379,
+    "true_speech_end": 1794877789.619,
+    "input_last_audible": 1794877789.619,
+    "reply_first_audible": 1794877788.459,
+    "reply_last_audible": 1794877788.579
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": -1.16,
+    "reply_last_audible": -1.04
+   },
+   "reply_audible_s": 0.12,
+   "reply_match": null,
+   "reply_sources": [
+    "webaudio",
+    "webaudio",
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "YouHow are you doing today?",
+    "assistant": "GrokThinking"
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini)",
+    "observedAt": "2026-11-15"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 50,
+    "host_audio_processes": [
+     "/usr/libexec/avconferenced"
+    ],
+    "args": [
+     "--password-store=basic",
+     "--no-first-run",
+     "--no-default-browser-check",
+     "--use-mock-keychain",
+     "--disable-blink-features=AutomationControlled",
+     "--window-position=-32000,-32000",
+     "--window-size=1280,800",
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m7b.noindex/cache/latency/browser/runs/20261117-m1-browser-grok-grok-smalltalk-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": false,
+    "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "posture": "end-user",
+    "window": "offscreen"
+   },
+   "rejected": [
+    "the first audible reply (-1.16 s) is not after the end of speech"
+   ],
+   "accepted": false
+  }
+ ],
+ "summary": {
+  "utterances": {
+   "smalltalk": {
+    "runs": 3,
+    "first_audible_median": 1.08,
+    "first_audible_min": 1.06,
+    "first_audible_max": 1.32
+   },
+   "question": {
+    "runs": 3,
+    "first_audible_median": 1.32,
+    "first_audible_min": 1.18,
+    "first_audible_max": 1.58
+   },
+   "long": {
+    "runs": 3,
+    "first_audible_median": 1.64,
+    "first_audible_min": 1.28,
+    "first_audible_max": 1.78
+   }
+  },
+  "load_1min": [
+   4.23,
+   11.53
+  ]
+ }
+}

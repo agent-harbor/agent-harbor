@@ -20,18 +20,47 @@
 //! A served turn is **cold** when all of the following hold:
 //!
 //! 1. the session has a previous served turn,
-//! 2. that turn carried the same `prefix_fingerprint` (the cacheable prefix
-//!    is the same, so a read was possible),
+//! 2. this turn **continues** that turn (see below: the cacheable prefix the
+//!    previous turn left is still the start of this request, so a read was
+//!    possible),
 //! 3. that turn left something in the cache (it read or wrote tokens),
 //! 4. this turn read no cached token, and
 //! 5. this turn wrote the cache again.
 //!
 //! Everything else is not a loss: the first turn of a session, a turn with a
-//! new prefix, a turn that read its cache, a turn that wrote nothing, and a
+//! new prefix (one that does not continue its predecessor), a turn that read its cache, a turn that wrote nothing, and a
 //! turn that answered an error (a refused turn reaches no cache). Condition 3
 //! is a narrowing of the spec's text: a prefix that was never cached (below
 //! the provider's minimum, or caching off) is first-time creation, not a
 //! lost cache, and counting it would invent a loss (LOSS-INV1).
+//!
+//! # Continuation
+//!
+//! A conversation's next turn appends the assistant's answer and a new user
+//! message to the previous request, so its own `prefix_fingerprint` (the
+//! chain entry through the second-to-last block) is a different block's and
+//! never equals the previous turn's. Comparing the two would match only a
+//! resend of the same history, which real agent traffic hardly ever is.
+//!
+//! The ledger therefore records the tail of each request's fingerprint chain
+//! (`AccountCacheLedgerEntry::prefix_chain_tail`), whose last entry is the
+//! fingerprint of the request's own full prefix (the "tip"). Entry `i` of a
+//! hash chain depends only on blocks `0..=i`, so a request that extends the
+//! previous one contains the previous turn's tip in its chain, and a request
+//! whose earlier content was edited diverges at the edit and does not. A turn
+//! **continues** its predecessor when either
+//!
+//! - the predecessor's tip is in this turn's chain: the previous request is
+//!   the start of this one, so the cache entry it wrote could be read (a
+//!   follow-up); or
+//! - the two share `prefix_fingerprint`: the same cacheable prefix with the
+//!   last block replaced (a resend).
+//!
+//! (LOSS-AREQ3, LOSS-T-15.) A request that appends a block where the
+//! predecessor's last block was, such as a new file before the question,
+//! satisfies neither: the entry the predecessor wrote ends at a block this
+//! request does not have. A ledger that predates the tail has no tip, so it
+//! classifies by the second form only and never invents a continuation.
 //!
 //! # The cause
 //!
@@ -71,6 +100,22 @@
 //! input-token equivalent, so the arithmetic is exact integer arithmetic and
 //! a counter can never drift down through float rounding.
 //!
+//! # Series bound
+//!
+//! LOSS-INV3 allows at most [`MAX_SERIES`] (300) series for cold-cache loss
+//! **as a whole**: the three families together, one series per label set in
+//! each. A label set is `(agent, account, cause)`, so that is 100 label sets.
+//! The tracker names at most [`MAX_NAMED_ACCOUNTS`] (32) `(agent, account)`
+//! pairs, in the order each first paid a cold-turn loss, which is
+//! 32 x 3 causes = 96 label sets; every later pair is folded into the one
+//! pair `agent="other", account="other"` (3 label sets more, 99 in all, 297
+//! series). The fold adds to the same counters, so the totals across series
+//! are exactly what they would be unbounded (nothing is dropped), and a
+//! named pair keeps its series for the life of the process, so no counter
+//! ever disappears or decreases. Admission follows ledger order, so a rebuild
+//! from the ledger reproduces the same names. A fleet of 35 accounts therefore
+//! shows 32 by name and 3 as `other`.
+//!
 //! # Rebuild
 //!
 //! Counters must never decrease, and must survive the ledger being rebuilt
@@ -85,16 +130,19 @@
 //! increasing `seq`, so feeding one entry twice cannot double count.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::account_cache::AccountCacheLedgerEntry;
+use crate::account_cache::{
+    AccountCacheLedger, AccountCacheLedgerEntry, ObservedExchange, parse_ledger_text,
+};
 use ah_llm_cost::UsageDialect;
 
 // ---------------------------------------------------------------------------
@@ -257,8 +305,9 @@ pub enum NotLossReason {
     NotServed,
     /// The first served turn of the session.
     FirstTurn,
-    /// The prefix differs from the previous turn's (or one of the two has no
-    /// fingerprint, so a continuation is not shown).
+    /// The request does not continue the previous turn's prefix: earlier
+    /// content differs, or the previous turn has no fingerprint, so a
+    /// continuation is not shown.
     NewPrefix,
     /// The previous turn left nothing in the cache, so nothing was lost.
     NothingWasWarm,
@@ -352,6 +401,9 @@ pub struct PriorTurn {
     /// timestamp does not parse.
     started_at: Option<DateTime<Utc>>,
     prefix_fingerprint: Option<String>,
+    /// The fingerprint of the turn's own full prefix: the last entry of its
+    /// recorded chain tail (`None` for a ledger written without one).
+    tip: Option<String>,
     left_warm: bool,
     writes: TierTokens,
 }
@@ -362,10 +414,29 @@ impl PriorTurn {
         Self {
             started_at: request_start(entry),
             prefix_fingerprint: entry.prefix_fingerprint.clone(),
+            tip: entry.prefix_chain_tail.last().cloned(),
             left_warm: entry.cache_read_tokens > 0 || entry.cache_creation_tokens > 0,
             writes: TierTokens::of(entry),
         }
     }
+}
+
+/// Whether `entry` continues the conversation `prior` is the previous turn
+/// of. Two forms, see the module documentation, "Continuation": the same
+/// cacheable prefix (equal `prefix_fingerprint`, a resend), or the previous
+/// request is the start of this one (its tip is in this turn's chain tail, a
+/// follow-up). Without a fingerprint on either side nothing shows a shared
+/// prefix.
+fn continues(prior: &PriorTurn, entry: &AccountCacheLedgerEntry) -> bool {
+    let same_prefix = matches!(
+        (&prior.prefix_fingerprint, &entry.prefix_fingerprint),
+        (Some(before), Some(now)) if before == now
+    );
+    let extends = prior
+        .tip
+        .as_deref()
+        .is_some_and(|tip| entry.prefix_chain_tail.iter().any(|fingerprint| fingerprint == tip));
+    same_prefix || extends
 }
 
 fn request_start(entry: &AccountCacheLedgerEntry) -> Option<DateTime<Utc>> {
@@ -395,13 +466,7 @@ pub fn classify_turn(
     let Some(prior) = prior else {
         return TurnClass::NotLoss(NotLossReason::FirstTurn);
     };
-    // A continuation needs both fingerprints and they must match. Without
-    // them nothing shows the two turns share a prefix.
-    let same_prefix = matches!(
-        (&prior.prefix_fingerprint, &entry.prefix_fingerprint),
-        (Some(before), Some(now)) if before == now
-    );
-    if !same_prefix {
+    if !continues(prior, entry) {
         return TurnClass::NotLoss(NotLossReason::NewPrefix);
     }
     if !prior.left_warm {
@@ -499,6 +564,28 @@ pub fn default_labels(entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
     }
 }
 
+/// LOSS-INV3: the most series cold-cache loss may export, all three families
+/// together.
+pub const MAX_SERIES: usize = 300;
+
+/// The metric families cold-cache loss exports.
+const FAMILIES: usize = 3;
+
+/// The values of the `cause` label.
+const CAUSES: usize = 3;
+
+/// How many `(agent, account)` pairs are named in the series; later ones are
+/// folded into [`OTHER`]. See the module documentation, "Series bound".
+pub const MAX_NAMED_ACCOUNTS: usize = 32;
+
+/// The `agent` and `account` label value of the folded pairs.
+pub const OTHER: &str = "other";
+
+// The bound is a property of these constants, so the compiler checks it: the
+// named pairs plus the one folded pair, each with every cause, in every
+// family.
+const _: () = assert!((MAX_NAMED_ACCOUNTS + 1) * CAUSES * FAMILIES <= MAX_SERIES);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SeriesTotals {
     turns: u64,
@@ -542,6 +629,8 @@ pub struct ColdCacheLossTracker {
     labels: LabelResolver,
     last_seq: Option<u64>,
     prior_by_session: HashMap<String, PriorTurn>,
+    /// The pairs named in the series so far (at most [`MAX_NAMED_ACCOUNTS`]).
+    named: BTreeSet<ColdCacheLabels>,
     totals: BTreeMap<(ColdCacheLabels, ColdCause), SeriesTotals>,
 }
 
@@ -568,7 +657,25 @@ impl ColdCacheLossTracker {
             labels,
             last_seq: None,
             prior_by_session: HashMap::new(),
+            named: BTreeSet::new(),
             totals: BTreeMap::new(),
+        }
+    }
+
+    /// The labels a loss of `entry` is counted under: its own while the pair is
+    /// named or there is room to name it, else the folded pair.
+    fn series_labels(&mut self, entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
+        let labels = (self.labels)(entry);
+        if self.named.contains(&labels) {
+            return labels;
+        }
+        if self.named.len() < MAX_NAMED_ACCOUNTS {
+            self.named.insert(labels.clone());
+            return labels;
+        }
+        ColdCacheLabels {
+            agent: OTHER.to_string(),
+            account: OTHER.to_string(),
         }
     }
 
@@ -601,7 +708,7 @@ impl ColdCacheLossTracker {
         let prior = self.prior_by_session.get(&entry.session_id);
         let class = classify_turn(prior, entry, &self.lifetimes, &self.ratios);
         if let TurnClass::Cold(cold) = class {
-            let key = ((self.labels)(entry), cold.cause);
+            let key = (self.series_labels(entry), cold.cause);
             let totals = self.totals.entry(key).or_default();
             totals.turns = totals.turns.saturating_add(1);
             totals.write_tokens = totals.write_tokens.saturating_add(cold.write_tokens);
@@ -645,15 +752,97 @@ impl Default for ColdCacheLossTracker {
 ///
 /// Fails, naming the line, on a line that is not an entry: a counter derived
 /// from a silently shortened ledger would be wrong in the quiet direction.
+/// The one exception is an unterminated last line, a write that never
+/// finished ([`crate::account_cache::parse_ledger_text`]).
 pub fn read_ledger_file(path: &Path) -> Result<Vec<AccountCacheLedgerEntry>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read account cache ledger {}", path.display()))?;
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(index, line)| {
-            serde_json::from_str::<AccountCacheLedgerEntry>(line)
-                .map_err(|error| anyhow!("ledger line {} is not an entry: {error}", index + 1))
+    parse_ledger_text(&text)
+}
+
+// ---------------------------------------------------------------------------
+// The live feed
+// ---------------------------------------------------------------------------
+
+/// The cold-cache loss of a long-lived process: a persisted account cache
+/// ledger and the counters folded from it (milestone LSM4, production wiring).
+///
+/// Every completed inference exchange is recorded in the ledger
+/// ([`AccountCacheLedger::record`]) and the resulting entry is classified at
+/// once, under one lock so the entries reach the tracker in `seq` order. The
+/// ledger file is the persistent state: [`Self::open`] replays it into a new
+/// tracker, so a restart reports at least what the process reported before
+/// (LOSS-INV2) and never starts the counters from zero.
+pub struct ColdCacheFeed {
+    state: Mutex<FeedState>,
+}
+
+struct FeedState {
+    ledger: AccountCacheLedger,
+    tracker: ColdCacheLossTracker,
+}
+
+impl std::fmt::Debug for ColdCacheFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdCacheFeed").finish_non_exhaustive()
+    }
+}
+
+impl Default for ColdCacheFeed {
+    /// A feed that keeps nothing across a restart ([`Self::in_memory`]).
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl ColdCacheFeed {
+    /// A feed with no file: the counters live as long as the process.
+    pub fn in_memory() -> Self {
+        Self {
+            state: Mutex::new(FeedState {
+                ledger: AccountCacheLedger::in_memory(),
+                tracker: ColdCacheLossTracker::new(),
+            }),
+        }
+    }
+
+    /// A feed over the ledger at `path`, created if absent. Entries already
+    /// in it are folded into the counters, so they are what a restarted
+    /// process reports. Fails, and changes nothing, if the file cannot be
+    /// read as a ledger.
+    pub fn open(path: &Path, lifetimes: CacheLifetimeTable) -> Result<Self> {
+        let (ledger, entries) = AccountCacheLedger::resume(path)?;
+        let tracker = ColdCacheLossTracker::from_entries(&entries, lifetimes)?;
+        Ok(Self {
+            state: Mutex::new(FeedState { ledger, tracker }),
         })
-        .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
+        // The state is only ever appended to: a panic elsewhere while the
+        // lock was held leaves it usable.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record one completed exchange and classify it.
+    pub fn record(&self, exchange: ObservedExchange<'_>) -> Result<TurnClass> {
+        self.record_at(exchange, chrono::Utc::now())
+    }
+
+    /// [`Self::record`] with the completion time given (see
+    /// [`AccountCacheLedger::record_at`]).
+    pub fn record_at(
+        &self,
+        exchange: ObservedExchange<'_>,
+        completed_at: DateTime<Utc>,
+    ) -> Result<TurnClass> {
+        let mut state = self.lock();
+        let entry = state.ledger.record_at(exchange, completed_at)?;
+        state.tracker.observe(&entry)
+    }
+
+    /// The counters now.
+    pub fn snapshot(&self) -> ColdCacheLossSnapshot {
+        self.lock().tracker.snapshot()
+    }
 }

@@ -28,10 +28,10 @@ use ah_rest_api_contract::sharing::WorkspaceRole;
 use ah_rest_api_contract::{
     AcquisitionKind, AcquisitionRecommendation, ApprovalAuditEvent, ApprovalCompletion,
     ApprovalDecisionRequest, ApprovalListQuery, ApprovalRequest, ApprovalStepKind, ApprovalVerdict,
-    Capability, CapabilityLimits, CapabilityPolicyBody, CeilingEntry, ComputeOrder,
-    CreateCapabilityGrants, CreateComputeOrder, CreateTaskRequest, ExecutorExpectation, GrantSpec,
-    LoginStatus, OutputConfig, RecommendedLine, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionStatus, Vendor,
+    Capability, CapabilityGrant, CapabilityGrantQuery, CapabilityLimits, CapabilityPolicyBody,
+    CeilingEntry, ComputeOrder, CreateCapabilityGrants, CreateComputeOrder, CreateTaskRequest,
+    ExecutorExpectation, GrantSpec, LoginStatus, OutputConfig, RecommendedLine, RepoConfig,
+    RepoMode, RuntimeConfig, RuntimeType, SessionStatus, Vendor,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::auth::Claims;
@@ -39,10 +39,12 @@ use ah_rest_server::compute_orders::{ExecutorFacts, verify_orders_on_enrollment}
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
 use ah_rest_server::error::ServerError;
 use ah_rest_server::grantee_resolver::StubGranteeResolver;
-use ah_rest_server::handlers::approvals::{decide_approval_request, list_approval_requests};
+use ah_rest_server::handlers::approvals::{
+    decide_approval_request, list_approval_requests, run_granted_step_sweep_at,
+};
 use ah_rest_server::handlers::compute_orders::{create_compute_order, get_compute_order};
 use ah_rest_server::handlers::session_capabilities::{
-    create_capability_grants, put_capability_policy,
+    create_capability_grants, list_capability_grants, put_capability_policy,
 };
 use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use ah_rest_server::models::SessionStore;
@@ -400,7 +402,17 @@ impl Harness {
 
     /// The operator lets sessions pay up to `per_step_minor` to [`VENDOR`].
     async fn operator_ceiling_for_payments(&self, per_step_minor: u64) {
-        self.person_holds(&[RequestCategory::OrgChange, RequestCategory::SpendApprove]);
+        self.operator_ceiling(&[Capability::Pay], per_step_minor).await;
+    }
+
+    /// The operator lets sessions be granted each of `capabilities`, up to
+    /// `per_step_minor` with [`VENDOR`].
+    async fn operator_ceiling(&self, capabilities: &[Capability], per_step_minor: u64) {
+        self.person_holds(&[
+            RequestCategory::OrgChange,
+            RequestCategory::SpendApprove,
+            RequestCategory::LegalApprove,
+        ]);
         let _policy = put_capability_policy(
             Extension(self.tenant.clone()),
             Extension(Caller::Person("operator").principal()),
@@ -410,12 +422,15 @@ impl Harness {
             Path("workspace".to_string()),
             self.headers(&Caller::Person("operator")),
             Json(CapabilityPolicyBody {
-                ceiling: vec![CeilingEntry {
-                    capability: Capability::Pay,
-                    limits: payment_limits(per_step_minor),
-                    min_cancel_window_seconds: None,
-                    max_duration_seconds: None,
-                }],
+                ceiling: capabilities
+                    .iter()
+                    .map(|capability| CeilingEntry {
+                        capability: *capability,
+                        limits: payment_limits(per_step_minor),
+                        min_cancel_window_seconds: None,
+                        max_duration_seconds: None,
+                    })
+                    .collect(),
                 ..Default::default()
             }),
         )
@@ -425,7 +440,13 @@ impl Harness {
 
     /// The operator grants `session` the payment capability.
     async fn grant_payment(&self, session: &str, per_step_minor: u64) {
-        self.person_holds(&[RequestCategory::SpendApprove]);
+        self.grant(session, &[(Capability::Pay, 0)], per_step_minor).await;
+    }
+
+    /// The operator grants `session` each capability of `grants` with its
+    /// cancel window in seconds, up to `per_step_minor` with [`VENDOR`].
+    async fn grant(&self, session: &str, grants: &[(Capability, u64)], per_step_minor: u64) {
+        self.person_holds(&[RequestCategory::SpendApprove, RequestCategory::LegalApprove]);
         let _grants = create_capability_grants(
             Extension(self.tenant.clone()),
             Extension(Caller::Person("operator").principal()),
@@ -436,18 +457,40 @@ impl Harness {
             Json(CreateCapabilityGrants {
                 session_id: session.to_string(),
                 profile: None,
-                grants: vec![GrantSpec {
-                    capability: Capability::Pay,
-                    limits: payment_limits(per_step_minor),
-                    cancel_window_seconds: Some(0),
-                    expires_at: None,
-                    duration_seconds: Some(3600),
-                    deny: false,
-                }],
+                grants: grants
+                    .iter()
+                    .map(|(capability, window)| GrantSpec {
+                        capability: *capability,
+                        limits: payment_limits(per_step_minor),
+                        cancel_window_seconds: Some(*window),
+                        expires_at: None,
+                        duration_seconds: Some(3600),
+                        deny: false,
+                    })
+                    .collect(),
             }),
         )
         .await
-        .expect("grant the payment capability");
+        .expect("grant the capabilities");
+    }
+
+    /// The grants of `session`, as the person sees them where they revoke one.
+    async fn grants_of(&self, session: &str) -> Vec<CapabilityGrant> {
+        list_capability_grants(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+            Query(CapabilityGrantQuery {
+                session_id: Some(session.to_string()),
+                status: None,
+            }),
+        )
+        .await
+        .expect("list the session's grants")
+        .0
+        .items
     }
 }
 
@@ -739,8 +782,9 @@ async fn compute_acquire_recommendation_raises_prepared_order() {
         "over the grant's cap a person decides"
     );
 
-    // A lease needs legal.approve besides spend.approve, and no grant of the
-    // payment capability covers it.
+    // A lease needs legal.approve besides spend.approve, and a grant of the
+    // payment capability alone does not cover it
+    // (`a_lease_with_pay_and_sign_completes_on_the_grants` covers both).
     let lease = harness
         .raise(recommendation(AcquisitionKind::Lease, 2), Some(&paying))
         .await
@@ -749,7 +793,7 @@ async fn compute_acquire_recommendation_raises_prepared_order() {
     assert_eq!(
         lease.request.status,
         LoginStatus::Pending,
-        "a lease is never covered by a grant"
+        "a lease is not covered by the payment grant alone"
     );
     harness.person_holds(&[RequestCategory::SpendApprove]);
     let spend_only = harness
@@ -1006,4 +1050,173 @@ async fn compute_acquire_verified_by_enrollment() {
         harness.enrolls(&executor("exec-f", 64, 256, just_enrolled())).await,
         vec![granted.request.id.clone()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Leases under the session's grants (Fleet-Economics.md: a person completes an
+// order or lease unless the operator granted the session payment and, for a
+// contract or lease, signing)
+
+/// The per-step cap of the lease tests' grants: above a two-machine lease
+/// (810 000), below a three-machine one (1 215 000).
+const LEASE_CAP: u64 = 1_000_000;
+
+/// A server whose operator lets sessions pay and sign up to ten times
+/// [`LEASE_CAP`] with [`VENDOR`], and a session granted each of `grants`
+/// (capability, cancel window, per-step cap).
+async fn lease_harness(grants: &[(Capability, u64, u64)]) -> (Harness, String) {
+    let harness = Harness::new().await;
+    harness
+        .operator_ceiling(&[Capability::Pay, Capability::Sign], 10 * LEASE_CAP)
+        .await;
+    let session = harness.parked_session().await;
+    for (capability, window, cap) in grants {
+        harness.grant(&session, &[(*capability, *window)], *cap).await;
+    }
+    (harness, session)
+}
+
+/// A session holding both `pay` and `sign`, within their caps and payees,
+/// completes a lease on its grants: announced, after the longest of the two
+/// cancel windows, recorded as a use of each grant and audited.
+#[tokio::test]
+async fn a_lease_with_pay_and_sign_completes_on_the_grants() {
+    let mut log = FailureLog::new("compute-orders", "lease-pay-and-sign");
+    let (harness, session) = lease_harness(&[
+        (Capability::Pay, 0, LEASE_CAP),
+        (Capability::Sign, 300, LEASE_CAP),
+    ])
+    .await;
+
+    let lease = harness
+        .raise(recommendation(AcquisitionKind::Lease, 2), Some(&session))
+        .await
+        .expect("raise the lease");
+    log.record(format_args!("raised={lease:?}"));
+    assert_eq!(lease.order.requires, vec!["spend.approve", "legal.approve"]);
+
+    // The signing grant's window is the longer: the step waits it out,
+    // cancellable, before it runs.
+    let pending = lease.request.pending_grant.clone().expect("the granted step waits its window");
+    assert_eq!(lease.request.status, LoginStatus::Pending);
+    assert_eq!(pending.capability, Capability::Pay);
+    assert_eq!(pending.also_grant_ids.len(), 1, "{pending:?}");
+    let runs_at = chrono::DateTime::parse_from_rfc3339(&pending.runs_at).expect("runsAt");
+    let window = runs_at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(
+        window > chrono::Duration::seconds(240),
+        "the longer (signing) window applies: {window:?}"
+    );
+    assert!(
+        lease.request.audit.iter().any(|e| e.event == ApprovalAuditEvent::Announced
+            && e.detail.as_deref().is_some_and(|d| d.contains("Pay") && d.contains("Sign"))),
+        "the announcement names both grants: {:?}",
+        lease.request.audit
+    );
+    assert!(
+        run_granted_step_sweep_at(&harness.state, in_minutes(1)).await.is_empty(),
+        "nothing runs inside the window"
+    );
+
+    let ran = run_granted_step_sweep_at(&harness.state, in_minutes(6)).await;
+    assert_eq!(ran, vec![lease.request.id.clone()]);
+    let done = harness.order(&Caller::Agent(AGENT_TASK), &lease.request.id).await;
+    log.record(format_args!("settled={done:?}"));
+    assert_eq!(done.request.status, LoginStatus::Completed);
+    let grants = harness.grants_of(&session).await;
+    let id_of = |capability: Capability| {
+        grants
+            .iter()
+            .find(|g| g.spec.capability == capability)
+            .map(|g| g.id.clone())
+            .expect("the session holds the grant")
+    };
+    assert_eq!(done.request.covered_by, Some(id_of(Capability::Pay)));
+    assert_eq!(done.request.also_covered_by, vec![id_of(Capability::Sign)]);
+    assert!(done.request.pending_grant.is_none());
+    for grant in &grants {
+        assert!(
+            grant.uses.iter().any(|u| u.request_id == lease.request.id && !u.cancelled),
+            "the lease is a use of the {:?} grant: {grant:?}",
+            grant.spec.capability
+        );
+    }
+}
+
+/// With `pay` alone, a lease waits for a person holding both categories.
+#[tokio::test]
+async fn a_lease_with_only_pay_waits_for_a_person() {
+    let mut log = FailureLog::new("compute-orders", "lease-only-pay");
+    let (harness, session) = lease_harness(&[(Capability::Pay, 0, LEASE_CAP)]).await;
+
+    let lease = harness
+        .raise(recommendation(AcquisitionKind::Lease, 2), Some(&session))
+        .await
+        .expect("raise the lease");
+    log.record(format_args!("raised={lease:?}"));
+    assert_lease_waits(&harness, &session, &lease).await;
+}
+
+/// With `sign` alone, a lease waits for a person: nothing is paid without the
+/// payment capability.
+#[tokio::test]
+async fn a_lease_with_only_sign_waits_for_a_person() {
+    let mut log = FailureLog::new("compute-orders", "lease-only-sign");
+    let (harness, session) = lease_harness(&[(Capability::Sign, 0, LEASE_CAP)]).await;
+
+    let lease = harness
+        .raise(recommendation(AcquisitionKind::Lease, 2), Some(&session))
+        .await
+        .expect("raise the lease");
+    log.record(format_args!("raised={lease:?}"));
+    assert_lease_waits(&harness, &session, &lease).await;
+}
+
+/// Over the payment grant's cap, a lease waits for a person even with both
+/// capabilities, and even though the signing grant's own cap covers it.
+#[tokio::test]
+async fn a_lease_over_the_pay_cap_waits_for_a_person() {
+    let mut log = FailureLog::new("compute-orders", "lease-over-cap");
+    let (harness, session) = lease_harness(&[
+        (Capability::Pay, 0, LEASE_CAP),
+        (Capability::Sign, 0, 10 * LEASE_CAP),
+    ])
+    .await;
+
+    let lease = harness
+        .raise(recommendation(AcquisitionKind::Lease, 3), Some(&session))
+        .await
+        .expect("raise the lease");
+    log.record(format_args!("raised={lease:?}"));
+    assert!(lease.order.total_minor > LEASE_CAP);
+    assert_lease_waits(&harness, &session, &lease).await;
+}
+
+/// `lease` is pending for a person, no grant covers it, and no use of any of
+/// `session`'s grants counts against it.
+async fn assert_lease_waits(harness: &Harness, session: &str, lease: &ComputeOrder) {
+    assert_eq!(lease.order.requires, vec!["spend.approve", "legal.approve"]);
+    assert_eq!(
+        lease.request.status,
+        LoginStatus::Pending,
+        "a person decides"
+    );
+    assert!(lease.request.covered_by.is_none() && lease.request.pending_grant.is_none());
+    assert!(lease.request.also_covered_by.is_empty());
+    assert!(
+        run_granted_step_sweep_at(&harness.state, in_minutes(30)).await.is_empty(),
+        "no granted step is due"
+    );
+    for grant in harness.grants_of(session).await {
+        assert!(
+            grant.uses.iter().all(|u| u.request_id != lease.request.id || u.cancelled),
+            "a use reserved for a lease no grant set covers is given back: {grant:?}"
+        );
+    }
+    assert_eq!(harness.status_of(session).await, SessionStatus::Paused);
+}
+
+fn in_minutes(minutes: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

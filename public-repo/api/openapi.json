@@ -3035,6 +3035,67 @@
           "lease"
         ]
       },
+      "AcquisitionRecommendation": {
+        "type": "object",
+        "description": "What an acquisition review recommends (the part of its written output that\nis a purchase).",
+        "required": [
+          "reviewId",
+          "kind",
+          "vendor",
+          "currency",
+          "lines"
+        ],
+        "properties": {
+          "checkoutUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page the payment is made on, when the agent prepared one (the\nsurface the person completes the order on, APR-AREQ3)."
+          },
+          "confirmationUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vendor's order confirmation page, when Agent Harbor can verify the\norder by the prepared surface reaching it (Compute-Remedies.md § 7,\nAQ4's `page_url_starts_with`). Needs `checkout_url`. Only an order that\nneeds `spend.approve` alone may name one: reaching a page is no\nperson's `legal.approve`, so a contract or a lease is completed by a\nperson's confirmation."
+          },
+          "contract": {
+            "type": "boolean",
+            "description": "Whether the order is made under a contract even when it is a purchase\n(a framework agreement, terms the vendor asks to be signed)."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency of every price (ISO 4217)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AcquisitionKind",
+            "description": "Buy, colocate or lease."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecommendedLine"
+            },
+            "description": "What is ordered."
+          },
+          "paymentMethod": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault payment method a session holding the payment capability pays\nwith (APR-AREQ5): its id only."
+          },
+          "reviewId": {
+            "type": "string",
+            "description": "The review that made it."
+          },
+          "vendor": {
+            "$ref": "#/components/schemas/Vendor",
+            "description": "From whom."
+          }
+        }
+      },
       "ActiveProxyAvailability": {
         "type": "string",
         "description": "No enabled/approved variant exists while the host/approval runtime is absent.",
@@ -4771,12 +4832,19 @@
           "step"
         ],
         "properties": {
+          "alsoCoveredBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that covered the categories of `also_requires`, once the\nstep completed on grants (`covered_by` is the grant of `category`)."
+          },
           "alsoRequires": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a request with any is never covered by a capability\ngrant, since a grant is for one category."
+            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a session covers the request alone only when it holds a\ngrant for each required category (`pay` and `sign` for a lease), each\nwithin its limits."
           },
           "audit": {
             "type": "array",
@@ -4941,6 +5009,13 @@
           "links"
         ],
         "properties": {
+          "alsoCoveredBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that covered the further categories it required (the\nsigning grant of a lease), when no person had to."
+          },
           "audit": {
             "type": "array",
             "items": {
@@ -7006,6 +7081,24 @@
           }
         }
       },
+      "ComputeOrder": {
+        "type": "object",
+        "description": "A prepared order with the approval request that carries it.",
+        "required": [
+          "request",
+          "order"
+        ],
+        "properties": {
+          "order": {
+            "$ref": "#/components/schemas/PreparedOrder",
+            "description": "The order."
+          },
+          "request": {
+            "$ref": "#/components/schemas/ApprovalRequest",
+            "description": "The approval request (`/approval-requests/{id}` decides and withdraws\nit)."
+          }
+        }
+      },
       "Concurrency": {
         "type": "object",
         "description": "Bounded process concurrency. Cross-session sharing is not expressible.",
@@ -8709,6 +8802,38 @@
           "sessionId": {
             "type": "string",
             "description": "The session."
+          }
+        }
+      },
+      "CreateComputeOrder": {
+        "type": "object",
+        "description": "`POST /api/v1/compute-orders`: raise a prepared order for a recommendation.",
+        "required": [
+          "recommendation",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the order lapses (ISO 8601, in the future)."
+          },
+          "recommendation": {
+            "$ref": "#/components/schemas/AcquisitionRecommendation",
+            "description": "The recommendation to prepare."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session parked on the request."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task, for a caller whose credential does not name one."
           }
         }
       },
@@ -17265,6 +17390,13 @@
           "runsAt"
         ],
         "properties": {
+          "alsoGrantIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The grants that cover the further categories the request requires\n(the signing grant of a lease); their uses are given back with the\nmain grant's when the step is cancelled."
+          },
           "capability": {
             "$ref": "#/components/schemas/Capability",
             "description": "The capability it is taken under."
@@ -18247,6 +18379,54 @@
           "reason": {
             "type": "string",
             "description": "Machine-readable reason (`activeSnapshot`, `liveBranchPoint`,\nor `notFound`)."
+          }
+        }
+      },
+      "RecommendedLine": {
+        "type": "object",
+        "description": "One line of the review's recommendation.",
+        "required": [
+          "description",
+          "quantity",
+          "unitPriceMinor",
+          "priceSource",
+          "priceAsOf"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What is ordered, in the vendor's words."
+          },
+          "expect": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutorExpectation",
+                "description": "The machine this line adds, when it adds one: what an enrolling\nexecutor must match. A line without it (rack rails, a warranty) adds no\nexecutor."
+              }
+            ]
+          },
+          "priceAsOf": {
+            "type": "string",
+            "description": "The date the price was read (`YYYY-MM-DD`)."
+          },
+          "priceSource": {
+            "type": "string",
+            "description": "Where the price came from (a listing, a quote, a price book)."
+          },
+          "quantity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "unitPriceMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The price of one, in minor units of the recommendation's currency.",
+            "minimum": 0
           }
         }
       },

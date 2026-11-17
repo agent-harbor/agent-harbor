@@ -57,6 +57,11 @@ export interface UseBrowserHandoffsOptions {
   responder?: (id: string, body: HandoffResponseBody) => Promise<void>;
   /** The fetch the defaults use (tests); the WebUI's 401-to-sign-in transport otherwise. */
   fetch?: typeof fetch;
+  /**
+   * The clock (tests); the current time otherwise. It is what the VM measures
+   * the recent-handoffs window against, so an injected clock reaches it.
+   */
+  now?: () => Date;
 }
 
 interface UseBrowserHandoffsResult {
@@ -131,7 +136,7 @@ export function useBrowserHandoffs(opts: UseBrowserHandoffsOptions = {}): UseBro
   }
 
   async function refresh(): Promise<void> {
-    await vm.refresh();
+    await vm.refresh(opts.now?.());
     sync();
   }
 
