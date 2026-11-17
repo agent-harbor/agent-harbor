@@ -439,26 +439,29 @@
 
 ** LSM4: Cold Cache Loss in the proxy
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: LSM1
    :complexity: large
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [-] The proxy classifies each completed turn from the account cache ledger: the
-      previous turn of the session (same prefix fingerprint continuation), the gap
-      since it, whether the account changed, and the cache tokens read and written.
-      A cold turn adds its tokens to the counters below; the first turn of a session
-      and a turn with a new prefix are not losses.
-    - [-] Series: =ah_llm_proxy_cold_cache_turns_total{agent,account,cause}= and
+    - [X] The proxy classifies each completed turn from the account cache ledger: the
+      previous turn of the session (a continuation: the previous request is the start
+      of this one, found in the recorded fingerprint chain, or an equal cacheable
+      prefix), the gap since it, whether the account changed, and the cache tokens
+      read and written. A cold turn adds its tokens to the counters below; the first
+      turn of a session and a turn with a new prefix are not losses. Running in
+      =serve-remote= (follow-up 2026-11-16, see Evidence).
+    - [X] Series: =ah_llm_proxy_cold_cache_turns_total{agent,account,cause}= and
       =ah_llm_proxy_cold_cache_write_tokens_total{agent,account,cause}= with =cause=
       in =gap=, =account_switch=, =unknown=, plus
       =ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}=
       using the provider's price ratios (read 0.1, 5-minute write 1.25, 1-hour write
       2.0; a table in the library, not a label). No =model= or =session= label; the
-      model enters only through the ratio table. About 35 accounts, 3 causes, under
-      300 series.
+      model enters only through the ratio table. At most 300 series for the three
+      families together (LOSS-INV3, "as a whole"): 32 named =(agent, account)= pairs
+      x 3 causes, plus the folded =other= pair, is 99 label sets, 297 series.
     - [X] The cache lifetime per provider and tier comes from the research in
       =docs/research/Prompt-Cache-Lifetimes/= and is a configured table with
       =unknown= as the fallback, never a guess.
@@ -466,15 +469,26 @@
 *** Verification
     - test_name: test_a_cold_resume_is_a_loss_and_a_new_prefix_is_not
       file: crates/llm-api-proxy/tests/cold_cache_loss.rs
-      description: LOSS-T-9..12. Over the recorded account-cache ledger fixtures: a turn after an expired gap that rewrites the same prefix is a gap loss; the first turn on a new account after a switch is an account_switch loss; a turn that appends a new file (new prefix) is no loss; a turn inside the lifetime that reads its cache is no loss; the loss in input-token equivalents matches a hand-computed value; the counters never decrease and survive the ledger being rebuilt.
-      status: passed (2026-11-15; see Evidence)
+      description: LOSS-T-9..12, LOSS-T-15 and the CCL half of LOSS-T-6. Over the recorded account-cache ledger fixtures (and a real appended conversation): a turn after an expired gap that rewrites the same prefix is a gap loss; the first turn on a new account after a switch is an account_switch loss; a turn that appends a new file (new prefix) is no loss; a turn inside the lifetime that reads its cache is no loss; the loss in input-token equivalents matches a hand-computed value; the counters never decrease and survive the ledger being rebuilt; a follow-up turn after an expired gap is a gap loss while an edited-earlier-content turn is not; the three families together carry at most 300 series at 35 accounts x 3 causes with the totals conserved.
+      status: passed (2026-11-16; see Evidence, Follow-up)
       allowed_mocks: none (the real ledger and classifier over recorded exchanges)
-      falsifying_mutation: LOSS-MUT-5 (every cache-write counted as a loss) and LOSS-MUT-6 (the gap compared against the wrong lifetime tier) turn the tests red.
+      falsifying_mutation: LOSS-MUT-5 (every cache-write counted as a loss), LOSS-MUT-6 (the gap compared against the wrong lifetime tier) and LOSS-MUT-8 (the fingerprint chain ignored) turn the tests red.
       vacuity_guard: the fixture contains every cause and at least one turn of each non-loss class.
+
+    - test_name: serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart
+      file: crates/llm-api-proxy/tests/admin_surface.rs
+      description: LOSS-T-16. The real serve-remote binary completes two turns of one conversation: /metrics carries all three series with TYPE lines (none before any turn), and after a restart on the same state directory the same counters appear before any new turn.
+      status: passed (2026-11-16; see Evidence, Follow-up)
+      allowed_mocks: simulated provider (tests/support/remote_proxy.rs), answering with a usage block; a real provider cannot be made to forget its cache on demand
+      falsifying_mutation: LOSS-MUT-8 turns it red (no cold turn is seen, no TYPE line).
+      vacuity_guard: the exposition holds none of the series before the first turn.
 
 *** Key Source Files
     - crates/llm-api-proxy/src/account_cache.rs
+    - crates/llm-api-proxy/src/cold_cache_loss.rs
     - crates/llm-api-proxy/src/remote/observability.rs
+    - crates/llm-api-proxy/src/remote/injection.rs (the =record_usage= hook feeds the ledger)
+    - crates/llm-api-proxy/src/remote/server.rs (opens =cold-cache-ledger.jsonl=)
     - docs/research/Prompt-Cache-Lifetimes/
 
 *** Evidence (lsm-b, 2026-11-15)
@@ -499,7 +513,7 @@
       including =test_a_cold_resume_is_a_loss_and_a_new_prefix_is_not=. LOSS-MUT-6 (the gap is
       compared against the 5-minute lifetime whatever the tier): 5 of 9 red, including the same
       test and =test_the_lifetime_tier_decides_the_gap_cause=.
-    - Not wired: =serve-remote= has no account cache ledger (only the raw-TLS-MITM launcher
+    - Not wired (resolved 2026-11-16, see Follow-up): =serve-remote= had no account cache ledger (only the raw-TLS-MITM launcher
       writes one), so =RemoteStatus::collect= leaves the counters empty. The library, the
       exposition and the tests are done; feeding a live ledger into =with_cold_cache_loss= belongs
       with whatever process owns a ledger (LSM6 or a follow-up).
@@ -544,6 +558,98 @@
       so the =agent= label comes from the wire dialect (=claude=, =codex=, =gemini=, else
       =unknown=); (5) read ratio is the spec's 0.1 although the research notes 0.05 or less on the
       newest Anthropic models.
+
+    - Follow-up 2026-11-16 (lsm-b, branch lsm4-cold-cache-loss; the manager authorised three
+      spec amendments, listed here and in =specs/Loss-Metrics.md=). All three Review
+      deviations above are resolved:
+      (1) Continuation. =AccountCacheLedgerEntry= gains =prefix_chain_tail= (the last 32
+      entries of the request's fingerprint chain, last = the request's own full prefix;
+      serde-default, skipped when empty, so old ledgers load). A turn continues its
+      predecessor when the predecessor's tip is in its chain tail (a follow-up that appended
+      the assistant answer and a new user message) or the two share =prefix_fingerprint= (a
+      resend). Spec: LOSS-AREQ3 (outcome, measure), Design ("Continuation"), LOSS-T-15,
+      LOSS-MUT-8. A ledger without the tail classifies by equal fingerprints only.
+      (2) Production wiring. =ColdCacheFeed= (library: persisted ledger + tracker under one
+      lock) is owned by =RemoteAccounts=; the =record_usage= upstream hook records every
+      inference exchange (AH session, the account of the last attempt) and
+      =RemoteStatus::collect= snapshots it. =serve-remote= opens
+      =<state-dir>/cold-cache-ledger.jsonl= (owner-only, append, never truncated; an unfinished
+      last line is cut off; an unreadable ledger leaves the file untouched and runs in memory
+      with an error log). =AccountCacheLedger::resume= rebuilds the sequence and the account
+      tracker, and keeps no entries in memory. Spec: Design ("Production wiring"), LOSS-INV2,
+      LOSS-T-16.
+      (3) Series bound. LOSS-INV3 now says 300 series for CCL as a whole: the tracker names at
+      most 32 =(agent, account)= pairs (first to pay a loss, ledger order), folds later ones into
+      =other/other= (3 more label sets); 99 label sets, 297 series, checked by a compile-time
+      assert. Nothing leaves the totals. Spec: LOSS-INV3, LOSS-T-6, Design ("Series bound").
+    - Follow-up files: =src/account_cache.rs=, =src/cold_cache_loss.rs=,
+      =src/remote/{injection,server,observability}.rs=, =tests/cold_cache_loss.rs= (14 tests),
+      =tests/admin_surface.rs= (+1), =specs/Loss-Metrics.md=.
+    - Follow-up runs (all via =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 nix develop -c just
+      test-rust-package-focused llm-api-proxy ...= unless noted): cold_cache_loss binary: 14 of 14
+      passed. Focused set (cold_cache_loss, admin_surface, loss_metrics_export, and the lib tests
+      matching account_cache, observability, cold_cache, loss_metrics): 39 passed, 0 failed.
+      Full package (=just test-rust-package llm-api-proxy=): implementer run 1481 of 1481
+      passed, 1 skipped; see "Review 2026-11-16" below for the reviewer's runs on the merged
+      tree (1479 passed and 2 environment-dependent failures each time, none in our code).
+    - Follow-up falsification (each applied, run, seen red, reverted; the final tree has none):
+      LOSS-MUT-8 (the continuation reduced to equal =prefix_fingerprint=): 2 of 14 red in
+      cold_cache_loss (=test_a_real_follow_up_turn_is_a_continuation=,
+      =test_the_feed_rebuilds_its_counters_from_the_persisted_ledger=) and the admin_surface
+      LOSS-T-16 test red (no TYPE line). LOSS-MUT-5 re-check: 6 of 14 red. LOSS-MUT-6 re-check:
+      6 of 14 red, including =test_the_lifetime_tier_decides_the_gap_cause=.
+    - Follow-up gates, run for real on the final tree (no SKIP): =cargo fmt -p llm-api-proxy=
+      applied (tree unchanged afterwards); =cargo clippy -p llm-api-proxy --all-targets -- -D
+      warnings=: exit 0, no warnings; =just lint-specs=: the spec lint hook ("Lint Markdown
+      specs") passed and cspell found no issue in the changed spec; the recipe still exits 1
+      on one cspell finding in another file (=specs/Agent-Browsers/Agent-Browser-Profiles.md=:254,
+      "WHATWG", not touched here) and lychee reports expired-certificate errors on external
+      links (the recipe treats those as non-fatal); the mermaid check after cspell did not run.
+      =just lint-milestone-files= (exit 1 over the whole =milestones/= tree, 1737 findings across all files): for this file it reports no error on any LSM4 line (both LSM4 test pointers
+      resolve); its only LSM4 finding is the pre-existing warning "Unexpected subsection
+      'Evidence (lsm-b, 2026-11-15)'", and the errors in this file are on other milestones'
+      lines (99, 569, 595, 619: LSM1, LSM5-LSM7 pointers to files that do not exist yet).
+      The reviewer compared these with =origin/agents= (see "Review 2026-11-16").
+    - Not verified: the cold-cache ledger file grows with every turn (no rotation; recorded as
+      =issues/2026-11-16-the-cold-cache-ledger-of-serve-remote-grows-with-every-turn-and-is-never-rotated.org=
+      for a long-lived proxy); sub-agent conversations of one AH session share one
+      predecessor slot, so an interleaved conversation counts as a new prefix and never as a
+      loss (stated in the spec); the production ratio of continuations on real traffic is not
+      measured (no recorded fleet traffic); provider-side lifetimes other than Anthropic
+      stay =unknown=.
+    - Review 2026-11-16 (reviewer, on the tree merged with =origin/agents= 4840fd2ce333):
+      accepted with notes. One defect fixed: =AccountCacheLedger::resume= cut off an unterminated
+      last line even when it was a whole entry (already counted in the replayed totals, so a
+      counter would fall across a restart); it now terminates such a line and cuts only a line
+      that does not parse (covered in =test_a_torn_last_ledger_line_is_ignored_and_a_damaged_ledger_is_refused=).
+      Test strengthened: the 35-account cap test now also asserts that acct-00..acct-31 each keep
+      their own series for all three causes (acct-00 pays one after the fold began) and that the
+      folded =other= pair holds exactly the 9 turns of the 3 remaining accounts.
+    - Review runs: focused set 39 of 39 passed (cold_cache_loss 14, admin_surface LOSS-T-16,
+      loss_metrics_export, lib tests). Mutations re-applied and reverted (markers 0, diff equal
+      to the intended one): LOSS-MUT-8 3 red (2 in cold_cache_loss, LOSS-T-16 in admin_surface),
+      LOSS-MUT-5 6 red, LOSS-MUT-6 6 red. clippy =-p llm-api-proxy --all-targets -D warnings= exit 0,
+      =cargo fmt --check= clean. Full package, twice: 1481 run, 1479 passed, 1 skipped, 2 failed
+      each time, all environment-dependent and none touching the ledger: =device_relay=
+      =device_relay_opens_one_new_session_for_tunnels_refused_together= (a read of
+      =requests.jsonl= racing the response; it fails the same with the cold-cache hook removed,
+      and the binary alone failed 1 run in 5 with the hook in place), =remote_held_logins= (a refresh count under load),
+      =t_m20_data_handling= (a test that snapshots the shared run directory while other tests
+      create files in it); =device_relay= and =remote_held_logins= pass when run alone, =t_m20_data_handling= was not re-run alone. =t_m20_credential_broker_process=
+      (the isolation probe is built by the recipe): passed in the full run.
+    - Review lint comparison with =origin/agents=: =just lint-specs= fails only on the cspell
+      hit in =specs/Agent-Browsers/Agent-Browser-Profiles.md= (line 254, identical on
+      =origin/agents=, file untouched) and lychee findings in other files; =specs/Loss-Metrics.md=
+      has one lychee finding (a link to =Repository-Account-Routing-and-Session-Affinity.md=)
+      that is on =origin/agents= too. =just lint-milestone-files= reports for this file the same
+      four errors (lines of LSM1, LSM5-LSM7 pointers) and the one LSM4 warning as =origin/agents=;
+      the contents of those lines are unchanged by this work.
+    - Review amendment audit: LOSS-AREQ3, LOSS-INV2, LOSS-INV3, LOSS-T-6, new LOSS-T-15 and
+      LOSS-T-16, new LOSS-MUT-8 and the Design bullets (Continuation, Production wiring, Series
+      bound, Honest limits) say what the code does; no requirement beyond the three decisions
+      except the documented fallback for an unreadable ledger (in memory, file untouched).
+    - Status 2026-11-16: =completed=: all three authorised items are implemented and verified
+      as above.
 
 ** LSM5: Backtest against the recorded series
    :PROPERTIES:

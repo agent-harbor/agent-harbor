@@ -498,6 +498,7 @@ fn ahr_events_to_grok_timeline(
                         result: AhToolResult {
                             content: result_content,
                             is_error,
+                            no_result: false,
                         },
                         duration_ms: 0,
                     },

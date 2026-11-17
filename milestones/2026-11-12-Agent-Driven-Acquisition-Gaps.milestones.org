@@ -463,7 +463,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 
 ** AQ6: Real-site browsing and the measured handoff
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on:
 :complexity: large
 :requires: os.macos desktop.automation
@@ -472,7 +472,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 
 *** Deliverables
-- [ ] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
+- [X] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
   public sites of each class: a dealer web shop, a classifieds site, a
   hosting provider's public server auction; per site pass, challenge or block.
   The site list and flows come from user configuration, not the repository;
@@ -504,10 +504,30 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: passing
+  status: passing 2026-11-17 (AQ6 part 4 review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites::/))': 38 run, 38 passed (browser_site_modes 9, browser_handoff 15, browser_real_sites 5, the browser_real_sites unit tests 9; real Electron host, loopback fixtures)
 - test_name: just browser-real-sites
-  description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
-  status: pending
+  description: The live suite runs on the operator's Mac and writes a per-site report; a blocked site is reported without retries beyond the configured one.
+  status: passing 2026-11-16; =just browser-real-sites= on the operator's Mac with the operator's user-level suite file: exit 0, report written to the user-level report directory; dealer shop A: pass; dealer shop B: challenge (interstitial on a result page, not retried); server auction: pass; classifieds: pass. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config
+- test_name: real_site_suite_classifies_pass_challenge_block
+  description: Hermetic, loopback fixture sites through the real Electron host. A shop fixture passes (start, GET-form search, two result pages, all 200, no sign-in or cart link opened), a bot-check fixture is a challenge (captcha), a 403 fixture and a closed port are blocks; each site's profile is read-only around it; every fixture saw only GETs.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16
+- test_name: real_site_suite_blocked_site_not_retried_past_config
+  description: A blocked fixture is tried 1 + retries times (default one retry; two when set), counted at the fixture; a challenged fixture is tried once whatever retries allows.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_report_has_no_listing_data
+  description: Listing pages full of sentinel titles, prices, sellers and URL slugs; the default report directory under the user configuration holds only statuses, timings and counts, and neither it nor stdout contains any of the sentinels.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_refuses_without_user_config_and_under_ci
+  description: No suite file in the user configuration fails and names the paths looked at; CI or GITHUB_ACTIONS set, an agent session, or a suite file inside a git work tree is refused; the fixture is never contacted and no report is written.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
+- test_name: real_site_suite_is_not_run_by_ci
+  description: No CI workflow and no justfile recipe other than browser-real-sites names the suite.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same runs
 
 *** Notes
 - The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
@@ -754,6 +774,81 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     cap bounds the spend.
   - BRW-AREQ3: a =read-only= site gets no solver, as an =operator-only= one
     (a solve is an outward step taken to act on the site).
+
+- Part 4 (2026-11-16): the live real-site suite, =ah browser real-sites=
+  (=just browser-real-sites=). The site list is a TOML file,
+  =browser-real-sites.toml=, read from the user's configuration only
+  (=$AH_HOME/=, else the user configuration file's directory, else the XDG
+  one); with none the command fails and names where it looked, and a file
+  inside a git work tree is refused. It refuses to run with =CI= or
+  =GITHUB_ACTIONS= set and inside an agent session; no CI workflow or other
+  recipe runs it (=real_site_suite_is_not_run_by_ci=). Per site: one
+  =ah browser run-script= per attempt on the site's own persistent profile
+  =real-sites-<id>=, whose =siteModes= are =read-only= by default with the
+  site's configured mode (=agent= or =read-only=); the flow only ever
+  navigates with GET (start page, a search URL from the operator's template
+  or the start page's GET form, then N same-site result links, sign-in, cart
+  and messaging links left out), paced uniformly in the configured range.
+  Classified =challenge= (visible captcha, bot-check interstitial, consent
+  wall), =block= (403/429, access-denied page, refused or failed connection;
+  retried at most =retries= times, default 1), =pass=, or =error= (not
+  judged: no search form, no results, timeout). The report (=report.json=,
+  =sites/<id>.json=, =summary.txt=, in the user's data directory) holds
+  statuses, timings, reason tokens and counts, never a result URL, title or
+  page text. Spec: Browser-Command.md § The real-site suite; CLI:
+  specs/CLI/browser.md. Live run 2026-11-16 on the operator's Mac, =just browser-real-sites=:
+  dealer shop A: pass; dealer shop B: challenge; server auction: pass;
+  classifieds: pass. Without a =result_link_pattern= the suite opens the
+  first same-site links of the results page, which for the dealer shops and
+  the auction need not be listings. The automation host's error page does
+  not name the network error, so a refused connection and an unresolvable
+  name both read =connection_failed= (block). Closes
+  issues/2026-11-12-ah-browser-has-never-run-against-a-real-commercial-site-and-its-challenge-handoff-is-unmeasured.org.
+  Review (2026-11-17): the search through a GET form now skips a form with
+  a password field, a form whose action is a denied page (sign-in,
+  newsletter, ...) and every form of a start page that is itself a denied
+  page (a redirect to a sign-in page), so no GET form signs in or
+  subscribes; the denied-page pattern is one, shared with the result links.
+  A report directory is checked against git work trees after it is made
+  absolute and its deepest existing ancestor resolved, so a relative
+  =--output-dir= from a subdirectory of a repository, or a link into one,
+  is refused. Both are covered: the pass fixture's start page now carries a
+  GET sign-in and a GET newsletter form before its search form, and
+  =real_site_suite_refuses_without_user_config_and_under_ci= runs from a
+  subdirectory of a work tree with a relative =--output-dir=; the unit test
+  =a_path_below_or_linked_into_a_work_tree_is_inside_it=. Also fixed: the
+  WebUI handoff hook passes its injected clock to the ViewModel, so the
+  recent-handoffs window of =useBrowserHandoffs.test.tsx= no longer reads
+  the real clock (closes
+  issues/2026-11-15-the-browser-handoff-finished-list-test-reads-the-real-clock-and-fails-a-day-after-its-fixture.org;
+  the test failed without the fix on 2026-11-17 and passes with it).
+  Mutations shown, each failing a test and restored: the flow submitting a
+  POST form (=real_site_suite_classifies_pass_challenge_block=: the read-only
+  profile refused it and the site was not judged); one attempt past the
+  configured retries (=real_site_suite_blocked_site_not_retried_past_config=,
+  =a_block_is_retried_only_as_configured_and_a_challenge_never=); the page
+  title carried into the report (=real_site_suite_report_has_no_listing_data=);
+  the CI refusal off (=real_site_suite_refuses_without_user_config_and_under_ci=,
+  =ci_refuses_the_suite=). Failures in code this part does not touch, which
+  fail on a clean origin/agents 36aef8ed5d too:
+  =m1_prime_is_substituted_off_linux_and_outside_the_measured_versions=
+  (issues/2026-11-17-the-m1-prime-credential-shim-test-expects-claude-2-1-317-to-be-unmeasured.org)
+  and =spec::bootstrap_index= =test_bootstrap_index_fails_on_malformed_or_unreadable_input=
+  and =test_bootstrap_index_links_but_does_not_read_other_readmes=
+  (issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org).
+- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION): BRW-AREQ1 names the
+  flows "search, open a listing, capture it, read its price and
+  availability" and "a hosting provider's console and auction pages". The
+  suite searches and opens same-site result links (a listing only where the
+  operator sets =result_link_pattern=, one of the four live sites), but it
+  captures nothing and reads no price or availability, and it covers no
+  console (a console needs a sign-in, which the campaign rules forbid on a
+  real site). The Deliverables line is narrower (pass, challenge or block
+  per site on a public server auction). Whether the suite must also capture
+  each opened listing and show that its price and availability are readable
+  (reported as booleans, never values), and whether the console is out of
+  scope for an unauthenticated read-only suite, is for the operator to
+  decide; AQ6 stays open until then.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
