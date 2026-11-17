@@ -1037,8 +1037,15 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). ☐ The mode's flag and its contract
-  with the server are specified with its implementation. It starts with its MCP
+  so the account is pinned for its life). The mode is `--acp-stdio`
+  (`specs/CLI/server.md`, "ACP stdio"): the launch is
+  `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
+  which runs the agent through `ah tui acp-client --stdio-bridge`, so the
+  launch's stdin and stdout are the agent's ACP stream and the server's host
+  is its client. The command lines are in
+  `notes/manager-acp-host-launch.md`. ☐ A `--manager-feed` of role `host`
+  needs `--acp-stdio`, refused without it once proxy-acp-feed's role `host`
+  lands. It starts with its MCP
   servers fixed: `session/new` and `session/fork` name the Manager's servers
   (none by default) and, for claude-code-acp, carry
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be

@@ -654,6 +654,48 @@ pub(crate) fn manager_feed_launch_check(
     Ok(())
 }
 
+/// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
+/// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
+/// hand over, has no prompt of its own to send, and must run where its
+/// caller's pipes are: not handed to a server, not in a devcontainer or VM.
+pub(crate) fn acp_stdio_launch_check(
+    acp_stdio: bool,
+    agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
+    has_prompt: bool,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if !acp_stdio {
+        return Ok(());
+    }
+    if agent != AgentSoftware::Acp || acp_agent_cmd.is_none() {
+        anyhow::bail!(
+            "--acp-stdio hands an ACP agent's stdio to the caller: it needs --agent acp and \
+             --acp-agent-cmd"
+        );
+    }
+    if has_prompt {
+        anyhow::bail!(
+            "--acp-stdio takes no --prompt: the caller is the agent's ACP client and sends its \
+             own prompts"
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--acp-stdio is not carried to a server (--server, --api-base-url): the agent's stdio \
+             must reach this launch's caller"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--acp-stdio is not carried into a devcontainer or VM sandbox: the agent's stdio must \
+             reach this launch's caller"
+        );
+    }
+    Ok(())
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -3371,6 +3413,17 @@ pub struct AgentStartArgs {
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
     pub acp_agent_cmd: Option<String>,
 
+    /// Hand the ACP agent's stdio to this launch's caller instead of driving
+    /// it: this process's stdin and stdout become the agent's, and the
+    /// caller is its ACP client, for as long as the agent runs. The launch
+    /// still selects the account, isolates the home and wraps the agent in
+    /// request capture. Used by the Manager's long-lived ACP host
+    /// (`specs/Manager-Agent.md` § "The long-lived ACP agent host"). Needs
+    /// `--agent acp` and `--acp-agent-cmd`, takes no `--prompt`, and runs
+    /// on this host only.
+    #[arg(long = "acp-stdio")]
+    pub acp_stdio: bool,
+
     /// Restore workspace from filesystem snapshot (enables fast task launch).
     ///
     /// This is a shorthand for `--starting-point <ID>`. Cannot be combined
@@ -5617,6 +5670,12 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        if self.acp_stdio {
+            // `ah tui acp-client` hands the agent its own stdin and stdout
+            // instead of driving it (`acp_stdio_launch_check` made sure this
+            // is an ACP launch with no prompt).
+            prepared.arg("--stdio-bridge");
+        }
         // This process starts what `prepared` runs (the agent, or its launch
         // wrapper) — directly, or through the request-capture wrapper below,
         // which copies the environment and marks its own child: never a
@@ -5889,6 +5948,8 @@ impl AgentStartArgs {
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
             && self.manager_feed.is_none()
+            // `--acp-stdio` adds its bridge flag to the prepared command.
+            && !self.acp_stdio
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -5909,7 +5970,9 @@ impl AgentStartArgs {
         let (command, capture_wrapped, shield_secrets_file) = self
             .prepare_agent_command_with_optional_request_capture(agent, agent_software, config)
             .await?;
-        let limit_rollover = if capture_wrapped {
+        // Not for `--acp-stdio`: its stdin is the caller's ACP stream, which
+        // a re-made launch on another account cannot replay.
+        let limit_rollover = if capture_wrapped && !self.acp_stdio {
             self.limit_rollover_watch(agent_software)?
         } else {
             None
@@ -8702,6 +8765,14 @@ impl AgentStartArgs {
         manager_feed_launch_check(
             self.agent,
             self.manager_feed.as_ref(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
+        acp_stdio_launch_check(
+            self.acp_stdio,
+            self.agent,
+            self.acp_agent_cmd.as_deref(),
+            self.prompt.is_some(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
