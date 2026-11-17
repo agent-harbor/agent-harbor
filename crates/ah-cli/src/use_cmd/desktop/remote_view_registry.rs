@@ -494,7 +494,7 @@ pub(crate) mod tests {
             format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" = \"--get-id\" ]; then echo 199058877; exit 0; fi\n\
-                 env > {env}\n\
+                 env > {env}.part && mv {env}.part {env}\n\
                  i=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
                 env = dir.join("host.env").display(),
             ),
@@ -504,13 +504,23 @@ pub(crate) mod tests {
     }
 
     /// The environment [`write_env_recording_fake_host`]'s child recorded,
-    /// waiting up to two seconds for it: the host is spawned detached and
-    /// writes the file after `exec`, so it is not there the instant `start`
-    /// returns.
+    /// waiting for it: the host is spawned detached and writes the file after
+    /// `exec`, so it is not there the instant `start` returns.
+    ///
+    /// Two details are load-bearing, both learned from the sibling helper in
+    /// `rustdesk_provider.rs`. The dump is published by `mv` from a `.part`
+    /// file, because `env` writes ~58 KB through a fully buffered stdout and a
+    /// reader accepting the first non-empty content otherwise observes a
+    /// prefix -- which is exactly how that sibling failed on aarch64-darwin in
+    /// run 44031075022. And the deadline is 30s, not the 2s this used to give:
+    /// a 2s deadline is the documented cause of five failures of that same
+    /// family on the same leg, where the tests take ~0.5s each locally. A
+    /// longer deadline costs a responsive host nothing, since this returns as
+    /// soon as the file is there.
     #[cfg(unix)]
     pub(crate) fn fake_host_env(dir: &Path) -> String {
         let path = dir.join("host.env");
-        for _ in 0..100 {
+        for _ in 0..1500 {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if !text.is_empty() {
                     return text;
