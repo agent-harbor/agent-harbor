@@ -241,6 +241,25 @@ fn open_credential_dir(state: &AppState) -> ServerResult<ApproverCredentialDir> 
         .map_err(|error| ServerError::Internal(error.to_string()))
 }
 
+/// Whether `headers` carry this server's local approver credential: the
+/// request comes from the local owner's own tools outside a sandbox, not from
+/// an agent (module docs of `ah_extensions::proposal::credential`). A spend
+/// approval by the unauthenticated local owner is told apart from an agent's
+/// the same way (`crate::budget_approval`). `false` when the header is absent
+/// or the directory cannot be opened.
+pub(crate) async fn request_presents_local_approver(state: &AppState, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(APPROVER_HEADER) {
+        return false;
+    }
+    let Ok(directory) = open_credential_dir(state) else {
+        return false;
+    };
+    let headers = headers.clone();
+    blocking(move || presents_approver_token(&headers, &directory))
+        .await
+        .unwrap_or(false)
+}
+
 /// The proposals of the caller's organization.
 fn proposal_store(state: &AppState, tenant: &TenantContext) -> ProposalStore {
     ProposalStore::new(&state.db, tenant.org_id().as_str())
