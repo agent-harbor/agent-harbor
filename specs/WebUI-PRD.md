@@ -399,11 +399,12 @@ host's daemon, and sessions started from the CLI.
   held all of them and the page's own requests queued behind the streams. A
   card without a slot shows its status and whether it awaits input from the
   session list, refreshed every 30 seconds.
-  `[status:proposed]` The page's session watch stream would take over status,
-  awaits-input and the card's cost for every card, at the `card` level, and the
-  30-second refresh would keep only list membership and order; the four slots
-  would keep the live activity lines. The operator's open questions are at
-  [REST-Service/API.md § The session watch stream](REST-Service/API.md#session-watch).
+  `[status:proposed]` Over HTTP/2 (TLS through the load balancer), a card that is on
+  screen would open a per-session watch stream at the `card` level for its status,
+  awaits-input and cost, and the 30-second refresh would keep only list membership and
+  order; the four event-stream slots would stay for the fallback over HTTP/1.1. The
+  design and its open questions are at
+  [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch).
 
 #### Human Feedback System
 
@@ -1317,14 +1318,12 @@ chip of item 3.
    `[status:proposed]` The card chip's data source and freshness: the figure is
    the `cost` field of each item of
    [`GET /api/v1/sessions`](REST-Service/API.md#list-sessions), built by the same
-   Rust ledger as the summary; the cards open no stream and make no request of
-   their own, and the chip is as fresh as the session list the dashboard already
-   refreshes (WDASH-AREQ1, "Live activity"). `[status:proposed]` between
-   reloads the figure comes from the `card` level of the page's session watch
-   stream, [REST-Service/API.md § The session watch stream](REST-Service/API.md#session-watch):
-   one stream for every card of the page, at a level the client chooses per
-   session, instead of a stream per card. The operator rejected a list-level
-   stream of its own for this on 2026-11-17.
+   Rust ledger as the summary, and the chip is as fresh as the session list the
+   dashboard already refreshes (WDASH-AREQ1, "Live activity") on HTTP/1.1. `[status:proposed]`
+   Over HTTP/2 the figure between reloads comes from the `card` level of the card's
+   per-session watch stream, [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch),
+   which a card opens while it is on screen. The operator rejected a list-level stream of
+   its own for this on 2026-11-17.
 
 ##### Session Tabs/Pills
 
