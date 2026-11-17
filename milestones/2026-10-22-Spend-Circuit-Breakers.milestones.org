@@ -564,17 +564,17 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (M5 status paragraph, round B)
       summary: The spec left these undecided, and it now says each of them. The REST body and the refusal body and codes. Who the principal is: an authenticated account (a signed token's subject, the hosted principal, or a per-user API key's user), never X-User-Id or an SDK token. The solo operator (no [org]) on the single-user daemon is a caller authenticated by API key or signed token, or the unauthenticated local owner of the default tenant presenting the local approver credential of Department-SaaS-Connectors. On a hosted server with no [org], only an organization owner or operator approves (review narrowing: the round B draft let any authenticated member of the tenant approve without limit). A token top-up under a fixed envelope is spend_envelope_exceeded. The "next role" is the one after the caller's level. The ledger transaction also refuses a second approval of the same pause, and its verification is the enforcer's hard-threshold rule (spent < new ceiling at hard_limit_percent 100). The breaker is disarmed on approval. The new ceiling is derived and carried in the event, since the table has no new_ceiling column. The session transitions follow the commit and are not in the ledger transaction. Siblings are the sessions on the same pause_key. The wake rules are stated. Messages, Manager decisions and plain resumes of a paused session are refused with 409 session_paused_by_budget.
-      commits: (set by reviewer)
+      commits: 863b1ce3521
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "CLI: ah session resume <id> --approve-budget <delta>" (M5 status paragraph, round B)
       summary: The delta grammar is pinned (exact decimals, at most six dollar decimals, whole tokens, usd case-insensitive, no absolute token ceiling). An absolute ceiling must exceed both spent and the ceiling in force. A plain resume of a paused session refuses and names the flag. --cascade is recorded as not implemented, because its semantics are not settled (operator question).
-      commits: (set by reviewer)
+      commits: 863b1ce3521
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "SessionStatus::PausedByBudget" and § "Smart Inbox Escalation & Notification Routing" item 2 (round B paragraphs)
       summary: The pause is a conditional status write. A trip that predates an approval of its window pauses nothing. The recorder writes one trip per ceiling and window epoch. The page goes out once per pause whoever it went to, and an approval retracts it. Whether the agent process of a paused session is retired is recorded as an open operator question.
-      commits: (set by reviewer)
+      commits: 863b1ce3521
       approval: pending
 
 *** Outstanding Tasks
