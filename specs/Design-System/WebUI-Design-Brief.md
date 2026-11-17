@@ -8,8 +8,16 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 
 ## Pages
 
+### Home (conversation page)
+
+- **Left**: the tree sidebar: Manager conversations on top, then initiatives with per-campaign progress bars, expandable to sessions; a full-screen button turns it into the Dashboard
+- **Center**: the Manager conversation as a chat; the input names no model or repository, with a settings icon
+- **Right**: the changes sidebar (AREQs to approve, "Needs you" strip, changes of the scope)
+- Specified in [WebUI-PRD.md → Home: the Conversation Page](../WebUI-PRD.md#home-the-conversation-page)
+
 ### Dashboard
 
+- Reached as the home sidebar's full-screen mode (`/dashboard`)
 - **InstructionsCard**: Draft task input with agent selector, compact action bar
 - **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature catalogs, milestone timelines)
 - **Filter bar**: Repo and status dropdowns + "Auto-show Inbox" toggle docked right

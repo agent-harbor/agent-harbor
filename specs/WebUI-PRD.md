@@ -89,7 +89,117 @@ services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
 The Storybook page designs are the target design of the dashboard and the task
 details page.
 
+<a id="home-the-conversation-page"></a>
+
+### Home: the Conversation Page
+
+☐ Proposed (operator, 2026-11-18). The operator's words: "The UI I imagine is
+mostly a chat window with the sidebar being cleverly managed by the system to
+show me AREQs I need to approve, other changes I can review and feedback
+requests I must act on. [...] the initially shown page when you open the agent
+harbor app should be the new conversation page (with the
+conversations/initiatives/sessions sidebar on the left). The sidebar should have
+something like a full screen button, which expands it to become the current
+dashboard page - this is mostly useful as a way to put more initiative
+indicators and more advanced filter controls on screen. The input box in the new
+conversation doesn't name a model or repository by default. THese are advanced
+setting that I can bring by clicking a settings icon (the current Advanced
+Launch Task dialog which will allow me to precisely specify whether I'm sending
+a prompt to a manager or not, under what model, etc). By default the messages
+sent to the new conversation input box are first router through the simple
+cheap model that decides whether this is a manager conversation or a web chat".
+
+This section owns the page's layout. What it shows is owned elsewhere: the tree
+by `FM-AREQ20` ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)),
+the conversations by [Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations),
+the changes sidebar by [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md),
+and the router by [External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router).
+The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
+
+### WHOME-AREQ1: The app opens on the new-conversation page
+
+Opening the WebUI (route `/`) or the Agent Harbor GUI shows the **new-conversation
+page**: the left tree sidebar, an empty chat column with the input box focused,
+and the changes sidebar on the right. Sending the first message turns the page
+into that conversation's page (its task-details page in the Activity view,
+[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)).
+The dashboard of [Dashboard Layout](#dashboard-layout) moves to `/dashboard`,
+which is the sidebar's full-screen mode (WHOME-AREQ3); its links and bookmarks
+keep working (☐ Proposed). A user's own setting may make `/dashboard` the
+start page.
+
+### WHOME-AREQ2: The left sidebar is a tree: conversations, then initiatives
+
+The left sidebar is the tree of live work (`FM-AREQ20`, the
+[Active tree](#task-details-page) of the task-details page made the default),
+in this order:
+
+1. **Manager conversations**: the active ones at the top, newest activity
+   first, an unread marker on those with turns the operator has not seen and a
+   badge on those with an AREQ or feedback request waiting; settled ones below
+   them, dimmed, until hidden
+   ([Manager-Agent.md → FM-AREQ46](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide));
+   a **New conversation** entry at the head of the group.
+2. **Active initiatives**: one node per initiative, each showing one progress
+   indicator per milestones campaign in it (completed over total milestones,
+   and the campaign's state), as the [Managers Strip](#managers-strip) shows a
+   plan's progress.
+3. Expanding an initiative shows its campaigns; a campaign, its sessions; a
+   session, its sub-sessions, forks and observed sub-agents, down to the leaves
+   `FM-AREQ20` names.
+
+Sessions that belong to no initiative are grouped under **Other sessions**, and
+past sessions and chats under a collapsed **History** group, searched by the
+sidebar's history search box (☐ Proposed). Every node shows its state and inbox
+badge; clicking one opens its page. The tree is computed from records with no
+LLM call (`FM-AREQ11`).
+
+### WHOME-AREQ3: A full-screen button turns the sidebar into the dashboard
+
+The sidebar's header has a **full-screen** button (and the
+`toggle-sidebar-fullscreen` shortcut). Full screen, the sidebar takes the whole
+window and becomes the dashboard ([Dashboard Layout](#dashboard-layout)): the
+same tree with room for more initiative indicators (per-milestone timelines,
+the undelivered inventory of
+[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory))
+and the advanced filter controls of the [Filter Bar](#filter-bar). The button
+again, or `Escape`, returns to the page the operator came from. The URL follows
+the mode (`/dashboard`), so the browser's Back works.
+
+### WHOME-AREQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
+
+The new-conversation input box shows no model, agent, repository or branch
+selector by default. A **settings icon** beside the send button opens the
+**Advanced Launch Task dialog**, the [Advanced Options Modal](#advanced-options-modal)
+extended with a **Send to** choice: **Auto** (the router decides; the default),
+**Manager conversation**, **Web chat** or **Coding task**, and, for each, the
+settings that apply (the Manager's model, the web chat services, or the agents,
+repository and branch of a coding task). A choice made there applies to the
+next message and is shown as a chip above the input box until cleared.
+
+### WHOME-AREQ5: Messages go through the router unless a mode is forced
+
+With **Send to: Auto**, every message sent from the new-conversation input
+first goes through the conversation-kind router, which picks a Manager
+conversation or a web chat, and its trigger words force a mode
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)).
+The page shows which way the message went and a one-click **Send to … instead**
+that re-sends it the other way. A message typed in an existing conversation goes
+to that conversation; the router runs only for new conversations.
+
+### WHOME-AREQ6: The changes sidebar is managed by the system
+
+The right column is the changes sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)):
+in a Manager conversation it shows AREQs to approve, feedback requests to act on,
+and the changes of the branches the Manager created; in a branch session it shows
+that branch. It opens on what needs the operator and is collapsible.
+
 ### Dashboard Layout
+
+☐ Amended (operator, 2026-11-18): this dashboard is the left sidebar's full-screen mode at
+`/dashboard`; the app opens on the conversation page
+([Home: the Conversation Page](#home-the-conversation-page), WHOME-AREQ1, WHOME-AREQ3).
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
@@ -631,6 +741,7 @@ pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
 
 Accessed via an Options button, the Advanced Options Modal provides:
 
+- ☐ **Send to** (operator, 2026-11-18): Auto (the router), Manager conversation, Web chat or Coding task; opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-AREQ4](#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
 - **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
@@ -875,7 +986,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
-    - ☐ **Active tree** (proposed 2026-10-23): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
+    - ☐ **Active tree** (proposed 2026-10-23; the default and only layout of the left sidebar since the operator's request of 2026-11-18, ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
     - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
