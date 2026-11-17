@@ -156,17 +156,26 @@ The transport contract is:
    Manager Agent conversation state.
 2. `push_audio_chunk(call_id, sequence, audio)` appends microphone audio to the
    call. Chunks are sequence-checked and sample-rate-stable within the call.
-3. Streaming VAD closes utterances as soon as speech is followed by configured
-   silence or max-duration limits.
+3. Streaming VAD proposes the end of an utterance once speech is followed by
+   the configured silence, or at the max-duration limit. A semantic turn-end
+   model may retract that end (a veto) while the user's turn could still
+   continue; a retraction must land before any reply audio is audible, and
+   the reply it cancels is not heard. When the model holds the turn open, a
+   silence fallback ends it.
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
 5. The Manager Agent's text reply is passed through the configured TTS backend
    and emitted as an assistant-audio event for the transport to play, upload, or
-   forward.
+   forward. When the live responder is a speech-to-speech talker
+   ([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)),
+   the talker's audio is the assistant-audio event, and the text it reports
+   is recorded as the assistant's turn.
 6. The session emits an explicit terminal event with `user_requested`,
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
+
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 Always-on conversation start/end rules:
 
