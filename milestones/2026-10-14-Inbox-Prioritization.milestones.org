@@ -1457,6 +1457,13 @@
    the TUI's sub-agent rows), but nothing marks one as a fork. This item
    serves every session's forks, not only the Manager's.
 
+   One fork-visualization UI (operator, 2026-11-18: "in both plans I've
+   tried to describe the same fork visualization UI"): this item and the
+   Fleet and Campaign Manager plan's FM13 (the Manager visualizer) are the
+   same UI, owned by specs/Manager-Agent.md § The Manager visualizer. This
+   item provides the forks' relation and their cards and tree rows; FM13
+   draws the same forks as tmux-like tabs with their real TUIs.
+
 *** Deliverables
     - [ ] A live sub-session carries its relation to its parent (sub_agent or fork), as an imported one does (parent_relation, Fleet-Session-Archive.md §3), and the REST session view returns it.
     - [ ] The WebUI task details page: a fork's sub-agent card says it is a fork and links to the fork's own session; the fork's page names its parent and the point it was forked at.
