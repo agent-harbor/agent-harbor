@@ -156,6 +156,22 @@ use utoipa::OpenApi;
         crate::handlers::session_llm_traffic::get_llm_traffic_availability,
         crate::handlers::usage_summary::get_usage_summary,
         crate::handlers::usage_summary::stream_usage_summary,
+        crate::handlers::approvals::create_approval_request,
+        crate::handlers::approvals::list_approval_requests,
+        crate::handlers::approvals::get_approval_request,
+        crate::handlers::approvals::decide_approval_request,
+        crate::handlers::approvals::withdraw_approval_request,
+        crate::handlers::approval_surfaces::get_approval_surface,
+        crate::handlers::approval_surfaces::post_approval_surface_heartbeat,
+        crate::handlers::approval_surfaces::post_surface_action,
+        crate::handlers::approval_surfaces::verify_surface_completion,
+        crate::handlers::session_capabilities::get_capability_policy,
+        crate::handlers::session_capabilities::put_capability_policy,
+        crate::handlers::session_capabilities::create_capability_grants,
+        crate::handlers::session_capabilities::list_capability_grants,
+        crate::handlers::session_capabilities::revoke_capability_grant,
+        crate::handlers::compute_orders::create_compute_order,
+        crate::handlers::compute_orders::get_compute_order,
     ),
     components(
         schemas(
@@ -441,7 +457,10 @@ use utoipa::OpenApi;
         (name = "drafts", description = "Draft management endpoints"),
         (name = "llm-proxy", description = "Remote LLM proxy: device tokens, device revocation, the proxy service token, token introspection and the CA fingerprint report"),
         (name = "account-limits", description = "Account limits dashboard: every account's usage-limit windows, credential expiry and availability (an SDS5 data endpoint of the account-limits source)"),
-        (name = "login-mailboxes", description = "Owner-scoped login mailboxes: forwarded provider login mail for the caller's credential accounts")
+        (name = "login-mailboxes", description = "Owner-scoped login mailboxes: forwarded provider login mail for the caller's credential accounts"),
+        (name = "approval-requests", description = "Approval requests for irreversible outward steps: raise, list, read, decide (a person holding every required category, with the person credential) and withdraw, and the prepared page (surface) a person or a covered payment completes the step on (specs/Interactive-Login-Requests.md APR-AREQ1-APR-AREQ6)"),
+        (name = "capability-grants", description = "Capability policies and grants: what a session may do without a person deciding each step, within the ceilings a person holding the category sets (specs/Interactive-Login-Requests.md APR-AREQ4)"),
+        (name = "compute-orders", description = "Prepared compute orders: an acquisition review's recommendation raised as an approval request carrying the order, and the order with its enrollment verification (specs/Fleet-Balance/Compute-Remedies.md section 7, FBAL-AREQ9)")
     )
 )]
 pub struct ApiDoc;

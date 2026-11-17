@@ -7,11 +7,13 @@
 //! plugin host ([`StatusWidgetFeed`]), and runs a widget's action when it is
 //! clicked:
 //!
-//! - **panel**: the plugin's `panel` contribution opens as a popup above the
-//!   widget, its ANSI frames composited into the popup's box through the
-//!   Plugin Framework's compositor, and the host told the box
-//!   (`contribution/resize`) so the plugin renders for it. `Esc` or a click
-//!   outside closes it (§ Popups);
+//! - **panel**: the plugin's `panel` contribution opens as a status-row popup
+//!   above the widget (SVSB-AREQ11, the shared popup the viewer holds), titled
+//!   with the panel's manifest title; its ANSI frames are composited into the
+//!   popup's content box through the Plugin Framework's compositor, and the
+//!   host is told the box (`contribution/resize`) so the plugin renders for
+//!   it ([`StatusWidgetHost::panel_content`],
+//!   [`StatusWidgetHost::draw_panel`]);
 //! - **link**: the `http`/`https` URL opens in the platform's browser;
 //! - **command**: an input command of the plugin. Input commands
 //!   (`specs/Input-Commands.md`) are proposed and not implemented, so the
@@ -22,18 +24,17 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use ah_plugin_protocol::slot::StatusWidgetAction;
-use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Clear};
 
 use crate::theme::Theme;
 use crate::view::plugin_feed::{StatusFeedEvent, StatusWidgetFeed};
 use crate::view::status_bar::StatusTemplate;
+use crate::view::status_popup::{PopupBody, PopupContent, StatusPopup, StatusPopupKind};
 use crate::view_model::contributed_widgets::ContributedWidgets;
 
-/// The largest box a widget's panel popup takes, border included; it is
-/// smaller on a smaller screen.
+/// The largest box a widget's panel popup takes, border included
+/// (§ Contributed widgets); it is smaller on a smaller screen.
 pub const PANEL_POPUP_MAX: (u16, u16) = (60, 12);
 
 /// What a click on a contributed widget did.
@@ -49,16 +50,6 @@ pub enum WidgetActionOutcome {
     Nothing,
 }
 
-/// An open panel popup.
-#[derive(Debug, Clone)]
-struct PanelPopup {
-    contribution_id: String,
-    /// The widget's cells, which the popup expands upward from.
-    anchor: Rect,
-    /// Where the popup was last drawn, for clicks.
-    rect: Option<Rect>,
-}
-
 /// Opens a link outside the viewer. The default is the platform's opener;
 /// tests substitute one that records the link.
 pub type LinkOpener = Box<dyn Fn(&str) -> std::io::Result<()> + Send>;
@@ -69,7 +60,9 @@ pub struct StatusWidgetHost {
     feed: Option<StatusWidgetFeed>,
     /// Each plugin panel's latest ANSI frame, by contribution id.
     panel_frames: HashMap<String, String>,
-    popup: Option<PanelPopup>,
+    /// The panel and the content box the host was last told of
+    /// (`contribution/resize`), so it is told again only when it changes.
+    told_box: Option<(String, u16, u16)>,
     link_opener: LinkOpener,
 }
 
@@ -80,7 +73,7 @@ impl Default for StatusWidgetHost {
             widgets: ContributedWidgets::default(),
             feed: None,
             panel_frames: HashMap::new(),
-            popup: None,
+            told_box: None,
             link_opener: Box::new(open_link_with_platform),
         }
     }
@@ -91,7 +84,7 @@ impl std::fmt::Debug for StatusWidgetHost {
         f.debug_struct("StatusWidgetHost")
             .field("widgets", &self.widgets)
             .field("connected", &self.feed.is_some())
-            .field("popup", &self.popup)
+            .field("told_box", &self.told_box)
             .finish()
     }
 }
@@ -127,8 +120,9 @@ impl StatusWidgetHost {
     }
 
     /// Apply every message the feed received since the last call, as of
-    /// `now`. Returns whether anything the viewer draws changed.
-    pub fn pump(&mut self, now: Instant) -> bool {
+    /// `now`. Returns whether anything the viewer draws changed: the widgets,
+    /// or a frame of `open_panel`, the panel whose popup is open.
+    pub fn pump(&mut self, now: Instant, open_panel: Option<&str>) -> bool {
         let Some(feed) = &self.feed else {
             return false;
         };
@@ -146,10 +140,7 @@ impl StatusWidgetHost {
                     contribution_id,
                     ansi,
                 } => {
-                    changed |= self
-                        .popup
-                        .as_ref()
-                        .is_some_and(|popup| popup.contribution_id == contribution_id);
+                    changed |= open_panel == Some(contribution_id.as_str());
                     self.panel_frames.insert(contribution_id, ansi);
                 }
             }
@@ -158,13 +149,10 @@ impl StatusWidgetHost {
     }
 
     /// Run the action of the contributed widget at `index` among
-    /// `template`'s contributed names, drawn at `anchor`.
-    pub fn activate(
-        &mut self,
-        template: &StatusTemplate,
-        index: usize,
-        anchor: Rect,
-    ) -> WidgetActionOutcome {
+    /// `template`'s contributed names. A panel action is handed back as
+    /// [`WidgetActionOutcome::PanelOpened`], and the viewer opens its popup
+    /// ([`Self::panel_popup`]).
+    pub fn activate(&mut self, template: &StatusTemplate, index: usize) -> WidgetActionOutcome {
         let Some(name) = template.contributed_names().nth(index) else {
             return WidgetActionOutcome::Nothing;
         };
@@ -174,11 +162,6 @@ impl StatusWidgetHost {
                 else {
                     return WidgetActionOutcome::Nothing;
                 };
-                self.popup = Some(PanelPopup {
-                    contribution_id: contribution_id.clone(),
-                    anchor,
-                    rect: None,
-                });
                 WidgetActionOutcome::PanelOpened(contribution_id)
             }
             Some(StatusWidgetAction::Link(href)) => {
@@ -194,100 +177,60 @@ impl StatusWidgetHost {
         }
     }
 
-    /// Whether a panel popup is open.
-    pub fn popup_open(&self) -> bool {
-        self.popup.is_some()
+    /// The panel popup of `contribution_id`, opened from the widget at
+    /// `widget` among the template's contributed widgets (SVSB-AREQ11). The
+    /// panel takes no input in a popup: it has no keys of its own.
+    pub fn panel_popup(contribution_id: String, widget: usize) -> StatusPopup {
+        StatusPopup::open(
+            StatusPopupKind::Panel {
+                contribution_id,
+                widget,
+            },
+            &[],
+        )
     }
 
-    /// The open popup's contribution id.
-    pub fn popup_contribution(&self) -> Option<&str> {
-        self.popup.as_ref().map(|popup| popup.contribution_id.as_str())
-    }
-
-    /// Close the panel popup.
-    pub fn close_popup(&mut self) {
-        self.popup = None;
-    }
-
-    /// A click while the popup is open: outside it closes it; inside it does
-    /// nothing else (the panel takes no input in a popup). Returns whether
-    /// the popup took the click.
-    pub fn click(&mut self, col: u16, row: u16) -> bool {
-        let Some(popup) = &self.popup else {
-            return false;
-        };
-        let inside = popup.rect.is_some_and(|r| {
-            col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
-        });
-        if !inside {
-            self.popup = None;
+    /// The panel popup's content (§ Contributed widgets): titled with the
+    /// panel's `title` from its plugin's manifest (its id when it has none),
+    /// at most [`PANEL_POPUP_MAX`] with its border, and a box the plugin
+    /// renders the panel for, so it never scrolls.
+    pub fn panel_content(&self, contribution_id: &str) -> PopupContent {
+        PopupContent {
+            title: self.widgets.panel_title(contribution_id),
+            width: PANEL_POPUP_MAX.0,
+            body: PopupBody::Canvas {
+                rows: PANEL_POPUP_MAX.1.saturating_sub(2),
+            },
         }
-        true
     }
 
-    /// Draw the open panel popup over `area` (the whole screen), expanding
-    /// upward from its widget: the plugin's latest frame for the panel,
-    /// composited into the popup's box, or an empty box until the first
-    /// frame arrives. Tells the host the box the first time and whenever it
+    /// Draw the panel `contribution_id` into `body`, the content box the
+    /// shared popup laid out for it this frame: the plugin's latest frame for
+    /// the panel, composited into the box, or nothing until the first frame
+    /// arrives. Tells the host the box the first time and whenever it
     /// changes.
-    pub fn render_popup(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-        let Some(popup) = &mut self.popup else {
-            return;
-        };
-        let rect = panel_popup_rect(area, popup.anchor);
-        if rect.width < 3 || rect.height < 3 {
-            popup.rect = Some(rect);
-            return;
-        }
-        let inner = Rect {
-            x: rect.x + 1,
-            y: rect.y + 1,
-            width: rect.width - 2,
-            height: rect.height - 2,
-        };
-        if popup.rect != Some(rect) {
+    pub fn draw_panel(
+        &mut self,
+        contribution_id: &str,
+        body: Rect,
+        buffer: &mut Buffer,
+        theme: &Theme,
+    ) {
+        let told = (contribution_id.to_string(), body.width, body.height);
+        if self.told_box.as_ref() != Some(&told) {
             if let Some(feed) = &self.feed {
-                feed.post_resize(&popup.contribution_id, inner.width, inner.height);
+                feed.post_resize(contribution_id, body.width, body.height);
             }
+            self.told_box = Some(told);
         }
-        popup.rect = Some(rect);
-        frame.render_widget(Clear, rect);
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border))
-                .style(Style::default().bg(theme.bg)),
-            rect,
-        );
-        if let Some(ansi) = self.panel_frames.get(&popup.contribution_id) {
+        if let Some(ansi) = self.panel_frames.get(contribution_id) {
             ah_plugin_protocol::compositor::composite_ansi_into_rect(
                 ansi.as_bytes(),
-                inner,
-                frame.buffer_mut(),
+                body,
+                buffer,
                 theme.bg,
             );
         }
-    }
-
-    /// The popup's last drawn rect.
-    pub fn popup_rect(&self) -> Option<Rect> {
-        self.popup.as_ref().and_then(|popup| popup.rect)
-    }
-}
-
-/// The popup's box: at most [`PANEL_POPUP_MAX`], its bottom edge on the row
-/// above the widget, its left edge at the widget's, moved left to stay on
-/// screen.
-pub fn panel_popup_rect(area: Rect, anchor: Rect) -> Rect {
-    let width = PANEL_POPUP_MAX.0.min(area.width);
-    let room_above = anchor.y.saturating_sub(area.y);
-    let height = PANEL_POPUP_MAX.1.min(room_above);
-    let x = anchor.x.min(area.x + area.width.saturating_sub(width)).max(area.x);
-    Rect {
-        x,
-        y: anchor.y - height,
-        width,
-        height,
     }
 }
 
@@ -336,6 +279,7 @@ mod tests {
             plugins: vec![HostPlugin {
                 id: "ci-status".to_string(),
                 status_bar_widgets: vec!["ci".to_string(), "run".to_string()],
+                panel_titles: Default::default(),
             }],
         });
         let upsert = |slot: &str, kind: &str, target: &str| SlotUpsertParams {
@@ -361,42 +305,25 @@ mod tests {
             .apply_upsert(&upsert("ci", "link", "https://ci.example/runs/42"), start);
         host.widgets.apply_upsert(&upsert("run", "command", "rerun"), start);
         let template = StatusTemplate::parse("{ci-status.ci} {ci-status.run}").unwrap();
-        let anchor = Rect::new(0, 9, 2, 1);
 
         assert_eq!(
-            host.activate(&template, 0, anchor),
+            host.activate(&template, 0),
             WidgetActionOutcome::LinkOpened("https://ci.example/runs/42".to_string())
         );
         assert_eq!(
-            host.activate(&template, 1, anchor),
+            host.activate(&template, 1),
             WidgetActionOutcome::CommandUnavailable("rerun".to_string())
         );
-        assert!(!host.popup_open());
 
         host.widgets.apply_upsert(
             &upsert("ci", "link", "file:///etc/passwd"),
             start + std::time::Duration::from_millis(10),
         );
-        assert_eq!(
-            host.activate(&template, 0, anchor),
-            WidgetActionOutcome::Nothing
-        );
+        assert_eq!(host.activate(&template, 0), WidgetActionOutcome::Nothing);
         assert_eq!(
             *opened.lock().unwrap(),
             ["https://ci.example/runs/42"],
             "only the https link reached the opener"
-        );
-    }
-
-    #[test]
-    fn the_popup_sits_above_its_widget_and_stays_on_screen() {
-        let area = Rect::new(0, 0, 120, 40);
-        let anchor = Rect::new(100, 39, 8, 1);
-        assert_eq!(panel_popup_rect(area, anchor), Rect::new(60, 27, 60, 12));
-        let small = Rect::new(0, 0, 40, 6);
-        assert_eq!(
-            panel_popup_rect(small, Rect::new(2, 5, 4, 1)),
-            Rect::new(0, 0, 40, 5)
         );
     }
 }

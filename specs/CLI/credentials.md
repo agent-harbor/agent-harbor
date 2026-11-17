@@ -1238,7 +1238,11 @@ objects are in the vault but in no registry. Specified in
 [Account-Onboarding.md § `ah accounts disable` and `ah accounts enable`](../Account-Onboarding.md#ah-accounts-disable-and-ah-accounts-enable-milestones-ob9-to-ob11);
 the requirement is `MAS-AREQ8` of [Credentials-Management.md](../Credentials-Management.md).
 `ah credentials note` is unchanged: a host-local free-text note, no state. `retire` is not a
-disable: it removes the secret from every device.
+disable: it removes the secret from every device. As for the group's other verbs, `--json` is also
+accepted before the subcommand (`ah credentials --json disable <ACCOUNT>`).
+`ah credentials list` shows a non-active account's standing in place of its status word, and
+`ah credentials status` shows it in place of its availability (`no: payment_expired since Nov 14,
+by operator: card expired`); both add `standing` to `--json`.
 
 ### ah credentials retire
 

@@ -218,9 +218,39 @@ for each session file:
       the registration route uses. The `session_import` scope's check of
       which executor's import a session is reads the key's `origin_node`.
     - Migration `20261107000100_sessions_recording_generation` (both
-      dialects) adds the column, gives every session marked `imported` the
-      generation of its `imported_sessions` row, leaves every other session
-      `NULL`, and changes no grant or policy. `sessions.imported`
+      dialects) adds the column with its `CHECK`, gives every session marked
+      `imported` the generation of its `imported_sessions` row (1 when the
+      row has none), leaves every other session `NULL`, and changes no grant
+      or policy. On PostgreSQL that backfill runs in a `DO` block that lifts
+      FORCE RLS on both tables for its statement and restores it, as
+      `20261027000200` does. The migration is released (`v0.6.17`) and is
+      not edited; the `dev` range check refuses its `DO` block (§8).
+    - Conversions after the migration go forward through a data step, not
+      through the migration chain (operator decisions 2026-11-12 and
+      2026-11-16, FSA10b): `RecordingGenerations::backfill_postgres`, which
+      `ah_local_db::migrate_postgres_to_current` runs after the PostgreSQL
+      migrations, on the same connection and under the same advisory lock,
+      before it returns: in the product phase of the `ah-migrate` one-shot
+      (`--phase full-current`) on a hosted database, under the migration
+      login, and on the open paths of a single-tenant PostgreSQL deployment.
+      It converts every session marked `imported` whose
+      `recording_generation` is still `NULL`, the same way as the migration,
+      so it changes nothing where the migration or the compatibility trigger
+      already converted, and nothing on a later run. It converts what neither
+      saw: a marked row written with triggers suppressed
+      (`session_replication_role = replica`, as logical replication's apply
+      and `pg_restore --disable-triggers` write rows). A converged hosted
+      database forces row-level security on `sessions` and
+      `imported_sessions`, the owner included, and the migration login
+      matches none of their policies; so, in one transaction, the step lifts
+      FORCE on each table where it is set, updates, and sets FORCE again
+      before it commits. No other session sees the relaxed state (the table
+      lock is held to the commit), as with `ah-migrate`'s
+      `adopt_unowned_resource_branches`. If the step fails, the call fails
+      and `ah-migrate` exits non-zero, so the hosted servers it gates do not
+      start; a re-run converts, and so does the session's next import
+      registration, which starts its generation.
+    - `sessions.imported`
       (`20261027000200_sessions_imported_marker`) and
       `imported_sessions.recording_generation` are no longer read or
       written by the server. They stay until a flatten: dropping a column is
@@ -233,9 +263,7 @@ for each session file:
       row, and this build's start marks `imported`, which the older build's
       projection reads. The generation value is not mirrored: an upload
       naming a generation the other build does not hold is `409`, and its
-      client registers again. On PostgreSQL the backfill lifts FORCE RLS on
-      both tables for its statement and restores it, as `20261027000200`
-      does (§8, open question on its promotion to `dev`).
+      client registers again.
   - Creating a session through `SessionStore::create_session` takes a task
     request and queues the agent for placement. Registration writes the
     `sessions` row (status `completed`, the cwd as its workspace path, the
@@ -1103,6 +1131,28 @@ stores, searches and excerpts entries).
     routes `501`; its sessions are searched per tenant through
     `GET /api/v1/search/sessions`. So no chat-history query of a multi-tenant
     server can reach another tenant's sessions.
+  - ☐ FSA12 (operator direction, 2026-11-06; decisions of 2026-11-17)
+    replaces that `501` with tenant-scoped routes. The OSS server becomes
+    the single-tenant case of one model, whose one tenant is tenant zero.
+    Under FSA12:
+    - every chat-history and history query names the request's tenant and
+      runs in its signed tenant transaction;
+    - each member sees only their own chats, and coding sessions follow
+      this index's team filter;
+    - the daemon-only sync-state tables gain PostgreSQL versions;
+    - each commercial tenant will have its own PostgreSQL database
+      ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant));
+    - on PostgreSQL, after SDS3, this index and the tenants' history move
+      out of `chat_sessions` and `chat_blind_index` into one
+      `conversations` relation searched with PostgreSQL full-text search,
+      the counterpart of SDS3's FTS5.
+
+    Until then a multi-tenant server keeps answering the history routes
+    `501`. The design is in
+    [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
+    and moving a tenant's data between deployments in
+    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft).
+
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
   (`SessionSearchResponse`: `query`, `hits`, `total_hits`, `truncated`,
@@ -1242,14 +1292,23 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      `ah session export` uses. A `ToolResult` completes the `ToolUse` whose
      `tool_execution_id` it carries, so the writer emits the call with its
      output; a result whose call is not in the recording is kept on its own.
+     A `ToolUse` that no result in the recording completes (the recording
+     ended, or the turn was interrupted, before it) is a dangling call. It
+     keeps a reserved "no result" marker (`ToolResult::no_result` in
+     `ah-core`), never an empty successful result, because a call that never
+     finished must not reach the target model as one that succeeded. Each
+     writer handles the marker as Agent-Session-Supervision.md §7.3,
+     "Dangling tool calls", says. The operator decided this provisionally on
+     2026-11-15, and may change it.
      A `Thought` is thinking only when its `reasoning` is the recorder's
      `session-file:thinking` marker, and otherwise assistant text. The
      import's session information gives the native session id and cwd, and
      its raw native records are not written to the target. The read reports
      its coverage: the agent events read, the covered AHR sequence (the
-     highest `event_idx`), the paired and unpaired results, the raw native
-     records, and the `SessionEvent` types that map to no timeline event. The
-     import is lossless only when nothing was left out.
+     highest `event_idx`), the paired and unpaired results, the dangling
+     calls, the raw native records, and the `SessionEvent` types that map to
+     no timeline event. The import is lossless only when nothing was left
+     out.
   3. **Write.** The session gets a fresh native id (`--session-id` in
      `resume-ahr` overrides it), so it never takes the id the original has in
      some store, and is installed without replacing anything:
@@ -1980,29 +2039,37 @@ names what does not exist yet and the milestone that builds it.
 
 ## 8. Open Questions
 
-- **Promoting `20261107000100_sessions_recording_generation` to `dev`
-  (FSA10).** Its PostgreSQL backfill runs in a `DO` block that lifts FORCE
-  RLS for its statement, as `20261027000200_sessions_imported_marker` did,
-  because the migration login matches none of the forced policies of a
-  converged hosted database. The `dev` range check (the `--range` mode of
+- **`20261107000100_sessions_recording_generation` and the `dev` range
+  check (FSA10, FSA10b).** The `dev` range check (the `--range` mode of
   `scripts/hooks/check-migrations-append-only.py` against `origin/dev`;
-  Database-Promotion-Gates.md, "The range check") refuses PostgreSQL `DO`
-  blocks without exception, and refuses the SQLite backfill `UPDATE` only until DBISO-M10 implements the approved backfill
-  carve-out (rule 3); those two are its only findings against this
-  migration (FSA10 review, 2026-11-07). The precedent does not carry over:
-  `20261027000200` reached `dev` and is frozen, so the check no longer
-  examines it. On `agents` no gate runs the check. Before the promotion, a
-  human decides one of: drop the PostgreSQL backfill (correct only if no
-  hosted database holds an imported session); move the backfill out of the
-  migration chain into a step that may lift FORCE (for example
-  `ah-migrate`'s convergence); or amend the range check's allow-list to
-  admit a `DO` block of this shape.
+  Database-Promotion-Gates.md, "The range check") refuses two statements of
+  this migration: the PostgreSQL `DO` block that lifts FORCE RLS for the
+  backfill (`DO ? ...` is outside the allow-list), and the SQLite backfill
+  `UPDATE`, which the approved rule 3 carve-out admits once DBISO-M10
+  implements it. The migration is in release `v0.6.17` and the fleet pin, so
+  it is not edited: by docs/Database-Migrations.md rule 6 a rewrite of a
+  migration a released `agents` build contains ships with a flatten, and
+  none can ship before DBISO-M10 (operator, 2026-11-16). The `DO` block is
+  therefore a known finding for the DBISO-M10 flatten, not fixed: the
+  flatten replaces the chain with a new genesis, which needs no `DO` block
+  for a column it creates on an empty table. Later
+  conversions use the `ah-migrate` data step (§3 "Session properties").
 - **A direct session as a projection parent (FSA10).** A direct session
   does not carry the recording-generation property (§3 "Session
   properties"), so a live sub-session that names it as `parentSessionId`
   is projected into it; the projection moves its high-water mark as it
   would an imported recording's. Whether that drops frames its daemon then
   uploads is not established (`issues/2026-11-07-a-live-sub-session-projected-into-a-direct-parent-may-move-its-uploads-high-water-mark.org`).
+- **The session index on PostgreSQL after SDS3 (FSA12), decided
+  2026-11-17.** SDS3 replaces the blind index with FTS5 inside a SQLCipher
+  `history.sqlite`, and PostgreSQL has neither. The operator chose
+  PostgreSQL's own full-text search (`tsvector` and `tsquery` with GIN
+  indexes) as the counterpart, accepting plaintext search on the server.
+  The design is in
+  [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
+  "The PostgreSQL content store". It is built after SDS3, and the
+  multi-tenant index stays in `chat_sessions` and `chat_blind_index` until
+  then.
 
 The questions FSA0 raised were decided on 2026-10-21 (FSA0 review):
 

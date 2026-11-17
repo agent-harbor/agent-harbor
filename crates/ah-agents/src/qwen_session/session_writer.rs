@@ -9,7 +9,7 @@
 //! `qwen -r <sessionId>` — qwen has diverged from gemini's `--session-file`
 //! auto-session.
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -98,6 +98,32 @@ impl QwenSessionWriter {
         WriterLoss::TextAfterToolResult,
     ];
 
+    /// The error Qwen Code itself answers a dangling call with: on resume
+    /// (`startChat`, after the transcript loads) its
+    /// `repairOrphanedToolUseTurns` gives every `functionCall` that no
+    /// `functionResponse` answers a synthetic
+    /// `{"functionResponse":{"id","name","response":{"error":<this>}}}`
+    /// (`ORPHAN_TOOL_USE_REPAIR_REASON`, `applyRepair`; qwen-code 0.23.4, the
+    /// bundled `chunks/chunk-DCRVSIK6.js`; the TypeScript source is not
+    /// checked out).
+    pub const ORPHANED_CALL_ERROR: &'static str = "Tool execution result was not recorded \u{2014} \
+         likely interrupted by network failure, abort, or process exit. Treat as failure and \
+         retry if needed.";
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`).
+    /// The registry declares no dangling-call behavior for Qwen Code
+    /// (`NotApplicable`), and Qwen Code's own form of an unanswered call is
+    /// established by its installed bundle, so the writer closes the call in
+    /// that form: a `tool_result` record whose `functionResponse` carries
+    /// [`Self::ORPHANED_CALL_ERROR`] as its `error`, the record a real tool
+    /// error gets. It never writes a result the tool did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling =
+        DanglingCallHandling::ClosedAsInterrupted {
+            native_form: "a `functionResponse` whose error is Qwen Code's \
+                      ORPHAN_TOOL_USE_REPAIR_REASON (qwen-code 0.23.4 \
+                      repairOrphanedToolUseTurns)",
+        };
+
     /// Create a new Qwen session writer.
     pub fn new() -> Self {
         Self {}
@@ -165,12 +191,19 @@ impl QwenSessionWriter {
                     result,
                     ..
                 } => {
+                    // A dangling call is closed with Qwen Code's own repair
+                    // error (`Self::DANGLING_TOOL_CALLS`).
+                    let (result, is_error) = if result.is_no_result() {
+                        (Self::ORPHANED_CALL_ERROR.to_string(), true)
+                    } else {
+                        (result.content.clone(), result.is_error)
+                    };
                     let call = ToolCallRec {
                         id: tool_call_id(),
                         name: map_tool_name_to_gemini(tool_name),
                         args: args.clone(),
-                        result: result.content.clone(),
-                        is_error: result.is_error,
+                        result,
+                        is_error,
                     };
                     ensure_assistant(&mut messages).tool_calls.push(call);
                 }

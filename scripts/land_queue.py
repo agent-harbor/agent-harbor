@@ -56,6 +56,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
@@ -430,6 +431,37 @@ def _default_app_key() -> Path | None:
     return key if key and key.is_file() else None
 
 
+def _is_counter(metric: str) -> bool:
+    """A cumulative metric (``*_total``, with or without labels), kept across restarts."""
+
+    return metric.split("{", 1)[0].endswith("_total")
+
+
+def _died_on_this_host(holder: str | None) -> bool:
+    """Whether a lease holder named ``<host>:<pid>`` ran on this host and is no longer running.
+
+    A restarted queue need not wait out its predecessor's heartbeat (§4). The
+    pid must be gone, or belong to a process that is not a landing queue (a
+    reused pid). A holder on another host, or one that cannot be read, is
+    left to the heartbeat.
+    """
+
+    host, _, pid = (holder or "").rpartition(":")
+    if host != socket.gethostname() or not pid.isascii() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OverflowError, ValueError):
+        return False
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    try:
+        return b"land_queue" not in cmdline.read_bytes()
+    except OSError:
+        return False  # no /proc (macOS): a live pid counts as the holder
+
+
 def find_store(start: Path) -> Path | None:
     """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
 
@@ -711,6 +743,10 @@ class Queue:
             "landing_holds_total": 0,
             "landing_hold_capped_total": 0,
         }
+        # Counters are cumulative across restarts (§4): the state file keeps them.
+        for key, value in self.state.get("counters", {}).items():
+            if _is_counter(key) and isinstance(value, (int, float)):
+                self.metrics[key] = value
         self.hold_ref: str | None = None
         self.hold_base = ""
         #: The start of the current streak of holds (§3.9): holds less than a
@@ -748,6 +784,8 @@ class Queue:
         return state
 
     def _save_state(self) -> None:
+        if hasattr(self, "metrics"):
+            self.state["counters"] = {k: v for k, v in self.metrics.items() if _is_counter(k)}
         fd, tmp = tempfile.mkstemp(dir=self.c.state_dir, prefix=".state-")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(self.state, handle, indent=1, sort_keys=True)
@@ -798,12 +836,33 @@ class Queue:
     def _lease_ref(self) -> str:
         return f"refs/landing/{self.c.repo}/lease"
 
+    def release_lease(self) -> None:
+        """Deletes the lease when this instance stops cleanly, so a successor takes over at once (§4).
+
+        Compare-and-swap on the lease this instance last wrote: a lease another
+        instance has taken meanwhile is left alone.
+        """
+
+        if not self.c.use_lease or not self.lease_sha:
+            return
+        lease = f"--force-with-lease={self._lease_ref}:{self.lease_sha}"
+        try:
+            pushed = git(self.c.store, "push", "-q", "--no-verify", lease, "origin", f":{self._lease_ref}",
+                         check=False, timeout=self.c.git_timeout)
+        except LandQueueError as error:
+            self.log(f"could not release the lease: {error}")
+            return
+        if pushed.returncode == 0:
+            self.log("released the lease")
+        self.lease_sha = None
+
     def acquire_lease(self) -> bool:
         """Takes or renews the queue lease by compare-and-swap; False when another live instance holds it.
 
         The lease only avoids duplicated work: safety rests on the
         non-forced push to the target (§3.4). A holder is taken over only on
-        positive proof it is gone, an expired heartbeat.
+        positive proof it is gone: an expired heartbeat, or, for a holder on
+        this host, its process no longer running (a restart).
         """
 
         if not self.c.use_lease:
@@ -819,11 +878,13 @@ class Queue:
             fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
             holder, beat = fields.get("holder"), float(fields.get("heartbeat", "0") or 0)
             alive = self.c.clock() - beat < self.c.lease_stale_seconds
-            if holder != self.c.instance and alive:
+            gone_here = holder != self.c.instance and _died_on_this_host(holder)
+            if holder != self.c.instance and alive and not gone_here:
                 return False
             if holder != self.c.instance:
                 self.metrics["landing_lease_reclaims_total"] += 1
-                self.log(f"taking over the lease from {holder} (no heartbeat for {self.c.clock() - beat:.0f} s)")
+                why = "its process on this host is gone" if gone_here else f"no heartbeat for {self.c.clock() - beat:.0f} s"
+                self.log(f"taking over the lease from {holder} ({why})")
         # The lease is a commit of the empty tree whose message carries the holder.
         tree = git(store, "mktree", input_text="").stdout.strip()
         message = f"landing queue lease\n\nholder={self.c.instance}\nheartbeat={self.c.clock():.0f}\n"
@@ -1494,21 +1555,28 @@ class Queue:
         def _stop(*_: object) -> None:
             stop["now"] = True
 
-        signal.signal(signal.SIGTERM, _stop)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _stop)
         _sd_notify("READY=1")
-        while not stop["now"]:
-            try:
-                busy = self.step()
-            except LandQueueError as error:
-                self.log(f"step failed: {error}")
-                busy = False
-            if once:
-                return
-            if not busy:
-                deadline = time.monotonic() + self.c.poll_seconds
-                while time.monotonic() < deadline and not stop["now"]:
-                    _watchdog_ping()
-                    time.sleep(1)
+        try:
+            while not stop["now"]:
+                try:
+                    busy = self.step()
+                except LandQueueError as error:
+                    self.log(f"step failed: {error}")
+                    busy = False
+                if once:
+                    return
+                if not busy:
+                    deadline = time.monotonic() + self.c.poll_seconds
+                    while time.monotonic() < deadline and not stop["now"]:
+                        _watchdog_ping()
+                        time.sleep(1)
+        finally:
+            # A clean stop (SIGTERM, or one round with --once) hands over at once.
+            self.release_hold()
+            self.release_lease()
+            self._save_state()
 
     # -- metrics (§4) -----------------------------------------------------------
 
@@ -1518,6 +1586,7 @@ class Queue:
         Format: https://prometheus.io/docs/instrumenting/exposition_formats/
         """
 
+        self._save_state()  # the counters, so a restart continues them
         if not self.c.metrics_path:
             return
         now = self.c.clock()

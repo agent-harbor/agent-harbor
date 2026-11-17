@@ -3,7 +3,7 @@
 
 //! AntiGravity session writer implementation.
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -197,7 +197,14 @@ impl AntiGravitySessionWriter {
         WriterLoss::TerminalCommand,
         WriterLoss::SubAgentBoundary,
         WriterLoss::LlmRequest,
+        WriterLoss::DanglingToolCall,
     ];
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`):
+    /// it drops it, as the registry declares `agy` does (`DropDanglingCall`;
+    /// the registry names no version or method for it). It never writes a
+    /// result the tool did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling = DanglingCallHandling::Dropped;
 
     /// Create a new AntiGravity session writer.
     pub fn new() -> Self {
@@ -300,6 +307,9 @@ impl AntiGravitySessionWriter {
                         error: None,
                     });
                 }
+
+                // A dangling call is dropped (`Self::DANGLING_TOOL_CALLS`).
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {}
 
                 ObservedEventKind::ToolExecution {
                     tool_name,
