@@ -2104,6 +2104,94 @@ impl RestClient {
         .await
     }
 
+    /// Raise the tripped spend ceiling a session is paused on and resume it
+    /// (`POST /api/v1/sessions/{id}/approve-budget`,
+    /// `specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+    /// `approver_token` is the local approver credential an unauthenticated
+    /// local owner presents (`X-AH-Proposal-Approver`); a signed-in caller
+    /// passes `None`. A refusal is a [`RestClientError::ServerError`] whose
+    /// detail starts with the refusal's code (`spend_envelope_exceeded: …`).
+    pub async fn approve_session_budget(
+        &self,
+        session_id: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        self.approve_budget(
+            &format!(
+                "/api/v1/sessions/{}/approve-budget",
+                path_component(session_id)
+            ),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    /// [`Self::approve_session_budget`] for the ceiling a task's paused
+    /// sessions stand on (`POST /api/v1/tasks/{taskId}/approve-budget`).
+    pub async fn approve_task_budget(
+        &self,
+        task_id: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        self.approve_budget(
+            &format!("/api/v1/tasks/{}/approve-budget", path_component(task_id)),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    async fn approve_budget(
+        &self,
+        path: &str,
+        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = approver_token {
+            let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
+                RestClientError::Auth("the approver credential is not a header value".to_string())
+            })?;
+            value.set_sensitive(true);
+            headers.insert("x-ah-proposal-approver", value);
+        }
+        match self.request_json_with_headers(Method::POST, path, headers, Some(request)).await {
+            Err(RestClientError::ServerError { status, details }) => {
+                // The refusal's own body (`SpendApprovalErrorBody`) is not a
+                // problem document: keep its code and the next approver in
+                // the detail a caller reads.
+                let body = serde_json::from_str::<ah_rest_api_contract::SpendApprovalErrorBody>(
+                    &details.detail,
+                );
+                let details = match body {
+                    Ok(body) => {
+                        let mut detail = format!("{}: {}", body.error, body.detail);
+                        if let Some(next) = &body.next_approver {
+                            detail.push_str(&format!(" (ask {}", next.role));
+                            if !next.people.is_empty() {
+                                detail.push_str(&format!(": {}", next.people.join(", ")));
+                            }
+                            detail.push(')');
+                        }
+                        Box::new(ProblemDetails {
+                            problem_type: format!("about:{}", body.error),
+                            title: body.error,
+                            status: Some(status.as_u16()),
+                            detail,
+                            errors: Default::default(),
+                        })
+                    }
+                    Err(_) => details,
+                };
+                Err(RestClientError::ServerError { status, details })
+            }
+            other => other,
+        }
+    }
+
     /// What the account picker lists for `agent`
     /// (`GET /api/v1/account-picker?agent=…[&sessionId=…][&repo=…]`,
     /// `specs/REST-Service/API.md` § "Account Picker Items"). `session_id` is
