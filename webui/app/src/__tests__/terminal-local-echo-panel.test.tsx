@@ -37,7 +37,10 @@ const xtermState = vi.hoisted(() => {
     x = 0;
 
     write(data: string): void {
+      // The sequences matched start with ESC, which is the point of the model.
+      // eslint-disable-next-line no-control-regex
       for (const token of data.match(/\x1b\[[0-9;?]*[A-Za-z]|[\s\S]/g) ?? []) {
+        // eslint-disable-next-line no-control-regex
         const csi = /^\x1b\[([0-9]*)([A-Za-z])$/.exec(token);
         if (csi) {
           const n = Math.max(1, Number(csi[1] || 1));

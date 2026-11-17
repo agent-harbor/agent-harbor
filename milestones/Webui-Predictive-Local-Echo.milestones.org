@@ -148,3 +148,14 @@
     the prediction rolls it back.
 
   Note: the unit-level =it.todo= in the test file is this milestone's placeholder.
+
+* Later: served fleet-wide setting (not scheduled)
+  :PROPERTIES:
+  :status: deferred
+  :END:
+
+  Operator decision, 2026-11-17: the served =terminal-local-echo= setting (an admin's
+  fleet-wide off switch) is a later milestone item, owner to be assigned, alongside the admin
+  settings surface. No work on it in this initiative until then. Until it lands, the key in
+  [[file:../specs/Configuration.md][Configuration.md]] is planned and read by no surface, and local echo is controlled only by
+  each viewer's toggle.
