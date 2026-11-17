@@ -1832,3 +1832,184 @@
    Exercised against a real root on this workstation, it picks up exactly the
    guiassert log CI had been discarding, and leaves a 9 MiB log and a
    workspace's =main.rs= behind.
+
+* The =0dda8ddd07= draw: the gate is short of disk, not short of fixes
+
+  Six of ten green, and *not one of the four reds is a verdict on the change*.
+  Three are the fleet running out of disk or out of time, and the fourth is
+  four tests that assert about clocks.
+
+  | required context                   | verdict             | host                            | what happened                                    |
+  |------------------------------------+---------------------+---------------------------------+--------------------------------------------------|
+  | =Rust tests= / aarch64-darwin      | failure, 41 min     | =m3-agent-harbor-002=           | the suite refused to start: 13 GiB free, 20 required |
+  | =Rust tests= / x86_64-linux        | failure, 161 min    | =gpu-server-002-agent-harbor-001= | the first COMPLETE linux run: 22147 tests, 4 failures |
+  | =Build package= / x86_64-linux      | failure, 20 min     | =garm-rivgd9ohd3be= (nixos-ci-bare-002) | the host's pool guard stopped it at 26.1 GiB free |
+  | =lint=                             | cancelled at 240 min | =gpu-server-001-agent-harbor-001= | its own cap; still building release binaries there |
+  | =Deploy Website / deploy-site=     | cancelled at 60 min | =garm-qeykad39jynf=             | the known recurrence: the 60-minute job timeout  |
+
+** aarch64-darwin never ran a test
+
+   #+begin_example
+   disk-preflight: Cargo target directory=.../cargo-target/d7288f288dd3702c free=13GiB required=20GiB
+   ERROR: refusing to start the test suite — not enough free disk space.
+   error: Recipe `test-rust-unit-shard` failed on line 2387 with exit code 78
+   #+end_example
+
+   The job's own =Keep the Cargo target root above the suite's disk floor=
+   step ran first, escalated, and reclaimed *nothing*:
+
+   #+begin_example
+   sweep-cargo-target: 20GiB free < 40GiB floor — escalating
+   sweep-cargo-target: 0 path(s), 0GiB (0MiB) reclaimed
+   disk-floor-guard: below the floor -- escalating to the deps sweep
+   sweep-cargo-deps: REMOVING build units not read in 14d from .../d7288f288dd3702c
+   disk-floor-guard: 20GiB free after the deps sweep
+   #+end_example
+
+   Which is the same 0 GiB I measured by hand on this worktree. Both sweeps
+   are age-gated -- 24 h for incremental sessions, 14 d for build units -- and
+   on a host with fourteen runners building continuously nothing is ever old
+   enough to qualify. The guard is not broken; its premise is. It prunes
+   *inside* a cargo target root, and what fills m3's root volume is the sum of
+   those roots plus everything else on the volume. It also means the shard
+   spent 31 minutes on setup it could not use: the floor is checked at step 23.
+
+   Free space on that volume was 20 GiB at 14:33Z, 13 GiB at 15:04Z and 63 GiB
+   of 1858 GiB by 18:40Z. A re-drawn shard would clear the floor today. That is
+   luck, not a fix, and it is an operator decision (item 14), not mine to take:
+   the campaign's standing rule is that nothing on m3 is deleted to make room
+   without the operator's word.
+
+** The first complete x86_64-linux run, and its four failures
+
+   This is the first time in the campaign that the linux shard reached the end
+   -- 22147 tests -- so this is the first real list. All four are clocks.
+
+*** A watchdog racing a 200 ms clock
+
+    =ah-agents command_trace_bridge::live_anti_halting::tests::test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick=
+    failed =a tick before the timeout leaves it running= with left 0, right 1.
+    The tree's =timeout= was 200 ms, and the work between adoption and the
+    tick that is supposed to spare it -- the takeover request, the queue
+    write, =conclude= -- is real. The tree had already expired.
+
+    The two halves need opposite clocks, so each now gets its own tree: a
+    timeout no contended host can outrun for "a tick inside the timeout spares
+    it", and the original short one for "the tick after it terminates it",
+    where oversleeping only makes the expiry surer. Counts move only inside
+    =check()=, so the adoption assertions are not on that clock at all.
+
+*** A throttle test that asserted density
+
+    =ah-cli agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed=
+    failed =retries within an interval stay at debug (2 warnings, 2 quiet
+    retries)= -- that is, on =retries > warnings= with 2 and 2.
+
+    =poll_interval= in that fixture is 1 ms, so the attempt cadence is
+    whatever one refused endpoint exchange costs on the host: hundreds of
+    attempts inside a 1 s warning interval on an idle machine, and ~875 ms per
+    attempt on this one. Four attempts in the 3500 ms window, which the policy
+    correctly split into 2 warnings and 2 quiet retries. Nothing was wrong
+    with the monitor. One attempt per interval is a slow host, not a defect,
+    and a test that cannot tell those apart is measuring the host.
+
+    What the policy actually promises is accounting, and that is provable
+    without any assumption about speed: =UnconfirmedRun::unconfirmed=
+    increments =attempts= first and then takes exactly one branch, so attempt
+    /N/ is logged exactly once -- at WARN carrying =attempts=N=, at DEBUG
+    carrying =attempt=N=. The test now reads those numbers back and requires
+    the sequence to be exactly 1..N. A warning twice for one attempt, a silent
+    attempt, or a skipped one all still fail, on a fast host and a starved one
+    alike.
+
+*** A whole-tree parse twenty seconds from its kill
+
+    =ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth=
+    went =TIMEOUT [ 60.055s]=. It parses 4946 =.rs= files (145 MB) with =syn=,
+    and the comment in =model_defaults.rs= already records the 2026-10-30 run
+    where a two-pass version died the same way and the single pass that fixed
+    it. There is nothing left to make it cheaper.
+
+    It had been passing *outside* the default slow mark: =SLOW [ 39.729s]= and
+    green on the x86_64-linux leg of run 43884234831, twenty seconds from the
+    60 s kill. A 50% slower host is all it takes, and a shared runner is
+    routinely that. It now has a =nextest= override of 120 s x 2: the slow
+    mark at three times its measured passing time, and a genuine hang still
+    bounded, at 240 s.
+
+*** A kill the kernel could not finish inside the settle window
+
+    =ah-plugin-host process::reaper::tests::a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone=
+    failed =the kill answered Unconfirmed on a host whose /proc is provable:
+    true=, and its own log says why: =kill answered Unconfirmed; still running
+    right after: [3060551]=.
+
+    The fixture's grandchild holds 1.5 GiB on purpose, so that the root dies
+    at once and a descendant does not. =serve::SETTLE= gives the reaper 2 s to
+    prove the tree dead -- deliberately well under the owner's 5 s command
+    timeout -- and how long the kernel takes to free 1.5 GiB is the host's
+    business, not the reaper's. =Unconfirmed= was the honest answer.
+
+    The test keeps the direction a defect would break -- =Confirmed= only when
+    nothing it signalled is alive -- and drops the demand that a provable host
+    always confirms. In its place it now requires that retirement leaves
+    nothing of the tree, whichever answer came back: an unconfirmed kill is a
+    report, not a leak.
+
+** =Build package | x86_64-linux= moved host and changed failure mode
+
+   I have been reporting this as a six-times-repeated OOM on =gpu-server-001=,
+   and I said I would not re-draw it without the =--cores= decision. Draw
+   seven ran somewhere else entirely and failed differently, twenty minutes
+   in, exit 143:
+
+   #+begin_example
+   ##[error]nixos-ci-bare-002: the runner pool zfs_root/root/var/lib/incus-storage
+   has 26.1 GiB free (guard floor 32 GiB), so the host stopped this job, the
+   largest writer on the pool, before the disk filled. This is an
+   infrastructure failure, not a verdict on the change: re-run the job.
+   #+end_example
+
+   So the OOM evidence stands for draws 1-6 and the =--cores= question is
+   unchanged, but this draw adds nothing to it; unlike the OOM, this instance
+   is worth re-drawing exactly as it is, because the host's own message says
+   so; and it is the second host in this draw to run out of disk, which is
+   what makes the disk the campaign's blocker rather than m3 specifically.
+
+** =lint= has no capacity problem of its own, it has a host problem
+
+   Step timings from the cancelled job on =gpu-server-001=:
+
+   : Verify release builds hold a GC root until their outputs are copied   56 min
+   : Run Lint                                                             124 min
+   : Build release binaries                                   still running at 240
+
+   The previous draw's =lint= finished the *whole* job in 112 minutes and went
+   SUCCESS twice in a row. Same workflow, same head family, two to three times
+   the wall clock. =Build package | x86_64-linux= is the other job that lands
+   on that host.
+
+** The collection step shipped, collected 4000 files, and uploaded none of them
+
+   The step added for the previous draw ran on both shards and reported
+   =collected 4000 per-test log file(s)=. The artifact contains 157 files and
+   no =test-logs-temp-root= at all.
+
+   Two causes, both mine, both fixed here:
+
+   1. =upload-artifact= runs with =include-hidden-files: false=, and the step
+      copied into =target/test-logs-temp-root/.aht-174b7f6e/...=. A hidden
+      directory and everything under it is skipped, silently -- the log says
+      "there will be 157 files uploaded" and never mentions what it dropped.
+      The destination now drops the leading dot.
+   2. The 4000 it collected were all *stale*. These roots outlive the job:
+      the suite roots its temp dir at =.aht-<worktree hash>/run-<pid>= and the
+      hash is the same for every run on a persistent runner, so one root holds
+      every earlier run's logs. On the darwin shard, which died in the disk
+      pre-flight before the suite wrote a line, the cap was filled entirely
+      from history. The step now walks the newest =run-*= directory first, so
+      the cap drops stale logs rather than this job's.
+
+   Exercised again against the real roots on this workstation after both
+   fixes: 2334 files, no hidden directory anywhere in the tree, and every path
+   of the form =aht-<hash>/run-<pid>/<test>.log=.
