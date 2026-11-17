@@ -434,13 +434,18 @@
         (a request count under load), failed once in the package run and passed alone on this
         branch: a timing flake on a loaded host, not recorded. =prek run --files= over the
         changed files, one at a time (rustfmt, clippy on the touched packages and their dependents, plan lint, SPDX): exit 0 each.
-      - Question for the manager (the 400 bound): LOSS-INV3 and LOSS-AREQ1 cannot both hold
-        at the fleet's size with every outcome and cause present (462 at 66 account-windows,
-        693 if each account has an =other= window). The exporter keeps the seeded floor
-        within 400 and leaves the rest to occurrence. Decide whether the bound rises (say to
-        700), whether =other= windows (=per_minute=, =credits= and the like are not quota
-        windows) are dropped from the loss counters, or whether the outcomes beyond
-        =loss=/=spent=/=limited= may stay unseeded. The spec text was not changed.
+      - Decision (manager, 2026-11-17, the 400 bound): LOSS-INV3 stays at 400. The
+        outcomes beyond what the bound allows stay unseeded. Reasons: LOSS-INV3 is an approved
+        invariant, not to be moved for an outcome nothing produces yet; raising it to 462 would
+        grow to 693 with more account-windows, so it is no stable fix; and =claimed= has no
+        producer today, so no first loss is lost in production now. The arithmetic: one
+        account-window has 7 possible series, so 462 at 66 account-windows and 693 at 99.
+        =claimed= is therefore unseeded and born at its first occurrence (it is the last level
+        in the seeding priority). Revisit the bound when the claims source lands (one of
+        LSM2's three open production inputs). The seeding never exceeds 400 for ULL:
+        =test_zero_born_series_stay_within_the_series_bound= (396 at 66 and at 99
+        account-windows) and =test_a_growing_fleet_keeps_its_series_and_the_bound= assert it.
+        The spec text was not changed.
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:
@@ -902,7 +907,7 @@
 
 ** LSM6: Infra rules and dashboard
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: LSM3, LSM4
    :complexity: small
    :END:
@@ -914,7 +919,7 @@
       =services/monitoring/dashboards/agent-harbor-losses.json= (loss per account and week,
       at-risk share by hours to reset, cold-cache loss by cause). Alerting is not
       added: the operator decides which of these should page, if any.
-    - [-] The infra change goes through an infra PR; the manager reviews and the infra
+    - [X] The infra change goes through an infra PR; the manager reviews and the infra
       deploy agent applies it. The series names are taken from LSM2..LSM4 as merged.
 
 *** Verification
@@ -941,8 +946,13 @@
       =ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}= (no
       =window= label). The plan text above said =rolling_5h= and the cold-cache file path
       loosely; the code is authoritative.
-    - The cold-cache rules and panels stay empty until LSM4's live wiring has a production caller
-      of =RemoteStatus::with_cold_cache_loss= (LSM4's open item); nothing in the PR changes then.
+    - LSM4's live wiring landed on =agents= (=a853e278d4=). The cold-cache rules and panels
+      stay empty until a proxy build containing it is deployed and counts a cold turn. The
+      wording follow-up is infra PR #2375.
+    - *Completed 2026-11-17, evidence from the manager.* Prometheus on high-mem-server shows
+      the rule group =mcl-agent-harbor-losses= with all five rules health ok, last evaluated
+      10:17 that day. The rules record nothing yet: no proxy build exporting the series is
+      deployed (the build with =a853e278d4= and =153a462e9a=). That is LSM7's fleet check.
     - *Open product follow-up (found in the infra review).* After a proxy restart the loss
       counter is recomputed from hub history, so a series is born at its lifetime value and
       =increase()= ignores its first sample: the first loss of each (agent, account, window,
@@ -953,8 +963,8 @@
       rule; both belong to LSM2's open items and to LSM7's fleet check.
       Fixed in the exporter 2026-11-17 (zero-born series, monotone guard verified and
       tested; what a restart can still do is recorded): see LSM2 Notes.
-    - Not verified: Grafana rendering, results against a live Prometheus, the full
-      =nix flake check=.
+    - Not verified: Grafana rendering, the full =nix flake check=. Live Prometheus: only that
+      the rule group loads and evaluates (see Completed above), not any recorded value.
     - The infra checkout is =/home/zahary/m/lsm6/infra= (workspace cut from =~/m/dev= with
       =--projects=accounting=, because =~/m/dev= has no project named =infra=).
 
@@ -983,6 +993,12 @@
       allowed_mocks: none
 
 *** Notes
+    - *What the fleet check must show (manager, 2026-11-17).* The LSM6 rule group already
+      evaluates on high-mem-server (five rules, health ok) but records nothing until a proxy
+      build with =a853e278d4= and =153a462e9a= runs. After the deploy the check must show:
+      the series appear (loss counters, at-risk gauge, cold-cache counters, with the
+      documented labels); the first loss is visible (a series born at 0, so =increase()=
+      counts the first loss, not only the second); and the continuation rate is measured.
     - *Operator choices not answered, manager's recommendations (2026-11-15).* The 5% unspent
       threshold; a separate =specs/Loss-Metrics.md=; recording rules only, no alert; the
       Codex part of ULL gated on the fix of the Codex limit series; the pinned account above.
