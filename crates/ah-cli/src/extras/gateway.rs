@@ -62,11 +62,28 @@
 //! it, and relays every other line as the server wrote it. An answer it cannot
 //! filter (not JSON, over the line limit, no `result.tools` array) is replaced by
 //! a JSON-RPC error: an unfiltered list never reaches the agent.
+//!
+//! # A tokenized argument in a `third_party_no_store` session
+//!
+//! The session's LLM proxy replaces connector data (IBANs, tax ids, contact
+//! PII) with `[AH_TKN_<12 hex>]` tokens before the provider sees it
+//! (Department SaaS Connectors M7f, decision E). In a trusted-local session it
+//! restores them in the provider's answer, so the agent's tool calls carry the
+//! real values. In a `third_party_no_store` session nothing restores a token,
+//! so a tool call whose arguments carry one would run the connector on a
+//! placeholder; the gateway refuses it with a tool error, and neither the
+//! connector nor the proposal store sees it. The session's class comes from
+//! `--session-trust-class` over the grant marker in the gateway's own
+//! environment, which is a floor the flag can only make stricter.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
 use std::sync::{Arc, PoisonError};
 
+use ah_config_types::session_trust::{
+    SessionTrustClass, ThirdPartyGrantPresence, resolve_session_trust_class,
+    third_party_grant_presence_from_env,
+};
 use ah_extensions::ConnectorPolicy;
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
@@ -126,6 +143,9 @@ pub struct Interceptor {
     extension: String,
     policy: ConnectorPolicy,
     session: Option<String>,
+    /// The session's trust class. Under `third-party-no-store` a call whose
+    /// arguments carry an `[AH_TKN_…]` token is refused (M7f).
+    trust_class: SessionTrustClass,
     /// Shared with the relay of the server's output, which filters the answers
     /// to the `tools/list` requests recorded here.
     tools_list: Arc<ToolsListFilter>,
@@ -175,7 +195,16 @@ impl Interceptor {
             tools_list: Arc::new(ToolsListFilter::new(policy.clone())),
             policy,
             session: session.filter(|id| !id.trim().is_empty()),
+            trust_class: SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent),
         }
+    }
+
+    /// This interceptor for a session of `trust_class` (the default is
+    /// trusted-local, which [`GatewayArgs::run`] never relies on: it always
+    /// resolves the class from the flag and the grant marker).
+    pub fn with_trust_class(mut self, trust_class: SessionTrustClass) -> Self {
+        self.trust_class = trust_class;
+        self
     }
 
     /// The `tools/list` filter the relay of the server's output applies.
@@ -235,7 +264,27 @@ impl Interceptor {
         let Some(tool) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
             return error_reply(id, INVALID_PARAMS, "tools/call needs params.name");
         };
-        match evaluate_connector_tool(&self.policy, tool) {
+        let decision = evaluate_connector_tool(&self.policy, tool);
+        // M7f: in a `third_party_no_store` session nothing restores a token, so
+        // a call that would run (read-only) or be held (write-gated) on one is
+        // refused before either; a forbidden call is refused below anyway.
+        if !matches!(decision, ConnectorToolDecision::Forbidden(_))
+            && self.trust_class.third_party_no_store().is_some()
+            && params.and_then(|p| p.get("arguments")).is_some_and(|arguments| {
+                ah_active_proxy::shield::contains_token(&arguments.to_string())
+            })
+        {
+            return tool_error(
+                id,
+                format!(
+                    "{tool} was not executed: its arguments carry a shielded placeholder \
+                     ([AH_TKN_…]). This session is third-party-no-store, so the placeholder \
+                     cannot be restored to the value it stands for, and the connector would act \
+                     on the placeholder instead. Call the tool with values that are not shielded."
+                ),
+            );
+        }
+        match decision {
             ConnectorToolDecision::ReadOnly => LineAction::Forward(message.to_string()),
             ConnectorToolDecision::Forbidden(reason) => tool_error(
                 id,
@@ -681,6 +730,13 @@ pub struct GatewayArgs {
     /// takes the workspace from it); without it write-gated calls are refused
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+    /// The session's trust class (`trusted-local` | `third-party-no-store`).
+    /// The grant marker in this process's environment (`AH_THIRD_PARTY_GRANT`)
+    /// is a floor: without the flag it decides, and `trusted-local` under a
+    /// grant refuses to start. Under `third-party-no-store` a tool call whose
+    /// arguments carry an `[AH_TKN_…]` placeholder is refused
+    #[arg(long, value_name = "CLASS")]
+    pub session_trust_class: Option<String>,
     /// The connector's real MCP server command and arguments
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub command: Vec<String>,
@@ -723,9 +779,17 @@ impl GatewayArgs {
     /// Run the proxy until the agent closes its side or the server exits;
     /// returns the real server's exit status.
     pub async fn run(self, config: &ConfigResult) -> Result<std::process::ExitStatus> {
+        // Decided first, before the policy, the daemon or the server: a class
+        // the floor refuses refuses the gateway.
+        let trust_class = resolve_session_trust_class(
+            self.session_trust_class.as_deref(),
+            third_party_grant_presence_from_env(),
+        )
+        .map_err(|refusal| anyhow::anyhow!("refusing to start the connector gateway: {refusal}"))?;
         let policy = load_connector_policy(&self.extension)?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
-        let interceptor = Interceptor::new(self.extension.clone(), policy, self.session.clone());
+        let interceptor = Interceptor::new(self.extension.clone(), policy, self.session.clone())
+            .with_trust_class(trust_class);
         let sink = RestProposalSink { target };
         let (program, arguments) = self.command.split_first().context("no server command given")?;
         run_proxy(
@@ -1745,6 +1809,118 @@ done
         >,
     {
         crate::unit_test_log::logged(name, |log| unit_runtime().block_on(body(log)));
+    }
+
+    /// Department SaaS Connectors M7f (decision E): in a
+    /// `third_party_no_store` session a read-only or a write-gated call whose
+    /// arguments carry an `[AH_TKN_<hex>]` token is refused with a tool error
+    /// and reaches neither the connector nor the proposal store; in a
+    /// trusted-local session the same calls are forwarded and held. Real
+    /// proxy, real pipes, the recording stub connector and the recording
+    /// proposal sink (see the module header for both stand-ins); the classes
+    /// come from the real floor (`SessionTrustClass::for_session`).
+    #[test]
+    fn a_tokenized_argument_is_refused_in_a_third_party_no_store_session() {
+        logged_async(
+            "a_tokenized_argument_is_refused_in_a_third_party_no_store_session",
+            |log| {
+                Box::pin(async move {
+                    let token = "[AH_TKN_0a1b2c3d4e5f]";
+                    let lines = [
+                        // read-only, token nested in an argument string
+                        // (`stripe.invoices.list`: the stub connector answers
+                        // it with a tool result, unlike `stripe.customers.get`)
+                        call_line(
+                            1,
+                            "stripe.invoices.list",
+                            json!({ "customer": format!("cus for {token}") }),
+                        ),
+                        // write-gated, token as a whole argument value
+                        call_line(
+                            2,
+                            "stripe.refunds.create",
+                            json!({ "amount_usd": 12, "iban": token }),
+                        ),
+                        // controls in the same run: no token, both tiers
+                        call_line(3, "stripe.balance.get", json!({ "currency": "usd" })),
+                        call_line(4, "stripe.credit_notes.create", json!({ "amount_usd": 5 })),
+                        // token-like but malformed: not a token, not refused
+                        call_line(
+                            5,
+                            "stripe.customers.get",
+                            json!({ "note": "[AH_TKN_nothex]" }),
+                        ),
+                    ]
+                    .concat();
+                    let classes = [
+                        ("third-party-no-store", ThirdPartyGrantPresence::Present),
+                        ("trusted-local", ThirdPartyGrantPresence::Absent),
+                    ];
+                    for (label, presence) in classes {
+                        let interceptor =
+                            stripe().with_trust_class(SessionTrustClass::for_session(presence));
+                        let sink = RecordingSink::default();
+                        let run =
+                            run_through_proxy(&interceptor, &sink, lines.clone().into_bytes())
+                                .await;
+                        let held: Vec<String> =
+                            sink.held.lock().unwrap().iter().map(|r| r.tool.clone()).collect();
+                        log.line(format!(
+                            "{label}: to_agent={:?} to_connector={:?} held={held:?}",
+                            run.to_agent, run.to_connector
+                        ));
+                        let tokenized_refused = presence == ThirdPartyGrantPresence::Present;
+                        // The tokenized read-only call.
+                        log.ensure(
+                            run.connector_saw("stripe.invoices.list") != tokenized_refused,
+                            format!("{label}: the tokenized read-only call reached the connector iff trusted"),
+                        )?;
+                        // The tokenized write-gated call.
+                        log.ensure(
+                            held.iter().any(|tool| tool == "stripe.refunds.create")
+                                != tokenized_refused,
+                            format!("{label}: the tokenized write-gated call was held iff trusted"),
+                        )?;
+                        log.ensure(
+                            !run.connector_saw("stripe.refunds.create"),
+                            format!("{label}: a write-gated call never reaches the connector"),
+                        )?;
+                        for id in [1, 2] {
+                            let answer = run.answer(id);
+                            if tokenized_refused {
+                                log.ensure(
+                                    answer["result"]["isError"] == true
+                                        && answer["result"]["content"][0]["text"]
+                                            .as_str()
+                                            .is_some_and(|text| {
+                                                text.contains("third-party-no-store")
+                                                    && text.contains("not executed")
+                                            }),
+                                    format!("{label}: id {id} is refused with a tool error naming the class"),
+                                )?;
+                            } else {
+                                log.ensure(
+                                    answer["result"]["isError"] == false,
+                                    format!("{label}: id {id} ran or was held"),
+                                )?;
+                            }
+                        }
+                        // Controls: untokenized calls behave as before in both
+                        // classes, so the refusal is the token's, not the class's.
+                        log.ensure(
+                            run.connector_saw("stripe.balance.get")
+                                && run.connector_saw("stripe.customers.get"),
+                            format!("{label}: untokenized read-only calls reach the connector"),
+                        )?;
+                        log.ensure(
+                            held.iter().any(|tool| tool == "stripe.credit_notes.create"),
+                            format!("{label}: an untokenized write-gated call is held"),
+                        )?;
+                    }
+                    Ok(())
+                })
+            },
+        );
     }
 
     /// `tools/list` through the gateway lists exactly the read-only and

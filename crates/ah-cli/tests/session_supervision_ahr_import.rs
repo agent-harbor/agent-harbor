@@ -63,7 +63,9 @@ use std::time::Duration;
 use ah_agents::ahr_import::{
     AhrImportRefusal, advertised_continuation_targets, ahr_import_capability,
 };
-use ah_agents::session_writer_registry::{ToolNameMapping, WriterLoss, production_writer_fidelity};
+use ah_agents::session_writer_registry::{
+    DanglingCallHandling, ToolNameMapping, WriterLoss, production_writer_fidelity,
+};
 use ah_cli::session_file_cmd::SessionFileAgent;
 use ah_cli::session_resume_archived::preflight_continuation_import;
 use ah_core::AgentType;
@@ -74,7 +76,9 @@ use ah_process_output::ReliableOutput;
 use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
 use ah_recorder::{AhrReader, AhrWriter, Record, WriterConfig};
 use ah_recovery_capability::{Backend, registry};
-use ah_rest_api_contract::{SessionEvent, SessionStatus, SessionStatusEvent};
+use ah_rest_api_contract::{
+    SessionEvent, SessionStatus, SessionStatusEvent, SessionToolStatus, SessionToolUseEvent,
+};
 use archived_session_fixture::{
     FIRST_MARKER, LAST_MARKER, THINKING_MARKER, TOOL_MARKER, write_claude_fixture,
 };
@@ -338,10 +342,9 @@ fn agent_events(ahr: &Path) -> Vec<(u32, Value)> {
         .collect()
 }
 
-/// A copy of `source` with one more agent event: a `status` session event,
-/// which maps to no conversation event, so an import of the copy is lossy.
-/// Written with the recorder's own writer.
-fn with_status_event(source: &Path, target: &Path) -> u32 {
+/// A copy of `source` with one more agent event, `event`, after every other
+/// one; written with the recorder's own writer. Returns its `event_idx`.
+fn with_extra_event(source: &Path, target: &Path, event: &SessionEvent) -> u32 {
     let records = AhrReader::new(source)
         .expect("open AHR")
         .read_all_records()
@@ -356,12 +359,8 @@ fn with_status_event(source: &Path, target: &Path) -> u32 {
         .expect("the fixture has agent events")
         + 1;
     let last_ts = records.iter().map(Record::ts_ns).max().unwrap_or(0);
-    let status = SessionEvent::Status(SessionStatusEvent {
-        status: SessionStatus::Running,
-        timestamp: 1_767_323_049,
-    });
-    let tag = session_event_kind_tag(&status);
-    let status = serde_json::to_vec(&status).expect("status JSON");
+    let tag = session_event_kind_tag(event);
+    let payload = serde_json::to_vec(event).expect("event JSON");
     let mut writer = AhrWriter::create(target, WriterConfig::default()).expect("create AHR");
     for record in records {
         writer.append_record_sync(record).expect("copy record");
@@ -371,11 +370,45 @@ fn with_status_event(source: &Path, target: &Path) -> u32 {
             last_ts + 1,
             next,
             tag,
-            status,
+            payload,
         )))
-        .expect("append the status event");
+        .expect("append the event");
     writer.finalize().expect("finalize AHR");
     next
+}
+
+/// A copy of `source` with one more agent event: a `status` session event,
+/// which maps to no conversation event, so an import of the copy is lossy.
+fn with_status_event(source: &Path, target: &Path) -> u32 {
+    with_extra_event(
+        source,
+        target,
+        &SessionEvent::Status(SessionStatusEvent {
+            status: SessionStatus::Running,
+            timestamp: 1_767_323_049,
+        }),
+    )
+}
+
+/// The marker in the arguments of the call [`with_dangling_call`] adds.
+const DANGLING_MARKER: &str = "DANGLING-CALL-MARKER-0b5e";
+
+/// A copy of `source` whose recording ends with one more tool call, which no
+/// result completes: a dangling call (the session stopped while it ran).
+fn with_dangling_call(source: &Path, target: &Path) -> u32 {
+    with_extra_event(
+        source,
+        target,
+        &SessionEvent::ToolUse(SessionToolUseEvent {
+            tool_name: b"Bash".to_vec(),
+            tool_args: json!({ "command": format!("echo {DANGLING_MARKER}") })
+                .to_string()
+                .into_bytes(),
+            tool_execution_id: b"dangling-call-1".to_vec(),
+            status: SessionToolStatus::Started,
+            timestamp: 1_767_323_050,
+        }),
+    )
 }
 
 /// The conversation a parsed session holds: the fixture's markers in the
@@ -481,19 +514,30 @@ fn test_session_supervision_ahr_import_capability_registry() {
     let max_seq = u64::from(events.iter().map(|(idx, _)| *idx).max().expect("agent events"));
     let lossy_ahr = env.root.join("fixtures").join("lossy.ahr");
     let status_seq = with_status_event(&ahr, &lossy_ahr);
+    let dangling_ahr = env.root.join("fixtures").join("dangling.ahr");
+    let dangling_seq = with_dangling_call(&ahr, &dangling_ahr);
     let out = env.root.join("structured");
     let mut imported_lossless = BTreeMap::new();
+    let mut handlings = BTreeSet::new();
 
     for (name, (agent, version)) in &table {
         let capability = ahr_import_capability(agent).expect("a target has a capability");
         let expected = serde_json::to_value(&capability).expect("capability JSON");
-        for (label, source, covered, lossy) in [
-            ("imported", &ahr, max_seq, None),
+        for (label, source, covered, lossy, dangling) in [
+            ("imported", &ahr, max_seq, None, false),
             (
                 "lossy",
                 &lossy_ahr,
                 u64::from(status_seq),
                 Some(("status", 1u64)),
+                false,
+            ),
+            (
+                "dangling",
+                &dangling_ahr,
+                u64::from(dangling_seq),
+                None,
+                true,
             ),
         ] {
             let result = import_into(&env, &mut log, source, name, *version, &out.join(label));
@@ -512,9 +556,28 @@ fn test_session_supervision_ahr_import_capability_registry() {
             assert_eq!(coverage["covered_event_seq"], covered, "{name}/{label}");
             assert_eq!(
                 coverage["agent_events"],
-                events.len() + usize::from(lossy.is_some()),
+                events.len() + usize::from(lossy.is_some() || dangling),
                 "{name}/{label}"
             );
+            // A dangling call is counted, never paired with an invented
+            // result, and handled as the writer declares.
+            assert_eq!(
+                coverage["dangling_tool_calls"],
+                u64::from(dangling),
+                "{name}/{label}: {coverage}"
+            );
+            assert_eq!(
+                coverage["dangling_tool_call_handling"],
+                if dangling {
+                    json!(writer.dangling_tool_calls.as_str())
+                } else {
+                    Value::Null
+                },
+                "{name}/{label}: {coverage}"
+            );
+            if dangling {
+                handlings.insert(writer.dangling_tool_calls.as_str());
+            }
             if let Some((event_type, count)) = lossy {
                 assert_eq!(
                     coverage["not_imported"][event_type], count,
@@ -530,8 +593,9 @@ fn test_session_supervision_ahr_import_capability_registry() {
             for (loss, count) in [
                 (WriterLoss::Thinking, 1u64),
                 (WriterLoss::TextAfterToolResult, 1),
+                (WriterLoss::DanglingToolCall, u64::from(dangling)),
             ] {
-                if writer.losses.contains(&loss) {
+                if count > 0 && writer.losses.contains(&loss) {
                     losses.insert(loss.as_str().to_string(), json!(count));
                 }
             }
@@ -550,7 +614,7 @@ fn test_session_supervision_ahr_import_capability_registry() {
                 writer.tool_names == ToolNameMapping::Identity,
                 "{name}/{label}"
             );
-            if lossy.is_none() {
+            if lossy.is_none() && !dangling {
                 imported_lossless.insert(name.clone(), result["lossless"] == true);
             }
             assert_eq!(
@@ -574,8 +638,27 @@ fn test_session_supervision_ahr_import_capability_registry() {
                 !parsed.as_array().expect("events").is_empty(),
                 "{name}/{label}: the written session parses to events"
             );
+            // The written session holds the dangling call only when the
+            // writer closes it (in the agent's own interrupted form, which
+            // the ah-agents writer test checks), never when it drops it.
+            if dangling {
+                let holds_call = written
+                    .windows(DANGLING_MARKER.len())
+                    .any(|window| window == DANGLING_MARKER.as_bytes());
+                assert_eq!(
+                    holds_call,
+                    writer.dangling_tool_calls != DanglingCallHandling::Dropped,
+                    "{name}/{label}"
+                );
+            }
         }
     }
+    // Both handlings of a dangling call occur among the targets.
+    assert_eq!(
+        handlings,
+        BTreeSet::from(["closed_as_interrupted", "dropped"]),
+        "dangling-call handlings"
+    );
 
     // The default context policy, before anything is written (§7.3): a
     // `native` import is admitted, lossy or not, and its losses are only
@@ -593,7 +676,7 @@ fn test_session_supervision_ahr_import_capability_registry() {
         let target = session_file_agent(name);
         let mode = ahr_import_capability(agent).expect("a target").mode;
         if mode == AhrImportMode::Native {
-            for source in [&ahr, &lossy_ahr] {
+            for source in [&ahr, &lossy_ahr, &dangling_ahr] {
                 preflight_continuation_import(source, target)
                     .unwrap_or_else(|err| panic!("{name}: a native import is admitted: {err:#}"));
             }
@@ -624,6 +707,19 @@ fn test_session_supervision_ahr_import_capability_registry() {
                 "{name}: {refusal:?}"
             );
         }
+        // A dropped dangling call is a loss; a closed one is not.
+        let writer = production_writer_fidelity(agent).expect("a writer");
+        let refusal = preflight_continuation_import(&dangling_ahr, target)
+            .expect_err("no structured_context target declares a context limit")
+            .downcast::<AhrImportRefusal>()
+            .expect("a refusal");
+        let lossy = !imported_lossless[name.as_str()]
+            || writer.dangling_tool_calls == DanglingCallHandling::Dropped;
+        assert_eq!(
+            matches!(refusal, AhrImportRefusal::LossyWithoutApproval { .. }),
+            lossy,
+            "{name}: dangling: {refusal:?}"
+        );
     }
     // An agent that is no target is refused before the AHR is even read: a
     // path that does not exist is not reported.

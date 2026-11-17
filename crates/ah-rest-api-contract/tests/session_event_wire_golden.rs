@@ -695,6 +695,34 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1009,
             }),
         ),
+        (
+            "BudgetCircuitBreakerTripped",
+            SessionEvent::BudgetCircuitBreakerTripped(SessionBudgetCircuitBreakerTrippedEvent {
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                limit: 1010,
+                spent: 1011,
+                hard_limit_percent: 100,
+                suggested_top_up: 1012,
+                tripped_at_ms: 1013,
+                timestamp: 1014,
+            }),
+        ),
+        (
+            "BudgetOverrideApproved",
+            SessionEvent::BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent {
+                override_id: b"override".to_vec(),
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                delta: 1015,
+                new_limit: 1016,
+                approved_by: b"approver".to_vec(),
+                reason: b"reason".to_vec(),
+                timestamp: 1017,
+            }),
+        ),
     ]
 }
 

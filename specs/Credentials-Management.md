@@ -1961,9 +1961,12 @@ replaceable.
     load fallback, where two or more admitted candidates hold at least 10% unspent weekly quota and
     their weekly resets differ by at least 6 hours, the session goes to the candidate with the
     earliest reset, the remainder being bindings that admission or the cap blocked at that
-    candidate; (b) by the `MAS-AREQ3` measure, the unspent weekly quota at the window's end summed
-    over the backtest's completed windows is at most half its baseline; (c) the 5-hour limit rate
-    stays within the bound of `MAS-AREQ2`; (d) the average number of live sessions per
+    candidate; (b) by the `MAS-AREQ3` measure, both of: the unspent weekly quota at the window's
+    end summed over the backtest's completed windows is at most half its baseline (`FM-23` at most
+    0.5); and the completed windows that ended with more than 5% unspent and were never limited
+    number at most half the baseline's 4 of 47, so at most 2 (manager correction 2026-11-16; the 7
+    of 47 below counts every never-limited window below 100%); (c) the 5-hour limit rate stays
+    within the bound of `MAS-AREQ2`; (d) the average number of live sessions per
     account-hour of an account with under one day to its weekly reset and unspent quota is at
     least twice that of an account with four to seven days left.
   - _Baseline_ (the fleet, 2026-11-14; from the proxy's Prometheus series

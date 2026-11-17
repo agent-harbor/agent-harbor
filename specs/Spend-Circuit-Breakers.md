@@ -473,7 +473,11 @@ role, team_id, org_id)`:
        ```
      - Signal the local recorder / supervisor via the notification socket so the
        agent harness parks cleanly in `PausedByBudget` rather than entering a blind
-       exponential backoff retry loop.
+       exponential backoff retry loop. The signal is the breaker-armed signal of
+       the refused limit, with that limit's thresholds, and it is raised for a
+       refused USD or token cap. It is forwarded on every proxy path: the base-URL
+       Anthropic Messages, Chat Completions, Gemini, Cursor and Responses
+       routes, and the TLS MITM HTTP/1.1, HTTP/2 and WebSocket paths.
 2. **In-flight turn completion**:
    Once `check_turn_admission` admits a request, the upstream response stream (and
    any `ah-active-proxy` deterministic output correction transaction on that turn)
@@ -630,6 +634,35 @@ as `"paused_by_budget"`):
   - `spent_value`: observed cumulative spend that tripped the breaker.
   - `suggested_top_up`: default top-up amount (e.g., `+25%` of the cap or `+$50`).
 
+**M5 status (round A).** `SessionStatus::PausedByBudget` is appended last to the
+SSZ tag enum and spelled `paused_by_budget`. It is not terminal, its liveness is
+`dormant`, and it projects onto `TaskState::Paused`. `BudgetPauseState` is
+serialized in camelCase (`trippedAtMs`, `scope`, `window`, `unit`, `limitValue`,
+`spentValue`, `suggestedTopUp`). Amounts are the unit's integer, as in the ledger
+(microdollars for `usd`, tokens for `tokens`). `suggested_top_up` is the overshoot
+plus a quarter of the cap, rounded up and at least one unit:
+`max(spent - limit, 0) + ceil(limit / 4)`. Approving it leaves the window a
+quarter of its cap of headroom instead of re-tripping on the next turn.
+
+The pause is persisted in the session's event log. The recorder writes
+`SessionEvent::BudgetCircuitBreakerTripped` from the proxy's breaker signal
+(kind 1 on the notification socket), and the event carries the scope, window,
+unit, limit, spent, hard threshold, suggested top-up and trip time.
+`SessionBudgetCircuitBreakerTrippedEvent::budget_pause()` gives the
+`BudgetPauseState`. Two cases raise the signal. In the first, a settled turn takes
+a cap to its hard threshold. In the second, the turn gate refuses a turn because
+a cap already stands there. A campaign's running sibling is paused through the
+second case: it finishes its current turn, and its next turn is refused. A
+subscription-window refusal or an unpriced-model refusal raises no signal,
+because no budget approval clears it. When the REST server stores the event, it
+moves the session to `PausedByBudget`: it writes the row's status and appends a
+status event. It does nothing when the session has ended, is already paused, or
+when a later `BudgetOverrideApproved` or `SessionResumed` in its timeline already
+released the trip. `SessionEvent::BudgetOverrideApproved` (the `override_id`, the
+scope, window and unit, the `delta`, the `new_limit`, `approved_by` and `reason`)
+is in the contract, and round B emits it. Round A does not stop the agent process
+of a paused session.
+
 ### Smart Inbox Escalation & Notification Routing
 
 When a session or campaign enters `PausedByBudget`:
@@ -646,6 +679,23 @@ $25.00 / $25.00 cap`). - Cost breakdown by category (`uncached_input`, `cache_re
      `output`) and top sessions/models that consumed the budget. - Prompt-cache expiry countdown (`Cache warm for 3m 40s — $0.42 saved if
 resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve +$50**, **Custom
      Top-Up…**, and **Cancel Session**.
+
+   **M5 status (round A).** All the sessions paused on one cap are a single item.
+   The cap's key is its scope and window, plus the branch for a `per_branch`
+   window or the `branch` scope, plus the campaign for a `per_campaign` window or
+   the `campaign` scope. A calendar window of a role, a department or the
+   organization therefore spans campaigns. The item stands for the earliest paused
+   session: its id (`<session>@<millis>`), its wait start and its cache warmth are
+   the item's. The item's priority is `urgent` when any of its sessions is urgent,
+   and `high` otherwise. The cache boost raises it as for any parked item, and,
+   as for any item, never to `urgent`. `InboxItem.budget` carries the earliest
+   session's `pause`, the `campaignId`, the `pausedSessions` (earliest first) and
+   `cacheExpiresInSecs`: the seconds from `generatedAt` to the cache deadline,
+   absent when the cache is not warm or expiring. Only an approval
+   (`BudgetOverrideApproved`), a resume, or a final status other than `stopped`
+   and `interrupted` releases a budget pause. The tool calls of the in-flight
+   turn and the recorder's published states do not release it.
+
 2. **Escalation Chain Routing (`[org.escalation]."spend.approve"`)**:
    - `NotificationRouter` resolves `[org.escalation]."spend.approve"` through
      `ah_org_context::OrgContext::escalation_people(RequestCategory::SpendApprove)`.
@@ -653,6 +703,34 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
      remaining authority for the suggested top-up.
    - Delivers an actionable notification to the primary approver's preferred channel
      (WebUI, TUI, Slack/Telegram via AMPA, or CLI notification channel).
+
+   **M5 status (round A).** The REST server resolves the organization context
+   the same way for every session-scoped decision: the org and team database
+   layers, merged with the `[org]` sections of the session's workspace.
+   "Remaining" authority is the envelope minus the USD top-ups the person
+   approved since the start of the calendar month (UTC), summed from
+   `spend_budget_overrides.approved_by_person_id`. An `"unlimited"` envelope
+   always covers. An amount covers a USD top-up no larger than what is left of
+   it. A token or subscription-window top-up has no USD figure. The envelope
+   check already defers a spend of unspecified amount to a human: a fixed-amount
+   envelope authorizes only a specified amount up to its cap
+   ([Organizational-Context.md](Organizational-Context.md) § "Escalation and
+   spend-envelope consumption",
+   implemented by `MonthlyUsd::covers(None)`). So only an unlimited envelope is
+   known to cover such a top-up. The primary approver is the first person, in
+   chain order, who covers the top-up and is bound to an account
+   (`ah_user_ids`). The page goes to that account (`NotificationRecipient::User`)
+   through the server's `NotificationRouter`. Its kind is `QuotaExceeded`, with
+   `extras.type = "budget_approval_required"`, the session, the campaign, the
+   person and the pause. Its urgency is `high`, or `critical` for an urgent
+   session. Its correlation id is the cap's key. Its idempotency key adds the
+   calendar window the trip fell in and the cap it tripped at, so every
+   sibling's trip of one pause pages once, and a later window or a re-trip after
+   an approval pages again. Three cases page nobody, and each is logged: a solo
+   workspace (no `[org]`), whose operator holds every grant and is prompted by the
+   inbox item; a chain in which nobody covers the top-up; and a server with no
+   notification store. The approve-budget surfaces of round B decide; the page
+   expects no response.
 
 ### Resuming via CLI, REST, and WebUI
 

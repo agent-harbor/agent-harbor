@@ -21,13 +21,15 @@ the two 7-day buckets of window ends, counted from the first end in the recordin
 
 - Completed weekly windows (ended inside the recording, observed at least a day):
   **47**, as the recorded baseline.
-- Loss windows at the 5% threshold: **4**, not the 7 of the spec. The baseline's 7
+- Loss windows at the 5% threshold: **4** of 47 (the recorded baseline since the
+  manager's amendment LD-7, 2026-11-16; the spec first said 7). The baseline's 7
   are the windows that ended _below 100% and were never limited_ (end utilization
   0.69 to 0.99, 0.84 account-weeks unspent in all); three of those seven ended at
   96%, 97% and 99% used, so they leave 4%, 3% and 1% unspent, under the threshold.
   The four loss windows leave 0.31, 0.22, 0.15 and 0.08 unspent (0.76 account-weeks);
-  0.76 + 0.08 = 0.84 is the baseline's total. The recording and the baseline agree;
-  the spec's "7 loss windows at 5%" does not follow from them.
+  0.76 + 0.08 = 0.84 is the baseline's total. The recording and the baseline agree:
+  7 of 47 ended below 100% and never limited (any unspent share), 4 of 47 at the 5%
+  threshold.
 - Unreachable windows: **0**. The recording carries no account standing and no 403
   fault; its only health evidence is the `healthy` gauge, which has no 0 sample for any account. The figure without the unreachable windows therefore
   equals the figure with them (4 of 47), and no window was invented as unreachable.

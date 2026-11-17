@@ -2670,6 +2670,21 @@ test-cloud-automation-chat-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     ./scripts/xvfb-run-test.sh node tests/tools/mock-cloud-agent-service/dist/chat-test.js
 
+# The live real-site suite (BRW-AREQ1, milestone AQ6): read-only flows against
+# the sites of the operator's own suite file (browser-real-sites.toml in the
+# user configuration, never in this repository), each site reported pass,
+# challenge or block. Opt-in and NEVER part of CI: it refuses to run when CI is
+# set, and no CI recipe or workflow may call it (the browser_real_sites test
+# checks). Needs the Electron automation host built
+# (`yarn workspace agent-harbor-gui run build:dev`).
+# See specs/Browser-Automation/Browser-Command.md § The real-site suite.
+[doc("Run the live real-site suite over the operator's site list (never in CI)")]
+[positional-arguments]
+browser-real-sites *args:
+    if [ -n "${CI:-}" ]; then echo "browser-real-sites: refusing to run with CI set; the real-site suite never runs in CI" >&2; exit 1; fi
+    if [ ! -f "{{root-dir}}/electron-app/dist-electron/index.js" ]; then echo "browser-real-sites: build the Electron automation host first: yarn workspace agent-harbor-gui run build:dev" >&2; exit 1; fi
+    cargo run -q -p ah-cli --bin ah -- browser real-sites "$@"
+
 # Run live test framework tests (M-Live-0)
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
@@ -4812,6 +4827,21 @@ test-appimage-runtime-teardown rounds="200":
       --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
       --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
       --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs" --rounds "{{rounds}}"
+
+# The extract-and-run cleanup test (specs/Agent-Harbor-GUI.md § "Our own
+# AppImage runtime (design D)", Tests): started with
+# --appimage-extract-and-run or APPIMAGE_EXTRACT_AND_RUN=1, our type2-runtime
+# must remove $TMPDIR/appimage_extracted_<md5> when its program exits (also a
+# nested tree with links, and a non-zero exit), keep it with NO_CLEANUP, and
+# report a removal that fails; the upstream commit without the fix must leave
+# the extraction behind (exit 2 when it does not: inconclusive). Needs no FUSE.
+test-appimage-runtime-extract-cleanup:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    python3 "{{root-dir}}/tests/appimage_runtime_extract_cleanup_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs"
 
 # The toolset check: the Nix toolset's runtimes, beforePack.cjs's refusals and
 # the post-build check of the image's runtime (tests/appimage_toolset_test.py).

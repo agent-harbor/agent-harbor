@@ -120,12 +120,83 @@ Every cloud image and 1-click stack provisions two storage volumes:
   `true` cannot evaluate without a certificate, and an operator who exposes PostgreSQL sets it back
   with certificate paths). The units are ordered after the volume
   (`RequiresMountsFor=/var/lib/ah`) and the hub starts after PostgreSQL.
-  _Amended 2026-11-14 (open for a human decision):_ `ah server start` runs its own database
-  (`daemon.sqlite`) on SQLite only; PostgreSQL is accepted today only as the shared fleet-gateway
-  database (`--db-url`, `AH_GATEWAY_DATABASE_URL`). M1's `database.backend = "postgresql"`
-  therefore provisions and orders the PostgreSQL tier on the volume but does not yet move the
-  hub's own state into it. Doing so is a change to `ah server start` that this milestone does not
-  contain and that needs an approved spec of its own.
+  _Amended 2026-11-15 (operator decision, relayed by fm-mgr):_ with `database.backend =
+"postgresql"` the hub's own state lives in that PostgreSQL, through the explicitly selected
+  **single-owner PostgreSQL** deployment mode described below. (The 2026-11-14 text said the hub's
+  state stayed on SQLite pending this decision.)
+
+#### Single-owner PostgreSQL mode
+
+The OSS hub is one owner's hub. Before this mode, `ah server start` accepted a PostgreSQL URL only
+as the shared fleet-gateway database (`--db-url`, `AH_GATEWAY_DATABASE_URL`); on the REST server a
+PostgreSQL `database_path` meant the hosted multi-tenant plane (`DeploymentMode::from_database_url`
+makes it `MultiTenant`: JWT required, row-level-security pools). Single-owner PostgreSQL mode is the
+third combination: **the single-owner hub's own database, on PostgreSQL.**
+
+- **Selection is explicit and never inferred.** The mode is selected by one setting of the hub's
+  configuration, the environment variable `AH_HUB_POSTGRES_URL` of `ah server start` (specified in
+  [`CLI/server.md`](CLI/server.md#ah-server-start)), whose value is the hub database's PostgreSQL
+  URL. No PostgreSQL URL anywhere else selects it: `DeploymentMode::from_database_url` is
+  unchanged (a PostgreSQL URL still means `MultiTenant`), the daemon's database path
+  (`AH_DAEMON_DB_PATH`, `--db-path`) always names a file, and `--db-url` stays the gateway
+  database. A deployment that does not set `AH_HUB_POSTGRES_URL` behaves exactly as before.
+- **Auth model: the owner principal.** In this mode the REST server runs with the single-user
+  semantics of the SQLite hub: one owner, every request scoped to the default tenant, no JWT
+  tenancy and no `org_id` claims, and no row-level security. Callers authenticate as they do
+  against the SQLite hub: the shared API key, the named per-client keys and the owner key minted by
+  the bootstrap-token redemption, with the session an `ah login` exchange mints
+  (`POST /api/v1/auth/bootstrap-token/redeem`, [`CLI/login.md`](CLI/login.md)). The database
+  connection's own role is the owner of every table; it is the only database principal, and no
+  hosted `ah_request` / `ah_worker` / `ah_jit` roles exist.
+- **The database never carries the hosted security layer.** Opening refuses, before changing
+  anything, a database that has the `ah_security` schema or any row-level-security policy in its
+  current schema: serving such a database without an org context would see no rows, and as the
+  table owner would bypass isolation the hosted plane relies on. The hub needs an empty database of
+  its own.
+- **Migrations.** Every start migrates the database to the current schema with the PostgreSQL
+  migration set, serialized by SQLx's PostgreSQL advisory lock (a start against a current database
+  changes nothing), by the same `ah-local-db` runner the SQLite hub uses, with the same rule for a
+  legacy generation ([`docs/Database-Migrations.md`](../docs/Database-Migrations.md)). The hub's
+  database role therefore needs the right to create tables in its own database, which it has as the
+  database's owner.
+- **What lives in PostgreSQL.** Everything the hub stores through `ah-local-db` in `daemon.sqlite`
+  on the SQLite hub: the REST server's own database and every store the daemon opens on its own
+  database (the executor lease, presence and gateway stores, the shard coordinator, the command
+  worker, the reconcilers, the pre-warm pool), and the fleet QUIC service's durable state
+  (`executor_gateways`, `issued_svids`, which share `--db-path`'s file on the SQLite hub). Each
+  opens the same database. With the mode selected, `--db-path` therefore no longer names a
+  database; it only locates the directory of the files below, and `--db-url` (the shared
+  fleet-gateway database of a different deployment) is refused beside it.
+- **What stays on the volume.** The files beside the database (`webui-password.json`, the passkey
+  and step-up factor files, the connector proposal directory), the bootstrap and owner-key state
+  (`bootstrap/`, `api-keys/`), the identity, recordings and the vault. They are not database
+  content on the SQLite hub either.
+- **Failure behaviour.** The hub does not start, and does not fall back to SQLite, when: the
+  setting is set but empty or not a `postgres://` / `postgresql://` URL; the database cannot be
+  reached or authenticated to; the database carries the hosted security layer; or the migration
+  fails. Each failure is a startup error that names the cause, with any password in the URL
+  masked. A connection lost while serving fails the requests that need it, and the pool
+  reconnects when PostgreSQL returns; `ah-fleet-hub.service` is ordered after PostgreSQL, so the
+  usual cause of a failed start (PostgreSQL not up yet) is not a race.
+- **How the NixOS module selects it.** With `database.backend = "postgresql"` the hub unit sets
+  `AH_HUB_POSTGRES_URL` to `postgresql:///<name>?host=/run/postgresql&port=<port>&user=<user>`, where
+  `<user>` is the hub's account (`ah` on the volume appliance) and `<name>` is a database of the
+  same name. The module sets `services.agent-harbor.postgresql.database.{name,user}` to that
+  account so `ensureDatabases` / `ensureUsers` create the role as the database's owner, and adds
+  that role to `services.agent-harbor.postgresql.database.peerAuthUsers`, which makes
+  `ah-postgresql.nix` authenticate it with `peer` over the local socket: the connection needs no
+  password, and no secret exists to leak. The volume's root stays the hub account's private `0700` directory, which `postgres` cannot traverse, so PostgreSQL's unit bind-mounts `/var/lib/ah/postgresql` at `/run/ah-postgresql` in its own mount namespace and keeps its cluster there (`database.dataDir = /run/ah-postgresql/16`); `ah-hub-postgres-dir.service` creates the directories after the mount, because tmpfiles rules run before a late-attaching volume is mounted. PostgreSQL's data stays under `/var/lib/ah/postgresql/16/`
+  and nothing listens on TCP for the hub. An operator who sets `database.backend = "postgresql"`
+  and also overrides `AH_HUB_POSTGRES_URL` through `environment` (a remote PostgreSQL, a password
+  in a file-backed URL) is on their own for that connection; the mode and its checks are the same.
+
+_Not settled by the 2026-11-15 decision, `approval: pending` (see the milestone's Spec Changes):_
+two stores of the SQLite hub are not yet portable to PostgreSQL. The notification-routing store
+(`/api/v1/notification-routes`, `ah-notification-routing`) opens its own SQLite pool and answers
+`503` in this mode, and the per-host daemon state that is addressed by file path (the
+agent-notification queue writer, the recorder's own database, the account-limits snapshot import)
+still uses `daemon.sqlite` on the volume. Whether these move to PostgreSQL, or stay a documented
+limit of the profile, is for the operator to decide.
 
 The NixOS module `services.agent-harbor.fleet-hub` selects the profile and the layout with
 `dataVolume.enable`, `dataVolume.device` (declares the `ext4`, `nosuid,nodev` mount),

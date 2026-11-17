@@ -60,7 +60,7 @@
 //!
 //! - Goose project: https://github.com/block/goose
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::agent_paths::goose_sessions_dir;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
@@ -348,7 +348,17 @@ impl GooseSessionWriter {
         WriterLoss::TerminalCommand,
         WriterLoss::SubAgentBoundary,
         WriterLoss::LlmRequest,
+        WriterLoss::DanglingToolCall,
     ];
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`):
+    /// it drops it, as goose itself does (the registry's `DropDanglingCall`):
+    /// before every provider request goose's `fix_tool_calling` removes each
+    /// `toolRequest` no `toolResponse` answers
+    /// (`third-party/goose/crates/goose-provider-types/src/conversation.rs`,
+    /// "Removed orphaned tool request"). It never writes a result the tool
+    /// did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling = DanglingCallHandling::Dropped;
 
     /// Create a new Goose session writer.
     pub fn new() -> Self {
@@ -455,7 +465,8 @@ impl GooseSessionWriter {
     ///   the read watcher also skips it, keeping write->read identity)
     /// - `ToolExecution`          -> an `assistant` message carrying the
     ///   `toolRequest`, followed by a `user` message carrying the matching
-    ///   `toolResponse` (goose's native request/response pairing)
+    ///   `toolResponse` (goose's native request/response pairing); a dangling
+    ///   call is dropped ([`Self::DANGLING_TOOL_CALLS`])
     fn events_to_messages(
         &self,
         timeline: &ObservedEventTimeline,
@@ -488,6 +499,9 @@ impl GooseSessionWriter {
                         created_timestamp: next_ts,
                     });
                     next_ts += 1;
+                }
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {
+                    continue;
                 }
                 ObservedEventKind::ToolExecution {
                     tool_name,

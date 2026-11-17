@@ -882,11 +882,17 @@ impl CandidateGate {
 /// A later stage only reorders what an earlier one left (`MAS-INV2`,
 /// `MAS-INV28`). Slots are placed one at a time and each placed slot joins
 /// its account's live set before the next is tested (`#mas-admission`
-/// § Several slots). When nothing passes and at least one account was denied
-/// (not merely at the cap), an interactive launch is placed on the account
-/// with the lowest load (`five_hour_override`), and any other launch waits
-/// ([`AdmittedSelection::deferred`]). Without `admission` the pipeline is the
-/// shipped one exactly: no gate, and the configured cap.
+/// § Several slots). The gate tests an account at its concurrency bound too:
+/// such an account takes no slot, and if the gate denies it, it is a denied
+/// account like any other, which no fallback of either site chooses (the
+/// manager decision of 2026-11-16, `MAS-INV2`, `MAS-CON3`). When nothing
+/// passes and at least one account was denied (at its bound or not), an
+/// interactive launch is placed on the denied account with the lowest load
+/// (`five_hour_override`), and any other launch waits
+/// ([`AdmittedSelection::deferred`]). An account that is only at its bound,
+/// and not denied, is left to the caller's shipped fallbacks. Without
+/// `admission` the pipeline is the shipped one exactly: no gate, and the
+/// configured cap.
 #[allow(clippy::too_many_arguments)]
 fn run_selection(
     candidates: &[AccountCandidate],
@@ -928,8 +934,14 @@ fn run_selection(
     };
 
     // Stage 1. Scores are computed in candidate order so `candidate_index`
-    // is stable.
+    // is stable. With the admission stage, an account excluded only by its
+    // concurrency bound is kept aside (`at_bound`): it can take no slot, but
+    // stage 2 still tests it, so that the gate's denial of an account at its
+    // cap is a denial like any other (manager decision 2026-11-16, `MAS-INV2`,
+    // `MAS-CON3`): no fallback of either site may then choose it, and it
+    // counts for the no-pass rule.
     let preferred_index = Some(rotation.peek_next_index(agent, candidates.len()));
+    let mut at_bound: Vec<(usize, f64)> = Vec::new();
     let mut scored: Vec<(usize, f64)> = candidates
         .iter()
         .enumerate()
@@ -937,6 +949,11 @@ fn run_selection(
             let score = score_without_cap(candidate, weights, now, preferred_index, idx)?;
             let decision = gates[idx].as_ref().map(|gate| gate.decide(now_ms, &cfg));
             if candidate.concurrent_sessions >= bound_of(decision.as_ref()) {
+                // An account held at a limit (FC10) is not a candidate for
+                // stage 2 either.
+                if decision.is_some() && candidates[idx].limits.limited_until(now).is_none() {
+                    at_bound.push((idx, score));
+                }
                 return None;
             }
             // Concentrate-to-unlock: override the normal spread/preserve
@@ -949,7 +966,7 @@ fn run_selection(
             Some((idx, score + bonus))
         })
         .collect();
-    if scored.is_empty() {
+    if scored.is_empty() && at_bound.is_empty() {
         return out;
     }
     // Accounts known to be at a limit (FC10): while any eligible candidate is
@@ -997,7 +1014,9 @@ fn run_selection(
         let mut best_score: f64 = f64::NEG_INFINITY;
         // The accounts stage 2 denies for this slot: (index, load, live, score).
         let mut denied: Vec<(usize, f64, u32, f64)> = Vec::new();
-        for (idx, score) in &scored {
+        // The accounts at their bound come last: none of them can be ranked,
+        // and the gate tests them only for its denial.
+        for (idx, score) in scored.iter().chain(&at_bound) {
             let cand = &candidates[*idx];
             let name = cand.account.name.as_str();
             let already = assigned_now.get(name).copied().unwrap_or(0);
@@ -1012,19 +1031,23 @@ fn run_selection(
                 }
                 None => None,
             };
+            // A denial counts whether or not the account is also at its
+            // bound (manager decision 2026-11-16): it goes on the denied
+            // list, which no fallback may choose from.
+            if let Some(AdmissionOutcome::Denied { load }) = decision.as_ref().map(|d| d.outcome) {
+                denied.push((*idx, load, live, *score));
+                continue;
+            }
             if live >= bound_of(decision.as_ref()) {
                 continue;
             }
             let admitted_as = match decision.as_ref().map(|d| d.outcome) {
-                Some(AdmissionOutcome::Denied { load }) => {
-                    denied.push((*idx, load, live, *score));
-                    continue;
-                }
                 Some(AdmissionOutcome::Admitted { load }) => Some(SlotAdmission::Admitted { load }),
                 Some(AdmissionOutcome::Unavailable { why }) => {
                     Some(SlotAdmission::Unavailable { why })
                 }
-                None => None,
+                // A denial was set aside above.
+                Some(AdmissionOutcome::Denied { .. }) | None => None,
             };
             // Stages 3 and 4: rank only what stage 2 left.
             let tier = tier_of(*idx);
@@ -3379,7 +3402,8 @@ mod tests {
     ///   boost.
     /// * 517: an account admission refused (held at a limit, at the cap,
     ///   inactive, in back-off) is not chosen however large its boost, and
-    ///   the boost adds no candidate.
+    ///   the boost adds no candidate (a boosted account at the cap does not
+    ///   count as a free account that would drop the held ones).
     /// * 521: no weekly reading is neutral (`acct-c` is not taken as the
     ///   earliest reset); `acct-d`, with no 5-hour limit, is neither refused
     ///   nor given a 5-hour window and is ordered by its weekly reset.
@@ -3600,7 +3624,25 @@ mod tests {
             pick_one(&[a_held.clone(), b_held.clone()], 0).as_deref(),
             Some("acct-b")
         );
-        assert_eq!(pick_one(&[b_held, a_held], 0).as_deref(), Some("acct-b"));
+        assert_eq!(
+            pick_one(&[b_held.clone(), a_held], 0).as_deref(),
+            Some("acct-b")
+        );
+        // A boosted account at the cap is no candidate, so it does not count
+        // as the free account that would drop the held ones: the held
+        // `acct-b` is still chosen. Letting the boost past the stage-1 cap
+        // check alone (MUT-89) makes `acct-a` that free account, so `acct-b`
+        // is dropped and nothing is chosen.
+        let mut a_at_cap_free = acct_a();
+        a_at_cap_free.concurrent_sessions = weights.max_concurrent_per_account;
+        assert!(a_at_cap_free.limits.limited_until(now()).is_none());
+        assert!(overdue_boost(&a_at_cap_free, &weights, now()) > 0.0);
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[a_at_cap_free.clone(), b_held.clone()], preferred).as_deref(),
+                Some("acct-b")
+            );
+        }
         // The hard exclusions come first: at the cap, inactive, in back-off,
         // credential expired. Each is a boosted candidate that is not chosen
         // and not added.
