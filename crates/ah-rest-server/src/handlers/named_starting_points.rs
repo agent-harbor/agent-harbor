@@ -44,20 +44,16 @@ use axum::{
 use crate::ServerResult;
 use crate::config::{DbLayerSelectors, resolve_database_configuration};
 use crate::error::ServerError;
-use crate::handlers::execution_profiles::{builtin_plain_git, preparer_dirs};
+use crate::handlers::execution_profiles::preparer_dirs;
 use crate::handlers::workspaces::CatalogCaller;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
+use crate::workspace_materializers::server_registry;
 
 /// The materializers this server may run: the built-in plain Git adapter and
 /// descriptors of the trusted database layers.
 fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
-    let mut registry = ProjectMaterializerRegistry::new();
-    if let Some(builtin) = builtin_plain_git() {
-        registry.register_builtin(builtin);
-    }
-    registry.register_from_configuration(&resolved.json, &resolved.provenance);
-    registry
+    server_registry(Some(resolved))
 }
 
 /// What one request reads: the caller, the workspace and its catalog.
