@@ -1818,6 +1818,28 @@ leader_suffix = ""      # optional word required after the name; default empty
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
+### `[areq-ledger]` Section
+
+☐ Proposed (operator, 2026-11-18). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`) is computed from current state; these keys only tune
+when it is recomputed and when an AREQ counts as stuck:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- **Precedence**: the standard chain; the server reads both from the host's
+  layers. A zero or malformed value is logged naming its layer and the default
+  applies.
+
 ### `[inbox]` Section
 
 How the inbox orders the items waiting for the user. `default-priority` is the

@@ -196,6 +196,39 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
+## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
+
+☐ Proposed (operator, 2026-11-18: "When I say that the manager is given tools to
+do something, I typically mean having suitable `ah agent` commands and having
+corresponding instructions how to use them."). The requirements are
+[Manager-Agent.md → FM-AREQ41..FM-AREQ49](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
+this section owns the commands' syntax. They run inside a session; the
+mutating ones are refused (exit 2, naming the reason) outside a session of the
+workspace's Manager. Every command takes `--json`.
+
+### ah agent areq
+
+```text
+ah agent areq propose --repo <REPO> --spec <PATH> [--namespace <NS>] --title <TITLE>
+                      (--text <TEXT>|--text-file <FILE>) [--origin <TEXT>]
+ah agent areq track <ID|PROPOSAL> [--initiative <NAME>] [--milestone <FILE>#<ID>]...
+                    [--session <ALIAS|ID>]... [--remove]
+ah agent areq withdraw <PROPOSAL> [--reason <TEXT>]
+ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--repo <REPO>]
+ah agent areq show <ID|PROPOSAL>
+```
+
+- `propose` writes a proposal record (`FM-AREQ41`, `FM-AREQ43`) attributed to
+  the calling conversation; it is in the ledger, and in every session's changes
+  sidebar, when the command returns.
+- `track` sets the record's `:INITIATIVE:`, `:MILESTONES:` and `:SESSIONS:`
+  (`FM-AREQ43`); `--remove` removes the named values.
+- `withdraw` retracts the caller's own proposal (stage `withdrawn`).
+- `list` and `show` print the ledger (`FM-AREQ40`, `FM-AREQ44`) and are also
+  allowed outside a Manager session, read-only.
+- There is no `approve`: approval is the operator's, from the changes sidebar or
+  `POST /api/v1/areqs/{id}/approve`.
+
 ---
 
 [← Back to CLI Overview](README.md)

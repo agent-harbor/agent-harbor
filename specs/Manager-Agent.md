@@ -550,6 +550,125 @@ and an agent with none cannot run the Manager until one is found. Observed (☐ 
 yet): in a Manager session on a host whose user configuration lists MCP servers,
 no request after the first adds a tool.
 
+<!-- FM-AREQ39..FM-AREQ44: operator, 2026-11-18 (The AREQ Ledger). -->
+
+### FM-AREQ39: Every operator requirement can be found and followed to delivery
+
+From the moment a Manager proposes an AREQ to the moment it ships in a
+release, the operator can see where it is, who works on it and what it waits
+for, at any time and without asking a session. Nothing the operator asked for
+waits unseen in one session for an approval nobody gave. Observed (☐ not yet):
+an AREQ proposed in one Manager conversation appears in the sidebar of every
+session in the workspace before the proposing turn ends, and a plan that cites
+an approved AREQ and waits on an approval shows that wait against the AREQ.
+
+### FM-AREQ40: The ledger is level-triggered
+
+The ledger is **computed from current state, never from events**: the spec
+files on their branches, the AREQ records in the workspace root repository
+(below), the milestones files, git reachability of commits from branches and
+release tags, and the server's session registry. Recomputing it from scratch
+gives the same answer as keeping it up to date, so a missed event, a restarted
+server or a second server cannot lose or duplicate an AREQ. What needs the
+operator (an AREQ to approve, a stuck AREQ) is a **level**: it stays shown on
+every surface until the state changes, as feedback requests do (WebUI-PRD.md
+"Level-triggered"), and is never a notification that can be dismissed and lost.
+Events (a push, a journal entry, a record written) only tell the server to
+recompute sooner. Observed (☐ not yet): a test builds the ledger from a fixture
+workspace, deletes the server's cache, rebuilds it, and gets the same ledger;
+another drops every change event and still converges at the next periodic
+recomputation.
+
+### FM-AREQ41: AREQs are found in every spec file of the workspace, and in proposals
+
+The ledger reads:
+
+1. **Committed AREQs**: every `<NS>-AREQ<n>` heading (the card syntax of
+   [Task-Details-Review-Sidebar.md → Derivation rules](Task-Details-Review-Sidebar.md#derivation-rules))
+   in the spec files (`specs/**/*.md`, `Authoritative-Requirements.md`, and the
+   AREQ blocks of `*.milestones.org` files) of **every repository of the
+   workspace that has a `latest` branch**, read at that branch's tip (operator,
+   2026-11-18: "tracked globally in the workspace if they are in a repo with a
+   latest branch"). ☐ Open for the operator: whether each product repository's
+   `unstable` role branch (`agents`) counts too.
+2. **AREQs on a branch**: the same headings added or changed on a branch,
+   shown in that branch's scope of the changes sidebar until the branch lands.
+3. **Proposed AREQs** that are in no spec file yet: a Manager conversation
+   proposes one with `ah agent areq propose`, which writes a proposal record
+   (FM-AREQ43); it is in the ledger as soon as the record is written, before any
+   spec file changes (operator: "I'd like the AREQs to show up there as soon as
+   they are proposed in a manager conversation").
+
+An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository; a proposal has a
+provisional id until approval assigns the next free number in its namespace.
+
+### FM-AREQ42: The AREQ lifecycle
+
+An AREQ is in exactly one stage at a time:
+
+| Stage | Means | Computed from |
+| --- | --- | --- |
+| `proposed` | A Manager proposed it; the operator has not approved it | a proposal record, or a heading tagged `[status:proposed]` (a distilled AREQ under `post-hoc-review` included, ☐ Open) |
+| `approved` | The operator approved it (as worded, or after rewording) | `[status:approved]` on the heading, and the approval in its record |
+| `planned` | A milestones file plans its delivery | a milestone whose `*** Spec Changes` or requirement list cites the id |
+| `implemented` | Every milestone citing it is complete | those milestones' `:status: completed` |
+| `reviewed` | Their review passed | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
+| `merged into agents` | The completing commits reached the integration branch | reachability from the repo's `unstable` role branch |
+| `landed on mainline` | They reached the mainline (`dev`) | reachability from the `mainline` role branch |
+| `shipped` | They are in a release | reachability from a release tag |
+| `rejected` | The operator rejected it | the record (a proposal) or `[status:rejected]` |
+| `superseded` | Another AREQ replaced it | `[status:superseded by <ID>]` |
+| `withdrawn` | Its proposer retracted it before approval | the record |
+
+The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
+proposed to approved to planned to implemented, reivewed, merged into agents,
+shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
+and `withdrawn` are the "etc.": an AREQ can leave the path for good, and work
+promoted from `agents` to `dev` is a distinct stage of this workspace's
+branching model. ☐ Proposed. A repository with no `unstable` branch skips
+`merged into agents`; one with no releases ends at `landed on mainline`.
+
+An approved AREQ is **stuck** when its stage has not changed for
+`areq-ledger.stuck-after` (default 3 days), or when a plan or spec change citing
+it has waited on an operator approval longer than that (☐ Proposed).
+Stuck is a flag, not a stage.
+
+### FM-AREQ43: The Manager keeps who works on each AREQ
+
+Each AREQ has a record, `.ah/areqs/<repo>/<ID>.org` in the workspace root
+repository (proposals: `.ah/areqs/proposed/<slug>.org`), committed on `latest`
+and pushed directly like the Manager Journal (☐ Proposed). The Manager keeps
+its properties current with `ah agent areq track`:
+
+- `:INITIATIVE:` the initiative it belongs to;
+- `:MILESTONES:` the milestones files and milestone ids planned or planning to
+  deliver it (`milestones/<Plan>.milestones.org (<ID>)`);
+- `:SESSIONS:` the sessions working on it or planning to, by alias or id;
+- `:CONVERSATION:` the Manager conversation it was proposed in;
+- `:ORIGIN:` the operator's words it came from (the message, or a pointer to
+  the turn).
+
+What can be computed is computed, not recorded: a milestone that cites the id
+in its file counts as planning it whether or not the record names it, and the
+sessions working on that milestone count as working on the AREQ. The record
+adds what no file says (the initiative, a session still planning, the origin)
+and is validated by `ah lint` against `ah-lib/specs/areq-record.schema.toml`
+like the journal's entries. The record is a pointer file, never a copy of the
+AREQ's text, which lives only in its spec file (or, for a proposal, in the
+proposal record until approval moves it).
+
+### FM-AREQ44: The undelivered inventory
+
+Every AREQ that the operator approved and that is not yet `shipped` (nor
+`rejected`, `superseded` or `withdrawn`) is in the **undelivered inventory**,
+which the operator can examine at any time: grouped by stage and by initiative,
+each AREQ with its milestones, its sessions, its age in its stage and its stuck
+flag. It is a view of the ledger, not a list anyone maintains. The changes
+sidebar shows it under its AREQs category, the sidebar's full-screen dashboard
+shows it beside the initiatives
+([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)), and
+`ah agent areq list --undelivered` prints it.
+
 ## Manager Roles
 
 ☐ Open, for the operator (2026-11-13): this section gives a manager role to a
@@ -1650,6 +1769,55 @@ and the UI makes them effortless to inspect, undo, or refine after the fact:
      or commit in Git and posts a Manager Journal notice so the Manager knows the
      operator rejected it) and a **[Request Changes]** button (which spawns a Manager
      session with the operator's correction to refine the wording).
+
+<a id="the-areq-ledger"></a>
+
+### The AREQ Ledger
+
+_Serves: `FM-AREQ39`..`FM-AREQ44`_
+
+☐ Proposed (operator, 2026-11-18). The operator's words: "Something that is a
+pain for me is that I keep telling agents in different sessions about certain
+requirements that I have and then I forget where is the session where I've asked
+for something or what happened with the plan (quite often the plan gets stuck in
+a session somewhere waiting for approval that I don't grant by accident). What I
+think will solve this is a level-triggered notification ledger for AREQs."
+
+Distillation (FM-AREQ28) turns operator statements into AREQs in many spec files
+across many repositories. The **AREQ ledger** is the one place that lists them
+all with where each one stands. It is what the changes sidebar's AREQs category
+shows ([Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)),
+what `ah agent areq` prints ([CLI/manager.md → ah agent areq](CLI/manager.md#ah-agent-areq)),
+and what the Manager reads to know which AREQs are waiting on whom.
+
+#### Approving, rewording and rejecting
+
+The operator acts on a proposed AREQ in the changes sidebar
+([RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-reword-in-place-approve-with-one-click)):
+
+- **Reword** edits the text in place; the edit is saved to the proposal record
+  (or, for a committed heading, to the spec file) and the Manager's next fork
+  sees it in the record.
+- **Approve** writes the AREQ, as worded, into its governing spec file with
+  `[status:approved]`, assigns its number, and moves its record from
+  `proposed/` to `<repo>/`; the server commits both as the operator on the
+  spec's repository branch (`latest`, or `agents` for a product repository,
+  ☐ Proposed) and on the workspace root's `latest`. From then on it is in
+  the undelivered inventory.
+- **Reject** marks it `rejected` with an optional reason the Manager reads.
+
+Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
+knows. The Manager may not approve an AREQ: approval is the operator's.
+
+#### The Manager's duties
+
+The Manager's prompts (`ah-lib/agents/Manager-Agent.md` and
+`ah-lib/agents/manager/Distill-Operator-Message.md`) tell it to propose every
+durable operator requirement with `ah agent areq propose` instead of keeping it
+in conversation, to keep `:MILESTONES:` and `:SESSIONS:` current as it plans and
+assigns work, to retract a proposal it no longer stands behind with
+`ah agent areq withdraw`, and to raise a stuck AREQ in the conversation it came
+from.
 
 <a id="executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind"></a>
 
