@@ -228,6 +228,9 @@ struct Live {
     retiring: Vec<Retiring>,
     /// Set by [`LongLivedAcpHost::shutdown`]: no fork is added after it.
     shut_down: bool,
+    /// Retired processes taken by [`Live::take_unforked`] and still being
+    /// stopped, which [`LongLivedAcpHost::shutdown`] waits for.
+    stopping: usize,
 }
 
 impl Live {
@@ -241,6 +244,7 @@ impl Live {
                     && !forks.values().any(|fork| fork.process == retiring.process)
             });
         self.retiring = kept;
+        self.stopping += done.len();
         done
     }
 
@@ -290,6 +294,38 @@ async fn stop_retired(retiring: Retiring, recorder: &dyn ManagerSessionRecorder,
     recorder.close(&retiring.manager_session, retiring.status).await;
 }
 
+/// Stop the processes [`Live::take_unforked`] took. They stay counted in
+/// [`Live::stopping`] until stopped, or until this future is dropped, and
+/// `stopped` is notified as the count falls.
+async fn stop_taken(
+    done: Vec<Retiring>,
+    live: &std::sync::Mutex<Live>,
+    stopped: &tokio::sync::Notify,
+    recorder: &dyn ManagerSessionRecorder,
+    limit: Duration,
+) {
+    /// Uncounts on drop, so a cancelled stop does not hold shutdown up.
+    struct Counted<'a> {
+        live: &'a std::sync::Mutex<Live>,
+        stopped: &'a tokio::sync::Notify,
+        count: usize,
+    }
+    impl Drop for Counted<'_> {
+        fn drop(&mut self) {
+            lock_live(self.live).stopping -= self.count;
+            self.stopped.notify_waiters();
+        }
+    }
+    let _counted = Counted {
+        live,
+        stopped,
+        count: done.len(),
+    };
+    for retired in done {
+        stop_retired(retired, recorder, limit).await;
+    }
+}
+
 /// A fork made by [`LongLivedAcpHost::up_to_date_fork`], and the process
 /// it is a fork of.
 struct Made {
@@ -320,6 +356,8 @@ pub struct LongLivedAcpHost {
     next_process: AtomicU64,
     running: tokio::sync::Mutex<Option<Running>>,
     live: Arc<std::sync::Mutex<Live>>,
+    /// Notified as retired processes finish stopping.
+    stopped: Arc<tokio::sync::Notify>,
 }
 
 impl LongLivedAcpHost {
@@ -340,6 +378,7 @@ impl LongLivedAcpHost {
             next_process: AtomicU64::new(0),
             running: tokio::sync::Mutex::new(None),
             live: Arc::new(std::sync::Mutex::new(Live::default())),
+            stopped: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -392,6 +431,18 @@ impl LongLivedAcpHost {
             )
             .await;
         }
+        // A retired process its last fork's end is stopping now was taken
+        // out of `retiring` before the drain above: wait for it, so no
+        // process outlives the shutdown. Each stop is bounded.
+        loop {
+            let notified = self.stopped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock_live(&self.live).stopping == 0 {
+                break;
+            }
+            notified.await;
+        }
     }
 
     /// Retire `old`'s process, ending its Manager session with `status`:
@@ -407,9 +458,14 @@ impl LongLivedAcpHost {
             });
             live.take_unforked()
         };
-        for retired in done {
-            stop_retired(retired, &*self.recorder, self.feed_timeout).await;
-        }
+        stop_taken(
+            done,
+            &self.live,
+            &self.stopped,
+            &*self.recorder,
+            self.feed_timeout,
+        )
+        .await;
     }
 
     /// Stop a process that never became [`Running`] and fail its session.
@@ -507,7 +563,14 @@ impl LongLivedAcpHost {
         let ended_ms = wall_clock_ms();
         self.recorder.record_turn(session, &turn).await?;
         let answered = match &self.ledger {
-            Some(ledger) => ledger.answered(session, &running.baseline, since_ms)?,
+            // The ledger reads a file: off the async runtime's threads.
+            Some(ledger) => {
+                let (ledger, session, baseline) =
+                    (ledger.clone(), session.clone(), running.baseline.clone());
+                tokio::task::spawn_blocking(move || ledger.answered(&session, &baseline, since_ms))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("the feed ledger check panicked: {error}"))??
+            }
             None => true,
         };
         if !answered {
@@ -611,6 +674,7 @@ impl LongLivedAcpHost {
         let timeout = self.fork_timeout;
         let limit = self.feed_timeout;
         let live = self.live.clone();
+        let stopped = self.stopped.clone();
         let (turn_agent, turn_acp, turn_session) = (agent.clone(), acp.clone(), session);
         let turn = tokio::spawn(async move {
             // A dropped sender means the spawn was abandoned: nothing runs.
@@ -650,9 +714,7 @@ impl LongLivedAcpHost {
                     close_fork(&*turn_agent, &turn_acp, limit).await;
                     recorder.close(&turn_session, SessionStatus::Failed).await;
                 }
-                for retired in done {
-                    stop_retired(retired, &*recorder, limit).await;
-                }
+                stop_taken(done, &live, &stopped, &*recorder, limit).await;
                 // Holds this task's own handle: dropped last, it detaches.
                 drop(removed);
             }
@@ -708,9 +770,14 @@ impl ManagerSessionHost for LongLivedAcpHost {
                     live.opened(made.process);
                     live.take_unforked()
                 };
-                for retired in done {
-                    stop_retired(retired, &*self.recorder, self.feed_timeout).await;
-                }
+                stop_taken(
+                    done,
+                    &self.live,
+                    &self.stopped,
+                    &*self.recorder,
+                    self.feed_timeout,
+                )
+                .await;
                 return Err(error.context("could not record the Manager's fork as a session"));
             }
         };
@@ -783,9 +850,14 @@ impl ManagerSessionHost for LongLivedAcpHost {
         self.recorder.close(session, status).await;
         // The process this fork kept alive, once retired, stops after the
         // fork's session is released.
-        for retired in done {
-            stop_retired(retired, &*self.recorder, self.feed_timeout).await;
-        }
+        stop_taken(
+            done,
+            &self.live,
+            &self.stopped,
+            &*self.recorder,
+            self.feed_timeout,
+        )
+        .await;
     }
 
     /// The fork session's own events: its prompt, its turn and its end. The
