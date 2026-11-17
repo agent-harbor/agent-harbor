@@ -1180,7 +1180,8 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
 /// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
-/// agent's.
+/// agent's. The `--resume S` is rendered from the recovery capability
+/// registry ([`manager_feed_resume_selection`]).
 ///
 /// `launched_by_manager` is whether the execution contract the session
 /// launches under was admitted for the launch caller `manager`. This is the
@@ -1195,6 +1196,22 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
 fn manager_feed_cli_args(
+    session: &Session,
+    launched_by_manager: bool,
+    resumes_branch: bool,
+) -> anyhow::Result<Vec<String>> {
+    manager_feed_cli_args_in(
+        ah_recovery_capability::registry(),
+        session,
+        launched_by_manager,
+        resumes_branch,
+    )
+}
+
+/// [`manager_feed_cli_args`] with the resume rendered from `registry`, so a
+/// test can change the registry's recipe and see the launch follow it.
+fn manager_feed_cli_args_in(
+    registry: &ah_recovery_capability::Registry,
     session: &Session,
     launched_by_manager: bool,
     resumes_branch: bool,
@@ -1218,13 +1235,39 @@ fn manager_feed_cli_args(
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
     let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
-    args.extend(launch.cli_args());
+    args.extend(
+        launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
+    );
     // Every launch of the conversation starts with its MCP servers fixed
     // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
     // for the session, never a user-level or project server, which could
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// The words that resume Claude Code conversation `conversation`, as an
+/// `ah claude` launcher hands them to the agent after `--`: the passthrough
+/// rendering of the resume recipe of Claude Code's native CLI entry in
+/// `registry` (`ResumeRecipe::passthrough_args`), the spelling every resume of
+/// Claude Code uses (`specs/Agent-Session-Supervision.md` §6, "argument
+/// construction").
+///
+/// The entry is the registry's classification of Claude Code
+/// (`Registry::native_resume`), chosen without probing the installed
+/// version: the managerFeed launch runs whatever `claude` the launcher finds,
+/// as it did before its resume came from the registry, and selecting a
+/// version-tested entry here would refuse a version no entry tests yet.
+fn manager_feed_resume_selection(
+    registry: &ah_recovery_capability::Registry,
+    conversation: &str,
+) -> anyhow::Result<Vec<String>> {
+    let resume = registry
+        .native_resume(AgentSoftware::Claude)
+        .context("settings.managerFeed: Claude Code has no native resume recipe")?;
+    resume.passthrough_args(conversation).with_context(|| {
+        format!("settings.managerFeed: Claude Code cannot resume conversation {conversation:?}")
+    })
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a

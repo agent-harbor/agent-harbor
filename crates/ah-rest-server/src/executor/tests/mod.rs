@@ -6035,6 +6035,107 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     Ok(())
 }
 
+/// The managerFeed `resume` and `fork` launches resume the baseline with the
+/// recovery capability registry's spelling of a Claude Code resume, not one
+/// of their own (`specs/Agent-Session-Supervision.md` §6, "argument
+/// construction"): after the launcher's `--`, `resume` is exactly what
+/// Claude Code's native resume recipe renders for the conversation and `fork`
+/// is that plus `--fork-session`, while `start` keeps `--session-id S`.
+///
+/// Then the registry's recipe is changed (its conversation-selection flag
+/// renamed) and the same launches are rendered from the changed registry:
+/// `resume` and `fork` follow the change and `start` does not, so a spelling
+/// kept beside the registry would fail here.
+///
+/// No mocks: the production registry, and a copy of it with one recipe
+/// changed, which is the registry's own way of testing a recipe bump
+/// (`Registry::from_entries`).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_feed_resume_is_the_registry_recipe() -> anyhow::Result<()> {
+    use ah_recovery_capability::{ArgPart, Backend, Operation, Registry, ValueSlot};
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const RENAMED: &str = "--select-conversation";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_for = |launch: &'static str| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = AgentSoftware::Claude;
+            request.agents[0].settings = serde_json::from_value(serde_json::json!({
+                "managerFeed": {
+                    "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
+                }
+            }))?;
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+    // Claude Code's own arguments: the words after the launcher's `--`.
+    let after_separator = |args: Vec<String>| -> Vec<String> {
+        let separator = args.iter().position(|arg| arg == "--").expect("a `--`");
+        args[separator + 1..].to_vec()
+    };
+    let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
+
+    let production = ah_recovery_capability::registry();
+    let selection = production.native_resume(AgentSoftware::Claude)?.passthrough_args(ID)?;
+    let mut renamed_entries = production.entries().to_vec();
+    let mut renamed_flags = 0;
+    for entry in &mut renamed_entries {
+        if entry.key.software != AgentSoftware::Claude || entry.key.backend != Backend::NativeCli {
+            continue;
+        }
+        let Operation::Launch { recipe } = &mut entry.operations.resume else {
+            continue;
+        };
+        for part in &mut recipe.argv {
+            if let ArgPart::NativeId {
+                slot: ValueSlot::Option { flag },
+            } = part
+            {
+                *flag = RENAMED.to_string();
+                renamed_flags += 1;
+            }
+        }
+    }
+    assert!(
+        renamed_flags > 0,
+        "Claude Code's recipe selects by an option"
+    );
+    let renamed = Registry::from_entries(renamed_entries);
+    let renamed_selection = renamed.native_resume(AgentSoftware::Claude)?.passthrough_args(ID)?;
+    assert_eq!(renamed_selection, words(&[RENAMED, ID]));
+    assert_ne!(renamed_selection, selection);
+
+    for launch in ["start", "resume", "fork"] {
+        let session = session_for(launch).await?;
+        for (registry, selection) in [(production, &selection), (&renamed, &renamed_selection)] {
+            let mut expected = match launch {
+                "start" => words(&["--session-id", ID]),
+                "resume" => selection.clone(),
+                _ => {
+                    let mut fork = selection.clone();
+                    fork.push("--fork-session".to_string());
+                    fork
+                }
+            };
+            expected.push("--strict-mcp-config".to_string());
+            let args = manager_feed_cli_args_in(registry, &session, true, false)?;
+            assert_eq!(&args[0], "--manager-feed", "{launch}");
+            assert_eq!(after_separator(args), expected, "{launch}");
+        }
+        // The production entry point renders from the production registry.
+        assert_eq!(
+            manager_feed_cli_args(&session, true, false)?,
+            manager_feed_cli_args_in(production, &session, true, false)?,
+            "{launch}"
+        );
+    }
+    Ok(())
+}
+
 /// The account a task's agent entry chose (`settings.account`,
 /// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
 /// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy

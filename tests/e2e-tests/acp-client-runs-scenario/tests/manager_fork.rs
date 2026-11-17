@@ -1260,7 +1260,15 @@ impl<'a> FeedBaseline<'a> {
             .arg("--manager-feed")
             .arg(serde_json::to_string(&spec)?)
             .arg(prompt)
-            .args(launch.cli_args())
+            .args(launch.cli_args(|conversation| {
+                // Claude Code's resume as the REST executor renders it: the
+                // registry's recipe (`executor::manager_feed_resume_selection`).
+                ah_recovery_capability::registry()
+                    .native_resume(ah_domain_types::AgentSoftware::Claude)
+                    .context("Claude Code's native resume recipe")?
+                    .passthrough_args(conversation)
+                    .context("Claude Code's resume of the baseline")
+            })?)
             // Nothing of the developer's environment (credentials, proxies,
             // an enclosing session) reaches the launch.
             .env_clear()
