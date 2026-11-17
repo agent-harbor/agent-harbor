@@ -411,7 +411,7 @@ pub fn build_follower_session_view_deps(
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
         terminal_rows: 40,
-        scrollback: 1_000_000,
+        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
         // A followed session is live, not a review of a finished recording:
         // `LiveRecording` shows no task composer and keeps the newest output
         // on screen (a review starts with the composer up, which suspends
@@ -519,7 +519,7 @@ pub fn build_shared_view_session_deps(
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
         terminal_rows: 40,
-        scrollback: 1_000_000,
+        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
         is_replay_mode: true,
     };
     // A shared view never feeds the native grid, but the loop still builds a

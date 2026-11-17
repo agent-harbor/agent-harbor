@@ -381,10 +381,11 @@ agent's version-pinned capability model (see
 Some third-party agents stop on a confirmation screen of their own before a
 destructive removal, and Agent Harbor can answer one — but only under the gate
 [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) § "Auto-accepting safety
-prompts" states: the `safety-prompts` auto-answer category named explicitly, a
-veto-live session, and a filesystem sandbox that keeps the host's root and home
-read-only. When the gate is not met the prompt parks as an Input-Required
-question, and `safety.prompt.parked` is what makes that park visible.
+prompts" states: the `safety-prompts` auto-answer category on — which is its
+default — a veto-live session, and a session whose writes are confined to its
+own branch/overlay filesystem. When the gate is not met the prompt parks as an
+Input-Required question, and `safety.prompt.parked` is what makes that park
+visible.
 
 It belongs in this class, not in class 2, because it is a halt: the session has
 stopped making progress, the substrate has just established that it will not be

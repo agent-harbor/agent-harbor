@@ -174,6 +174,43 @@ pub struct DeriveInput<'a> {
     pub identity: Option<&'a AccountIdentity>,
 }
 
+/// `payload` (an account entry) with its standing record merged with
+/// `standing` (the registry's record; `crate::standing::merge_standing`),
+/// at the next revision, written by `stamp`'s device. `None` when the merge
+/// leaves the entry's record as it is (nothing to write). Any device may
+/// write it, as any device may retire an account: the record is the
+/// account's, not a credential's (`specs/Account-Onboarding.md`
+/// § Synchronised). A retired or removed entry is not rewritten.
+pub fn account_with_standing(
+    payload: &RegistryVaultPayload,
+    standing: Option<&crate::standing::AccountStanding>,
+    stamp: &MergeStamp,
+) -> Option<RegistryVaultPayload> {
+    if payload.lifecycle_state() != EntryState::Active {
+        return None;
+    }
+    let mut next = payload.clone();
+    if !next.absorb_standing(standing) {
+        return None;
+    }
+    let mut meta = payload.entry.clone().unwrap_or_else(|| AccountEntryMeta {
+        revision: 0,
+        state: payload.lifecycle_state(),
+        retired_at: None,
+        updated_at: stamp.now,
+        updated_by: String::new(),
+        descriptive_updated_at: None,
+        identity: None,
+        primary_credential: None,
+        merged_into: None,
+    });
+    meta.revision += 1;
+    meta.updated_at = stamp.now;
+    meta.updated_by = stamp.device.clone();
+    next.entry = Some(meta);
+    Some(next)
+}
+
 /// The account entry derived from `input`, and the credential entry a
 /// reusable credential's promotion to primary rewrote (its secret moves into
 /// the account entry), if one was promoted. `None` when the vault's entry
@@ -274,6 +311,13 @@ pub fn derive_account_entry(
             }
         },
     };
+
+    // The standing record: the vault's merged with the registry's, so a
+    // record set on this device is published and one set elsewhere is
+    // never rolled back (`crate::standing::merge_standing`).
+    next.account.standing = None;
+    next.absorb_standing(live_base.and_then(|entry| entry.account.standing.as_ref()));
+    next.absorb_standing(input.shape.standing.as_ref());
 
     let recorded_meta = live_base.and_then(|entry| entry.entry.clone());
     let mut meta = recorded_meta.clone().unwrap_or_else(|| {

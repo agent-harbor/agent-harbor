@@ -10,6 +10,7 @@
 //! These types represent the business domain entities and should be
 //! UI-agnostic, reusable across different contexts.
 
+pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
 pub mod agent_harbor_state;
@@ -18,6 +19,7 @@ pub mod auto_answer_timing;
 pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
+pub mod capture_dir;
 pub mod cli;
 pub mod client_stores;
 pub mod command_diagnostics;
@@ -48,6 +50,7 @@ pub mod multi_os;
 pub mod notification_notice;
 pub mod notification_readers;
 pub mod practice_owner;
+pub mod prefix_normalization;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;

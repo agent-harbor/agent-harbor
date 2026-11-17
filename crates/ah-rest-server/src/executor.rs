@@ -1174,7 +1174,9 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// baseline conversation, from the agent entry's `managerFeed` setting
 /// (`specs/Manager-Agent.md` § "the proxy-fed baseline host"): `--session-id
 /// S` to start it, `--resume S` to feed it, `--resume S --fork-session` to
-/// fork it, after the launcher's `--`. Empty for every other launch. They go
+/// fork it, after the launcher's `--`, then `--strict-mcp-config`, so each
+/// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
+/// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
 /// agent's.
 ///
@@ -1210,7 +1212,17 @@ fn manager_feed_cli_args(
     if resumes_branch {
         anyhow::bail!("settings.managerFeed cannot be combined with a branch resume");
     }
-    Ok(launch.cli_args())
+    // The proxy's feed stage, in the launcher's own options, then the Claude
+    // Code arguments after the `--`.
+    let spec = launch.to_feed_spec()?;
+    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    args.extend(launch.cli_args());
+    // Every launch of the conversation starts with its MCP servers fixed
+    // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
+    // for the session, never a user-level or project server, which could
+    // join partway through and rewrite the whole cache.
+    args.push("--strict-mcp-config".to_string());
+    Ok(args)
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -1807,6 +1819,22 @@ fn configure_llm_provider_env_vars(
     llm_provider: &LlmProviderConfig,
     env_vars: &mut Vec<(String, String)>,
 ) -> Result<bool> {
+    configure_llm_provider_env_vars_with(
+        agent_software,
+        llm_provider,
+        env_vars,
+        &llm_credentials::exported_in_process_env,
+    )
+}
+
+/// [`configure_llm_provider_env_vars`], with `operator_env` answering what the
+/// operator exported (the process environment, for a launch on this host).
+fn configure_llm_provider_env_vars_with(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+    env_vars: &mut Vec<(String, String)>,
+    operator_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<bool> {
     // Copilot BYOK has no meaningful model default: without an explicit model
     // it refuses to launch. Validate at the production TaskExecutor boundary,
     // before any environment mutation, so an inherited COPILOT_MODEL cannot
@@ -1837,7 +1865,7 @@ fn configure_llm_provider_env_vars(
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.trim().to_string())
                 .filter(|value| !value.is_empty())
-                .or_else(|| llm_credentials::exported_in_process_env(name))
+                .or_else(|| operator_env(name))
         },
     );
     let base_url = llm_provider.base_url.as_str();
@@ -1959,6 +1987,69 @@ fn configure_llm_provider_env_vars(
     let released = credential_env.iter().any(|(_, value)| Some(value.as_str()) != placeholder);
     env_vars.extend(credential_env);
     Ok(released)
+}
+
+/// The environment a cloud VM guest's agent gets from the session's own LLM
+/// provider: the same endpoint and credential variables a launch on this host
+/// gets ([`configure_llm_provider_env_vars`]), built from the session's
+/// configured key alone.
+///
+/// CVA-AREQ2 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15): a
+/// REST `cloud-vm-image` launch sends the guest only the session's provider
+/// key, and never the operator's own credentials. So the operator's
+/// environment is never consulted here, and a provider whose key is only a
+/// placeholder (which on this host resolves to the operator's own
+/// credential) is refused, as is one whose configured key is not in hand
+/// (read back after a restart; the caller fills it from the session's vault
+/// first). An agent whose provider contract needs the command line
+/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
+/// VM session launch carries environment variables to the agent, not
+/// arguments. Each error names what cannot be carried, so the caller can
+/// refuse the launch before anything is booted.
+pub fn cloud_guest_llm_provider_env(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+) -> Result<Vec<(String, String)>> {
+    let agent = agent_software.cli_arg();
+    if llm_provider.api_key_is_placeholder {
+        anyhow::bail!(
+            "the session's LLM provider ({}) carries no key of its own, only a placeholder \
+             for the operator's own credential, which is never sent to a cloud VM",
+            llm_provider.base_url
+        );
+    }
+    if crate::models::llm_provider_credential_not_retained(llm_provider) {
+        anyhow::bail!(
+            "the session's LLM provider ({}) key is not in hand",
+            llm_provider.base_url
+        );
+    }
+    if rest_provider_credential_transport(agent_software)
+        == RestProviderCredentialTransport::CompatibilityArgv
+    {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider key only on the command line \
+             (`--llm-api-key`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::Muse {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider endpoint only on the command line \
+             (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    let mut env_vars = Vec::new();
+    let released =
+        configure_llm_provider_env_vars_with(agent_software, llm_provider, &mut env_vars, &|_| {
+            None
+        })?;
+    if !released {
+        anyhow::bail!(
+            "the session's LLM provider ({}) yielded no key for agent `{agent}`",
+            llm_provider.base_url
+        );
+    }
+    Ok(env_vars)
 }
 
 fn opencode_model_parts(model: Option<&str>) -> (String, String) {
@@ -2143,6 +2234,11 @@ pub struct TaskExecutor {
     /// (`specs/Hosted-Tenant-Isolation.md`): it gives the executor its request
     /// database here instead ([`Self::with_admission_database`]).
     admission_db: Option<Arc<Database>>,
+    /// Prepares the workspace of a session whose admitted contract pins a
+    /// dependency closure (WA3, [`crate::contract_preparation`]). `None`: such
+    /// a session is refused at dispatch, never launched in an unprepared
+    /// workspace ([`Self::with_contract_preparer`]).
+    contract_preparer: Option<Arc<crate::contract_preparation::ContractWorkspacePreparer>>,
     /// The instance's side-effect counters ([`crate::side_effects`]): clones
     /// (workspace provisioning), process starts and credential release are
     /// counted where they happen.
@@ -2782,6 +2878,7 @@ impl TaskExecutor {
             )),
             handoff_feedback_relay: None,
             admission_db: None,
+            contract_preparer: None,
             remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
             remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
@@ -3151,6 +3248,16 @@ impl TaskExecutor {
         self
     }
 
+    /// Prepare the workspaces of sessions whose contract pins a dependency
+    /// closure with `preparer` ([`crate::contract_preparation`]).
+    pub fn with_contract_preparer(
+        mut self,
+        preparer: crate::contract_preparation::ContractWorkspacePreparer,
+    ) -> Self {
+        self.contract_preparer = Some(Arc::new(preparer));
+        self
+    }
+
     fn admission_database(&self) -> &Database {
         self.admission_db.as_deref().unwrap_or(self.db.as_ref())
     }
@@ -3188,6 +3295,7 @@ impl TaskExecutor {
             remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
             handoff_feedback_relay: self.handoff_feedback_relay.clone(),
             admission_db: self.admission_db.clone(),
+            contract_preparer: self.contract_preparer.clone(),
             remote_rest_handoff_cleanup_sessions: Arc::clone(
                 &self.remote_rest_handoff_cleanup_sessions,
             ),
@@ -3256,10 +3364,17 @@ impl TaskExecutor {
             });
         };
 
-        let records = store
+        let mut records = store
             .list_by_repo(repo_url)
             .await
             .with_context(|| format!("query starting points for {repo_url}"))?;
+        // CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision
+        // 2026-11-15): automatic selection never picks a cloud VM image,
+        // because every launch of one costs money. Only an exact selection
+        // (`resolve_specific_starting_point` above) reaches one. The runtime
+        // selectors already map no runtime to a cloud image; this keeps the
+        // rule independent of how they grow.
+        records.retain(|record| !record_is_cloud_vm_image(record));
 
         let mode = normalized_selector.unwrap_or("auto");
         let selection = match mode {
@@ -4364,6 +4479,22 @@ impl TaskExecutor {
         extra_cli_args.extend(account_choice_cli_args(&session.session).with_context(|| {
             format!("refusing to relaunch session {session_id} other than as its task declared")
         })?);
+        // A baseline conversation's session is never relaunched: this relaunch
+        // is a plain native `--resume` with no `--manager-feed`, so the proxy
+        // would run no feed stage and the journal's feed turns would reach the
+        // model. The Manager host starts a new process of the conversation
+        // through a new launch instead.
+        if ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+            &session.session.agent.settings,
+        )
+        .with_context(|| format!("refusing to relaunch session {session_id}"))?
+        .is_some()
+        {
+            anyhow::bail!(
+                "refusing to relaunch session {session_id}: it carries settings.managerFeed, \
+                 and a relaunch would run its baseline conversation without the feed stage"
+            );
+        }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
         // the session (`stored_task_extras_request`), because the file the first
@@ -4524,9 +4655,12 @@ impl TaskExecutor {
         // the restored session). An agent that cannot resume is restored by
         // prompt replay (`ah_core::agent_restore_support`): it starts fresh
         // with the replayed turns as its initial prompt.
+        let launch_secrets = self
+            .launch_secrets_for(&agent_type, &launch_config.workspace_path, &env_vars)
+            .await;
         let handle = match self
             .agent_executor
-            .spawn_agent_process_with_env_scrubbed(
+            .spawn_agent_process_observed(
                 session_id,
                 &agent_type,
                 &model,
@@ -4540,6 +4674,8 @@ impl TaskExecutor {
                 env_remove,
                 extra_cli_args,
                 true,
+                None,
+                launch_secrets,
             )
             .await
         {
@@ -5003,6 +5139,53 @@ impl TaskExecutor {
         result
     }
 
+    /// What this launch needs handed to it, of what this server holds
+    /// ([`ah_proc_contain::launch_secrets`]). `ah agent start` is asked, with the
+    /// launch's own environment, because its effective Extension set is resolved
+    /// from layers this server does not read. A failed answer hands over nothing:
+    /// the launch then refuses with its own reason.
+    async fn launch_secrets_for(
+        &self,
+        agent_type: &str,
+        cwd: &std::path::Path,
+        env_vars: &[(String, String)],
+    ) -> ah_proc_contain::launch_secrets::LaunchSecrets {
+        use ah_proc_contain::launch_secrets::{LaunchSecretNeeds, LaunchSecrets};
+        if !LaunchSecrets::server_holds_any() {
+            return LaunchSecrets::default();
+        }
+        let Ok(ah_path) = ah_core::agent_executor::ah_full_path() else {
+            return LaunchSecrets::default();
+        };
+        let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
+        command
+            .args([
+                "agent",
+                "start",
+                "--print-launch-secret-needs",
+                "--agent",
+                agent_type,
+            ])
+            .arg("--cwd")
+            .arg(cwd)
+            .envs(env_vars.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let asked = tokio::time::timeout(Duration::from_secs(60), command.output()).await;
+        let needs = match asked {
+            Ok(Ok(output)) if output.status.success() => {
+                serde_json::from_slice::<LaunchSecretNeeds>(&output.stdout).ok()
+            }
+            _ => None,
+        };
+        let Some(needs) = needs else {
+            warn!(agent = %agent_type, "could not learn what the launch needs; handing over nothing");
+            return LaunchSecrets::default();
+        };
+        LaunchSecrets::from_server_environment(needs)
+    }
+
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
     /// ([`crate::extras_consume::consume_task_extras`]).
@@ -5229,6 +5412,55 @@ impl TaskExecutor {
             task_workspace: task.and_then(|task| task.workspace_path),
             contract,
         })
+    }
+
+    /// Materialize the dependency closure `contract` pins as `session`'s
+    /// workspace, and point the session at it (WA3,
+    /// [`crate::contract_preparation`]). `Ok(None)`: nothing to prepare — no
+    /// contract, a contract without a closure (launched as before), or a
+    /// sub-session ([`is_sub_session_for_preparation`]), which works where
+    /// its spawner placed it (its parent's workspace, or one derived from it:
+    /// `crate::sub_session_workspace`).
+    ///
+    /// `contract` is the one the session launches under, read by
+    /// [`Self::task_launch_context`]; a lookup that failed refused the launch
+    /// there, so a session never reaches this point without knowing whether
+    /// it is a sub-session.
+    async fn prepare_contract_workspace(
+        &self,
+        session: &mut Session,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(contract) = contract.filter(|contract| contract.contract.closure.is_some()) else {
+            return Ok(None);
+        };
+        if is_sub_session_for_preparation(session, contract) {
+            return Ok(None);
+        }
+        let Some(preparer) = self.contract_preparer.as_ref() else {
+            anyhow::bail!(
+                "refusing to launch session {}: its execution contract {} pins a dependency \
+                 closure, and this executor has no project materializer to prepare it with",
+                session.id,
+                contract.id
+            );
+        };
+        let tenant = tenant_context_for_launch(session)?;
+        let org_id = tenant.org_id().as_ref().to_string();
+        let prepared =
+            preparer
+                .prepare(&org_id, &session.id, &contract.contract)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "refusing to launch session {}: its workspace could not be prepared under \
+                     execution contract {}: {error}",
+                        session.id,
+                        contract.id
+                    )
+                })?;
+        session.workspace.mount_path = prepared.destination.to_string_lossy().into_owned();
+        Ok(Some(prepared.destination))
     }
 
     /// The task a session belongs to: its durable row's binding, or — in the
@@ -5708,6 +5940,54 @@ impl TaskExecutor {
                 digest = %contract.digest,
                 "launching under its admitted execution contract"
             );
+        }
+
+        // WA3: a session whose contract pins a dependency closure works in
+        // that closure, materialized through the confined preparer with the
+        // credentials the contract releases (`crate::contract_preparation`).
+        // It runs after the grants were re-checked above and before the
+        // working copy is provisioned, which then starts from the prepared
+        // workspace. A preparation that fails refuses the launch.
+        // Boxed: the preparation's future (a plan and a materialize through
+        // the project-materializer client) would otherwise be inlined into this
+        // launch's already large future and overflow a worker thread's stack.
+        match Box::pin(self.prepare_contract_workspace(
+            &mut internal_session.session,
+            launch_context.contract.as_ref(),
+        ))
+        .await
+        {
+            Ok(Some(prepared)) => {
+                info!(
+                    session_id = %session_id,
+                    workspace = %prepared.display(),
+                    "prepared the session's workspace under its execution contract"
+                );
+                self.session_store.update_session(session_id, &internal_session).await?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                error!("{error:#}");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
         }
 
         // Emit workspace provisioning event for async provisioning modes.
@@ -6503,6 +6783,13 @@ impl TaskExecutor {
             return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
         }
 
+        let launch_secrets = self
+            .launch_secrets_for(
+                &agent_type,
+                std::path::Path::new(&internal_session.session.workspace.mount_path),
+                &env_vars,
+            )
+            .await;
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         // The only start of the agent launcher: the redacted launch capsule is
         // committed and the one-shot launch fence consumed before the process
@@ -6522,6 +6809,7 @@ impl TaskExecutor {
             env_remove,
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
+            secrets: launch_secrets,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8036,8 +8324,7 @@ impl TaskExecutor {
         .await;
 
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
-        let mut cmd = tokio::process::Command::new(&ah_path);
-        apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        let mut cmd = workspace_command(&ah_path, &self.agent_env_overrides);
         cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1");
         // The obligation above went to THIS server's ledger, which is the
         // daemon's default database only when this is the daemon's own server.
@@ -8535,7 +8822,94 @@ impl TaskExecutor {
     /// memory — recorded by the executor of a previous server process — is read
     /// off the session record, so a stop or cancel after a restart releases
     /// the workspace too; `Ok(false)` only when neither holds one.
+    ///
+    /// The directory a WA3 contract preparation materialized for the session
+    /// is released with it, after the provisioned workspace (which may have
+    /// been derived from it): [`Self::release_prepared_workspace`].
     async fn cleanup_provisioned_workspace(&self, session_id: &str) -> Result<bool> {
+        // Boxed: this runs inside every stop, cancel and failed launch, whose
+        // futures are already large; inlining both releases into them grew
+        // the futures that worker threads poll on their stacks.
+        let released = Box::pin(self.release_provisioned_handle(session_id)).await?;
+        Box::pin(self.release_prepared_workspace(session_id)).await?;
+        Ok(released)
+    }
+
+    /// Reclaim the directory a contract preparation materialized for
+    /// `session_id` (`crate::contract_preparation`;
+    /// `specs/Workspace-Repositories.md` § "Server-side preparation under the
+    /// admitted contract", "Reclaiming a prepared directory"): the session's
+    /// own, and — for a continuation that inherited one — the directory it
+    /// works in. A directory is kept while any OTHER session that has not
+    /// ended works inside it; that session's own release reclaims it later.
+    /// Only the exact `<materializer-dir>/sessions/<org>/<session>/` path is
+    /// removed, never the materializer's cache, state or credential store.
+    async fn release_prepared_workspace(&self, session_id: &str) -> Result<()> {
+        let Some(preparer) = self.contract_preparer.as_ref() else {
+            return Ok(());
+        };
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+        let org_id = tenant_context_for_launch(&session.session)?.org_id().as_ref().to_string();
+        let mut owners = vec![session_id.to_string()];
+        if let Some(owner) =
+            preparer.owner_of(&org_id, Path::new(&session.session.workspace.mount_path))
+        {
+            if owner != session_id {
+                owners.push(owner);
+            }
+        }
+        for owner in owners {
+            let dir = preparer.destination(&org_id, &owner).map_err(anyhow::Error::msg)?;
+            if std::fs::symlink_metadata(&dir).is_err() {
+                continue;
+            }
+            if let Some(user) = self.active_session_in(&org_id, &dir, session_id).await? {
+                info!(
+                    session_id = %session_id,
+                    workspace = %dir.display(),
+                    working_in_it = %user,
+                    "kept the prepared workspace: another session still works in it"
+                );
+                continue;
+            }
+            if preparer.reclaim(&org_id, &owner).map_err(anyhow::Error::msg)? {
+                info!(
+                    session_id = %session_id,
+                    workspace = %dir.display(),
+                    "reclaimed the workspace prepared under the session's execution contract"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A session of `org_id` other than `releasing` that has not ended and
+    /// works inside `dir`, if any. Read through the organization's own scope
+    /// (its persisted rows, not only this server's cache): an unscoped
+    /// listing reads the default organization's rows only, so a continuation
+    /// of another organization that this server has not cached (another
+    /// replica's, or one from before a restart) would be missed and its
+    /// workspace removed under it. Sessions without an organization are
+    /// included, which can only keep a directory longer.
+    async fn active_session_in(
+        &self,
+        org_id: &str,
+        dir: &Path,
+        releasing: &str,
+    ) -> Result<Option<String>> {
+        let filters = ah_rest_api_contract::FilterQuery::default();
+        let sessions = self.session_store.list_sessions_for_tenant(&filters, org_id, true).await?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| session.id != releasing && !session.status.is_terminal())
+            .find(|session| Path::new(&session.workspace.mount_path).starts_with(dir))
+            .map(|session| session.id))
+    }
+
+    /// The provisioned-workspace half of [`Self::cleanup_provisioned_workspace`].
+    async fn release_provisioned_handle(&self, session_id: &str) -> Result<bool> {
         let remembered = self.provisioned_workspace_cleanups.lock().await.remove(session_id);
         let cleanup = match remembered {
             Some(cleanup) => cleanup,
@@ -8556,8 +8930,7 @@ impl TaskExecutor {
             let ah_path = ah_core::agent_executor::ah_full_path().map_err(|error| {
                 anyhow::anyhow!("find 'ah' binary for workspace cleanup: {error}")
             })?;
-            let mut command = tokio::process::Command::new(ah_path);
-            apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
             if let Some(cache_home) = cleanup.workspace_cache_home.as_ref() {
                 command.env("AH_CACHE_HOME", cache_home);
             }
@@ -10962,6 +11335,19 @@ async fn ingest_event_frame(
 /// agent itself is launched. Both processes must see the same overrides: state
 /// roots, explicit daemon sockets, and other execution-scoped settings are part
 /// of one task environment rather than process-global server configuration.
+/// An `ah` command that provisions or releases a workspace. A branch's hooks are
+/// the repository's code and run under it, so it inherits none of the server's
+/// secrets ([`ah_core::server_secrets`]).
+fn workspace_command(
+    ah_path: impl AsRef<std::ffi::OsStr>,
+    agent_env_overrides: &[(String, String)],
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ah_path);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    apply_agent_env_overrides(&mut command, agent_env_overrides);
+    command
+}
+
 fn apply_agent_env_overrides(
     command: &mut tokio::process::Command,
     agent_env_overrides: &[(String, String)],
@@ -11825,6 +12211,25 @@ fn contract_data_source_grant(
         .unwrap_or_default()
 }
 
+/// WA3: whether `session`, launching under `contract`, is a sub-session for
+/// the server-side preparation (`specs/Workspace-Repositories.md` §
+/// "Server-side preparation under the admitted contract"), so it works where
+/// its spawner placed it and is never prepared into a closure directory of its
+/// own.
+///
+/// It is one when its contract was narrowed from a parent contract
+/// ([`crate::admission::AdmittedContract::is_narrowed_from_parent`]: an SDK or
+/// task-graph sub-session, a GW1 operation's session — whether or not the
+/// spawn named parent sessions), or when it names parent sessions. A session
+/// launching under its task's own contract with no parent is the task's
+/// top-level session and is prepared.
+fn is_sub_session_for_preparation(
+    session: &Session,
+    contract: &crate::admission::AdmittedContract,
+) -> bool {
+    contract.is_narrowed_from_parent() || !session.parent_session_ids.is_empty()
+}
+
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.org_id.as_deref() {
         Some(org_id) => Ok(TenantContext::new(
@@ -11943,10 +12348,9 @@ fn validate_exact_launch_image_record(
 /// starting-point id). A local-runtime session may name a local VM image, and
 /// (NSP10) a cloud VM image, which the `cloud-vm-image` route launches in the
 /// cloud (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
-/// Only an exact selection reaches a cloud image: automatic selection maps
-/// no runtime to one. Whether it ever should (a cloud launch costs money) is
-/// pending a manager decision (`specs/Cloud-VM-Adapters.md` § "Cloud VM image
-/// starting points").
+/// Only an exact selection reaches a cloud image: automatic selection never
+/// picks one (CVA-AREQ1, `specs/Cloud-VM-Adapters.md`; a cloud launch costs
+/// money), which `resolve_session_starting_point_launch` enforces.
 fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
     let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
     if session.runtime.runtime_type == RuntimeType::Local {
@@ -12227,6 +12631,16 @@ async fn dirty_source_only_delta_launch(
                 .to_string(),
         ),
     })
+}
+
+/// Whether `record`'s artifact is a cloud VM image, which automatic
+/// selection never picks (CVA-AREQ1). A record whose artifact metadata does
+/// not parse is not one; the launch paths report that metadata themselves.
+fn record_is_cloud_vm_image(record: &StartingPointRecord) -> bool {
+    matches!(
+        starting_point_record_artifact(record),
+        Ok(Some(artifact)) if artifact.kind == StartingPointArtifactKind::CloudVmImage
+    )
 }
 
 fn starting_point_record_artifact(

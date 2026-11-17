@@ -367,6 +367,18 @@ pub struct CommonAgentFlags {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// The Manager's proxy-fed baseline feed stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ36), as the JSON of a
+    /// `ManagerFeedSpec`. Internal surface of the REST server's task
+    /// executor, which renders it from the task's `managerFeed` setting.
+    #[arg(
+        long = "manager-feed",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
+    )]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+
     /// A prompt snapshot the launching server already assembled for this
     /// session, delivered verbatim (`specs/Enabled-Practices.md` § "Prompt
     /// assembly"). Internal surface of the REST server's task executor.
@@ -1016,6 +1028,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
+            print_launch_secret_needs: false,
             sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
@@ -1100,6 +1113,7 @@ impl CommonAgentFlags {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             monitor_bootstrap: None,
+            manager_feed: self.manager_feed,
             // The launcher names the agent: it is the agent that runs.
             launch_affinity: crate::agent::start::LaunchAffinityState {
                 agent_pinned: true,
@@ -2469,6 +2483,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            manager_feed: None,
             grok_model: None,
             muse_model: None,
             executor: None,

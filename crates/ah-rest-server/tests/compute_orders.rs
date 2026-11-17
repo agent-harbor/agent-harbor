@@ -543,7 +543,7 @@ fn executor(
         os: Some("linux".into()),
         arch: Some("x86_64".into()),
         cpu_cores: Some(cores),
-        memory_gib: Some(memory_gib),
+        memory_mib: Some(u64::from(memory_gib) * 1024),
         enrolled_at,
     }
 }
@@ -861,7 +861,7 @@ async fn compute_acquire_verified_by_enrollment() {
     // Each is checked on its own: `enrolls` reports only orders that became
     // verified, and one match of the two the order wants verifies nothing.
     let mut silent = executor("exec-silent", 64, 256, just_enrolled());
-    silent.memory_gib = None;
+    silent.memory_mib = None;
     let never_match = [
         (
             executor("exec-small", 16, 64, just_enrolled()),

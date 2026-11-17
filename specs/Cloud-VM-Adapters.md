@@ -5,7 +5,7 @@
 
 title: Cloud VM Adapters — pluggable backends for public and local clouds
 status: Draft, Needs-Implementation
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 
 ---
 
@@ -40,6 +40,56 @@ A cloud VM works transparently like a local one:
 > [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)
 > (credential bootstrap + enrollment). Read the SSH-tunnel references
 > in this document as legacy context, not as the target design.
+
+## Authoritative requirements
+
+<!-- provenance: operator -->
+
+These requirements record the operator's decisions of 2026-11-15 (made for
+milestone NSP10 of
+[the Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org)).
+They are authoritative: the design in this document follows them and may
+not relax them. The operator may reverse either decision later; until the
+operator does, changing one needs the operator's approval, not only a spec
+review. Each states the outcome, why it matters, and how satisfaction is
+observed.
+
+### CVA-AREQ1: Automatic starting-point selection never picks a cloud VM image
+
+A cloud VM image (a starting-point artifact of kind `cloud-vm-image`) is
+launched only when the task names its starting point exactly
+(`from_snapshot` set to the starting point's id). Automatic selection
+(`auto`, `clean`, `dirty`, or no selector) never picks one, even when it is
+the only candidate or the newest one for the session's repository, branch
+and commit.
+_Why:_ cost safety. Every launch of a cloud image starts an instance that
+costs money, so it must be the task author's explicit choice.
+_Observed:_ `automatic_selection_never_picks_a_cloud_vm_image`
+(`crates/ah-rest-server/src/executor/tests/mod.rs`): with an `aws-ec2` image
+as the only and then the newest candidate, no automatic selector selects it,
+while an exact selection does.
+
+### CVA-AREQ2: A cloud VM image launch carries only the session's own provider key
+
+A REST task launched in a cloud VM from its image sends the guest only the
+session's own LLM provider key (the task's `llmProvider` key), mapped to the
+agent's variables by the task executor's existing credential mapping. It
+never sends the operator's own account files, the operator's own keys, or
+the operator's Extras entitlement. When the session's agent needs a
+credential that cannot be carried this way, or the task requests Extras,
+the launch is refused before anything is booted (no `RunInstances`), with a
+diagnostic that names what is missing.
+_Why:_ credential privacy: a REST caller's session must not receive the
+operator's credentials on a machine in the cloud. Refusing before the boot
+is also cost safety: no instance is paid for an agent that could not run.
+_Observed:_ `e2e_nsp10_cloud_route_sends_only_the_session_provider_key` and
+`e2e_nsp10_cloud_route_refuses_credentials_it_cannot_carry_before_boot`
+(`crates/ah-cli/tests/nsp10_cloud_image_route.rs`): the session's key
+arrives in the agent run the enrolled guest receives, and no byte of a
+planted operator account file, exported key or Extras entitlement token
+appears in any request EC2 received, in the decoded user data or in the
+guest's request; a Claude session without a provider of its own, and a task
+that requests Extras, are refused with zero EC2 requests and a diagnostic.
 
 ## Why external executables (not in-tree backends)
 
@@ -404,9 +454,19 @@ attribute what it boots as, and a mislabelled image is never launched.
 Among the matches the newest `ah-version` wins, compared field by field as
 numbers; equal versions are ordered by `creationDate` (newest first) and
 then by image id, so the choice does not depend on the order EC2 lists
-images in. When nothing matches the launch is refused before
+images in. A reference that does not pin a version names the newest
+**non-deprecated** image ([Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md)
+§1.1): an image whose `deprecationTime` is at or before the time of the
+lookup is passed over (a `deprecationTime` that is not a timestamp counts as
+deprecated), and an image deprecated only in the future is still current. A
+pinned version launches its image, deprecated or not. EC2 lists an owner's
+deprecated images to that owner whatever `IncludeDeprecated` says
+([DescribeImages](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html)),
+so the launcher does not send the parameter and decides on the timestamp.
+When nothing matches the launch is refused before
 `RunInstances`, and the error lists every image `DescribeImages` returned
-with its tags and the reason it was passed over. The session base image
+with its tags and the reason it was passed over (for a deprecated one,
+`deprecated since <time>`). The session base image
 template (`infra/packer/aws-session-base.pkr.hcl`) applies exactly these
 tags.
 
@@ -450,12 +510,12 @@ listener's own pin in the descriptor (recorded in
 
 A REST task may name a starting point whose selected artifact is a
 `cloud-vm-image` exactly (`from_snapshot` set to the starting point's
-id). Automatic selection does not reach a cloud image today: its
-runtime selectors map only the `local` and `devcontainer` runtimes, to
-OCI images. Whether automatic selection may ever pick a cloud image (a
-launch costs money) is **pending a manager decision**; no spec settles
-it, and until it is decided only an exact selection reaches the route.
-The task executor routes it to the cloud VM image
+id). Automatic selection never picks a cloud image
+([CVA-AREQ1](#cva-areq1-automatic-starting-point-selection-never-picks-a-cloud-vm-image)):
+the task executor removes cloud images from the candidates before any
+automatic selector looks at them (and its runtime selectors map only the
+`local` and `devcontainer` runtimes, to OCI images, besides).
+The task executor routes an exactly selected one to the cloud VM image
 launcher, which launches it through the daemon's cloud launcher for
 provider `aws-ec2`, the provider whose guest callbacks are derived from
 `cloud.public-address`. The launch takes the same path as
@@ -471,11 +531,36 @@ that is refused, or whose guest does not enroll before its bootstrap
 token expires, fails the session with the reason. A cloud image cannot
 take a dirty source-only delta first.
 
-Not carried to the child yet: agent credentials and Extras (which
-`ah agent start` gathers on the client), and per-session launch options
-(the instance is shaped by `[cloud.aws]`). Other cloud providers, and a
-REST server that is not the daemon (`ah-rest-server`), still fail the
-route closed with a configuration error.
+Credentials
+([CVA-AREQ2](#cva-areq2-a-cloud-vm-image-launch-carries-only-the-sessions-own-provider-key)):
+the child gets the session's own LLM provider key and endpoint, in the
+variables a launch of the same agent on the server's host gets
+(`cloud_guest_llm_provider_env` beside the executor's
+`configure_llm_provider_env_vars`), as the child session's scoped
+`credential_env`. That travels with the agent's run over the enrolled
+guest's QUIC connection, never in `UserData`, which any process in the
+instance can read from the instance metadata service. A key read back after
+a server restart is taken from the session's vault, as on a relaunch. The
+operator's environment is never consulted, no `credential_files` are sent,
+and no Extras are materialized or entitled for the guest. The launch is
+refused before the backend asks the cloud launcher for anything when:
+
+- the agent needs a credential (the agents `ah agent start` refuses to
+  launch non-interactively on a remote executor without one) and the session
+  names no LLM provider;
+- the session's provider carries only a placeholder key (on the server's
+  host it resolves to the operator's own key);
+- the session's key is not in memory and the vault cannot give it;
+- the agent takes its key or endpoint only on the command line
+  (`--llm-api-key`, or Muse's `--llm-api`), which a VM session launch does
+  not carry;
+- the task requests Extras.
+
+Each refusal fails the session with a diagnostic naming what is missing.
+Not carried yet: per-session launch options (the instance is shaped by
+`[cloud.aws]`). Other cloud providers, and a REST server that is not the
+daemon (`ah-rest-server`), still fail the route closed with a configuration
+error.
 
 ## Image management
 

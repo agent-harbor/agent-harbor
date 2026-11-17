@@ -141,6 +141,15 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub inbox: Option<ah_config_types::inbox::InboxConfig>,
 
+    /// The captcha-solver provider of `ah browser` (`[captcha-solver]`):
+    /// none by default; used only for a session holding the captcha
+    /// capability. See `specs/Browser-Automation/Browser-Command.md`
+    /// §"Solving a captcha"; resolved by
+    /// `ah_config_types::captcha_solver::resolve_captcha_solver`, which
+    /// ignores a repository or workspace layer's section.
+    #[serde(default, rename = "captcha-solver")]
+    pub captcha_solver: Option<ah_config_types::captcha_solver::CaptchaSolverSection>,
+
     /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
     /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
     #[serde(default)]

@@ -6,6 +6,13 @@
 //! Always returns a feature describing the host OS. This is the only
 //! universally-applicable probe and the integration test relies on it
 //! to provide a stable baseline assertion across CI environments.
+//!
+//! Besides the family, architecture, kernel and version it reports the host's
+//! size: `cpu_cores` (logical CPUs) and `memory_mib` (total physical memory,
+//! MiB), as JSON numbers. A prepared compute order is verified when a machine
+//! that size enrolls (`specs/Fleet-Balance/Compute-Remedies.md` § 7,
+//! FBAL-AREQ9; `ah_rest_server::compute_orders::ExecutorFacts::from_hello`
+//! reads them).
 
 use super::Probe;
 use ah_domain_types::executor_features::{
@@ -57,6 +64,16 @@ impl Probe for OsProbe {
         if let Some(version) = read_os_version().await {
             attributes.insert("version".to_string(), serde_json::Value::String(version));
         }
+        let size = HostSize::read();
+        if let Some(cores) = size.cpu_cores {
+            attributes.insert("cpu_cores".to_string(), serde_json::Value::from(cores));
+        }
+        if let Some(memory_mib) = size.memory_mib {
+            attributes.insert(
+                "memory_mib".to_string(),
+                serde_json::Value::from(memory_mib),
+            );
+        }
 
         Ok(Some(FeatureDescriptor {
             name: (*canonical_name).clone(),
@@ -70,6 +87,51 @@ impl Probe for OsProbe {
     fn timeout(&self) -> Duration {
         // The OS probe is essentially free; keep its timeout tight.
         Duration::from_secs(2)
+    }
+}
+
+/// The host's size as the operating system reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostSize {
+    /// Logical CPUs (hardware threads) of the whole host, not of this
+    /// process's affinity mask or cgroup quota.
+    pub cpu_cores: Option<u64>,
+    /// Total physical memory, in MiB: the usable memory the operating system
+    /// reports (`MemTotal` of `/proc/meminfo` on Linux, `hw.memsize` on macOS,
+    /// `ullTotalPhys` of `GlobalMemoryStatusEx` on Windows), which can be a
+    /// few percent below what the machine is sold with.
+    pub memory_mib: Option<u64>,
+}
+
+impl HostSize {
+    /// Read the host's size through `sysinfo`, which uses those portable OS
+    /// APIs on Linux, macOS and Windows
+    /// (<https://docs.rs/sysinfo/0.32.1/sysinfo/struct.System.html>). The CPU
+    /// count falls back to [`std::thread::available_parallelism`] when the
+    /// CPU list cannot be read; a size that cannot be read is not reported.
+    pub fn read() -> Self {
+        use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+        let system = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::new())
+                .with_memory(MemoryRefreshKind::new().with_ram()),
+        );
+        let listed = system.cpus().len();
+        let cpu_cores = if listed > 0 {
+            Some(listed)
+        } else {
+            std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get)
+        };
+        Self::from_counts(cpu_cores, system.total_memory())
+    }
+
+    /// The size of `cpus` logical CPUs and `memory_bytes` of memory; zero is
+    /// "unknown".
+    pub fn from_counts(cpus: Option<usize>, memory_bytes: u64) -> Self {
+        Self {
+            cpu_cores: cpus.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0),
+            memory_mib: Some(memory_bytes / (1024 * 1024)).filter(|mib| *mib > 0),
+        }
     }
 }
 
@@ -164,5 +226,54 @@ mod tests {
             std::env::consts::OS
         );
         assert!(feature.attributes.contains_key("arch"));
+    }
+
+    /// The probe reports this host's logical CPUs and total memory as JSON
+    /// numbers, the values the OS itself gives (on Linux, `/proc/cpuinfo`'s
+    /// processors and `/proc/meminfo`'s `MemTotal`).
+    #[tokio::test]
+    async fn reports_the_host_size() {
+        let feature = OsProbe::default()
+            .run()
+            .await
+            .expect("OS probe must not error")
+            .expect("OS probe reports a feature on supported OSes");
+        let cores = feature.attributes.get("cpu_cores").and_then(|v| v.as_u64());
+        let memory = feature.attributes.get("memory_mib").and_then(|v| v.as_u64());
+        let available = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+        assert!(
+            cores.is_some_and(|cores| cores >= available),
+            "cpu_cores {cores:?} below the {available} CPUs this process may use"
+        );
+        assert!(
+            memory.is_some_and(|mib| mib >= 256),
+            "memory_mib {memory:?} is not a host's memory"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").expect("read /proc/meminfo");
+            let total_kib: u64 = meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+                .expect("MemTotal in /proc/meminfo");
+            assert_eq!(memory, Some(total_kib / 1024), "MemTotal in MiB");
+            let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").expect("read /proc/cpuinfo");
+            let processors =
+                cpuinfo.lines().filter(|line| line.starts_with("processor")).count() as u64;
+            assert_eq!(cores, Some(processors), "the processors of /proc/cpuinfo");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_size_is_not_reported() {
+        assert_eq!(HostSize::from_counts(Some(0), 0), HostSize::default());
+        assert_eq!(
+            HostSize::from_counts(Some(8), 16 * 1024 * 1024 * 1024),
+            HostSize {
+                cpu_cores: Some(8),
+                memory_mib: Some(16 * 1024)
+            }
+        );
     }
 }

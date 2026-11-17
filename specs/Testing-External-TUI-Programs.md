@@ -105,7 +105,7 @@ runner.send_mouse_scroll_down(col, row).await?;
 
 **Planned primitives** (required for the mouse-driven session-viewer features —
 click-to-open, footer switch, status-bar view switcher; see
-[Click-To-Open-File.md](Click-To-Open-File.md)):
+[Clickable-Identifiers.md](Clickable-Identifiers.md)):
 
 ```rust
 // Mouse motion / hover — exercises hover-underline and overlay affordances

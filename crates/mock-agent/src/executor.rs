@@ -919,7 +919,7 @@ impl ScenarioExecutor {
     async fn simulate_tool_use(&self, tool_use: &ToolUseData) -> Result<()> {
         if tool_use.tool_name == "runCmd" {
             // Extract command from args
-            if let Some(serde_yaml::Value::String(cmd)) = tool_use.args.get("cmd") {
+            if let Some(cmd) = run_cmd_command(&tool_use.args) {
                 tracing::info!("Simulating terminal command: {}", cmd);
 
                 // Simulate terminal creation
@@ -2347,6 +2347,20 @@ fn tool_arg_str<'a>(
         .find_map(|key| args.get(key).and_then(|v| v.as_str()))
 }
 
+/// The shell command of a scenario `runCmd`, spelled `cmd` or `command`.
+///
+/// `specs/Scenario-Format.md` names the field `cmd`, but most fixtures spell it
+/// `command` (97 `runCmd` fixtures under `tests/scenarios/` against 18 using
+/// `cmd`), and `llm-api-proxy` already reads either through
+/// `ToolProfiles::first_string_arg(scenario_args, &["command", "cmd"])`.
+/// Reading only `cmd` here made every `command:` fixture dispatch `sh -c ""`:
+/// the terminal "succeeded", nothing ran, and a test asserting only on the
+/// scenario's scripted stdout could not tell. An absent or empty command is
+/// `None`, so the caller refuses instead of running an empty shell.
+fn run_cmd_command(args: &HashMap<String, serde_yaml::Value>) -> Option<&str> {
+    tool_arg_str(args, "cmd", &["command"]).filter(|cmd| !cmd.trim().is_empty())
+}
+
 fn map_tool_status(status: Option<&str>, default: ToolCallStatus) -> ToolCallStatus {
     match status {
         Some("pending") => ToolCallStatus::Pending,
@@ -2787,13 +2801,14 @@ impl ScenarioAgent {
             if run.tool.tool_name != "runCmd" {
                 continue;
             }
-            let cmd = run
-                .tool
-                .args
-                .get("cmd")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+            let Some(cmd) = run_cmd_command(&run.tool.args).map(str::to_string) else {
+                tracing::error!(
+                    tool_call_id = %run.id,
+                    "refusing a runCmd with no command; the scenario's runCmd \
+                     entry has neither `cmd` nor `command`"
+                );
+                continue;
+            };
 
             let (command, args, raw_output) = if self.use_show_sandbox_follower {
                 let follower = format!("ah show-sandbox-execution \"{}\" --id {}", cmd, run.id);
@@ -3130,6 +3145,29 @@ mod tests {
             TERMINAL_OUTPUT_POLL_INTERVAL <= Duration::from_millis(100),
             "terminal output polling should remain responsive enough for live tool output"
         );
+    }
+
+    #[test]
+    fn run_cmd_command_accepts_cmd_and_command_spellings() {
+        let args = |pairs: &[(&str, &str)]| -> HashMap<String, serde_yaml::Value> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), serde_yaml::Value::from(*v)))
+                .collect()
+        };
+        assert_eq!(run_cmd_command(&args(&[("cmd", "echo a")])), Some("echo a"));
+        assert_eq!(
+            run_cmd_command(&args(&[("command", "echo b")])),
+            Some("echo b"),
+            "`command:` is the spelling most runCmd fixtures use"
+        );
+        assert_eq!(
+            run_cmd_command(&args(&[("cmd", "echo a"), ("command", "echo b")])),
+            Some("echo a"),
+            "the spec's `cmd` wins when both are present"
+        );
+        assert_eq!(run_cmd_command(&args(&[("description", "x")])), None);
+        assert_eq!(run_cmd_command(&args(&[("command", "  ")])), None);
     }
 
     #[test]

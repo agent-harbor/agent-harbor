@@ -17,7 +17,9 @@ convention that the team agrees to search.
    the archive). A defect that was fixed and came back is a **regression** and
    should say so; one closed as invalid or wont-fix already has an answer. Add to
    an existing record rather than opening a rival — a duplicate splits the record
-   and usually loses the newer evidence when one of the two is closed.
+   and usually loses the newer evidence when one of the two is closed. Adding is
+   appending: a dated entry that leaves what is already there as written,
+   whoever filed it.
 3. **Check it is not already planned.** If the work has a home in a milestone,
    plan, or roadmap entry, link to that instead of filing. **Issues are for what
    has no home yet.** This step rejects more candidate issues than any other, and
@@ -122,13 +124,22 @@ goes **after** them; the drawer is deliberately extensible.
 
 ### The `:status:` vocabulary
 
-Three values, and the vocabulary is **closed**:
+Four values, and the vocabulary is **closed**:
 
-| Value         | Meaning                                                                                            |
-| ------------- | -------------------------------------------------------------------------------------------------- |
-| `filed`       | Filed on discovery, **not yet investigated**. `* Expected` may read `Not yet investigated.`        |
-| `open`        | Investigated. The expectation is grounded in a cited document, or explicitly declared unspecified. |
-| `in_progress` | Someone is working on it. The qualifier **must** point at the branch, plan, or milestone.          |
+| Value         | Meaning                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filed`       | Filed on discovery, **not yet investigated**. `* Expected` may read `Not yet investigated.`                                                                         |
+| `provisional` | Investigated **by reading**, and not demonstrated: nobody has watched it fail. `* Confirmation` says what would demonstrate it.                                     |
+| `open`        | Investigated and **demonstrated**. The expectation is grounded in a cited document, or explicitly declared unspecified, and the observation was measured or tested. |
+| `in_progress` | Someone is working on the fix. The qualifier **must** point at the branch, plan, or milestone.                                                                      |
+
+An issue is `open` when someone watched the defect happen: `* Observed` quotes a
+run's output, or an adversarial test fails for the stated reason. A finding
+recorded from reading specifications or code, with nothing run, is
+`provisional` until such a test exists.
+[Provisional-Issues.md](Provisional-Issues.md) is the guide for those: how to
+write one, how a test confirms it, and how that test becomes the regression test
+when the issue is fixed.
 
 There is **no terminal value** — no `fixed`, no `closed`, no `wont_fix` — because
 closing an issue is deleting its file (§Rules). A record in any of those
@@ -140,6 +151,13 @@ one is a body section wearing a property.
 
 - **Measured, not remembered.** Quote the output. An issue that says "seems to"
   has recorded a feeling.
+- **Read, not measured, is provisional.** A finding that rests on quotes and
+  reasoning is filed `provisional`, not `open`, and is confirmed by an
+  adversarial test before anyone fixes it
+  ([Provisional-Issues.md](Provisional-Issues.md)).
+- **A fix ships with the test that demonstrated the defect.** The reproduction
+  becomes an automated test that fails without the fix and passes with it, and
+  it stays in the suite as the regression test.
 - **Cite symbols, not line numbers.** Name the function, the heading, the
   specification section. A line number is stale after the next unrelated edit; a
   symbol survives until the thing it names is gone, which is exactly when the
@@ -168,6 +186,15 @@ one is a body section wearing a property.
 
 Resolved issues are deleted, so the archive is git history. Run these against the
 repo you are filing in.
+
+A shallow clone has no archive: every command below comes back empty there, and
+an empty result looks like a clean one. Check first, and fetch the history if the
+answer is `true`.
+
+```sh
+# Is the history here at all? "true" means it is not: git fetch --unshallow
+git rev-parse --is-shallow-repository
+```
 
 ```sh
 # The ledger: every issue ever resolved, when, and the path history knows it by.

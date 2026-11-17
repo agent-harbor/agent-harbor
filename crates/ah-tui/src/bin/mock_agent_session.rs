@@ -139,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
         viewer_config: ViewerConfig {
             terminal_cols: 120,
             terminal_rows: 40,
-            scrollback: 1_000_000,
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
             is_replay_mode: true,
         },
         task_manager: ah_tui_multiplexer::create_session_viewer_task_manager()

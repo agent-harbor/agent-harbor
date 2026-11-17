@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Cursor native-id resume (Agent Session Supervision M2, the native resume
+# history matrix's Cursor native-id cell). The arm
+# (tests/e2e-tests/acp-client-runs-scenario/src/cursor_native_id.rs) starts
+# one mocked Cursor endpoint per cursor-agent launch: the recorded session's
+# first turn, the decoy session's first turn, and the resumed turn each get
+# one plain answer. What the arm asserts is in the request log (the resumed
+# request carries the recorded session's turn), so the answer only needs to
+# be a valid turn.
+
+name: cursor_native_id_resume
+description: 'Cursor native-id resume - one plain answer per launch'
+tags:
+  - session
+  - resume
+  - cursor
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Reply with one short sentence.'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Noted.'
+
+  - complete: true

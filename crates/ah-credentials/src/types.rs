@@ -523,6 +523,15 @@ pub struct Account {
     /// When [`Self::note`] was written (Unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_at_ms: Option<i64>,
+
+    /// The account's standing record (`specs/Account-Onboarding.md` § The
+    /// standing record, `MAS-AREQ8`): `None` reads as `active` with no
+    /// source, so a registry written before the record existed reads
+    /// unchanged. Unlike [`Self::note`] it is shared: it is carried in the
+    /// account's vault object and stored by the hub. Read and written only
+    /// through [`crate::standing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<crate::standing::AccountStanding>,
 }
 
 /// The longest operator note, in characters (`ah credentials note`).
@@ -539,16 +548,24 @@ pub fn normalize_note(text: &str) -> crate::error::Result<String> {
             "a note cannot be empty (use --clear to remove it)".to_string(),
         ));
     }
+    one_line_text(text, "a note", MAX_NOTE_CHARS)
+}
+
+/// `text` (already trimmed) as stored by a field shown on every surface that
+/// shows the account (the operator's note, the standing's detail): at most
+/// `max` characters on one line, no control character. `what` names the
+/// field in the refusal ("a note").
+pub(crate) fn one_line_text(text: &str, what: &str, max: usize) -> crate::error::Result<String> {
     let length = text.chars().count();
-    if length > MAX_NOTE_CHARS {
+    if length > max {
         return Err(crate::error::Error::Validation(format!(
-            "a note is at most {MAX_NOTE_CHARS} characters; this one has {length}"
+            "{what} is at most {max} characters; this one has {length}"
         )));
     }
     if text.chars().any(char::is_control) {
-        return Err(crate::error::Error::Validation(
-            "a note is one line without control characters".to_string(),
-        ));
+        return Err(crate::error::Error::Validation(format!(
+            "{what} is one line without control characters"
+        )));
     }
     Ok(text.to_string())
 }
@@ -574,6 +591,7 @@ impl Account {
             vault: None,
             note: None,
             note_at_ms: None,
+            standing: None,
         }
     }
 

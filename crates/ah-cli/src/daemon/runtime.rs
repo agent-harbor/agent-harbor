@@ -1606,7 +1606,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let (manager_agent, inbox_claims) = configured_manager();
+        let (manager_agent, inbox_claims, manager_account) = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1632,6 +1632,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager_agent),
+            manager_account,
             inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
