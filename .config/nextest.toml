@@ -533,8 +533,9 @@ devcontainer-image-launch-live = { max-threads = 1 }
 #
 # The cap was originally 2, for "cold daemons exiting during initialisation
 # before signalling readiness" — read at the time as start-up contention. It was
-# not: the daemon binds a recording-aggregator endpoint whose address comes from
-# `ah_core::task_manager_wire`, not from `AH_HOME`, and two daemons cannot hold
+# not: the daemon binds a recording-aggregator endpoint whose address came from
+# `ah_core::task_manager_wire`, not from `AH_HOME` (it follows `AH_HOME` since
+# 2026-11-17 when no `AH_SOCKET_DIR` is set), and two daemons cannot hold
 # one. M11 gave each case its own `AH_SOCKET_DIR` / `AH_TASK_MANAGER_PIPE`, which
 # is what Auto-Daemonization.md already required of any AH_HOME-scoped daemon,
 # and with the control socket (`$AH_HOME/daemon.sock`) and the ACP socket

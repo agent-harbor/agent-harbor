@@ -1562,17 +1562,20 @@ async fn a_server_added_while_a_session_runs_and_down_until_it_ended_is_sent_tha
 
 /// A live session a server holds no outbox for is claimed by that server's
 /// worker on every pass, not only when the pass reaches it: a pass stops at
-/// the first session whose upload is retried, so a later session would wait
-/// unclaimed and, ending meanwhile, never be sent there. Here the later
-/// session's outbox could not be written when it started (as for one that
-/// started before the server joined, the server's worker is the only one
-/// left to write it) while the earlier session's uploads keep failing.
+/// the first session whose upload fails for a reason about the server (here
+/// `503`, which a server answers every request alike), so a later session
+/// would wait unclaimed and, ending meanwhile, never be sent there. Here the
+/// later session's outbox could not be written when it started (as for one
+/// that started before the server joined, the server's worker is the only
+/// one left to write it) while the earlier session's uploads keep failing.
+/// (A `500` would not do: a pass goes on past a session the server answers
+/// `500`, and would reach the later one without the claim.)
 #[tokio::test(flavor = "current_thread")]
 async fn a_live_session_is_claimed_though_an_earlier_sessions_upload_keeps_failing() {
     let log = TestLog::new("claim-behind-failing-session");
     let tmp = tempfile::tempdir().unwrap();
     let counts = Arc::new(Counts::default());
-    let url = start_server(StatusCode::INTERNAL_SERVER_ERROR, counts.clone()).await;
+    let url = start_server(StatusCode::SERVICE_UNAVAILABLE, counts.clone()).await;
     let pool = pool_with_servers(&[("hub", url.as_str())]);
     assert!(
         wait_until(Duration::from_secs(20), || {
@@ -1616,6 +1619,114 @@ async fn a_live_session_is_claimed_though_an_earlier_sessions_upload_keeps_faili
     );
     let claimed = log.lines_with(&["upstream_session_owed_late", "session_id=s-b-later"]);
     assert_eq!(claimed.len(), 1, "{claimed:#?}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A stand-in server that registers every session and answers every append
+/// `500`, recording the session of each request: it refuses each session's upload as the
+/// fleet hub refused one session's on 2026-11-15 while the others were fine.
+async fn start_failing_upload_server(
+    registered: Arc<Mutex<Vec<String>>>,
+    appended: Arc<Mutex<Vec<String>>>,
+) -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let registered = registered.clone();
+                    async move {
+                        registered.lock().unwrap().push(id);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let appended = appended.clone();
+                    async move {
+                        appended.lock().unwrap().push(id);
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A session whose upload the server keeps answering `5xx` is retried, but
+/// it does not hold back the sessions after it: they are still registered
+/// with the server. Fails if a pass stops at the failing session — then every
+/// session sorted after it waits for as long as the server keeps refusing
+/// it, which kept a fleet host's later sessions off the hub for 37 hours
+/// (issue `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_keeps_answering_5xx_does_not_hold_back_the_sessions_after_it() {
+    let _log = TestLog::new("5xx-session-holds-back-nothing");
+    let tmp = tempfile::tempdir().unwrap();
+    let registered = Arc::new(Mutex::new(Vec::new()));
+    let appended = Arc::new(Mutex::new(Vec::new()));
+    let url = start_failing_upload_server(registered.clone(), appended.clone()).await;
+    let pool = pool_with_servers(&[("hub", url.as_str())]);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("hub").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    // Sorted before the other, so a pass reaches it first.
+    write_events(tmp.path(), "s-a-failing", 2);
+    write_events(tmp.path(), "s-b-later", 2);
+    upstream.session_started("s-a-failing");
+    upstream.session_started("s-b-later");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            registered.lock().unwrap().iter().any(|id| id == "s-b-later")
+        })
+        .await,
+        "the later session is registered while the earlier one keeps failing: {:?}",
+        registered.lock().unwrap()
+    );
+    assert!(
+        registered.lock().unwrap().iter().any(|id| id == "s-a-failing"),
+        "the failing session was tried first"
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            appended.lock().unwrap().iter().filter(|id| *id == "s-a-failing").count() >= 2
+        })
+        .await,
+        "the failing session's upload is retried: {:?}",
+        appended.lock().unwrap()
+    );
     upstream.shutdown();
     pool.shutdown();
 }
