@@ -2093,9 +2093,11 @@ which is design and replaceable.
     `zahary-schellingpointlabs-com`, `zaharyk-gmail-com`; `ah_llm_proxy_account_live_sessions` shows
     30, 28 and 26 live sessions for the three accounts `zahary-karadjov-blocksense-network`,
     `zahary-karadjov-metacraft-labs-com` and `zahary-schellingpointlabs-com`, above the cap of 25 the
-    fleet configures: the cause is not established and is part of the `X15` evidence; the operator's
-    statement that Anthropic removed the 5-hour limit for "verified" accounts is not verified
-    against the provider here; proxy-hosted sessions only). In the replay of the recorded series
+    fleet configures: the cause is not established and is part of the `X15` evidence; the removal of
+    the 5-hour limit for verified Ultra accounts is recorded by AL48
+    ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03),
+    from the Anthropic announcement of 2026-10-30) and restated by the operator on 2026-11-17, and
+    which of the fleet's accounts are verified is not established here; proxy-hosted sessions only). In the replay of the recorded series
     ten of 29 accounts have no usable 5-hour reading and are held at the shipped cap of 2, which is
     the main cause of the misses of `MAS-AREQ7` measures (a), (b) and (d) at cap 25 with admission
     on (EWS6, 2026-11-16).
@@ -5693,7 +5695,8 @@ stored rows, or read the served object
 1. **Read absent as absent.** For an account whose 5-hour state is `absent`, do not read the
    superseded `rolling_5h` row. Today `five_hour_risk` reads it, and so does the
    [Five-hour admission](#five-hour-admission) stage (`MAS-INV1` / `MAS-INV2`). The 5-hour
-   admission constraint does not apply: there is no 5-hour capacity to exhaust. `five_hour_risk`
+   admission constraint does not apply: there is no 5-hour capacity to exhaust, and the stage tests
+   the account's weekly window instead (`MAS-AREQ9`). `five_hour_risk`
    is 0 for such an account. An absent limit is not a 0 % window (a fresh window with all its
    capacity) and not a 100 % window (exhausted). It has no 5-hour term at all.
 2. **The weekly terms bind alone.** `weekly_pressure`, `new_window_bonus` and the reserve
