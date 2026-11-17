@@ -98,8 +98,47 @@
   - Everyday Chrome =Default/Device Bound Sessions=: =dbsc_session_tbl=,
     1 row (row contents not read).
 
+* Update 2026-11-17 (VMP-M7 O1): a manual same-browser sign-in works
+
+  The operator chose option O1 (decided 2026-11-17 by Zahary Karadjov): the
+  flow this issue proposes, run by hand because the product has none.
+  - A new managed profile =gemini=, made with =ah browser-profiles create
+    gemini=. A campaign launcher (m1-mini
+    =~/.local/state/vmp-m7-o1-launch.sh=) started the installed Google
+    Chrome 157.0.8103.79 with =--user-data-dir=<base>/gemini/browsers/chromium=,
+    a real directory, the mock keychain and =--password-store=basic=. The
+    operator signed in on the Gemini page only and quit with Cmd-Q; the
+    launcher exited 0. The operator reports that no Keychain dialog
+    appeared.
+  - The whole profile stayed in place: =Default/Cookies= 50 rows, 39 of
+    them Google's, among them the SID family, =__Secure-1PSID= and
+    =__Secure-3PSID=, the PSIDTS and SIDCC cookies, =LSID= and
+    =__Host-*PLSID=, and =OSID= / =__Secure-OSID= on gemini.google.com
+    (names only); =Default/Device Bound Sessions= exists with 0 sessions,
+    so the session is not device-bound.
+  - A read-only probe on a per-run copy (=copyManagedSessionStore=, then
+    =launchVoiceBrowser= in the same installed Chrome, end-user posture,
+    nothing clicked, no navigation to accounts.google.com) found
+    gemini.google.com signed in: login =authenticated=, 0 sign-in controls,
+    1 account button.
+
+  So the flow proposed above works when run by hand on macOS: the same
+  signed browser the voice path uses, on a real directory, with the whole
+  profile kept. The product still has no command for it, and the
+  hand-made profile is refused by the voice path's profile lookup, because
+  nothing recorded a login expectation for it (new issue, below). The
+  operator decided (decided 2026-11-17 by Zahary Karadjov) to keep the
+  signed-in =gemini= profile on m1-mini.
+
+  Signed in, the page offers no Live or voice-conversation control, only
+  "Dictate", so Gemini web voice is still not measured (the plan's VMP-M7
+  Implementation Details, "Gemini O1: a same-browser sign-in
+  (2026-11-17)"). That is a provider limit, not part of this issue.
+
 * Related
 
   - issues/2026-11-17-a-google-session-copied-cookies-only-into-the-managed-profile-reads-as-signed-out-in-the-voice-browser.org
   - issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org
   - issues/2026-11-03-ah-ask-non-interactive-raises-a-keychain-prompt-from-its-session-import-on-macos.org
+  - issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-path-refuses-it.org
+  - issues/2026-11-17-the-end-user-voice-browser-reports-a-linux-mesa-intel-webgl-renderer-on-macos.org
