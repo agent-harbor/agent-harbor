@@ -53,10 +53,10 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{
-    ApprovalAuditEvent, ApprovalStep, Capability, CapabilityGrant, CapabilityGrantDocument,
-    CapabilityGrantLinks, CapabilityGrantList, CapabilityGrantQuery, CapabilityPolicy,
-    CapabilityPolicyBody, CapabilityPolicyDocument, CreateCapabilityGrants, GrantSpec, GrantUse,
-    LoginStatus, MessageTemplate, PolicyScope, RevokeCapabilityGrant,
+    ApprovalAuditEvent, ApprovalStep, ApprovalStepKind, Capability, CapabilityGrant,
+    CapabilityGrantDocument, CapabilityGrantLinks, CapabilityGrantList, CapabilityGrantQuery,
+    CapabilityPolicy, CapabilityPolicyBody, CapabilityPolicyDocument, CreateCapabilityGrants,
+    GrantSpec, GrantUse, LoginStatus, MessageTemplate, PolicyScope, RevokeCapabilityGrant,
 };
 use axum::{
     Extension, Json,
@@ -154,6 +154,16 @@ fn policy_response(record: &LoginRequestRecord) -> ServerResult<CapabilityPolicy
 
 /// GET /api/v1/capability-policy: the organization's cap and the workspace's
 /// policy (a scope never written is served empty).
+#[utoipa::path(
+    get,
+    path = "/api/v1/capability-policy",
+    responses(
+        (status = 200, description = "The organization's cap and the workspace's policy, in that order (a scope never written is served empty)", body = [CapabilityPolicy]),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn get_capability_policy(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -213,6 +223,19 @@ pub(crate) async fn workspace_template(
 /// grants every new session the payment capability with no one asked, so it
 /// needs the person, confirmed by the operating system
 /// ([`crate::person_credential::require_person_for_payment`]).
+#[utoipa::path(
+    put,
+    path = "/api/v1/capability-policy/{scope}",
+    params(("scope" = String, Path, description = "`org` or `workspace`")),
+    request_body = CapabilityPolicyBody,
+    responses(
+        (status = 200, description = "The policy as set, with its audit trail", body = CapabilityPolicy),
+        (status = 400, description = "Unknown scope, a capability named twice in the ceiling, defaults or profiles in the organization policy, or an invalid spec or template", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, no person credential (APR-AREQ6), no `org.change` grant, or a paying default or profile this deployment refuses", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 // One parameter per axum extractor.
 #[allow(clippy::too_many_arguments)]
 pub async fn put_capability_policy(
@@ -645,6 +668,19 @@ async fn refuse_grant(
 /// ([`crate::person_credential::require_person_ui_credential`]). Granting the payment
 /// capability also needs the person, confirmed by the operating system each
 /// time (APR-AREQ6, [`crate::person_credential::require_person_for_payment`]).
+#[utoipa::path(
+    post,
+    path = "/api/v1/capability-grants",
+    request_body = CreateCapabilityGrants,
+    responses(
+        (status = 200, description = "Every grant made, each within the ceilings of the organization and workspace policies", body = CapabilityGrantList),
+        (status = 400, description = "Nothing to grant, an unknown profile, or an invalid spec", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "Refused and audited (nothing is granted): an agent's credential, no person credential (APR-AREQ6), a category the person does not hold, or a grant outside the ceilings", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "The named session does not exist", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn create_capability_grants(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -811,6 +847,21 @@ pub async fn create_capability_grants(
 ///
 /// The grants of the tenant, in force or not, with their uses and audit
 /// trails, where a person can revoke them.
+#[utoipa::path(
+    get,
+    path = "/api/v1/capability-grants",
+    params(
+        ("sessionId" = Option<String>, Query, description = "Only this session's grants"),
+        ("status" = Option<String>, Query, description = "Only grants in this status")
+    ),
+    responses(
+        (status = 200, description = "The tenant's grants, in force or not, with their uses and audit trails", body = CapabilityGrantList),
+        (status = 400, description = "Unknown status filter", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn list_capability_grants(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -849,6 +900,21 @@ pub async fn list_capability_grants(
 ///
 /// A person holding the capability's category revokes the grant; from then on
 /// its steps need an approval again.
+#[utoipa::path(
+    post,
+    path = "/api/v1/capability-grants/{id}/revoke",
+    params(("id" = String, Path, description = "The capability grant id")),
+    request_body(content = Option<RevokeCapabilityGrant>, description = "Why, optionally"),
+    responses(
+        (status = 200, description = "Revoked; its steps need an approval again", body = CapabilityGrant),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, or a person without the capability's category", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such capability grant", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The grant is no longer in force", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "capability-grants"
+)]
 pub async fn revoke_capability_grant(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1100,6 +1166,124 @@ pub(crate) async fn reserve_cover(
         }
     }
     Ok(None)
+}
+
+/// A step every required category of which a grant covers: the grant of the
+/// request's own category, and one grant for each further category it also
+/// requires, each with its use reserved.
+#[derive(Debug, Clone)]
+pub(crate) struct CoverSet {
+    /// The grant of the request's own category (`pay` for an order): the one
+    /// recorded as `coveredBy`, and the one a vault fill of the payment is
+    /// authorized by.
+    pub primary: Covered,
+    /// The grants of the further categories (`sign` for a lease), in the order
+    /// the request requires them.
+    pub also: Vec<Covered>,
+}
+
+impl CoverSet {
+    /// The cancel window the step waits: the longest of its grants', so no
+    /// grant's window is cut short by another's.
+    pub fn window_seconds(&self) -> u64 {
+        self.also
+            .iter()
+            .map(|covered| covered.window_seconds)
+            .fold(self.primary.window_seconds, u64::max)
+    }
+
+    /// The ids of the further grants.
+    pub fn also_grant_ids(&self) -> Vec<String> {
+        self.also.iter().map(|covered| covered.grant_id.clone()).collect()
+    }
+}
+
+/// The step a grant of `category` judges when a request of `step` requires
+/// that category: the step itself for the category it needs anyway
+/// (APR-AREQ2), and, for `legal.approve` on any other step, signing the
+/// contract of the same counterparty, site, amount and currency, so the `sign`
+/// grant's counterparties, sites and caps decide it as they decide a contract
+/// step. `None`: no capability covers that category for this step, and a
+/// person decides. Retiring a machine is no step a request carries, so no
+/// grant ever covers it (Fleet-Economics.md).
+pub(crate) fn step_under_category(
+    step: &ApprovalStep,
+    category: RequestCategory,
+) -> Option<ApprovalStep> {
+    let own = Capability::covering(step.kind)
+        .iter()
+        .any(|capability| capability.category() == category);
+    if own {
+        return Some(step.clone());
+    }
+    match category {
+        RequestCategory::LegalApprove => Some(ApprovalStep {
+            kind: ApprovalStepKind::Contract,
+            summary: format!("Sign: {}", step.summary),
+            ..step.clone()
+        }),
+        _ => None,
+    }
+}
+
+/// Find grants of `session_id` covering `step` under `category` and under each
+/// of `also_requires`, and reserve a use against each ([`reserve_cover`]). The
+/// step is covered only when every category is: a session holding `pay` alone
+/// does not complete a lease, which needs `sign` too (FBAL-AREQ9,
+/// Fleet-Economics.md). When one category is not covered, the uses already
+/// reserved are given back and `None` says a person decides.
+pub(crate) async fn reserve_covers(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    category: RequestCategory,
+    also_requires: &[RequestCategory],
+    step: &ApprovalStep,
+    request_id: &str,
+) -> ServerResult<Option<CoverSet>> {
+    // Every category must have a step a grant can judge before any use is
+    // reserved, so an uncoverable category reserves nothing.
+    let mut also_steps = Vec::with_capacity(also_requires.len());
+    for extra in also_requires {
+        match step_under_category(step, *extra) {
+            Some(extra_step) => also_steps.push((*extra, extra_step)),
+            None => return Ok(None),
+        }
+    }
+    let Some(primary) =
+        reserve_cover(state, tenant, session_id, category, step, request_id).await?
+    else {
+        return Ok(None);
+    };
+    let mut set = CoverSet {
+        primary,
+        also: Vec::with_capacity(also_steps.len()),
+    };
+    for (extra, extra_step) in &also_steps {
+        let reserved =
+            reserve_cover(state, tenant, session_id, *extra, extra_step, request_id).await;
+        match reserved {
+            Ok(Some(covered)) => set.also.push(covered),
+            outcome => {
+                for covered in std::iter::once(&set.primary).chain(&set.also) {
+                    cancel_use(
+                        state,
+                        tenant,
+                        &covered.grant_id,
+                        request_id,
+                        &format!(
+                            "not every required category is granted ({} is not)",
+                            extra.as_str()
+                        ),
+                    )
+                    .await;
+                }
+                outcome?;
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(set))
 }
 
 /// A granted step was cancelled, rejected, expired or withdrawn before it ran:
