@@ -1,54 +1,25 @@
-#+TITLE: launcher_session_priority: a recorder's exit after a requested stop is unspecified, signal cases fail under load, one Linux case is unrun
+#+TITLE: launcher_session_priority: signal cases fail under load, one Linux case is unrun, a kept stop can stop a quick resume
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-14
   :observed_in: agent-harbor =agents= on m3 (macOS), 2026-11-15
-  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs=; =crates/ah-tui/src/record.rs= (=validate_recorded_process_exit=); =crates/ah-rest-server/src/executor.rs= (=undelivered_recorder_stops=)
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs=; =crates/ah-rest-server/src/executor.rs= (=undelivered_recorder_stops=)
   :END:
 
-  On m3 (macOS) on 2026-11-15, the three full =launcher_session_priority=
-  runs of the 2026-11-15 changes, without the test change below, gave 21/22,
-  20/22 and 21/22. The only failure in every run was
-  =…_sigterm_keeps_an_operators_stop='s exit status, which this issue
-  covers below. A focused run of that case and
-  =…_recorder_sigterm_reaches_the_agent_once= (twice) then passed with the
-  test change. The full runs afterwards were made under a host load average
-  of 50 to 100 on 16 cores, and they failed on timing (below). They have not
-  been repeated on a quiet host, because the host's free disk then fell
-  under its 70 GB floor. Five things are left open.
+  On m3 (macOS) on 2026-11-15, the full =launcher_session_priority= runs
+  made under a host load average of 50 to 100 on 16 cores failed on timing
+  (below). They have not been repeated on a quiet host, because the host's
+  free disk then fell under its 70 GB floor. Four things are left open.
+
+  The recorder's exit after a requested stop, a fifth item until 2026-11-17,
+  is specified by the operator's decision of that day
+  (=specs/CLI/server.md= § "Signals and exit status", REC-AREQ1: interrupted,
+  with the stop signal's conventional code), and
+  =…_sigterm_keeps_an_operators_stop= asserts 143 again.
 
 * What remains
-
-** No spec says what a recorder exits with after a stop it was asked for
-
-   =…_sigterm_keeps_an_operators_stop= stops its session with
-   =ah session stop=. Since 2026-11-15 that stop reaches the recorder over its
-   task-manager connection (=TaskManagerMessage::Signal=), and the recorder's
-   supervisor sends =SIGTERM= to the tree. The agent (a stand-in that exits
-   143) receives it once, and the row keeps the operator's =stopped=.
-
-   The test used to assert that the recorder reported the launch's exit
-   status, 143. The recorder exits 0 instead. =validate_recorded_process_exit=
-   (=crates/ah-tui/src/record.rs=) treats a task-manager termination request
-   as success whatever the recorded command exited with. So the launch's 143,
-   which =specs/CLI/server.md= § "Signals and exit status" ("The launch ends as
-   its agent did") requires, is hidden.
-
-   The specs do not settle which is right:
-   - =specs/CLI/server.md= says that under =ah agent record= "the recorder
-     reports a non-zero code as =Process exited with non-zero status: N= and
-     exits 1 itself". It does not say whether that covers a stop the recorder
-     was asked for.
-   - =specs/Session-Activity-States.md= § "How an execution ends", decision 1
-     says only that the recorder reads such a frame "as a stop request". It
-     says nothing about the recorder's exit status.
-
-   The product is unchanged. The test no longer asserts the exit status, and
-   its doc comment says why. To resolve: specify what =ah agent record=
-   exits with after a requested stop (0, or the recorded command's code), then
-   restore the assertion.
 
 ** =…_recorder_sigterm_reaches_the_agent_once= flakes with 137 under load
 
