@@ -43,6 +43,7 @@ pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub mod bundle;
+pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;

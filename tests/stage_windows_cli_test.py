@@ -8,7 +8,9 @@ The payload bytes are fixtures because compilation/execution of Windows PE files
 is outside this host's scope. No filesystem, copy operation, subprocess or
 environment lookup is mocked: the production script copies actual files in
 scratch directories. `just --dry-run` verifies that both release build paths call
-that script after Cargo and before electron-builder, without compiling Windows.
+that script after Cargo and the pinned oq build and before electron-builder,
+without compiling Windows, and electron-builder.yml is read as text to check
+that every staged file is packaged beside ah.exe for both architectures.
 Every test retains its complete subprocess output in a unique log.
 """
 
@@ -33,7 +35,11 @@ PAYLOAD = (
     "agentharborfs-winfsp-host.exe",
     "llm-api-proxy.exe",
     "ah_sandbox_interpose_shim.dll",
+    # The bundled oq beside ah.exe (operator decision 2026-11-15).
+    "oq.exe",
 )
+OQ_BUILD_SCRIPT = ROOT / "scripts/build-oq-from-cargo-lock.py"
+BUILDER_CONFIG = ROOT / "electron-app/electron-builder.yml"
 TARGETS = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}
 LOG_DIR = Path(os.environ.get("AH_TEST_LOG_DIR", ROOT / ".result/test-logs"))
 
@@ -53,9 +59,11 @@ class WindowsCliStaging(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.log.write(f"scratch repository: {self.repo}\n")
 
-    def run_command(self, command: list[str]) -> subprocess.CompletedProcess[str]:
+    def run_command(self, command: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         self.log.write(f"command: {shlex.join(command)}\n")
-        result = subprocess.run(command, cwd=self.repo, env=self.env, text=True, capture_output=True)
+        result = subprocess.run(
+            command, cwd=cwd or self.repo, env=self.env, text=True, capture_output=True
+        )
         self.log.write(f"exit: {result.returncode}\n{result.stdout}{result.stderr}\n")
         self.log.flush()
         return result
@@ -133,17 +141,42 @@ class WindowsCliStaging(unittest.TestCase):
             with self.subTest(architecture=architecture):
                 result = self.run_command(
                     ["just", "--justfile", str(ROOT / "Justfile"), "--working-directory", str(ROOT),
-                     "--dry-run", f"build-electron-windows-{architecture}"]
+                     "--dry-run", f"build-electron-windows-{architecture}"],
+                    # The Justfile evaluates the flake of its working directory
+                    # while loading, so it runs from the checkout, not the
+                    # scratch repository (which has no flake.nix).
+                    cwd=ROOT,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stderr.splitlines()
                 cargo = next(i for i, line in enumerate(lines) if "cargo build --release" in line)
+                oq = next(i for i, line in enumerate(lines) if str(OQ_BUILD_SCRIPT) in line)
                 stage = next(i for i, line in enumerate(lines) if str(SCRIPT) in line)
                 package = next(i for i, line in enumerate(lines) if "yarn electron-builder" in line)
                 self.assertIn("--package ah-background", lines[cargo])
+                self.assertEqual(
+                    shlex.split(lines[oq]), ["python3", str(OQ_BUILD_SCRIPT), "--target", target]
+                )
                 self.assertEqual(shlex.split(lines[stage]), ["python3", str(SCRIPT), "--target", target])
                 self.assertLess(cargo, stage)
+                self.assertLess(oq, stage)
                 self.assertLess(stage, package)
+
+    def test_the_installer_packages_every_staged_file_beside_ah_exe(self) -> None:
+        """Each staged file reaches `cli/` in the installer, for both architectures.
+
+        Removing the `oq.exe` (or any other) extraResources entry fails here: the
+        staging would still succeed and the installer would silently lack it.
+        """
+        lines = [line.strip() for line in BUILDER_CONFIG.read_text(encoding="utf-8").splitlines()]
+        # The top-level `win:` mapping ends where the `nsis:` one begins.
+        section = lines[lines.index("win:"):lines.index("nsis:")]
+        for target in TARGETS.values():
+            for name in PAYLOAD:
+                with self.subTest(target=target, name=name):
+                    source = f"- from: ../target/{target}/release/{name}"
+                    self.assertIn(source, section)
+                    self.assertEqual(section[section.index(source) + 1], f"to: cli/{name}")
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@
 
 Cargo honors CARGO_TARGET_DIR, whereas electron-builder.yml reads target/ under
 the repository. Keep that packaging boundary explicit, including the resident
-Background Process and the sandbox DLL. A missing fresh output must fail even
-when an earlier build left a file at the destination.
+Background Process, the sandbox DLL and the bundled oq. A missing fresh output
+must fail even when an earlier build left a file at the destination.
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ ARTIFACTS = (
     "agentharborfs-winfsp-host.exe",
     "llm-api-proxy.exe",
     "ah_sandbox_interpose_shim.dll",
+    # The bundled oq (scripts/build-oq-from-cargo-lock.py), beside ah.exe,
+    # which names it in AH_OQ_BIN for the processes it starts.
+    "oq.exe",
 )
 
 
