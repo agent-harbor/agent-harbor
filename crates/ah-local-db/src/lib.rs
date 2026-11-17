@@ -250,8 +250,8 @@ pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup,
+    BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -858,6 +858,13 @@ pub use chat_history::{
     ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
     ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
     ChatStructuredSearchHit, EncryptedSessionRow,
+};
+/// The tenant and member of the chat history's sync state, and its hosted
+/// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
+/// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
+pub use chat_history::{
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
+    hosted_history_owner_predicate,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store

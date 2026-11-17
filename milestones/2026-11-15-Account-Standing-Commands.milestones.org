@@ -6,7 +6,7 @@
   :next_steps: ASC1 (the spec text) and ASC2 (the record and its sync) are on agents; ASC3 (the verbs, the shown standing and the audit event) is committed on the driver's agents branch, reviewed, not yet pushed. One driver, `acc-a@selection-and-accounts`, runs ASC4 next on a Linux host the manager picks after `fleet-campaign capacity`. The manager then does ASC5 (landing through infra and agent-upgrades, and the operator-supervised data fix for the two accounts).
   :last_updated: 2026-11-17
   :current_milestone: ASC4
-  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `simeon-paunov` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `zahary-karadjov-agent-harbor-dev` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
+  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `account-A` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `account-B` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
   :END:
 
 * Introduction
@@ -25,7 +25,7 @@
   free-text =note= (RLP-AREQ7). Neither has enable or disable. =AccountStatus= is only
   =active=, =inactive=, =expired=, =error=, =retired=: no reason, no since-time, no source.
   =ah credentials retire= removes the secret from every device, which is the opposite of a
-  disable. The vault holds =credentials/vault/objects/acct_simeon-paunov_claude.json= and
+  disable. The vault holds =credentials/vault/objects/acct_account-A_claude.json= and
   its =cred_*= object on the operator's Mac, yet no registry lists the account.
 
   *Order and scope.* ASC2 is the record and its sync (nothing user-visible by itself);
@@ -244,7 +244,7 @@
 *** Verification
     - test_name: test_enable_from_vault_registers_a_sealed_unlisted_account
       file: crates/ah-cli/tests/accounts_standing.rs
-      description: ASC-T-8 and ASC-T-9: a temp vault with a sealed account and credential object in the shape of acct_simeon-paunov_claude.json (generated, no real secret) and no registry entry is re-registered by --from-vault; no secret in any output; a missing, a retired and an identity-mismatched object are refused; a locked vault does not guess; --dry-run changes nothing.
+      description: ASC-T-8 and ASC-T-9: a temp vault with a sealed account and credential object in the shape of acct_account-A_claude.json (generated, no real secret) and no registry entry is re-registered by --from-vault; no secret in any output; a missing, a retired and an identity-mismatched object are refused; a locked vault does not guess; --dry-run changes nothing.
       status: pending
       allowed_mocks: none
       falsifying_mutation: ASC-MUT-5 (the entry is written without reading the object, or a retired object is accepted) turns it red.
@@ -262,8 +262,8 @@
     - [ ] The commits are on agents; agent-upgrades takes them into the next Agent Harbor pin
       (the hub and the proxy are deployed through the infra repository's deploy agent).
     - [ ] On the operator's Mac, with the vault passphrase typed by the operator in a split
-      pane (=fleet-campaign ask-creds=): =ah accounts enable simeon-paunov --from-vault=
-      (payment renewed) and =ah accounts disable zahary-karadjov-agent-harbor-dev --reason
+      pane (=fleet-campaign ask-creds=): =ah accounts enable account-A --from-vault=
+      (payment renewed) and =ah accounts disable account-B --reason
       payment_expired --detail "payment method expired"=; both read back with =ah accounts show=
       on a second device and in the hub.
     - [ ] MRP16 is told the record exists (its executor reuses it).
@@ -271,7 +271,7 @@
 *** Verification
     - test_name: manager check
       file: n/a
-      description: the two accounts show the right standing on the operator's Mac, a second device and the hub, and simeon-paunov is listed again.
+      description: the two accounts show the right standing on the operator's Mac, a second device and the hub, and account-A is listed again.
       status: pending
       allowed_mocks: none
 
@@ -280,5 +280,5 @@
    - The operator asked for the two commands on 2026-11-15, preferring =ah accounts= as the
      front door; this plan specifies and builds them. The reason set is the MAS-AREQ8 state
      set; =--reason= takes the state name.
-   - =simeon-paunov= is not a Pro (lower-limit) account, so no cap concern follows from
+   - =account-A= is not a Pro (lower-limit) account, so no cap concern follows from
      re-enabling it.

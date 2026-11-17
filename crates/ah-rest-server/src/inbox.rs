@@ -239,6 +239,30 @@ pub struct WaitFold {
     /// it is what the session waits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget: Option<Waiting>,
+    /// The ceilings approvals raised (`BudgetOverrideApproved`), one per
+    /// scope, window and unit, with the start of the window the approval
+    /// fell in. A trip of the same window below the raised ceiling was
+    /// decided before the approval (a refused turn racing it) and parks
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved_ceilings: Vec<ApprovedCeiling>,
+}
+
+/// A ceiling an approval raised, as [`WaitFold`] remembers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ApprovedCeiling {
+    scope: String,
+    window: String,
+    unit: String,
+    window_start_ms: i64,
+    new_limit: u64,
+}
+
+/// The start of the window `window` that `at_ms` falls in: 0 for a lifecycle
+/// window and for an unknown one.
+fn window_start_of(window: &str, at_ms: i64) -> i64 {
+    ah_domain_types::spend::SpendWindowKind::parse(window)
+        .map_or(0, |window| window.window_start_ms(at_ms))
 }
 
 impl WaitFold {
@@ -416,7 +440,25 @@ impl WaitFold {
             SessionEvent::BudgetCircuitBreakerTripped(trip) => self.park_budget(event, trip),
             // A budget approval releases the budget pause alone; the resume
             // that follows it releases the rest.
-            SessionEvent::BudgetOverrideApproved(_) => self.budget = None,
+            SessionEvent::BudgetOverrideApproved(approved) => {
+                self.budget = None;
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let ceiling = ApprovedCeiling {
+                    scope: text(&approved.scope),
+                    window: text(&approved.window),
+                    unit: text(&approved.unit),
+                    window_start_ms: window_start_of(
+                        &text(&approved.window),
+                        i64::try_from(approved.timestamp.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                    ),
+                    new_limit: approved.new_limit,
+                };
+                self.approved_ceilings.retain(|known| {
+                    (&known.scope, &known.window, &known.unit)
+                        != (&ceiling.scope, &ceiling.window, &ceiling.unit)
+                });
+                self.approved_ceilings.push(ceiling);
+            }
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -494,6 +536,21 @@ impl WaitFold {
         let Some(at) = at else {
             return;
         };
+        let pause = trip.budget_pause();
+        let window_start = window_start_of(
+            &pause.window,
+            i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+        );
+        let stale = self.approved_ceilings.iter().any(|approved| {
+            approved.scope == pause.scope
+                && approved.window == pause.window
+                && approved.unit == pause.unit
+                && approved.window_start_ms == window_start
+                && pause.limit_value < approved.new_limit
+        });
+        if stale {
+            return;
+        }
         match &mut self.budget {
             Some(budget) => budget.since = budget.since.min(at),
             None => {

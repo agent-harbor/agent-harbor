@@ -5,7 +5,7 @@
 
 title: Cloud VM Adapters — pluggable backends for public and local clouds
 status: Draft, Needs-Implementation
-last_updated: 2026-11-15
+last_updated: 2026-11-16
 
 ---
 
@@ -497,14 +497,20 @@ ports; binding and exposing them is deployment work outside this
 contract.
 
 The pin covers the fleet listener's certificate only. An AWS launch
-always carries its bootstrap payload in band (`UserData`): the adapter
-renders it with no second-stage pickup ticket, so a payload too large
-for `UserData` fails the launch instead of switching to the second-stage
-fetch of [Cloud-VM-Bootstrap-Wire.md §5](Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch),
-and no AWS guest dials the REST pickup endpoint, whose certificate this
-pin does not cover. Wiring the second stage for AWS needs the REST
-listener's own pin in the descriptor (recorded in
-`issues/2026-11-15-aws-launches-never-take-the-second-stage-pickup.org`).
+always carries its bootstrap payload in band (`UserData`) and never
+uses the second-stage fetch of
+[Cloud-VM-Bootstrap-Wire.md §5](Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch),
+so no AWS guest dials the REST pickup endpoint, whose certificate this
+pin does not cover. The rendered payload (the `#cloud-config` document
+before its base64 encoding) must stay at or under 8 KiB; the adapter
+refuses a larger one before any EC2 request, naming its size and the
+limit. Session credentials and other large data travel after
+enrollment, over the enrolled guest's connection
+([CVA-AREQ2](#cva-areq2-a-cloud-vm-image-launch-carries-only-the-sessions-own-provider-key)).
+This is the operator decision of 2026-11-16, recorded with its reasons
+in [Cloud-VM-Bootstrap-Wire.md §3](Cloud-VM-Bootstrap-Wire.md#3-per-platform-wire-mapping)
+(AWS note); the operator may reverse it once the daemon serves a pickup
+listener with a certificate of its own to pin.
 
 ### Cloud VM image starting points
 

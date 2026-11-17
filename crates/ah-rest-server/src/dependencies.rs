@@ -119,11 +119,27 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
 /// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 20] = [
+/// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
+/// is read, written, rewritten and removed by its member alone, in a
+/// transaction signed for the organization and the member: all four
+/// privileges, no sequence, and the RESTRICTIVE owner policy
+/// ([`RelationAccess::member_owner`]).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
     ("chat_org_installs", "INSERT,SELECT,UPDATE", "USAGE"),
+    ("chat_session_aliases", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
+    (
+        "chat_sync_account_throttle",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
+    ("chat_sync_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_sync_conversations", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_sync_listings", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -300,6 +316,29 @@ impl TenantTransactionContext for PlatformTenantTransactionContext {
     ) -> std::result::Result<(), sqlx::Error> {
         ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
     }
+
+    /// The member, as the hosted vault signs it (`begin_vault_tx`): the
+    /// platform's HMAC-proven user scope, which `current_user_id()` returns
+    /// and the owner policies of a member's rows compare with.
+    async fn establish_member(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        user_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        ah_platform_api::security::set_user_context(tx, &self.signer, user_id).await
+    }
+}
+
+/// The production adapter that signs a hosted request transaction for an
+/// organization and, for the relations whose rows each belong to one member,
+/// for the member (`Database::begin_tenant_member_tx`). The real-hosted
+/// serving pool is built with it; it is public so the request-login proofs
+/// (`tests/chat_history_sync_state_tenant_pg.rs`) drive this exact adapter
+/// rather than a copy of it.
+pub fn platform_tenant_transaction_context(
+    signer: ah_platform_api::security::OrgContextSigner,
+) -> Arc<dyn TenantTransactionContext> {
+    Arc::new(PlatformTenantTransactionContext { signer })
 }
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
@@ -2122,6 +2161,12 @@ async fn validate_real_hosted_session_delivery_posture(
             RelationAccess {
                 owner: Some(LOGIN_REQUESTS_OWNER_ACCESS),
                 worker: None,
+                member_owner: false,
+            }
+        } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
+            RelationAccess {
+                member_owner: true,
+                ..RelationAccess::default()
             }
         } else {
             RelationAccess::default()
@@ -2168,6 +2213,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: Some(SHARE_GRANTS_OWNER_ACCESS),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2205,6 +2251,7 @@ async fn validate_real_hosted_session_delivery_posture(
                 update_policy: None,
             }),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2230,6 +2277,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: Some(RESOURCE_BRANCHES_OWNER_ACCESS),
             worker: None,
+            member_owner: false,
         },
     )
     .await?;
@@ -2266,6 +2314,7 @@ async fn validate_real_hosted_session_delivery_posture(
         RelationAccess {
             owner: None,
             worker: Some(WORKSPACES_SWEEP_ACCESS),
+            member_owner: false,
         },
     )
     .await?;
@@ -3367,6 +3416,12 @@ struct WorkerAccess<'a> {
 struct RelationAccess<'a> {
     owner: Option<OwnerAccess<'a>>,
     worker: Option<WorkerAccess<'a>>,
+    /// The relation's rows each belong to one member: it carries, besides the
+    /// tenant floor, exactly the RESTRICTIVE
+    /// [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every command, scoped
+    /// to the request role alone, `owner_user_id = current_user_id()` as both
+    /// `USING` and `WITH CHECK` (the chat history's sync state, FSA12).
+    member_owner: bool,
 }
 
 /// The background login's read of `workspaces` for the workspace feed's
@@ -3475,6 +3530,14 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// expected `USING` expression. Without it the login holds nothing (the
 /// platform worker never holds anything either way).
 ///
+/// With `access.member_owner`, the relation carries exactly one more policy:
+/// the RESTRICTIVE [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every
+/// command, scoped to the request role alone, with
+/// `owner_user_id = current_user_id()` as both `USING` and `WITH CHECK`.
+/// Dropped, widened to PERMISSIVE (which would OR it into the floor), scoped
+/// to another role or given another predicate, it refuses the boot: the
+/// relation's rows would be readable across the members of an organization.
+///
 /// An empty `request_privileges` is the no-request-access mode used for
 /// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
 /// role (the request role, a worker, PUBLIC or any other) may hold a column
@@ -3495,7 +3558,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     request_sequence_privileges: &str,
     access: RelationAccess<'_>,
 ) -> Result<()> {
-    let RelationAccess { owner, worker } = access;
+    let RelationAccess {
+        owner,
+        worker,
+        member_owner,
+    } = access;
     let TenantRelation {
         table: tenant_table,
         tenant_column,
@@ -3556,10 +3623,20 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                  AND regexp_replace(regexp_replace( \
                        pg_get_expr(policy.polqual, policy.polrelid), \
                        '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $19 \
-                 AND policy.polwithcheck IS NULL)), \
+                 AND policy.polwithcheck IS NULL)) \
+             AND (NOT $23 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = $24 \
+                 AND policy.polcmd = '*' AND NOT policy.polpermissive \
+                 AND policy.polroles = ARRAY[($2::name)::regrole::oid] \
+                 AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                     = format('owner_user_id=%s.current_user_id', $4) \
+                 AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                     = format('owner_user_id=%s.current_user_id', $4))), \
            (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
                                 + CASE WHEN $21 THEN 1 ELSE 0 END \
                                 + CASE WHEN $17 THEN 1 ELSE 0 END \
+                                + CASE WHEN $23 THEN 1 ELSE 0 END \
               FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
            COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
@@ -3681,6 +3758,8 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(worker.map_or("", |worker| worker.table_privileges))
     .bind(owner.and_then(|owner| owner.update_policy).is_some())
     .bind(owner.and_then(|owner| owner.update_policy).unwrap_or(""))
+    .bind(member_owner)
+    .bind(ah_local_db::HOSTED_HISTORY_OWNER_POLICY)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;
