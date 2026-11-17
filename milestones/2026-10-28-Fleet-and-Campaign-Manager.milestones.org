@@ -94,7 +94,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Repository-Layout.md
       sections: Top-level layout (ah-lib/)
       summary: Registers ah-lib/agents/manager/ (the Manager situation prompts, naming Distill-Operator-Message.md and Executive-Trajectory-Review.md) and ah-lib/roles/ (role prompts and the default autonomy guide, default-autonomy.md) in the ah-lib/ tree. FM0 planned this registration but never made it; the operator decided on 2026-11-17 (relayed by fm-mgr) to make it now, as a new amendment needing its own approval.
-      commits: uncommitted
+      commits: fcab71988a4
       approval: pending
     - spec: specs/Spec-Index-Agent.md
       summary: The Spec Index artifact is unified into the Workspace Index (`.ah/workspace-index.md`) held in the Manager Agent's cached prefix (`FM-AREQ22`) and kept live through `ah agent monitor`, so Manager decisions need no separate `@spec-index` oracle session; the maintainer and index artifact are kept.
@@ -336,12 +336,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Agent-Notification-Channel.md
       sections: Active Proxy delivery (`proxy-inject`) (the paragraphs "No event twice, between the note and the monitor" and "Logging")
       summary: Reinstates, verbatim, the two rules FM0's 5a40a92b80e removed by an accidental stale-hunk revert (fm-mgr's git blame, 2026-11-17): a delivery record the monitor cannot confirm writes nothing and is retried, given up with an error only once the session has ended and 30 seconds of retries failed, and only a monitor no route can ever record for streams on the note's position alone (from abbdb9fd5ad); and a run of unconfirmed records is warn at its first record and at most once a minute while it lasts, other retries debug, a record confirmed again info (from a26a630748d). The code from those commits was never changed. The operator approved the reinstatement, not new wording; the issue that recorded the removal (issues/2026-11-16-fm0-spec-commit-deleted-the-monitor-delivery-record-rules-the-code-still-implements.org) is closed by deleting it in the same commit.
-      commits: uncommitted
+      commits: 3a4b9fd3673
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Long-Horizon-Task-Execution.md
       sections: Future Work (distributed multi-machine execution models)
       summary: Reinstates the Future Work bullet on distributed multi-machine execution (Reprobuild distributed builds, live session migration), with its links to Multi-OS-Testing.md, Session-Leadership-Migration.md and Native-Session-Migration.md, removed by the same accidental revert in 5a40a92b80e.
-      commits: uncommitted
+      commits: 3a4b9fd3673
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
 
 *** Deliverables
