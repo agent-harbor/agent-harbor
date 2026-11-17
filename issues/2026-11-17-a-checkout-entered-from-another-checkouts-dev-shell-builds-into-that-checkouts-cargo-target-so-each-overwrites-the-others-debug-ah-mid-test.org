@@ -1,0 +1,75 @@
+#+TITLE: A checkout entered from another checkout's dev shell builds into that checkout's cargo target, so each overwrites the other's debug/ah mid-test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 1737e24c94
+  :area: nix/devshell.nix mkDevShellHook (CARGO_TARGET_DIR default), scripts/nix-env.sh, the ah-cli integration tests that run the target dir's debug/ah
+  :END:
+
+* Observed
+
+  An agent session was started from the dev shell (direnv) of checkout A and
+  then worked in a git worktree B of the same repository. Its environment
+  carries A's =CARGO_TARGET_DIR=, and entering B's dev shell keeps it:
+
+  #+begin_example
+  $ cd <worktree B> && env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'echo "$CARGO_TARGET_DIR root=$AH_DEV_SHELL_ROOT"'
+  ~/.cache/ah/cargo-target/<id of A> root=<worktree B>
+  $ env -u IN_NIX_SHELL -u CARGO_TARGET_DIR ./scripts/nix-env.sh -c 'echo "$CARGO_TARGET_DIR"'
+  ~/.cache/ah/cargo-target/<id of B>
+  #+end_example
+
+  =<id of A>= is the first 16 hex digits of the SHA-256 of checkout A's path,
+  not B's. Another session working in a third checkout (also started from
+  A's environment) resolved the same directory. During an =ah-cli= test run
+  in B (=just test-rust-package-focused ah-cli ... --test browser_handoff=),
+  the other session's build replaced =debug/ah= in the shared directory; B's
+  integration tests, which spawn that binary, then ran the other checkout's
+  =ah= for the rest of the run (reported by the run's operator; the
+  replacement itself was not captured in a log here).
+
+  The per-checkout ownership marker is not written either: the hook writes
+  =.ah-checkout= only into a directory named after the checkout's own id, so
+  the shared directory carries none and the LRU sweep (CTL-AREQ10) cannot
+  tell which checkout is using it.
+
+* Expected
+
+  =mkDevShellHook= in =nix/devshell.nix= documents the intent: "CARGO_TARGET_DIR
+  defaults to per-worktree ... [a single target/ made] concurrent worktrees
+  fight over one target/". =scripts/nix-env.sh= accepts sharing only for
+  dependency artifacts and isolates workspace members through
+  =RUSTC_WORKSPACE_WRAPPER=, but Cargo's uplifted final artifacts
+  (=debug/ah=, =debug/<bin>=) have no hash in their path, so two checkouts
+  building the same binary into one directory overwrite each other. Not
+  specified for an inherited value. Proposed: a value inherited from another
+  checkout's dev shell is not this checkout's choice and should not win.
+
+* Evidence
+
+  The two commands above, run from worktree B with the session's
+  environment. The default is
+  =export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"=
+  in =mkDevShellHook=: any pre-set value is honoured, including one that
+  only leaked from a different checkout's shell, and nothing compares it with
+  =$_ah_ws_id=.
+
+* Suggested direction
+
+  The hook can tell a deliberate override (a =.env= opt-out, a scratch
+  directory) from a leaked one: a value of the form
+  =<cache>/ah/cargo-target/<16 hex>= whose id is not =$_ah_ws_id= is another
+  checkout's default, so replace it with this checkout's (or warn loudly).
+  The trade-off is that someone who points two checkouts at one directory on
+  purpose, to share artifacts, would need a path outside that pattern. A
+  narrower alternative is to have tests that run the target's =debug/ah=
+  run =CARGO_BIN_EXE_ah= from a per-run copy, which fixes only the symptom.
+
+* Related
+
+  - issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-so-a-host-home-launch-from-a-foreign-nix-shell-builds-cold.org
+    (the launchers trust a foreign =IN_NIX_SHELL=; this one is the target
+    directory a foreign shell leaves behind).
+  - specs/Cargo-Target-Lifetime.md (CTL-AREQ10, the =.ah-checkout= marker).

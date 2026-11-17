@@ -31,7 +31,8 @@ use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
-    DecryptedChatSession, EncryptedChatHistoryStore, SessionKind, SessionKindFilter,
+    DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
+    SessionKindFilter,
 };
 
 use axum::{
@@ -161,25 +162,68 @@ pub struct ChatHistoryStatusResponse {
 pub(crate) fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
     match err {
         ChatHistoryError::KeyUnavailable(reason) => ServerError::HistoryUnavailable(reason),
+        ChatHistoryError::ScopeRefused(reason) => ServerError::Forbidden(reason),
         other => ServerError::Internal(format!("Encrypted chat history error: {other}")),
     }
 }
 
-/// Open the history store under the master key from `state.chat_history_keys`.
+/// The tenant and member a history request reaches (FSA12,
+/// `specs/Encrypted-Chat-History-Database.md` "Tenant-scoped history",
+/// "The model"): the tenant middleware's [`TenantContext`] (tenant zero on a
+/// single-user server), and the authenticated platform user of a
+/// multi-tenant REST credential. Every principal of a single-user server is
+/// its one user, written `''` ([`SINGLE_USER_OWNER`]). Both come from the
+/// request's credential, never from a parameter.
+///
+/// # Errors
+///
+/// `403` for a multi-tenant credential that names no user (an `AhSdkToken`):
+/// it has no member, so no personal history; and for a tenant or member that
+/// is not a usable id (empty, or with a control character).
+pub(crate) fn request_history_scope(
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+) -> ServerResult<HistoryScope> {
+    let member = match principal {
+        Some(DataPrincipal::TenantRestCredential {
+            user_id: Some(user_id),
+            ..
+        }) => user_id.as_str(),
+        Some(DataPrincipal::TenantRestCredential { user_id: None, .. }) => {
+            return Err(ServerError::Forbidden(
+                "the credential names no user, so it has no personal history".to_string(),
+            ));
+        }
+        _ => SINGLE_USER_OWNER,
+    };
+    HistoryScope::new(audit_org(tenant), member).map_err(|error| {
+        ServerError::Forbidden(format!("the history scope is not usable: {error}"))
+    })
+}
+
+/// Open the history store of the request's tenant and member, under the
+/// master key from `state.chat_history_keys` (FSA12: this replaced
+/// `open_store_for_state`, which opened the one personal history).
+///
+/// On a single-user server that is tenant zero's one member, and every
+/// route behaves as before. A store over SQLite refuses any other tenant or
+/// member (`403`, [`EncryptedChatHistoryStore::for_scope`]).
+///
+/// A multi-tenant server answers `501` until the PostgreSQL content store
+/// exists (SDS3): it serves its tenants' recorded sessions only through
+/// `GET /api/v1/search/sessions` (`specs/Fleet-Session-Archive.md` §4,
+/// "Tenancy and dialect").
 ///
 /// There is no fallback key: when the key cannot be loaded every history
 /// endpoint answers `503 history-unavailable` with the reason
 /// (`specs/Encrypted-Chat-History-Database.md` § Known Defects item 2, fixed
 /// by SDS1). Content sealed under a constant key would be plaintext in all
 /// but name.
-pub(crate) async fn open_store_for_state(
+pub(crate) async fn open_store_for_tenant(
     state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
 ) -> ServerResult<EncryptedChatHistoryStore> {
-    // The personal history (backfilled chats, `ah ask`, the daemon's coding
-    // sessions) belongs to the one user of a single-user server. A
-    // multi-tenant server does not serve it: its sessions are searched per
-    // tenant through `GET /api/v1/search/sessions`
-    // (`specs/Fleet-Session-Archive.md` §4, "Tenancy and dialect").
     if matches!(
         state.config.deployment_mode,
         crate::config::DeploymentMode::MultiTenant
@@ -190,15 +234,18 @@ pub(crate) async fn open_store_for_state(
                 .to_string(),
         ));
     }
+    let scope = request_history_scope(tenant, principal)?;
     let pool = state.db.pool().clone();
-    EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
-        .await
-        .map_err(|err| {
-            if let ChatHistoryError::KeyUnavailable(reason) = &err {
-                warn!(reason = %reason, "chat history is unavailable: no master key");
-            }
-            map_chat_history_err(err)
-        })
+    let store =
+        EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
+            .await
+            .map_err(|err| {
+                if let ChatHistoryError::KeyUnavailable(reason) = &err {
+                    warn!(reason = %reason, "chat history is unavailable: no master key");
+                }
+                map_chat_history_err(err)
+            })?;
+    store.for_scope(scope).await.map_err(map_chat_history_err)
 }
 
 /// Bring the coding sessions of the history up to date: index the recorded
@@ -210,16 +257,16 @@ pub(crate) async fn open_store_for_state(
 ///
 /// This replaced a sync that looked at the first 100 sessions the store
 /// listed, indexed only those never indexed, from the task prompt and at most
-/// 64 events of user input and thoughts, and never refreshed one. A
-/// single-user server's sessions are all of tenant zero.
-pub(crate) async fn index_recorded_sessions(state: &AppState) -> ServerResult<()> {
-    crate::session_index::catch_up_unlisted(
-        state,
-        TenantContext::default().org_id().as_str(),
-        crate::session_index::CATCH_UP_BUDGET,
-    )
-    .await
-    .map_err(Into::into)
+/// 64 events of user input and thoughts, and never refreshed one.
+///
+/// The sessions indexed are those of the request's tenant (FSA12), the
+/// tenant of the store the request opened ([`HistoryScope::org_id`]): no
+/// statement of a request spans two tenants. On a single-user server that is
+/// tenant zero.
+pub(crate) async fn index_recorded_sessions(state: &AppState, org_id: &str) -> ServerResult<()> {
+    crate::session_index::catch_up_unlisted(state, org_id, crate::session_index::CATCH_UP_BUDGET)
+        .await
+        .map_err(Into::into)
 }
 
 fn item_from_decrypted(session: DecryptedChatSession) -> ChatHistorySessionItem {
@@ -324,9 +371,16 @@ fn detail_from_decrypted(session: DecryptedChatSession) -> ChatHistorySessionDet
 /// `GET /api/v1/chat-history/status`
 pub async fn get_status(
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
-    let store = open_store_for_state(&state).await?;
-    let _ = index_recorded_sessions(&state).await;
+    let store = open_store_for_tenant(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(principal)| principal),
+    )
+    .await?;
+    let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
 
     let all_sessions = store
         .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1000)
@@ -479,9 +533,14 @@ pub async fn list_or_search_sessions(
             },
         )
         .await?;
-    let store = open_store_for_state(&state).await?;
+    let store = open_store_for_tenant(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(principal)| principal),
+    )
+    .await?;
     if request.may_include_coding() {
-        let _ = index_recorded_sessions(&state).await;
+        let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     }
     let mut response = sessions_response(&store, &request, &store).await?;
     // A deleted session is in no channel; its entry is removed by the
@@ -554,7 +613,13 @@ pub async fn get_session_detail(
             },
         )
         .await?;
-    let mut detail = find_session_detail(&state, &id).await?;
+    let mut detail = find_session_detail(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(principal)| principal),
+        &id,
+    )
+    .await?;
     let mut masked = 0usize;
     if read.masks() {
         mask_detail(&mut detail, &mut masked);
@@ -572,10 +637,12 @@ pub async fn get_session_detail(
 /// conversation id.
 async fn find_session_detail(
     state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
     id: &str,
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
-    let store = open_store_for_state(state).await?;
-    let _ = index_recorded_sessions(state).await;
+    let store = open_store_for_tenant(state, tenant, principal).await?;
+    let _ = index_recorded_sessions(state, store.scope().org_id()).await;
     if crate::session_deletion::deleted_on(state, id) {
         return Err(ServerError::SessionNotFound(id.to_string()));
     }
@@ -717,9 +784,10 @@ mod tests {
 
     /// Whether the history store was ever opened on the state's database. The
     /// migrations create the session index's tables
-    /// (`20261028000100_chat_history_session_index`), so their presence says
-    /// nothing; an open creates the store's salt and its daemon-only tables
-    /// (`chat_backfill_cursors`).
+    /// (`20261028000100_chat_history_session_index`) and the sync-state
+    /// tables (`20261117000100_chat_history_sync_state_tenancy`), so their
+    /// presence says nothing; an open creates the store's salt and the tables
+    /// only the store creates (`chat_fts_snapshots`).
     async fn history_tables_exist(state: &AppState) -> bool {
         let salt = sqlx::query("SELECT key FROM chat_history_meta WHERE key = 'db_salt'")
             .fetch_optional(state.db.pool())
@@ -727,13 +795,74 @@ mod tests {
             .expect("query chat_history_meta")
             .is_some();
         let opened = sqlx::query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_backfill_cursors'",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_fts_snapshots'",
         )
         .fetch_optional(state.db.pool())
         .await
         .expect("query sqlite_master")
         .is_some();
         salt || opened
+    }
+
+    /// FSA12 (`specs/Encrypted-Chat-History-Database.md`, "Tenant-scoped
+    /// history", "The model"): the scope comes from the credential. Every
+    /// principal of a single-user server is tenant zero's one member; a
+    /// multi-tenant REST credential is its organization's authenticated user,
+    /// and one that names no user has no personal history.
+    #[test]
+    fn history_scope_follows_the_request_credential() {
+        let ui = DataPrincipal::HumanUi {
+            credential: crate::data_auth::UiCredentialId::from_digest([7; 32]),
+        };
+        assert_eq!(
+            request_history_scope(None, Some(&ui)).expect("single-user"),
+            HistoryScope::single_user()
+        );
+        assert_eq!(
+            request_history_scope(Some(&Extension(TenantContext::default())), None)
+                .expect("single-user"),
+            HistoryScope::single_user()
+        );
+        let org = "11111111-1111-4111-8111-111111111111";
+        let tenant = Extension(TenantContext::new(
+            ah_local_db::TenantId::new(org).expect("tenant id"),
+        ));
+        let member = DataPrincipal::TenantRestCredential {
+            org_id: org.to_string(),
+            user_id: Some("user-invented-member".to_string()),
+        };
+        let scope = request_history_scope(Some(&tenant), Some(&member)).expect("member");
+        assert_eq!(scope.org_id(), org);
+        assert_eq!(scope.owner_user_id(), "user-invented-member");
+        let sdk = DataPrincipal::TenantRestCredential {
+            org_id: org.to_string(),
+            user_id: None,
+        };
+        assert!(matches!(
+            request_history_scope(Some(&tenant), Some(&sdk)),
+            Err(ServerError::Forbidden(_))
+        ));
+    }
+
+    /// FSA12: on a single-user server over SQLite, a request whose tenant is
+    /// not tenant zero is refused `403`, before any history is served; tenant
+    /// zero's request opens the store as before.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_sqlite_history_refuses_a_request_of_another_tenant() {
+        let state = state_with_keys(Arc::new(FixedKeys)).await;
+        let other = Extension(TenantContext::new(
+            ah_local_db::TenantId::new("11111111-1111-4111-8111-111111111111").expect("tenant id"),
+        ));
+        let refused = open_store_for_tenant(&state, Some(&other), None)
+            .await
+            .err()
+            .expect("another tenant is refused over SQLite");
+        assert!(matches!(refused, ServerError::Forbidden(_)), "{refused:?}");
+        let store = open_store_for_tenant(&state, None, None)
+            .await
+            .expect("tenant zero's one member opens the store");
+        assert!(store.scope().is_single_user());
     }
 
     /// SDS1 verification: when the key loader fails, every history endpoint
