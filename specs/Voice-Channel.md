@@ -301,7 +301,12 @@ The prompt must contain:
 - Active call id, source, user identity/channel identity, locale, configured
   consent policy, and audio/TTS backend ids.
 - The current task/project/session/page/channel snapshot summary, so the first
-  answer does not require a tool call for critical context.
+  answer does not require a tool call for critical context. It must fit the
+  live responder's context limit; for a speech-to-speech talker, the screen
+  summary goes in as a conversation item while the user is silent and the
+  talker idle, not in the instructions, where each 1000 tokens delayed the
+  first reply by about 0.4 s in the prototypes. (MiniCPM-o 4.5 on a 24 GB
+  GPU answered reliably with up to about 4000 tokens of context.)
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -312,7 +317,11 @@ The prompt must contain:
 - A delegation contract: immediately assign any exploration, repository
   inspection, active task discovery, project/session discovery, or context
   gathering to asynchronous Manager Thinking Assistants instead of blocking the
-  spoken turn.
+  spoken turn. The live responder must not state facts about the user's work,
+  repositories, tasks or sessions that are neither in its prompt nor in a
+  finding; it acknowledges the request in one short sentence and waits for
+  the finding. An instruction in the prompt is not enough to meet this: the
+  implementation must test it on spoken workspace questions.
 - An assistant-work contract: thinking assistants may use deeper reasoning,
   parallel tool calls, and subagents as appropriate, while the live responder
   stays available for real-time speech.
@@ -330,6 +339,8 @@ The prompt must contain:
   heard, update the current goal, and do not continue stale speech after
   barge-in. Transport-specific mechanics vary, especially for remote or delayed
   playback such as telephony.
+
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
