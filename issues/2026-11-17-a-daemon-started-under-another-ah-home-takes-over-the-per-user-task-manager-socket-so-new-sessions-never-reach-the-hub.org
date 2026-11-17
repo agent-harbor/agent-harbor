@@ -1,0 +1,110 @@
+#+TITLE: A daemon started under another AH_HOME takes over the per-user task-manager socket, so every session launched afterwards misses the real daemon and never reaches the fleet hub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: nixos-ci-bare-003, release 0.6.17 per-user daemon (pid 108257, started 2026-11-14 21:28Z), a debug =ah= built from a dev worktree run by another agent session with =AH_HOME= set to a temporary directory; the fleet hub on macbook-2012 at 5176e8f358
+  :area: crates/ah-core/src/task_manager_wire.rs (=task_manager_socket_path=), crates/ah-tui/src/record.rs (=daemon_spawn_args_for_recording=), crates/ah-cli/src/daemon/runtime.rs (=remove_stale_socket_file=)
+  :spec: specs/Auto-Daemonization.md § Sockets and ports (task-manager socket), § The instance lock: one daemon per PID file
+  :END:
+
+* Observed
+
+  The manager reported that =nixos-ci-bare-003:inbox6@agent-upgrades=, a
+  live session launched on 2026-11-16 at 13:58Z, is not on the fleet hub:
+  =GET /api/v1/sessions/resolve?ref=…= and =GET /api/v1/sessions/636a00e7-…=
+  answer 404 there, while the host's daemon (=127.0.0.1:3001=) shows it
+  running with that handle.
+
+  It is not alone. Of the 53 recordings this host made since 2026-11-14,
+  every one started after 2026-11-15 11:34 local has a =recording.ahr= but no
+  =events.ahr= and no =upstream/= state (19 sessions), and those checked
+  (=saas-connectors@fm-mgr=, =arch-addon@rpi2-addon-mgr=, …) are missing from
+  the hub. Every one started before has both and is on the hub. The daemon
+  log has no =local_session_registered= line for any of the 19.
+
+  The per-user task-manager socket is no longer the daemon's:
+
+  #+begin_example
+  /run/user/1013/ah/task-manager.sock   inode 423026, created 2026-11-15 13:29:00 +0200
+  daemon 108257 listens on the socket bound at inode 421304
+  inode 423026 is served by pid 2905512, started 2026-11-15 13:28:43:
+    /home/zahary/.cache/ah/cargo-target/893820ad72ec0f8f/debug/ah
+      --log-file /home/zahary/.local/share/agent-harbor/agent-harbor.log
+      daemon serve --daemon-child
+      --pid-file /tmp/nix-shell.936OqX/tmp.01b5buFEFE/server.pid
+      --control-sock /tmp/nix-shell.936OqX/tmp.01b5buFEFE/daemon.sock
+      --task-manager-sock /run/user/1013/ah/task-manager.sock --rest-port 0
+    AH_HOME=/tmp/nix-shell.936OqX/tmp.01b5buFEFE (no AH_SOCKET_DIR);
+    its executable and working tree have since been deleted
+  #+end_example
+
+  A recorder launched with that =AH_HOME= started a daemon of its own: its PID
+  file and control socket are under =AH_HOME=, but its task-manager socket is
+  the per-user one, because =task_manager_socket_path()= reads only
+  =AH_SOCKET_DIR= and the runtime directory. The new daemon took the instance
+  lock of /its/ PID file, which nothing else held, and then unlinked the path
+  the real daemon was serving and bound its own socket there. Every recorder
+  started since connects to the stray daemon, whose state is a temporary
+  directory with no =[servers]=: the real daemon still learns of the session
+  through REST (the launch registers it there), but never receives its
+  events, never owes it to a server and never uploads it.
+
+  The stray daemon also logs into the user's own =agent-harbor.log=, because
+  =--log-file= is =ah_logging::daemon_log_path()=, which =AH_HOME= does not
+  move either.
+
+* Expected
+
+  - Auto-Daemonization.md § Sockets and ports: "AH-managed auto-spawn paths
+    that use an AH_HOME-scoped daemon must also set a private
+    =AH_SOCKET_DIR= so the task-manager socket does not collide with the
+    normal per-user daemon." The recorder's spawn path does not, and nothing
+    else puts the socket in the =AH_HOME= namespace. The control socket
+    already follows =AH_HOME= by default; the task-manager socket must too.
+  - § The instance lock: "a second daemon must never delete or rebind a
+    running daemon's coordinates" (the code's own words at the unlink in
+    =runtime.rs=). The instance lock only protects daemons that share a PID
+    file. A path another process still accepts connections on is not stale,
+    and a starting daemon must not unlink it: it must refuse to start and
+    name the path.
+
+* Fix
+
+  1. =task_manager_socket_path()=: with =AH_HOME= set (non-empty) and no
+     =AH_SOCKET_DIR=, the socket is =$AH_HOME/task-manager.sock=, joined like
+     =$AH_HOME/daemon.sock=. Every caller (the recorder's spawn, the
+     launchers, =ah agent start=) gets the same answer, so a launcher and the
+     daemon it starts still agree.
+  2. An isolated daemon (=AH_HOME=, =AH_SOCKET_DIR= or a dev-mode worktree)
+     unlinks a socket path at startup only when nothing serves it, and
+     otherwise refuses to start, naming the path and the serving pid. The
+     user's own daemon still reclaims its default paths, so a stray daemon
+     of an older build cannot keep it from starting; a hot-upgrade successor
+     still takes its predecessor's.
+  3. Specs: Auto-Daemonization.md § Sockets and ports; Live-Upgrades.md's
+     known limit on isolated daemons.
+
+  Not covered: the check runs before the startup work that precedes the
+  bind (=ah_server::lifecycle::bind_paths= still unlinks unconditionally), so
+  a daemon that binds the path in that window is not detected; and
+  =ah server start='s access point still unlinks the default ACP socket
+  unconditionally (=access_point.rs=).
+
+* Recovery on the affected host
+
+  The stray daemon (pid 2905512 on nixos-ci-bare-003) belongs to another
+  session and has to be stopped by its owner or the operator. Stopping it
+  leaves =task-manager.sock= pointing at nothing. Nothing in
+  =daemon/runtime.rs= watches for a lost socket path and binds it again, so
+  the real daemon has to be restarted (or hot-upgraded) to serve the socket
+  again. Recorders running now are connected to the stray daemon, and their
+  events are in its temporary state rather than in the real daemon's
+  recordings. Whether they reconnect to the real daemon and are then
+  replicated was not verified.
+
+* Related
+
+  - [[file:2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org][2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub]]
+    (the replication path itself, M20).
