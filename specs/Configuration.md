@@ -1841,6 +1841,23 @@ leader_suffix = ""      # optional word required after the name; default empty
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
+### `[router]` Section
+
+☐ Proposed (operator, 2026-11-18). The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
 ### `[areq-ledger]` Section
 
 ☐ Proposed (operator, 2026-11-18). The AREQ ledger
