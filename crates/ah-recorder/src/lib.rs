@@ -45,6 +45,8 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+#[cfg(unix)]
+pub(crate) mod pty_wait;
 /// A writer that never blocks its caller and never drops what it accepted:
 /// the live recorder's PTY input and terminal output.
 pub mod queued_writer;

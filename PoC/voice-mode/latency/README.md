@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -23,6 +23,7 @@ generated with `say -o` + `afconvert` and fed in real time, 20 ms frames.
 ./run.sh pytest                                   # the bench's tests (tests/)
 ./run.sh pytest tests/test_check_results.py        # only the given test files (paths relative to latency/)
 python3 check_results.py results/<stem>.json      # check an export: every case × repeat, load, breakdown
+python3 check_results.py results/<stem>.json --local --host-mode m1-mini --repeat 3   # a `local` preset export
 ./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
 python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
 ```
@@ -263,7 +264,7 @@ that did not have the talker to itself (above).
 | `context-update`      | ~500 / 2000 / 8000 tokens inserted mid-session as a system item  | question                  |
 | `incremental`         | commit, incremental, incremental + partials 0.5 s                | smalltalk, question, long |
 | `incremental-context` | commit / incremental × 2000 / 8000 tokens of context             | question                  |
-| `local`               | the talker on this Mac (skipped when nothing listens on :8770)   | smalltalk, question       |
+| `local`               | the talker on this Mac (skipped when nothing listens on :8770)   | smalltalk, question, long |
 
 The gpu path is the talker at `ws://gpu-server-002.home.arpa:8770`
 (MiniCPM-o 4.5) and STT at `http://gpu-server-002.home.arpa:8771`
@@ -1227,11 +1228,14 @@ and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
 CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
 was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
 question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
-chime when voice mode opens (before the speech; not counted). The latency
-result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
-the voice browser a bot-challenge page headless and its sign-in page headed,
-and Gemini shows Google's consent gate, which the voice path does not answer
-(VMP-M7).
+chime when voice mode opens (before the speech; not counted). Grok's latency
+result is the m1-mini export below, not an idle m4 (the operator dropped the
+idle-m4 Grok deliverable on 2026-11-17). On 2026-11-03 ChatGPT and Gemini
+were not run: ChatGPT showed the voice browser, which then did not hide
+automation, a bot-challenge page headless and its sign-in page headed, and
+Gemini showed Google's consent gate, which the voice path does not answer
+(VMP-M7). ChatGPT ran on m1-mini on 2026-11-17 (below); Gemini, signed in
+since, offers no voice conversation on its web page (below).
 
 Grok on m1-mini, 2026-11-17, everyday-use figures (Q15), load at most 16.
 Everyday-use figures: measured on m1-mini, the operator's desktop, under its
@@ -1289,6 +1293,20 @@ transcript it is not known whether the shorter ones are whole replies or
 end at a pause the turn took as the end, so only the first audible reply
 is claimed. The typed-question side channel was not
 verified: after the spoken reply no composer was visible.
+
+Gemini on m1-mini, 2026-11-17: not measured. Under option O1 (decided
+2026-11-17 by Zahary Karadjov) the operator signed a new managed profile,
+`gemini`, in to gemini.google.com in the installed Google Chrome on its own
+directory, keeping the whole profile. A read-only probe then opened a
+per-run copy in the voice browser (installed Chrome, `end-user` posture):
+signed in, but the page offers no Live or voice-conversation control, only
+"Dictate (⌘⇧D)", so there is no voice mode to bench. The operator's terms
+make that the finding, with no workaround. Desktop Gemini Live is started
+from Chrome's own UI, which page automation cannot reach
+(`specs/Voice-Backend-System.md`, "Web Interface Grounding"); Gemini Live is
+measured through its API instead ("Cloud talker" below). Details: the plan's
+VMP-M7 Implementation Details, "Gemini O1: a same-browser sign-in
+(2026-11-17)".
 
 ## Cloud talker: Gemini Live on m1-mini (VMP-M8): everyday-use figures (2026-11-16)
 
@@ -1368,6 +1386,73 @@ memory free 34-39 %), swap 8.8-8.9 GB and steady, feed lag at most 0.019 s.
   (`Conductor._supersede_requests`), and the session above ran with that fix
   (`../conductor/tests/test_gemini.py`,
   `test_a_split_turn_gets_the_reply_to_its_last_part`).
+
+## Local talker on m1-mini (Q-local): not measured (2026-11-17)
+
+**The local path is not measured.** One run was made on m1-mini
+(`smalltalk`, end of speech → first audible reply 1.46 s, n = 1) before the
+run was stopped under the operator's terms, because macOS grew its swap. The
+operator accepted "not measured" as Q-local's result (decided 2026-11-17 by
+Zahary Karadjov). The spec proposal SP9 for `specs/Voice-Backend-System.md`,
+"Local Backend Guarantee", keeps a measurement as a requirement before a
+local live responder is offered; SP9 is still Proposed and is not approved,
+so the spec does not say this yet.
+
+The operator's terms for the run (Q-local, decided 2026-11-17 by Zahary
+Karadjov): "Run the bench's `local` preset on m1-mini in everyday-load mode: conductor
+and the LFM talker on m1-mini, 3 utterances × 3 runs, under the load guard
+(load ≤ 16, memory/swap pauses), no audio aloud, no microphone, WAV files
+only, nothing left running, model process ended afterwards, checkout
+removed. … If memory pressure goes critical or swap is exhausted, stop and
+report rather than pushing on."
+
+For it the `local` preset has three utterances, `smalltalk`, `question` and
+`long`, each also in the gpu exports, and `check_results.py --local` checks
+a `local` export with every check of the gpu matrix (the cases are the
+`local` preset's). A local export's title and JSON name the local talker on
+the conductor host (`talker_path: local`), and the host its runs record as
+the talker host's is the STT host (`stt_host`, `--stt`): the conductor
+still sends each turn to gpu-server-002's STT.
+
+What happened. The talker (`../talker/run.sh`, LFM2.5-Audio-1.5B 8-bit MLX,
+2.3 GB on disk in `~/.cache/agent-harbor/voice-poc/talker/hf`, loaded in
+2.5 s, RSS 1.35–1.55 GB) was started at 11:28 EET, and the bench ran one
+case at a time, the guard checked before and after each:
+
+```bash
+./run.sh --preset local --utts smalltalk --repeat 1 --brain none --host-mode m1-mini --idle-wait 1800 --stamp 20261117-m1-local
+```
+
+- Before the talker: load 3.7, memory pressure normal, 56 % free, swap
+  9965 of 11264 MB used.
+- With the talker loaded, before the first run: pressure warning, 23 %
+  free, swap 10500 MB used. The talker's RSS (1.35 GB) does not account
+  for the drop; MLX's Metal buffers are not counted in it, and other
+  desktop activity was not traced.
+- After the first run (`local/base/smalltalk` r1, accepted): pressure
+  warning, 27 % free, swap 11083 of **12288** MB: macOS had added a swap
+  file (`/System/Volumes/VM/swapfile11`, created 11:29).
+
+A growing swap total is the stop condition the operator set ("swap is
+exhausted"), so the bench stopped there, the talker was ended, and nothing
+was exported: one run of nine is not a result. When the talker had ended,
+memory went back to 52 % free at once and 60 % a minute later, at pressure
+normal.
+
+The one run, for the record only (n = 1, not a median): end of speech →
+first audible reply 1.46 s; turn complete 0.32 s; the talker's own
+`first_audio` 0.91 s and `first_text` 0.40 s, `commit_prefill` 0.38 s for
+1.96 s of audio, `context_prefill` 0.22 s; first audio chunk received
+1.24 s; received → audible in playback 0.22 s, after the talker trimmed
+0.60 s of leading silence. The m1-mini gpu path's `baseline/base/smalltalk`
+on the VMP-M3 talker was 1.64 s (1.28–2.18, n = 5;
+[results/2026-11-05-m1-mini-gpu-server-002-m3.md](results/2026-11-05-m1-mini-gpu-server-002-m3.md)).
+
+The local path stays unmeasured: m1-mini's swap was already near full
+(about 10 of 11 GB used), and with the model loaded free memory fell from
+56 % to 23 %. The operator accepted "not measured" rather than setting other
+terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
+table gives the local row as not measured, with this reason.
 
 ## Next
 

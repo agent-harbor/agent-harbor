@@ -387,6 +387,9 @@ jobs:
       - name: Build portable ah CLI binary
         run: just build-portable-ah
 
+      - name: Build portable oq binary (bundled beside ah)
+        run: just build-portable-oq
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -424,6 +427,7 @@ jobs:
       # The binaries are fully static musl builds — no lib/ directory needed.
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
+      #     bin/oq
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
@@ -659,6 +663,9 @@ jobs:
 
       - name: Build portable ah CLI binary
         run: just build-portable-ah
+
+      - name: Build portable oq binary (bundled beside ah)
+        run: just build-portable-oq
 
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon

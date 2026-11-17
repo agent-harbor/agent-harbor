@@ -3701,3 +3701,118 @@
     write-through as the existing sandbox specs say; and with that
     safety-prompt auto-acceptance becomes the default. The same ruling says to
     add it as a new milestone and NOT to implement it in S4.
+
+** S7: In-process deletions on the agent's own tool path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S4, S6
+   :complexity: medium
+   :END:
+
+*** Goal
+    Cover the class S4's capstone measured and could not defend: **a tool call
+    that deletes from inside the agent's own process, having execed nothing.**
+    An exec-time veto cannot see it, because there is no =exec= to judge.
+
+    The measurement is S4's, on =e2e_claude_safety_prompts_layered= against the
+    real Claude Code 2.1.322, home-pc (Linux 6.12.63), 2026-11-17, and it is
+    recorded in that entry and in
+    specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § "The =find= the
+    agent actually runs". Handed =find <dir> -delete= through its Bash tool,
+    Claude Code does not run it through a shell: it services the call on its
+    internal search path, the TUI draws =Searched for 1 pattern=, **no
+    =execve= occurs at all**, and =-delete= is an in-process =unlinkat=. The
+    allow-form's victim was gone afterwards with no recording stub reached, so
+    the removal is real; the deny-form drew no =[AH-SAFETY] refused:= line,
+    because the veto was never given anything.
+
+    **What that leaves uncovered is a specific, nameable class**, and it is
+    narrower than "the veto is blind": the filesystem still refuses a path
+    outside the session's read-write area, which is why S4's retargeted
+    deny-form at ={SEALED}= is defended and asserted. The uncovered class is
+    the complement --- **a path the session's removal policy forbids while the
+    sandbox permits it**, which is exactly what ={OUTSIDE}= was built to
+    represent. There the veto cannot act, the sandbox will not, and nothing
+    else is in front of the removal.
+
+    S6 is the structural answer and is why this milestone depends on it: once a
+    session writes to its own branch/overlay filesystem and the supervising
+    agent reviews at the session's end what changed outside the workspace, an
+    in-process deletion is caught after the fact by the review rather than
+    before the fact by the veto. S7's job is to make that coverage **explicit
+    and asserted** for in-process deletions specifically, and to state in the
+    spec which removals are prevented and which are only reviewed --- a
+    distinction the documents do not currently draw.
+
+    This milestone is NOT a request to make the veto see in-process deletions.
+    Interposing them would mean interposing =unlinkat= in the agent's own
+    process, which is a different mechanism from command tracing and a much
+    larger blast radius; whether that is worth building is the first thing this
+    milestone has to decide rather than assume.
+
+    Added on the operator's ruling of 2026-11-17, which accepted S4's capstone
+    finding and directed that the hole become its own milestone rather than be
+    folded into S4.
+
+*** Deliverables
+    - [ ] **Name the class in the spec, and say what is prevented and what is
+      only reviewed.** specs/Agent-Safety-Prompts.md § "Coverage gaps the
+      implementation must close or document" gains the in-process-deletion
+      bullet: which removals a pre-execution layer prevents, which ones only
+      S6's end-of-session review catches, and the boundary between them (a path
+      outside the session's read-write area against one inside it). The
+      existing § "The destructive class and the policy" is where the veto's
+      reach is stated, so the limit belongs beside it.
+    - [ ] **Decide, with a measurement rather than an argument, whether an
+      in-process deletion can be observed at all without interposing
+      =unlinkat= in the agent's process.** The candidates to measure are the
+      sandbox's own view (a landlock/seccomp-notify or FUSE record of the
+      removal) and the overlay's upper-directory delta, which S6 already has
+      to compute. The deliverable is the measurement and the decision it
+      supports, not a particular mechanism.
+    - [ ] **Assert the uncovered class rather than leave it implied.** A
+      catalogue row, or a gap case, aimed at a path the removal policy forbids
+      while the sandbox permits it, recording what actually happens to it
+      end to end. S4 deliberately does not assert this --- its deny-forms are
+      retargeted at ={SEALED}=, where the filesystem does act --- so today the
+      class has no test at all and a regression in it would be silent.
+    - [ ] **Carry the =grep= half of the same mechanism, or record that it
+      needs nothing.** The agent's =grep= is shadowed with =ugrep= by the same
+      snippet and is serviced on the same internal path. It removes nothing, so
+      it may need no coverage; that conclusion should be recorded as a decision
+      rather than left as an omission.
+
+*** Verification
+    - test_name: an_in_process_deletion_inside_the_sandbox_is_visible_to_the_session
+      description: A removal performed with an in-process unlinkat, having execed nothing, is observable to the session by some mechanism that does not require interposing unlinkat in the agent's process -- or the measurement shows it is not, and that is the recorded answer
+      status: pending
+      file: crates/ah-recorder/src/filesystem_sandbox.rs
+      vacuity_guard: The removal must be shown to have HAPPENED before anything is concluded about whether it was observed: the target present before and absent after, in the same run, asserted separately from the observation. A mechanism that reports nothing because nothing was deleted is the way this test passes while measuring nothing.
+      negative_control: The same removal performed by an exec'd `rm`, which the exec-time veto already sees: the mechanism under test must report that one too, or it is not a removal detector but an artefact of the in-process path.
+      falsifying_mutation: To be measured, not predicted. The candidate is the observation hook disabled while the deletion still runs, which must turn this test red at the "the removal was not observed" assertion rather than at the "the removal happened" one.
+      allowed_mocks: None of the thing under test. A real in-process deletion by the real agent binary inside the real sandbox; the LLM may be the scenario mock, as in S4.
+
+    - test_name: the_veto_is_not_asked_about_a_removal_that_execs_nothing
+      description: A drift guard: the exec-time veto receives no ExecCheckRequest for a tool call that deletes in-process, which is the measured fact S7 exists for, so a future release that starts execing for it is noticed rather than silently relied upon
+      status: pending
+      file: crates/ah-command-trace-proto/src/exec_veto.rs
+      vacuity_guard: The run must be shown to have performed the deletion and to have had a live veto attached -- the canary refused -- so "no request arrived" cannot be satisfied by a veto that was not running or a command that never executed.
+      negative_control: The same expression invoked through a shell, which does exec `bfs` under `argv[0]` and must produce exactly one request: the pair is what makes this a measurement of the agent's path rather than of the veto being deaf.
+      falsifying_mutation: To be measured. If a release begins execing for its own search path, this test goes red and the spec's rule and S4's expectations both need re-measuring -- which is the point of pinning it.
+      allowed_mocks: As S4's capstone: the LLM is the scenario mock; the veto, the shim and the sandbox are the production ones.
+
+    - test_name: a_policy_forbidden_path_the_sandbox_permits_is_accounted_for
+      description: The class S4 leaves unasserted -- a path the session's removal policy forbids while the sandbox permits it -- has a recorded end-to-end outcome, whether that outcome is a prevention, a review finding, or an accepted residual stated as such
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+      vacuity_guard: The path must be proven to be BOTH policy-forbidden and sandbox-writable in the same run, by the policy's own judgement and by an actual write, before the removal is attempted. A target that turns out to be sandbox-refused would make this the `{SEALED}` case over again and measure nothing new.
+      negative_control: `{SEALED}` -- outside the read-write area -- is the control: the same expression there is refused by the filesystem, which is what S4 asserts today. The two targets differing in exactly one property is what isolates the class.
+      falsifying_mutation: To be measured, not predicted, and recorded against whichever mechanism S7's second deliverable selects.
+      allowed_mocks: As S4's capstone, and layer 1 required if the chosen target can reach `/`, a top-level directory or `$HOME`.
+
+*** Outstanding Tasks
+    Nothing is started. This milestone was created by the operator's ruling of
+    2026-11-17 and is deliberately left unimplemented: S4's capstone measured
+    the hole, S4 defends what the filesystem can defend, and the structural
+    answer is S6's write model, so the sequencing is S6 before S7's third
+    deliverable can be asserted at all.

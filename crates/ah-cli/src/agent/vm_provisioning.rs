@@ -338,6 +338,7 @@ impl AgentStartArgs {
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
             manager_feed: None,
+            prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
             adopted_session_row: None,

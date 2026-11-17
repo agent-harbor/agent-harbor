@@ -1472,6 +1472,25 @@ impl NotificationStore {
         Ok(None)
     }
 
+    /// The notification of `org_id` published under `idempotency_key`, in
+    /// any state and for any recipient, if there is one. The key is unique
+    /// per tenant (`notifications_idempotency`), so a source that must alert
+    /// once per occurrence whoever it alerts reads this before it publishes.
+    pub async fn find_by_idempotency_key(
+        &self,
+        org_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<Notification>, StoreError> {
+        let row = sqlx::query(
+            "SELECT * FROM notifications WHERE org_id = ? AND idempotency_key = ? LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_notification).transpose()
+    }
+
     /// Update a live notification's `payload` in place (the level-triggered
     /// "condition-mirrored" update): the item's title/body/extras are
     /// rewritten to mirror the *current* condition without creating a new

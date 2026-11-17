@@ -1312,6 +1312,13 @@ impl CaptureSessions {
             policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
         }
         if let Some(spec) = request.manager_feed.take() {
+            // A host's sessions are registered as files on its device, which
+            // a fleet proxy cannot read.
+            if spec.role == ah_domain_types::manager_feed::ManagerFeedRole::Host {
+                return Err(CaptureSessionError::InvalidRequest(
+                    "manager_feed role host runs only in the local wrapper",
+                ));
+            }
             request.manager_feed = Some(spec.validated().map_err(|_| {
                 CaptureSessionError::InvalidRequest(
                     "invalid manager_feed: baseline_conversation is a UUID, state_dir an \
@@ -2073,6 +2080,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid manager_feed"), "{error}");
+    }
+
+    /// A host's sessions are registered as files on its device, so a fleet
+    /// capture session refuses role `host`.
+    #[test]
+    fn a_host_manager_feed_is_refused_in_fleet_mode() {
+        let request = serde_json::json!({
+            "ah_session_id": "s", "agent": "claude",
+            "manager_feed": {"role": "host", "state_dir": "/var/lib/ah/feed"}
+        });
+        let error = CaptureSessions::parse_request(request.to_string().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("role host"), "{error}");
     }
 
     /// `specs/Active-Proxy.md` § "Prefix normalization": a capture session

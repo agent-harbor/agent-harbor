@@ -56,11 +56,15 @@ fn read(p: &Path) -> String {
 ///   - specs/Packaging.md §Package Components
 ///   - specs/Sandboxing/Local-Sandboxing-on-Windows.md §15
 ///   - specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
+///   - ah-lib/specs/Milestones-Files.md § "Declarative Org-Document Schema & oq"
 const REQUIRED_WIN_BINARIES: &[&str] = &[
     "cli/ah.exe",
     "cli/llm-api-proxy.exe",
     "cli/agentharborfs-winfsp-host.exe",
     "cli/ah_sandbox_interpose_shim.dll",
+    // The bundled oq (ah-lib/specs/Milestones-Files.md § "Declarative
+    // Org-Document Schema & oq"), which ah.exe names in AH_OQ_BIN.
+    "cli/oq.exe",
 ];
 
 /// Voice runtime assets the installer must bundle so `ah`'s voice features
