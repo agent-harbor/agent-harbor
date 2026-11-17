@@ -400,15 +400,35 @@ RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_
 # `platform/` git submodule — the private commercial workspace. Unrelated
 # concepts that unfortunately share a word; do not merge them.
 #
-# `platform/` is a SEPARATE Cargo workspace with its own Cargo.lock, so
-# `cargo nextest run --workspace` from here never runs its tests even though
-# this workspace compiles its crates as cross-workspace `path` dependencies
+# `platform/` is a SEPARATE Cargo workspace with its own Cargo.lock, and this
+# workspace compiles its crates as cross-workspace `path` dependencies
 # (crates/ah-cli, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check,
 # crates/ah-rest-server — the complete path-based list, measured with
 # `grep -rn --include=Cargo.toml` over `crates/` for the relative prefix into
 # the submodule; a sweep over crate NAMES under-counts it).
-# Reaching those tests requires a second nextest invocation over its manifest,
-# which is what the `test-platform*` recipes below do.
+#
+# CAREFUL: this comment used to claim that `cargo nextest run --workspace` from
+# here "never runs its tests". It does. Those relative paths are INSIDE this
+# workspace's directory and `workspace.exclude` does not name them, so Cargo
+# adopts the packages they point at as members automatically — a separate
+# Cargo.lock does not prevent that. Measured on run 43884234831: the
+# `--workspace --lib` unit shard ran `ah-platform-api`'s lib tests under
+# `.config/nextest.toml`'s `[profile.default]` rather than under the platform
+# profile. `ah-platform-api` was the only platform package whose tests appeared
+# in that shard's output, which is a statement about what RAN, not about which
+# packages Cargo adopted — do not read it as a bound on the latter.
+#
+# This file's own config agreed with that all along: `.config/nextest.toml`
+# already assigns `package(ah-platform-api)`'s `*_pg` integration binaries to
+# the `shared-pgcrypto-authority` group (twice), which is only meaningful if the
+# parent workspace can run them. See the `package(=ah-platform-api) & kind(lib)` override
+# at the end of `.config/nextest.toml` for what that cost and why the budget
+# lives in two files.
+#
+# What a second invocation over its manifest adds is the rest of the corpus —
+# the integration binaries, the real-Postgres fixtures and the platform
+# profile's resource groups — which is what the `test-platform*` recipes below
+# do.
 commercial-manifest := justfile_directory() / "platform" / "Cargo.toml"
 commercial-nextest-config := justfile_directory() / ".config" / "nextest-platform.toml"
 

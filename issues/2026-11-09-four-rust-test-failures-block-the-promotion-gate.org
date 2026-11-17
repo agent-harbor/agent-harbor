@@ -1461,3 +1461,135 @@
    of them the same signature at the same derivation, with the contention
    explanation now excluded by measurement. It needs the one-line change in
    =scripts/nix-pkg-build.sh:337= or a cap raise, and both are the operator's.
+
+* The re-draw settled =lint= and =Rust tests=, and the survivor is one test killed by a bound nobody set for it
+
+  =gh run rerun 43884234831 --failed= re-queued the cancelled jobs as well as
+  the failed ones -- which answers the open question about =--failed= and is
+  worth keeping: a *cancelled* required check is recoverable without a push.
+  The seven green checks kept their conclusions and nothing was cancelled.
+
+  The result is *8 of 10*.
+
+** =lint= came back green, so the 240-minute cancellation really was capacity
+
+   =lint= on attempt 2: =SUCCESS=. That retires the worry recorded above. The
+   warning in =ci.yml:51= -- that a cancelled =lint= has hidden genuine
+   one-line failures behind a capacity story before -- was the right thing to
+   check and the wrong diagnosis this time. There were no hidden errors.
+
+** =Rust tests=: eleven became one, and the one is not a bug in the product
+
+   The three linux shards of the same test set, in order:
+
+   | draw                            | wall time | result                    |
+   |---------------------------------+-----------+---------------------------|
+   | run 43714181191 job 132820056346 |  686.672s | 22142 passed              |
+   | run 43884234831 job 133393318396 | 1611.957s | 5 failed, 6 timed out     |
+   | run 43884234831 job 133704755256 |  *902.925s* | *1 timed out*           |
+
+   So ten of the eleven were the contention the wall-clock column shows, as
+   read off the previous draw. The survivor is one cell, and it is the same
+   cell both times:
+
+   : ah-platform-api third_party::bridge::transport::tests::
+   :   the_sha1_ceiling_is_asserted_at_the_bound_and_one_past_it
+   :
+   :   PASS    [ 35.659s]  job 132820056346
+   :   TIMEOUT [  60.124s] job 133393318396
+   :   TIMEOUT [  60.124s] job 133704755256
+
+   *60.124 twice is a bound, not a duration.* Contention makes a time vary;
+   a kill lands on the same number. The number is =period = "30s",
+   terminate-after = 2= from =[profile.default]= at =.config/nextest.toml:306=,
+   and the log shows its two steps -- =SLOW [> 30.000s]= then
+   =TERMINATING [> 60.000s]=.
+
+*** Where the cost comes from
+
+    The test's last line is its positive control:
+
+    : assert!(sha1(&oversized[..MAX_SHA1_MESSAGE_BYTES - 1]).is_ok());
+
+    =MAX_SHA1_MESSAGE_BYTES= is 512 MiB, so this hashes half a gigabyte
+    through the crate's own scalar SHA-1, after =sha1='s =to_vec()= has
+    copied the same half gigabyte. By inspection of the whole body -- short
+    enough for that to be exhaustive -- every other step is constant work:
+    three calls to a =const fn=, one multiplication, one =sha1= on an
+    oversized slice that returns =Err= *before* the =to_vec()=, and a
+    =vec![0u8; _]= of untouched zero pages. So the hash is where the time
+    goes. (That is read off the code, not timed in isolation; what is measured
+    is the 35.659 s the whole test took.) Its
+    own doc comment says exercising =max - 1= through =sha1= is "a cost this
+    crate declined to pay" -- and then the positive control pays it, for
+    coverage the free three-point sweep over =sha1_length_refusal= and the
+    FIPS vectors in the same module already provide.
+
+    At 35.659 s measured against a 60 s kill, the bound sits *inside* the
+    test's spread rather than above it. That is why it passes on a quiet host
+    and dies on a loaded one, and why it is not in the same class as the other
+    ten.
+
+*** Why a platform test was running under the parent's budget at all
+
+    =platform/= is a separate Cargo workspace, and the Justfile said so with a
+    conclusion attached: "=cargo nextest run --workspace= from here never runs
+    its tests". *It does.* Four parent members (=ah-cli=, =ah-rest-server=,
+    =ah-m0-hosted-cell-check=, =ah-m16-redteam-check=) depend on
+    =platform/crates/*= by relative path; those paths are inside the
+    workspace directory; and =workspace.exclude= is only ="PoC"=,
+    ="tests/agentharborfs-daemon-backstore-integration"=, ="vendor"=. Cargo
+    adopts such path dependencies as members automatically. A separate
+    =Cargo.lock= does not prevent it.
+
+    So =just test-rust-unit-shard= runs =cargo nextest run --workspace --lib=
+    over =ah-platform-api= with no =--manifest-path= and no =--config-file=.
+
+    The budget for that package *already exists and is measured*:
+    =.config/nextest-platform.toml= gives =package(ah-platform-api)=
+    =period = "300s", terminate-after = 2=, with both numbers justified there
+    against a transcript rather than an estimate. But =--config-file= REPLACES
+    nextest's discovery, so that file is read only by the =test-platform*=
+    recipes that name it. The unit shard reads =.config/nextest.toml=, where
+    the package matched no =slow-timeout= override and fell to the 30 s x 2
+    default.
+
+    *This is a config-coverage gap, not a wrong budget.* And the parent config
+    knew the packages were reachable all along: it already assigns
+    =package(ah-platform-api)='s =*_pg= integration binaries to the
+    =shared-pgcrypto-authority= group, twice, which is only meaningful if the
+    parent workspace can run them.
+
+*** What I changed, and what I deliberately did not
+
+    Changed, in this repository:
+
+    - =.config/nextest.toml=: one =[[profile.default.overrides]]= for
+      =package(=ah-platform-api) & kind(lib)= carrying
+      =period = "300s", terminate-after = 2=. *It invents no number* -- it is
+      the budget =nextest-platform.toml= already assigns this package, applied
+      to the invocation that cannot see that file. Scoped to =kind(lib)=
+      because that is all =--lib= runs, and because the platform config lists
+      the integration binaries' exceptions separately. Appended last, which is
+      safe under nextest's first-match-per-setting rule: the only earlier
+      mentions of the package set =test-group= on =binary(...)= integration
+      targets and cannot match a lib target.
+    - =Justfile=: the stale comment corrected, with the measurement and the
+      =exclude= list that explain why it was wrong.
+
+    *Not* changed: the test. Fixing the positive control belongs in the
+    =platform= submodule, and it is *not a regression of this promotion* --
+    platform =3357e19=, which added the line, is already an ancestor of
+    =dev='s submodule pointer =291e140=. The slow test is on =dev= today. A
+    submodule-side fix would also move the promotion's frozen cut, which the
+    spec forbids. Recorded for the operator as its own item instead.
+
+** Sequencing: this commit is held, on purpose
+
+   The change cannot take effect without a push, and a push cancels the
+   in-flight draw and re-runs all ten contexts. Pushing it *alone* would spend
+   a full fleet draw to go from 8 of 10 to 9 of 10, because
+   =Build package | x86_64-linux= is five-for-five failed and nothing in this
+   commit touches it. So the commit is held to be pushed *together with* the
+   =--cores= change at =scripts/nix-pkg-build.sh:337=, so that one draw can
+   reach 10 of 10. That decision is still the operator's.

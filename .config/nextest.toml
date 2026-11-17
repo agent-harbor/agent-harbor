@@ -2811,3 +2811,70 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_ni_m3_session_state_scenarios_end_to_end/)'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-platform-api`'s LIB tests run here, under this profile, and that was not
+# intended by either config.
+#
+# `platform/` is a separate Cargo workspace, which is why the Justfile used to
+# say `--workspace` from the parent "never runs its tests". It does. Several
+# parent members (`ah-cli`, `ah-rest-server`, `ah-m0-hosted-cell-check`,
+# `ah-m16-redteam-check`) depend on `platform/crates/*` by relative path, those
+# paths are inside this workspace's directory, and `workspace.exclude` is only
+# `["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]` — so
+# Cargo adopts them as members automatically. `just test-rust-unit-shard`
+# therefore runs `cargo nextest run --workspace --lib` over `ah-platform-api`
+# too, with no `--manifest-path` and no `--config-file`.
+#
+# The consequence is a config-coverage gap rather than a wrong budget. The
+# measured budget for this package exists already: `.config/nextest-platform.toml`
+# gives `package(ah-platform-api)` `period = "300s", terminate-after = 2`, with
+# its two numbers justified there against a transcript. But `--config-file`
+# REPLACES nextest's config discovery, so that file is read only by the
+# `test-platform*` recipes that name it. The unit shard reads this file, where
+# the package matched nothing and fell to `[profile.default]`'s 30 s x 2.
+#
+# What that killed, and why the bound was the thing that moved:
+#
+#   third_party::bridge::transport::tests::
+#     the_sha1_ceiling_is_asserted_at_the_bound_and_one_past_it
+#
+#   PASS    [ 35.659s]  run 43714181191, job 132820056346
+#   TIMEOUT [  60.124s] run 43884234831, job 133393318396  (attempt 1)
+#   TIMEOUT [  60.124s] run 43884234831, job 133704755256  (attempt 2)
+#
+# The test's positive control is `sha1(&oversized[..MAX_SHA1_MESSAGE_BYTES - 1])`,
+# so it hashes 512 MiB minus one byte through this crate's own scalar SHA-1,
+# after `sha1`'s `to_vec()` copies the same half gigabyte. By inspection of the
+# whole body — which is short enough for that to be exhaustive — every other
+# step is constant work: three calls to a `const fn`, one multiplication, one
+# `sha1` on an oversized slice that returns `Err` BEFORE the `to_vec()`, and a
+# `vec![0u8; _]` of untouched zero pages. So the hash is where the time goes.
+# It is a real cost rather than a hang, and 35.659 s against a 60 s kill means
+# the bound sits inside the test's spread instead of above it:
+# the identical 60.124 s on both timeouts is the bound being hit, not a duration
+# being measured.
+#
+# This override therefore invents no number. It applies the budget this package
+# already has to the invocation that cannot see the file carrying it, scoped to
+# `kind(lib)` because that is all `--lib` runs and because the platform config
+# lists the integration binaries' exceptions separately.
+#
+# One property worth knowing before worrying about it: nextest HARD-ERRORS on an
+# override whose `package(...)` matches nothing ("operator didn't match any
+# packages"), at config-parse time, failing the whole run. So naming a submodule
+# package here looks like it could break a checkout without `platform/`. It
+# cannot make that worse: measured against nextest 0.9.133 in a throwaway
+# workspace, the existing `package(ah-platform-api) & binary(/^(..._pg)$/)`
+# overrides above fail identically, so this file already requires the submodule
+# for ANY nextest run in this repository. This override adds no new dependency.
+#
+# The residual is in the test, not here: its own doc comment says exercising
+# `max - 1` through `sha1` is "a cost this crate declined to pay", and then the
+# positive control pays it, for coverage the free sweep over
+# `sha1_length_refusal` and the FIPS vectors in the same module already have.
+# That belongs in the submodule. It is not a regression of this promotion —
+# platform `3357e19`, which added the line, is already an ancestor of `dev`'s
+# submodule pointer `291e140`.
+filter = 'package(=ah-platform-api) & kind(lib)'
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
