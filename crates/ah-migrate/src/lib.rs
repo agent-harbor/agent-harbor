@@ -423,13 +423,27 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   (DELETE), each in the owning org's signed tenant transaction. The tokens
 ///   are inserted and deleted, never updated. Neither text key has a
 ///   sequence.
+/// * `chat_org_installs`: the chat-platform installs
+///   (External-Conversation-Routing.md "`chat_org_installs`"; migration
+///   `20261116000100_chat_org_installs_hosted_store`). The request-scoped
+///   `ChatOrgInstallStore` creates an install from an install callback
+///   (INSERT), reads an organization's installs (the install routes, the
+///   chat-install placement info) and stores new metadata or a revocation
+///   (UPDATE), each in the install's organization's signed tenant
+///   transaction. Nothing deletes an install (revocation sets `revoked_at`),
+///   so the request role gets no DELETE; its inserts draw the id from the
+///   owned `chat_org_installs_id_seq` through the column default, which needs
+///   only USAGE. The lookups that name no organization (a webhook's routing
+///   secret, a forge installation id, a Slack team or enterprise) are refused
+///   by the request-scoped store, so they need no authority here.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 19] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 20] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_org_installs", "SELECT, INSERT, UPDATE"),
     ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
@@ -2662,6 +2676,18 @@ async fn converge_session_delivery_policy(
                 converge_owned_sequence_acl(
                     transaction.as_mut(),
                     &format!("{schema}.\"fs_snapshots\""),
+                    "id",
+                    Some(("USAGE", request.as_str())),
+                )
+                .await?;
+                // `ChatOrgInstallStore::create` draws each id from the owned
+                // `chat_org_installs_id_seq` through the column default
+                // (nextval needs only USAGE) and reads the row back by its
+                // key, never through currval or lastval. The request role
+                // keeps exactly USAGE; every other grantee is stripped.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"chat_org_installs\""),
                     "id",
                     Some(("USAGE", request.as_str())),
                 )

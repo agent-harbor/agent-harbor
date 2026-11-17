@@ -48,7 +48,7 @@ pub struct InboxListArgs {
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
     /// permission_gate, login_request, approval_request, async_feedback,
-    /// browser_handoff
+    /// budget_approval_required, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
 }
@@ -74,8 +74,8 @@ fn parse_kind(value: &str) -> Result<ListKind, String> {
         .map_err(|_| {
             format!(
                 "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
-                 permission_gate, login_request, approval_request, async_feedback or \
-                 browser_handoff"
+                 permission_gate, login_request, approval_request, async_feedback, \
+                 budget_approval_required or browser_handoff"
             )
         })
 }
@@ -354,6 +354,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::LoginRequest => "login",
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
+        InboxItemKind::BudgetApprovalRequired => "budget approval",
     }
 }
 

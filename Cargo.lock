@@ -1081,13 +1081,12 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
- "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tracing",
  "url",
  "zeroize",
@@ -1382,10 +1381,12 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-active-proxy",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-approval-surface",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -2792,6 +2793,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-identifiers"
+version = "0.6.17"
+dependencies = [
+ "ah-identifiers",
+ "ahash",
+]
+
+[[package]]
 name = "ah-identity-provider"
 version = "0.6.17"
 dependencies = [
@@ -3634,6 +3643,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-identifiers",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
@@ -4848,11 +4858,15 @@ version = "0.6.17"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
+ "futures",
+ "libc",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.52.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
@@ -12875,6 +12889,7 @@ name = "llm-api-proxy"
 version = "0.6.17"
 dependencies = [
  "ah-account-limits",
+ "ah-active-proxy",
  "ah-agents",
  "ah-breakage-report",
  "ah-cmdtrace-allowlist",

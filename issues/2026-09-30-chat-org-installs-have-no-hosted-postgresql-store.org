@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-16
   :recorded: 2026-09-30
   :observed_in: agent-harbor @ 4996fce11
   :area: `ah-bot-manager` `ChatOrgInstallStore`; `GET /chat-installs/{id}/placement-info`
@@ -59,3 +60,35 @@
   =specs/Public-Telemetry-Badges.md= scopes forge confirmation to
   single-database deployments is pending with the operator (M3 Spec Changes);
   see =issues/2026-11-14-badge-forge-merge-confirmations-miss-requests-the-ledger-has-not-replayed-yet.org=.
+
+* Resolution (2026-11-16, Public-Telemetry-Badges M3)
+
+  The operator decided on 2026-11-15 (relayed by fm-mgr) to port
+  =chat_org_installs= to PostgreSQL within Public-Telemetry-Badges M3. Done
+  in the working tree on =origin/agents= =5176e8f358=:
+
+  - Migration =20261116000100_chat_org_installs_hosted_store= creates the
+    relation on PostgreSQL with the SQLite genesis columns, foreign key and
+    indexes (its SQLite twin changes nothing).
+  - It is class R of [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]]:
+    ah-migrate converges the forced tenant floor on =org_id=, request
+    SELECT/INSERT/UPDATE and USAGE alone on its id sequence
+    (=REQUEST_SIGNED_TENANT_TABLES=), and the real-hosted boot refuses drift
+    (=REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=).
+  - =ChatOrgInstallStore= rewrites its statements for the dialect and, built
+    with =for_database= on the real-hosted plane, runs every operation that
+    names an organization in its signed transaction. Placement-info resolves
+    the install with =get_in_org= in the caller's organization, so the
+    observed =500= is gone: =hosted_chat_org_installs_are_org_scoped_and_serve_placement_info=
+    (=crates/ah-rest-server/tests/hosted_boot_pg.rs=) answers 200 for the
+    owner's organization and 404 for another, through the served hosted
+    server.
+
+  Not resolved here, and recorded as an open decision instead
+  ([[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]] "Open
+  decisions"; M3 Spec Changes, =approval: pending=): the lookups that name no
+  organization (the chat webhook routes' resolution by URL secret, the GitHub
+  management events' by installation id, Slack's by team) are refused by the
+  hosted store, because the class rules admit no lookup by a token alone. So
+  on the real-hosted plane the chat webhook routes, and the forge merge
+  confirmation riding on the GitHub and GitLab ones, still resolve no install.

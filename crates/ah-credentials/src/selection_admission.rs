@@ -237,8 +237,10 @@ pub struct AdmittedSelection {
     /// Set when a slot could not be placed because nothing passed and the
     /// launch waits; the slots after it are not placed either.
     pub deferred: Option<AdmissionWait>,
-    /// The accounts the gate denied for the first slot, with their load:
-    /// never placed on except by an override (`MAS-INV2`).
+    /// The accounts the gate denied for the first slot, with their load,
+    /// including those also at their concurrency bound (manager decision
+    /// 2026-11-16): never placed on except by an override, and never by a
+    /// caller's fallback (`MAS-INV2`).
     pub denied: Vec<(String, f64)>,
     /// The closed-state row of every account the gate decided on, as it
     /// stands after the call (`None`: open). The caller stores them.

@@ -81,10 +81,17 @@ manager's **draft answer** is shown on the item once it exists
 | Login request                | stopped or degraded        | yes           |
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
+| Budget approval required     | paused by budget           | yes           |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
-prefix with every request. The cache-warmth boost below therefore applies to the
-first five kinds only. The recency boost applies to the same five.
+prefix with every request. The cache-warmth boost below therefore applies to every
+kind but the async feedback request. The recency boost applies to the same kinds.
+
+A budget approval is a session (or every session of a campaign, or of a higher
+scope) that a hard spend circuit-breaker paused
+([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) § "Smart Inbox Escalation
+& Notification Routing"). Its item is `high`, or `urgent` when one of its sessions
+is, and it says how long the prompt cache stays warm.
 
 An approval request is an irreversible outward step an agent prepared and waits
 to take (`Interactive-Login-Requests.md`, APR-AREQ1). Its item shows what will

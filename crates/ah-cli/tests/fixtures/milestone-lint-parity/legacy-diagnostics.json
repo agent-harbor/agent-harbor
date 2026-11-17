@@ -93,22 +93,22 @@
         "message": "Duplicate test name: test_duplicate"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 50,
         "message": "Invalid status 'maybe' for test 'test_duplicate', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 53,
         "message": "Verification entry missing test_name"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 55,
         "message": "Verification entry 'test_missing_description' missing description"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 57,
         "message": "Verification entry 'test_empty_guard' has empty vacuity_guard property"
       }
@@ -214,22 +214,22 @@
         "message": "Duplicate test name: test_duplicate"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 50,
         "message": "Invalid status 'maybe' for test 'test_duplicate', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 53,
         "message": "Verification entry missing test_name"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 55,
         "message": "Verification entry 'test_missing_description' missing description"
       },
       {
-        "rule_id": null,
+        "rule_id": "verification.entry",
         "line": 57,
         "message": "Verification entry 'test_empty_guard' has empty vacuity_guard property"
       }

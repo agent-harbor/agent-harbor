@@ -2532,6 +2532,36 @@ impl AccessPointArgs {
     }
 
     async fn open_fleet_database(&self) -> Result<Option<Arc<Database>>> {
+        // Single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`): the fleet
+        // service's durable state (`executor_gateways`, `issued_svids`, ...)
+        // shares the hub's own database, as it shares `--db-path`'s file on the
+        // SQLite hub, so one database holds the hub's state whichever backend
+        // it is. The shared fleet-gateway URL is a different database for a
+        // different deployment; the two are not combined.
+        let hub_database = crate::daemon::hub_database::HubDatabase::from_process_env(
+            self.db_path.clone().unwrap_or_else(ah_server::recorder::default_daemon_db_path),
+        )
+        .context("resolving the hub database")?;
+        if hub_database.is_single_owner_postgres() {
+            if self.db_url.is_some() {
+                bail!(
+                    "--db-url (the shared fleet-gateway database) cannot be combined with {} \
+                     (the hub's own PostgreSQL database)",
+                    crate::daemon::hub_database::HUB_POSTGRES_URL_ENV
+                );
+            }
+            let db = hub_database.open().await.with_context(|| {
+                format!(
+                    "open the hub's single-owner PostgreSQL database {}",
+                    hub_database.redacted_url()
+                )
+            })?;
+            info!(
+                database = %hub_database.redacted_url(),
+                "Fleet state shares the hub's single-owner PostgreSQL database"
+            );
+            return Ok(Some(Arc::new(db)));
+        }
         match (&self.db_url, &self.db_path) {
             (Some(url), None) => {
                 let db = Database::connect_existing_postgres(url, &PoolConfig::default())

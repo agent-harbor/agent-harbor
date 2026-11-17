@@ -1,0 +1,135 @@
+#+TITLE: A dangling `LLM_API_PROXY_BIN` pre-empts the resolver that would have built the binary, so `test-rust-package-focused` cannot run any `acp-client-runs-scenario` test that needs the proxy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ a2a0667a6d7
+  :area: `scripts/rust-test-binary-env.sh`; `tests/e2e-tests/acp-client-runs-scenario/src/workspace_binaries.rs`
+  :END:
+
+* Observed
+
+  `just test-rust-package-focused acp-client-runs-scenario test_safety_prompt_catalogue_probe`
+  dies in **0.022s**, before the test does any work, at
+  `tests/claude_safety_prompt_catalogue.rs:857`:
+
+  ```text
+  LLM_API_PROXY_BIN points to a missing or non-executable binary:
+    <target>/debug/llm-api-proxy
+  ```
+
+  Reproduced twice independently, on two hosts, on cold and warm target
+  directories: once on a cold clone, and once here where
+  `/home/zahary/.cache/ah/cargo-target/da79f0fade0122b5` was warm from a full
+  `acp-client-runs-scenario` build (128 test binaries) and yet held **neither**
+  `debug/llm-api-proxy` nor `debug/sbx-helper`.
+
+* Cause
+
+  Two pieces that are each defensible alone and wrong together.
+
+  1. `scripts/rust-test-binary-env.sh:86` exports
+     `LLM_API_PROXY_BIN=${target_debug}/llm-api-proxy` **unconditionally**, with
+     no check that the file exists. It `exec env`s every Rust test invocation in
+     the repo (27 call sites reach it through `run-test-suite.sh`), so the
+     variable is always set, pointing at a path that may or may not be there.
+
+  2. `workspace_binaries::resolve_or_build_binary` consults
+     `explicit_binary_path` FIRST, and that function treats a set-but-dangling
+     variable as a hard error:
+
+     ```rust
+     anyhow::ensure!(
+         is_executable_file(&path),
+         "{env_var} points to a missing or non-executable binary: {}",
+         path.display()
+     );
+     ```
+
+     So it never reaches the branch twelve lines below, which exists precisely
+     for this and would have built the binary in seconds:
+
+     ```rust
+     if let Some(spec) = workspace_binary_spec(name) {
+         build_workspace_binary(spec)?;
+     ```
+
+  `just test-rust-package` works only because `CARGO_BUILD_LLM_API_PROXY` is in
+  `build-rust-test-binaries`, so the file exists by the time the variable is
+  read. `test-rust-package-focused` deliberately skips that pre-build — which is
+  the whole point of the focused recipe — and the nextest setup script that
+  could cover the gap does not: `build-workspace-bin-llm-api-proxy`'s filters in
+  `.config/nextest.toml` name `package(=ah-cli) & binary(=live_anti_halting_record)`
+  and seven `ah-command-trace-e2e-tests` binaries, and **no**
+  `acp-client-runs-scenario` binary at all.
+
+* Why this is worth fixing rather than documenting
+
+  It makes a documented recipe unusable for a whole package. AGENTS.md presents
+  `test-rust-package-focused <crate> <filter>` as "the normal case while
+  iterating or reviewing"; for `acp-client-runs-scenario` it cannot run any of
+  the **~30** test binaries that reference `llm-api-proxy`, and it fails with a
+  message that points at the symptom (a missing file) rather than the cause (a
+  variable set to a path nobody populated).
+
+  It also silently rotted recorded evidence. M-S4's verification entry for
+  `e2e_claude_safety_prompts_layered_contained_cases` recorded
+  `cargo nextest run -p acp-client-runs-scenario --profile single ...` as its
+  command. That form skips the pre-build too, so it only ever worked because an
+  earlier full build had left `debug/llm-api-proxy` behind. A reader following
+  that citation on a clean target hits this 0.022s failure and concludes the
+  measurement does not reproduce. Those commands have been corrected in the
+  milestones file; this issue is the underlying defect.
+
+* Blast radius is wider than the two milestone entries
+
+  Observed in the same `--lib` run, under `test-rust-package-focused`: six lib
+  unit tests of `acp-client-runs-scenario` fail, and every one of them spawns a
+  proxy or a REST server.
+
+  ```text
+  native_tui_harness::tests::claude_state_failure_rolls_back_direct_and_recorder_initialization
+  native_tui_harness::tests::cleanup_continues_after_watcher_error_and_clears_all_state
+  native_tui_harness::tests::codex_initialization_error_rolls_back_proxy_and_process_state
+  native_tui_harness::tests::default_internal_proxy_publishes_child_bound_port_before_agent_configuration
+  native_tui_harness::tests::ink_runtime_liveness_includes_local_provider_proxy
+  rest_task_harness::tests::test_rest_server_spawning
+  ```
+
+  That pattern is **consistent with** this defect rather than proven to be it:
+  no dedicated non-focused re-run was spent confirming the cause, so the six are
+  recorded as a lead for whoever fixes this, not as a measurement. They are in
+  code the change that found them does not touch, and the 118 other lib tests in
+  the same run passed.
+
+* Candidate fixes, neither taken here
+
+  Both touch infrastructure shared by every Rust test in the repo, so neither is
+  the strictly-additive one-liner it first looks like, and both deserve the
+  minimized regression test AGENTS.md asks for before a fix.
+
+  1. **Guard the export.** Only set `LLM_API_PROXY_BIN` in
+     `rust-test-binary-env.sh` when the file exists. Smallest diff, but it
+     changes the environment of all 27 call sites, and some test may rely on the
+     hard failure to catch a *stale* binary — the footgun
+     `resolve_or_build_binary`'s own comment says it cares about.
+
+  2. **Let the resolver self-heal.** In `explicit_binary_path`, when the name is
+     a workspace-owned binary (`workspace_binary_spec(name).is_some()`), fall
+     through to the build instead of failing. This is the narrower change in
+     behaviour and arguably what the resolver already intends, since it rebuilds
+     workspace binaries unconditionally anyway; but it does weaken a deliberate
+     guard, so the guard should be kept for binaries the resolver cannot build.
+
+  Widening `build-workspace-bin-llm-api-proxy`'s filter is a third option and
+  the weakest: it treats the symptom by making the file exist, and would have to
+  enumerate ~30 binaries (or the whole package, which would run the pre-build
+  for the ~98 binaries that do not need it).
+
+* Suggested regression test
+
+  With `LLM_API_PROXY_BIN` set to a path that does not exist and
+  `<target>/debug/llm-api-proxy` absent, `resolve_or_build_binary("llm-api-proxy")`
+  must return a usable binary rather than an error. That is one unit test over
+  the resolver and it fails today.

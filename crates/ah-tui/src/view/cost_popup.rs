@@ -1,21 +1,23 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Drawing the cost popup (`specs/Session-Viewer-Status-Bar.md` § Cost
-//! popup): an `ah-mux-ah` overlay expanding upward from the cost segment
-//! (§ Popups), with the **Show real cost** checkbox on its first row, so it
-//! stays reachable however short the screen, then the rows of
+//! The cost popup's content (`specs/Session-Viewer-Status-Bar.md` § Cost
+//! popup), which the shared status-row popup draws (SVSB-AREQ11): the
+//! **Show real cost** checkbox on its first row, so it is in view when the
+//! popup opens however short the screen, then the rows of
 //! [`CostPopupViewModel`] and the spending rate's 1-minute history as a
 //! sparkline.
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Sparkline};
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
+use crate::view::status_popup::{
+    ContentKey, PopupAction, PopupBody, PopupContent, PopupRow, RowWidget, StatusPopup,
+    StatusPopupKind,
+};
 use crate::view_model::context_breakdown::{BreakdownRow, BreakdownRowKind};
 use crate::view_model::cost_popup::CostPopupViewModel;
 
@@ -24,16 +26,6 @@ const POPUP_WIDTH: u16 = 56;
 
 /// The checkbox's label.
 pub const SHOW_REAL_COST_LABEL: &str = "Show real cost";
-
-/// Where the popup was drawn, for the caller's click handling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CostPopupRects {
-    /// The whole popup (a click outside it closes it).
-    pub popup: Rect,
-    /// The checkbox row (a click on it toggles it); `None` when the popup is
-    /// too small to draw it.
-    pub checkbox: Option<Rect>,
-}
 
 fn row_line(row: BreakdownRow, width: usize, theme: &Theme) -> Line<'static> {
     match row.kind {
@@ -60,94 +52,67 @@ fn row_line(row: BreakdownRow, width: usize, theme: &Theme) -> Line<'static> {
     }
 }
 
-/// The popup's lines `width` columns wide, the sparkline's place marked by
-/// its index: (lines, the line the sparkline takes).
-fn popup_lines(
-    model: &CostPopupViewModel,
-    width: usize,
-    theme: &Theme,
-) -> (Vec<Line<'static>>, usize) {
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            if model.show_real { "[x] " } else { "[ ] " },
-            Style::default().fg(theme.accent),
-        ),
-        Span::styled(SHOW_REAL_COST_LABEL, Style::default().fg(theme.text)),
-    ])];
-    lines.extend(model.rows.iter().cloned().map(|row| row_line(row, width, theme)));
-    lines.push(Line::from(Span::styled(
-        "Rate over the session, per minute",
-        Style::default().fg(theme.muted),
-    )));
-    let sparkline_at = lines.len();
-    // The sparkline's own row, drawn over this blank line.
-    lines.push(Line::default());
-    lines.extend(model.rows_after_history.iter().cloned().map(|row| row_line(row, width, theme)));
-    (lines, sparkline_at)
+/// The cost popup's title in the popup's top border.
+pub const COST_POPUP_TITLE: &str = "Session cost";
+
+/// The cost popup's own keys besides the shared popup's: `Space` and `Enter`
+/// toggle **Show real cost** wherever the popup is scrolled to.
+pub const COST_POPUP_KEYS: &[ContentKey] = &[
+    ContentKey {
+        code: KeyCode::Char(' '),
+        action: PopupAction::ToggleRealCost,
+    },
+    ContentKey {
+        code: KeyCode::Enter,
+        action: PopupAction::ToggleRealCost,
+    },
+];
+
+/// The cost popup as a status-row popup (SVSB-AREQ11), anchored to the
+/// `anchor_index`-th of its segments (0: the cost, 1: the spending rate).
+pub fn cost_popup_at(anchor_index: usize) -> StatusPopup {
+    StatusPopup::open_at(StatusPopupKind::Cost, COST_POPUP_KEYS, anchor_index)
 }
 
-/// Draw the cost popup expanding upward from `anchor` (the cells of the cost
-/// segment; `None` anchors it at the bottom-left of `area`), and return where
-/// it and its checkbox are.
-pub fn render_cost_popup(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    anchor: Option<Rect>,
+/// The cost popup's content on a screen `screen_width` columns wide: the
+/// checkbox first (a click on it toggles it), then the rows of
+/// [`CostPopupViewModel`], the spending rate's 1-minute history as a
+/// sparkline over its own row, then the rows after it. The shared
+/// status-row popup draws it ([`crate::view::status_popup`]).
+pub fn cost_popup_content(
     model: &CostPopupViewModel,
+    screen_width: u16,
     theme: &Theme,
-) -> CostPopupRects {
-    let width = POPUP_WIDTH.min(area.width);
-    let inner_width = usize::from(width.saturating_sub(4));
-    let (lines, sparkline_at) = popup_lines(model, inner_width, theme);
-    // The popup ends on the row above its segment's.
-    let bottom = anchor.map_or(area.y + area.height.saturating_sub(1), |a| a.y).max(area.y);
-    let height = (lines.len() as u16 + 2).min(bottom - area.y);
-    let left = anchor.map_or(area.x, |a| a.x).max(area.x);
-    let rect = Rect {
-        x: left.min((area.x + area.width).saturating_sub(width)),
-        y: bottom - height,
-        width,
-        height,
-    };
-    let spec = ah_mux_ah::overlay::OverlayBoxSpec {
-        border_style: Some(Style::default().fg(theme.accent)),
-        background: Style::default().bg(theme.bg).fg(theme.text),
-        title: Some(Line::from(" Session cost ")),
-        fill_background: true,
-        ..ah_mux_ah::overlay::OverlayBoxSpec::new(rect)
-    };
-    let inner = ah_mux_ah::overlay::render_overlay_box(&spec, frame.buffer_mut());
-    let mut checkbox = None;
-    if inner.width > 2 && inner.height > 0 {
-        let body = Rect {
-            x: inner.x + 1,
-            width: inner.width - 2,
-            ..inner
-        };
-        frame.render_widget(Paragraph::new(lines), body);
-        checkbox = Some(Rect { height: 1, ..body });
-        if let Ok(offset) = u16::try_from(sparkline_at) {
-            if offset < body.height {
-                let room = usize::from(body.width);
-                let tail = &model.history[model.history.len().saturating_sub(room)..];
-                // Cents per hour: the sparkline scales to its maximum.
-                let data: Vec<u64> =
-                    tail.iter().map(|rate| (rate * 100.0).round() as u64).collect();
-                frame.render_widget(
-                    Sparkline::default()
-                        .data(&data)
-                        .style(Style::default().fg(theme.accent).bg(theme.bg)),
-                    Rect {
-                        y: body.y + offset,
-                        height: 1,
-                        ..body
-                    },
-                );
-            }
-        }
-    }
-    CostPopupRects {
-        popup: rect,
-        checkbox,
+) -> PopupContent {
+    let width = PopupContent::row_width_on(POPUP_WIDTH, screen_width);
+    let mut rows = vec![PopupRow {
+        line: Line::from(vec![
+            Span::styled(
+                if model.show_real { "[x] " } else { "[ ] " },
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(SHOW_REAL_COST_LABEL, Style::default().fg(theme.text)),
+        ]),
+        widget: None,
+        target: Some(PopupAction::ToggleRealCost),
+    }];
+    let text = |row: BreakdownRow| PopupRow::text(row_line(row, width, theme));
+    rows.extend(model.rows.iter().cloned().map(text));
+    rows.push(PopupRow::text(Line::from(Span::styled(
+        "Rate over the session, per minute",
+        Style::default().fg(theme.muted),
+    ))));
+    // Cents per hour: the sparkline scales to its maximum.
+    let history = model.history.iter().map(|rate| (rate * 100.0).round() as u64).collect();
+    rows.push(PopupRow {
+        line: Line::default(),
+        widget: Some(RowWidget::Sparkline(history)),
+        target: None,
+    });
+    rows.extend(model.rows_after_history.iter().cloned().map(text));
+    PopupContent {
+        title: COST_POPUP_TITLE.to_string(),
+        width: POPUP_WIDTH,
+        body: PopupBody::Rows(rows),
     }
 }

@@ -1,0 +1,63 @@
+#+TITLE: The release dry run's Linux packages and Windows x64 jobs ran past their 18-hour limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: release dry run https://github.com/agent-harbor/agent-harbor/actions/runs/43771904139, dispatched on =agents= at 0b96a40d536; jobs "Build Linux packages" (132989541385, runner gpu-server-001-agent-harbor-002) and "Build Windows installers (x64)" (132989541346, GARM runner garm-zxtnoqzlbc6k)
+  :area: =.github/workflows/release.yml= (=build-linux=, =timeout-minutes: 1080=; the Windows Electron job, =timeout-minutes: 1080=)
+  :END:
+
+* Observed
+
+  Both jobs were cancelled at their 18-hour =timeout-minutes=
+  (2026-11-16T16:55Z) with every earlier step green, so the run produced no
+  Linux packages, no Docker amd64 image and no Windows installers. Neither
+  log shows an error before the cancellation.
+
+  Step durations, against the three earlier dry runs that completed
+  (42434308640 on 2026-11-08, 42074316354 on 2026-11-05, 39737446693 on
+  2026-10-22):
+
+  | Job / step                                         | 43771904139     | Earlier runs   |
+  |----------------------------------------------------+-----------------+----------------|
+  | Linux: Build Electron Linux app (x64)              | 6 h 49 m        | 2.4 h to 3.5 h |
+  | Linux: Build lightweight agent-harbor-fs .deb      | 4 h 36 m        | 1.4 h to 2.6 h |
+  | Linux: Build Nix bundler agent-harbor .deb         | > 4 h 50 m (cancelled, no output) | 1.8 h to 3.6 h |
+  | Windows: Set up the Reprobuild dev environment     | 1 h 27 m        |                |
+  | Windows: Build Windows Electron installers (NSIS + MSI) | > 15 h 10 m (cancelled) | 5.7 h, 10.2 h |
+
+  In the Windows step, =just build-cli-windows-x64= compiled =ah-tui= for
+  1 h 16 m, the =ah-cli= library for 2 h 40 m (10:42 → 13:22 UTC) and was
+  still compiling the =ah-cli= binary 3 h 32 m later when the job was
+  cancelled (=recipe `build-cli-windows-x64` failed … with exit code
+  -1073741510=, i.e. STATUS_CONTROL_C_EXIT from the cancellation).
+
+* What is known
+
+  - The release profile (=[profile.release]= in =Cargo.toml=, thin LTO) has
+    not changed since the 2026-11-08 run; =agents= has gained about 1,670
+    commits since then.
+  - The slowdown is on two different hosts (a bare-metal Linux runner and a
+    GARM Windows VM) in the same run, roughly a factor of two on every
+    heavy step, which points either at host contention during the run or at
+    growth of what is compiled, not at one step.
+  - This run could not tell those apart: the logs have no per-step CPU or
+    memory data.
+
+* Expected
+
+  A release dry run on =agents= completes inside the jobs' limits, as the
+  earlier ones did. [[file:../specs/Packaging.md][Packaging.md]] relies on the release dry run as the
+  verification of every platform's package, and BPP-M2h, M2i, M2k and M2l
+  each need one to finish.
+
+* Next step
+
+  The next dry run (needed for BPP-M2i deliverable 6, BPP-M2k and the
+  Docker amd64 check of BPP-M2h/M2l) is the discriminator: if it completes
+  in the earlier times, this was host contention and the issue closes with
+  that evidence; if it runs as long again, the build time itself has
+  regressed and needs bisecting (compile times of =ah-cli= at 0b96a40d536
+  vs the 2026-11-08 commit on the same host). Raising =timeout-minutes= is
+  not a fix for either case.

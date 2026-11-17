@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-16
   :recorded: 2026-11-13
   :observed_in: the x64 AppImage 0.6.17 built from bg-packaging (sha256 0571bc81b699839f979bbc1924f1f7c2b07db5acf8960f7bc6978559d1246930), whose runtime is electron-builder's AppImageKit type-2 runtime with Ubuntu 24.04's libfuse2t64 2.9.9 and fuse3 3.14 (fusermount); just test-linux-appimage-runtime-incus in an unprivileged Incus container
   :area: the AppImage runtime (electron-builder's), at logout; the Background Process unit's control group
@@ -269,3 +270,18 @@
   observations in .result/test-logs/appimage-runtime-incus-uab3031p/evidence/evidence.json
   and its 99-final/journal.txt, copied to the BPP-M2i scratchpad
   (bpp-m2i-incus/run3).
+
+* Resolution (2026-11-16)
+
+  Resolved by design D (57fcf2dfbc3) with the runtime of
+  agent-harbor/type2-runtime 54e022d9a6a5 (the teardown fix and the
+  extract-and-run cleanup fix, BPP-M2i deliverable 7). The full Incus run on
+  the x64 image sha256 21a2ad30... passed all 370 checks with no dead FUSE
+  mount in any step: 4 =loginctl terminate-user= logouts, the session
+  logouts, 3 =systemctl --user stop= and 3
+  =systemctl --user kill --kill-whom=all --signal=SIGTERM= rounds included
+  (.result/test-logs/appimage-runtime-incus-75zcnnzy). The runtime teardown
+  test on that runtime: 0 dead mounts in 200 rounds of each kind, control 11,
+  194 and 1. Upstream's runtime keeps the race until the teardown PR (bundle
+  upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/)
+  is merged and released.

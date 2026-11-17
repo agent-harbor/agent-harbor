@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1481,6 +1482,44 @@ class RemoteMovedTests(PushGateFixture, unittest.TestCase):
         status, output = self.check(PRE_COMMIT_FROM_REF=tip)
         self.assertEqual(status, 1, output)
         self.assertIn(f"is at {tip[:12]}, a commit this clone had not fetched", output)
+
+    # -- the landing queue's hold (agents-landing-queue.md §3.9) ---------------
+
+    def hold(self, started: float, expires: float, instance: str = "gate-host") -> str:
+        """Puts a landing-queue hold on the remote, as the queue does, and returns its ref."""
+
+        ref = f"refs/landing/hold/{instance}/{int(started)}-{int(expires)}"
+        self.git(self.remote, "update-ref", ref, "refs/heads/agents")
+        return ref
+
+    def test_a_live_hold_fails_a_direct_push_to_agents_before_the_lint(self) -> None:
+        now = time.time()
+        self.hold(now - 60, now + 120)
+        self.commit_ours()
+        status, output, _ = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("the landing queue is landing on agents; retry in 29 min", output)
+        self.assertNotLinted(output)
+
+    def test_an_expired_hold_or_one_past_its_cap_does_not_stop_a_push(self) -> None:
+        now = time.time()
+        self.hold(now - 600, now - 300, instance="dead")  # no heartbeat for 5 min: the queue died
+        self.hold(now - 31 * 60, now + 120, instance="capped")  # renewed, but past 30 min
+        self.commit_ours()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("clippy passed", output)
+
+    def test_a_hold_stops_only_pushes_to_agents_and_never_its_holder(self) -> None:
+        now = time.time()
+        self.hold(now - 60, now + 120, instance="gate-host")
+        self.commit_ours()
+        status, output, _ = self.push(extra_env={"AH_LANDING_HOLD_INSTANCE": "gate-host"})
+        self.assertEqual(status, 0, output)
+        self.assertIn("clippy passed", output)
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    5\n}\n"}, "more")
+        status, output, _ = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
 
     def test_an_unreachable_remote_does_not_fail_the_push(self) -> None:
         self.commit_ours()

@@ -60,6 +60,13 @@ The system supports two deployment modes configured via `deployment_mode` settin
 | `single_user`  | SQLite      | None required  | Always tenant zero |
 | `multi_tenant` | PostgreSQL  | JWT required   | From JWT claims    |
 
+_Amended 2026-11-15:_ "Default For" is only the default inferred from the database URL
+(`DeploymentMode::from_database_url`), and that inference is unchanged. The OSS fleet hub may
+explicitly select `single_user` semantics **on PostgreSQL** (the single-owner PostgreSQL mode,
+`AH_HUB_POSTGRES_URL`; [One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md) § Database
+Profile Selection): one owner principal, API-key authentication, no JWT tenancy, no row-level
+security. A PostgreSQL URL alone never selects it.
+
 **Safety Guardrail:** In single-user mode, unauthenticated requests are _always_
 assigned to tenant zero (`00000000-0000-0000-0000-000000000000`). There is no way
 to access other tenants without JWT authentication. This ensures that even if
