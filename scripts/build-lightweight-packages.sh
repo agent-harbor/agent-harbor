@@ -173,6 +173,13 @@ collect_binaries() {
   llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --out-link "${staging_dir}/.gcroots/llm-api-proxy-portable")
   cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
+  # oq, the Org query/schema CLI the TypeScript plan readers run, at the
+  # revision Cargo.lock pins for oq-core (static musl). It ships beside `ah`,
+  # which names it in AH_OQ_BIN for the processes it starts.
+  local oq_portable
+  oq_portable=$(nix build .#oq-portable --print-out-paths --out-link "${staging_dir}/.gcroots/oq-portable")
+  cp "${oq_portable}/bin/oq" "${staging_dir}/bin/"
+
   # AI coding tools
   local ai_tools_portable
   ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ai-coding-agents-portable")

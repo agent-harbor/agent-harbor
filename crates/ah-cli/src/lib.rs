@@ -41,6 +41,7 @@ pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod browser_session;
 pub mod bundle;
+pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;

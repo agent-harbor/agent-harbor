@@ -187,6 +187,14 @@ contents:
     file_info:
       mode: 0755
 
+  # oq (Org query/schema CLI) beside `ah`, which names it in AH_OQ_BIN for
+  # the processes it starts; no /usr/bin launcher, so it never shadows an oq
+  # the system provides.
+  - src: ${BINDIR}/oq
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq
+    file_info:
+      mode: 0755
+
   - src: ${BINDIR}/agentharborfs-fuse
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
     file_info:
