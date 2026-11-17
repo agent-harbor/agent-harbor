@@ -164,6 +164,43 @@ working directory set to the workspace. The keys follow the standard precedence
 former left pane, is read as a deprecated alias of `workspace-tools.terminal` and reported
 as such by `ah config`.
 
+<a id="home-the-conversation-layout"></a>
+
+### Home: the Conversation Layout
+
+☐ Proposed (operator, 2026-11-18: "So far, I'm describing the WebUI, but the TUI
+can have a similar organization as well."). The TUI mirrors the WebUI's home
+([WebUI-PRD.md → Home: the Conversation Page](WebUI-PRD.md#home-the-conversation-page),
+`WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
+section says only where the TUI differs.
+
+- **Opens on a new conversation.** `ah tui` opens on the conversation layout:
+  the tree pane on the left (the tree of live work of
+  [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
+  with Manager conversations at the top as
+  [R13](TUI-Dashboard-MVP.md#r13-conversations-and-initiatives-head-the-tree--proposed-2026-11-18)
+  orders it), the Manager conversation in the Agent Activity view in the
+  centre, and the changes pane on the right. The card grid of
+  [Simplified Task-Centric Layout](#simplified-task-centric-layout) is the tree
+  pane's full-screen mode (`keys:toggle-sidebar-fullscreen`).
+- **Narrow terminals.** Below 120 columns the tree and changes panes are
+  overlays over the conversation instead of columns: the tree through its
+  full-screen mode (`F8`), the changes pane through `keys:toggle-changes-pane`
+  (`F9`); below 80 columns only one pane shows at a time.
+- **Input.** The input is the Task Entry component in its conversation layout
+  ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
+  no repository, branch or agent chips; `≡ OPTIONS` (or
+  `keys:show-launch-options`) opens the [Advanced Task Launch Options
+  Modal](#advanced-task-launch-options-modal) with its **Send to** choice, and
+  the router runs as in the WebUI.
+- **Actions are keys.** Approve, reword and reject a proposed AREQ, and settle a
+  conversation, are keys in the changes pane and the tree
+  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
+  and AREQs** group); reword opens the AREQ's text in the Task Entry text area,
+  and the configured editor on `Ctrl+X Ctrl+E`.
+- **No terminal emulator inside a pane.** A session's live TUI opens in its own
+  multiplexer window, as today; the centre pane shows the Activity view only.
+
 ### Simplified Task-Centric Layout
 
 The dashboard screen has the following elements:

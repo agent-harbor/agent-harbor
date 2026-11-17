@@ -159,6 +159,20 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
   session TUI's navigation order
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
 
+### R13: Conversations and initiatives head the tree (☐ proposed 2026-11-18)
+
+- The tree of R12 is ordered as the WebUI's home tree
+  ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)):
+  Manager conversations first (active, then settled and dimmed), then active
+  initiatives, each with one progress gauge per milestones campaign
+  (`▰▰▰▱▱ 3/5`), expandable down to sessions and sub-agents as R12 shows them.
+- The tree is the left pane of the TUI's home
+  ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); the card grid
+  of R1 and the managers row of R11 are its full-screen mode
+  (`keys:toggle-sidebar-fullscreen`).
+- Enter on a conversation opens it in the centre pane; `s` settles or reopens it
+  (`keys:settle-conversation`).
+
 ## Verification
 
 See `TUI-Dashboard-UX.plan.org` for concrete, greppable tests and their passing/failing

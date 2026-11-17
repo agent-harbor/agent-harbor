@@ -242,6 +242,19 @@ when the sidebar opens (never pushed): the same content as the status bar's
 `N% ctx` popup, with its files and their line ranges replacing that grouping
 once the answer arrives.
 
+### Changes Pane
+
+☐ Proposed (operator, 2026-11-18). In a Manager conversation and in a branch
+session, `keys:toggle-changes-pane` (`F9`) shows the changes sidebar on the
+right, as the WebUI's
+([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)
+own its content): the "Needs you" strip, then the AREQs, Spec Changes, Tests,
+Implementation Details and Code categories as tabs (`Tab` / `Shift+Tab`), in the
+scope of the session. On the AREQs tab, `A` approves the selected proposed AREQ,
+`R` rewords it in the Task Entry text area and `X` rejects it; `g` cycles the
+grouping (per milestone, per commit) in a branch session. The pane and the
+Context Sidebar (`F2`) share the right column; opening one closes the other.
+
 ### Real-Time Behavior
 
 - Cards slide in from the bottom.
