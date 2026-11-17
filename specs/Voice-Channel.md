@@ -355,6 +355,28 @@ They do not speak to the user directly unless the live responder explicitly
 forwards a finding. Each assistant receives a narrow objective, tool permissions,
 deadline, and reporting cadence.
 
+Each assistant's first prompt carries the workspace facts a spoken question
+most often needs, gathered before the question: at least the workspace's
+repositories and the branch each is on. In the voice prototypes this took a
+workspace question from a median of 29.3 s ("which branch is the platform
+repo on") and 33.7 s ("which repositories are in this workspace") to 2.6 s
+and 3.8 s: one model request and no tool call, where without the facts the
+agent made 2-15 model requests and 2-23 tool calls.
+
+A finding is delivered to the user as soon as the user is not speaking. It
+must not wait long behind a reply that only holds the turn: a holding reply
+is limited to one short sentence, so the finding follows it quickly and
+nothing is cut off (decided 2026-11-17 by Zahary Karadjov). In the
+prototypes, with pre-fetched facts, findings were ready 2.3-3.9 s after the
+end of speech and heard 4.7-19.9 s after it, because they waited for the
+talker's own reply to end.
+
+Assistants run as agent sessions that Agent Harbor starts through its ACP
+server, with the same account selection as any other session
+([ACP.md](ACP.md), "Credentials").
+
+_From the voice prototypes' findings (SP4 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
 Assistant responsibilities:
 
 - Maintain or update a call-specific to-do/context file through existing Context
