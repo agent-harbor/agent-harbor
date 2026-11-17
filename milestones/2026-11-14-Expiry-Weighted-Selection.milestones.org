@@ -1324,6 +1324,37 @@
         - =cargo fmt -p ah-credentials -p llm-api-proxy -p ah-cli -- --check=: exit 0.
           =cargo clippy --locked -p ah-credentials -p llm-api-proxy -p ah-cli --all-targets
           --all-features -- -D warnings=: exit 0.
+    - 2026-11-17, interim cap (implementation agent, EWS8 step 3; =OD-40=, decided by the
+      operator 2026-11-17). *X14 rerun with an account that has no binding window at the
+      configured cap* (25, in place of 2: a fresh weekly reading and no window of 24 h or less;
+      an account with no reading, or only a stale weekly reading, keeps 2; EWS8 Notes of
+      2026-11-17, step 3). No threshold changed. Grid
+      (=test_x14_grid_reports_the_measures_for_each_target_and_time_constant=, passing, 152.9 s;
+      nixos-ci-bare-002, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=):
+      | run (fleet configuration: admission, cap 25) | (a)   | (b) windows | FM-23 | (c)           | (d)   |
+      |----------------------------------------------+-------+-------------+-------+---------------+-------|
+      | boost neutral                                | 0.054 | 13          | 3.617 | 0.000 (0/758) | 0.979 |
+      | N 1 d, τ 0.5 d                               | 0.209 | 2           | 1.595 | 0.003 (1/394) | 3.595 |
+      | N 1 d, τ 1 d                                 | 0.249 | 3           | 3.105 | 0.004 (1/232) | 1.973 |
+      | N 1 d, τ 2 d                                 | 0.260 | 2           | 1.915 | 0.009 (2/223) | 0.167 |
+      | N 2 d, τ 0.5 d                               | 0.195 | 2           | 1.595 | 0.003 (1/393) | 3.604 |
+      | *N 2 d, τ 1 d (shipped)*                     | 0.229 | 2           | 1.879 | 0.004 (1/274) | 0.179 |
+      | N 2 d, τ 2 d                                 | 0.257 | 3           | 3.132 | 0.012 (3/249) | 1.589 |
+      | N 3 d, τ 0.5 d                               | 0.196 | 2           | 1.595 | 0.003 (1/378) | 3.736 |
+      | N 3 d, τ 1 d                                 | 0.222 | 2           | 1.915 | 0.003 (1/316) | 2.582 |
+      | N 3 d, τ 2 d                                 | 0.221 | 3           | 3.105 | 0.003 (1/299) | 0.003 |
+      | fresh telemetry, boost neutral               | 0.054 | 15          | 3.959 | 0.000 (0/832) | 0.978 |
+      | fresh telemetry, N 2 d, τ 1 d                | 0.272 | 0           | 0.007 | 0.011 (3/278) | 9.369 |
+      The scheduled-opening rows equal the interactive ones. Before (these accounts at 2): shipped
+      (a) 0.068, (b) 8, FM-23 4.891, (c) 1/418, (d) 0.530. For the shipped defaults (a) rises to
+      0.229 and still misses (at least 0.9), (b) is met at 2 windows, (c) is met, and (d) falls
+      to 0.179 and misses (at least 2). (d) moves widely between neighbouring grid points (0.003
+      to 3.7), so it is reported here, not read as a trend. The rows without admission or without
+      a cap do not depend on the change. The report-only rows that give the 10 accounts a 5-hour
+      reading, or gate them on the weekly window, are in the test log. The verification test of
+      =ews6-areq7-verification-2= was run read-only against this tree before the weekly-reading
+      condition was added (shipped (a) 0.225, (b) 4, (c) 0.017, (d) 1.021: red); it was not rerun
+      after it.
 
 ** EWS7: Land, pin, deploy and compare on the fleet
    :PROPERTIES:
@@ -1390,7 +1421,14 @@
       configured =max-concurrent-per-account= is the fail-safe while the gate decides; while it
       is unavailable both sites apply =min(configured, 2)= (the manager's decision of
       2026-11-15; Notes, step 2, reading 1). § Availability of the spec says so since the
-      review of 2026-11-16.
+      review of 2026-11-16. — Step 3 (2026-11-17, =OD-40=): an account with no binding window
+      (=Unavailable { NoBindingWindow }=: a fresh weekly (non-binding) reading and no window of
+      24 hours or less) takes the configured cap, 25 on the fleet, the same as a 5-hour-limited
+      account; every other unavailable reason, including no reading of any window
+      (=NoReading=) and a stale weekly reading (=StaleReading=), keeps =min(configured, 2)=. Decided in the library
+      (=UnavailableReason::takes_configured_cap=, read by =concurrency_bound=), so both sites
+      apply it; weekly-window admission (EWS9, =MAS-AREQ9=) will gate these accounts within
+      that cap (Notes, 2026-11-17, step 3).
     - [X] The gate runs before the scores and the overdue boost, which rank only what it
       admits (=MAS-INV28=); named, affinity, restored and load-fallback bindings are not
       gated but join the live set (=MAS-INV5=); several slots are placed one at a time.
@@ -2107,6 +2145,49 @@
         concurrent sessions need about 0.2 N to 0.46 N points of weekly headroom to finish (20 to
         46 points at N = 100). The lifetime is an estimate of the gauge, not of finished
         sessions; =X15= needs the recorded durations by agent and project (=OD-39=).
+    - 2026-11-17 (implementation agent, EWS8 step 3; the operator's decision of 2026-11-17,
+      =OD-40=: an account with no 5-hour limit takes the same configured cap as one with it).
+      *Change.* =crates/ah-credentials/src/admission.rs=: =UnavailableReason::takes_configured_cap=
+      is true for =NoBindingWindow= only (an exhaustive match, so a new reason must choose), and
+      =concurrency_bound= gives such an account the configured cap (=ConcurrencyBounds::fail_safe_cap=,
+      =max-concurrent-per-account=) instead of =no_telemetry_cap= (=min(configured, 2)=). The reason
+      is the one =admit= already returns (=prepare=: no gated window of 24 hours or less left after
+      =admission_windows=), so no call site infers it; both sites go through =run_selection= and
+      need no change beyond comments. "No binding window" requires evidence that the account is
+      read: =gate_input_from_limits= hands the gate the weekly row as a window longer than 24
+      hours, which the gate never tests, and =without_binding_window= returns =NoBindingWindow=
+      only when that row's newest usable reading is no older than =telemetry-max-age=;
+      otherwise =StaleReading= (a stale weekly reading) or =NoReading= (no reading of any window,
+      an account the gate knows nothing about), both at 2 (the coordinator's review of
+      2026-11-17; the spec's § Availability says so). It covers an =absent= account (its
+      superseded =rolling_5h= row dropped, =AL48-SEL=) and an =unknown= one with no =rolling_5h=
+      row, which is how the 10 verified-style accounts of the replay read. A stale =rolling_5h= reading (the three accounts with the one 0%
+      reading of 11-13 while the proxy kept it), no capacity, no estimate, unusable input and an
+      invalid setting stay at 2. No 5-hour window is invented. The account keeps its score and
+      overdue boost. The local launcher's configured cap is still the default 2 (EWS5's open
+      item), so locally the rule gives 2 until that lands.
+      *Tests.* SEL-T-135 (=sel_t_135_no_binding_window_takes_the_configured_cap= in
+      =admission.rs=; =sel_t_135_no_binding_window_takes_the_configured_cap_at_both_entry_points=
+      in =crates/ah-credentials/tests/admission_selection.rs=;
+      =test_no_binding_window_takes_the_configured_cap_at_both_sites= in
+      =crates/llm-api-proxy/tests/remote_account_selection_admission.rs=;
+      =an_account_with_no_binding_window_takes_the_launchers_configured_cap= in
+      =crates/ah-cli/src/agent/credential_selection.rs=), each asserting the recorded reason of
+      every slot. MUT-115 (=NoBindingWindow= kept at 2), MUT-116 (the configured cap for a
+      stale reading) and MUT-117 (=NoBindingWindow= without a weekly reading, so an unread
+      account is widened) turn them red. No existing assertion changed: every existing fixture
+      that held an account at 2 has no reading of any window, which stays at 2 (=NoReading=,
+      now asserted). =unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe=
+      gains a weekly-only case at 25, and =sel_t_108_slots_are_placed_one_at_a_time= a
+      no-capacity variant at 6. The ids SEL-T-134 and MUT-114 were taken on =agents=
+      (=OD-37=).
+    - 2026-11-17 (review agent, EWS8 step 3). An account whose 5-hour limit is =present= (by a
+      usage-API or page marker) can have no stored =rolling_5h= row; it was handed its weekly
+      row and so read as =NoBindingWindow=, widening a 5-hour-limited account whose binding
+      window is unread. =gate_input_from_limits= now withholds the weekly row from a =present=
+      account, so with no =rolling_5h= row it is =NoReading= at 2 (spec § Availability). SEL-T-135
+      gains that case at both entry points; MUT-118 (the weekly row handed to a =present=
+      account) turns it red.
 
 ** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
    :PROPERTIES:
