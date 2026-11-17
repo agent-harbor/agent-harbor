@@ -123,9 +123,7 @@ pub fn keyed_sqlite_connect_options(
     key: &SymmetricKey,
 ) -> Result<SqliteConnectOptions, ForeignDatabaseAlreadyOpened> {
     declare_history_key_holder()?;
-    Ok(options
-        .pragma("key", raw_key_literal(key).to_string())
-        .disable_statement_logging())
+    Ok(daemon_keyed_sqlite_connect_options(options, key))
 }
 
 /// Prepare `AnyPool` connect options for a pool whose connections are keyed in
@@ -212,6 +210,64 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     declare_history_key_holder().map_err(|refusal| sqlx::Error::Protocol(refusal.to_string()))?;
+    key_and_prove(connection, key).await
+}
+
+/// [`key_connection`] for `daemon.sqlite`, keyed with the **daemon key**
+/// (SDS3): the same keying and the same proofs (SQLCipher engine, right key),
+/// without declaring the process the history-key holder.
+///
+/// The SDS2 isolation rule protects the history key, which SDS4 lets the user
+/// lock; it keeps a process that parses foreign SQLite files from holding it.
+/// The daemon key is always available to every process that opens
+/// `daemon.sqlite` (`specs/Encrypted-Chat-History-Database.md` § "Encrypting
+/// `daemon.sqlite` (SDS3)"): it protects the file against readers of the
+/// disk, not against a process that already has the database open, so a
+/// foreign-file exploit in such a process gains nothing from the key it could
+/// not read through the open connection. The recorder, the CLI and the daemon
+/// all open foreign stores and `daemon.sqlite`, so the daemon key must not
+/// trip the rule.
+pub async fn key_daemon_connection<DB, C>(
+    connection: &mut C,
+    key: &SymmetricKey,
+) -> sqlx::Result<EngineIdentity>
+where
+    DB: Database,
+    C: Send,
+    for<'c> &'c mut C: Executor<'c, Database = DB>,
+    String: for<'r> Decode<'r, DB> + Type<DB>,
+    Option<String>: for<'r> Decode<'r, DB> + Type<DB>,
+    usize: ColumnIndex<DB::Row>,
+{
+    key_and_prove(connection, key).await
+}
+
+/// [`keyed_sqlite_connect_options`] for `daemon.sqlite` and the daemon key:
+/// see [`key_daemon_connection`] for why it does not declare the process the
+/// history-key holder.
+pub fn daemon_keyed_sqlite_connect_options(
+    options: SqliteConnectOptions,
+    key: &SymmetricKey,
+) -> SqliteConnectOptions {
+    options
+        .pragma("key", raw_key_literal(key).to_string())
+        .disable_statement_logging()
+}
+
+/// Key `connection` with `key` and prove it: the shared body of
+/// [`key_connection`] and [`key_daemon_connection`].
+async fn key_and_prove<DB, C>(
+    connection: &mut C,
+    key: &SymmetricKey,
+) -> sqlx::Result<EngineIdentity>
+where
+    DB: Database,
+    C: Send,
+    for<'c> &'c mut C: Executor<'c, Database = DB>,
+    String: for<'r> Decode<'r, DB> + Type<DB>,
+    Option<String>: for<'r> Decode<'r, DB> + Type<DB>,
+    usize: ColumnIndex<DB::Row>,
+{
     let statement = key_statement(key);
     // `fetch_optional`, not `execute`: SQLCipher 4 answers `PRAGMA key` with
     // a one-row result ("ok"), and the row must be consumed either way.
