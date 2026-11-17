@@ -49,9 +49,11 @@ Git Bash must precede System32's WSL `bash` launcher on `PATH` so Repro's
 packages (`prek`, `jq`, `shfmt`, `taplo`, `wix`, `postgresql`,
 `neovim`, `mingw_gcc`, the `piper`/`whisper` voices, the `electron_builder_*`
 set and others — 22 in total) that 0.1.3 and earlier do not provide under
-those names. Nothing in this repo pins `repro`: it is whatever is on your
-`PATH`, so an older one fails at _parse_ time with a message that names only
-the first missing import and never mentions versions at all:
+those names. Native Windows recipes use whatever `repro` is on your `PATH`, so
+an older one fails at _parse_ time with a message that names only the first
+missing import and never mentions versions at all. (The Nix dev shell pins its
+own `repro` through the `repro-pin` flake input, which the Reprobuild project
+materializer's tests use; it needs 0.2.13 or newer.)
 
 ```text
 repro.nim(88, 33) Error: cannot open file: repro_dsl_stdlib/packages/prek
