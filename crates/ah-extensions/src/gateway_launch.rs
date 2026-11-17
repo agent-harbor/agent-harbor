@@ -95,6 +95,70 @@ pub enum GatewayLaunchError {
         /// The connector Extension.
         extension: String,
     },
+    /// Connectors declare `shield_patterns`, and this launch's LLM traffic
+    /// does not pass through a proxy that applies them
+    /// ([`refuse_shield_patterns_without_a_shielding_proxy`]).
+    #[error(
+        "refusing to launch: connector(s) {connectors:?} declare shield_patterns {patterns:?}, \
+         which run in the session's LLM proxy, but this launch's LLM traffic does not pass \
+         through a shielding proxy ({why}). The connectors' data would reach the provider \
+         untokenized; launch them where the session's LLM traffic passes the shielding proxy \
+         (`ah <agent>` on the local executor with request capture on: no --no-monitoring, no \
+         provider endpoint override, no --llm-api-proxy-url), or launch without these connectors"
+    )]
+    UnshieldedShieldPatterns {
+        /// The connector Extensions that declare at least one pattern, in
+        /// launch order.
+        connectors: Vec<String>,
+        /// The union of their pattern names, first-seen order, no duplicates.
+        patterns: Vec<String>,
+        /// What routes the launch's LLM traffic around the shielding proxy.
+        why: String,
+    },
+}
+
+/// Refuse a launch whose connectors declare `shield_patterns` when its LLM
+/// traffic does not pass through a shielding proxy
+/// (`specs/Department-SaaS-Connectors.md` § "Where the patterns run: the
+/// session's LLM proxy"; operator decision E, Department SaaS Connectors M7f).
+///
+/// The patterns run only in the session's `llm-api-proxy`. A launch path that
+/// cannot hand them to one would put connector data into the agent's context
+/// and on to the provider untokenized while the connector appears shielded, so
+/// each such path calls this with `why`, a description of what routes the
+/// traffic around the proxy, before anything is translated, materialized or
+/// started. A launch whose connectors declare no pattern is allowed.
+pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    why: &str,
+) -> Result<(), GatewayLaunchError> {
+    let mut connectors: Vec<String> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for (name, manifest) in manifests {
+        let Some(policy) = manifest
+            .connector_policy
+            .as_ref()
+            .filter(|policy| !policy.shield_patterns.is_empty())
+        else {
+            continue;
+        };
+        if !connectors.iter().any(|known| known == name) {
+            connectors.push(name.to_string());
+        }
+        for pattern in &policy.shield_patterns {
+            if !patterns.contains(pattern) {
+                patterns.push(pattern.clone());
+            }
+        }
+    }
+    if connectors.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayLaunchError::UnshieldedShieldPatterns {
+        connectors,
+        patterns,
+        why: why.to_string(),
+    })
 }
 
 /// Whether `manifest` is a connector with at least one write-gated tool.
@@ -483,5 +547,61 @@ mod tests {
         )
         .unwrap();
         assert!(connector_servers([("plain", &plain)]).is_empty());
+    }
+
+    /// A manifest of the read-only connector `name` declaring `patterns`.
+    fn shield_manifest(name: &str, patterns: &[&str]) -> ExtraManifest {
+        let list: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
+        toml::from_str(&format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
+             categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
+             allowed_egress_hosts = [\"api.example\"]\nread_only_tools = [\"t.list\"]\n\
+             forbidden_tools = [\"*\"]\nshield_patterns = [{}]\n",
+            list.join(", ")
+        ))
+        .unwrap()
+    }
+
+    /// M7f: the shared refusal names the declaring connectors in launch order
+    /// and the union of their patterns, first-seen and without duplicates,
+    /// with the caller's reason; connectors declaring no pattern (and
+    /// non-connectors) neither appear in it nor cause it.
+    #[test]
+    fn shield_patterns_without_a_shielding_proxy_are_refused_naming_them() {
+        let a = shield_manifest("ledger-a", &["iban", "routing_number"]);
+        let plain = shield_manifest("ledger-plain", &[]);
+        let b = shield_manifest("ledger-b", &["routing_number", "tax_id_ein_ssn"]);
+        let err = refuse_shield_patterns_without_a_shielding_proxy(
+            [("ledger-a", &a), ("ledger-plain", &plain), ("ledger-b", &b)],
+            "capture is off",
+        )
+        .expect_err("pattern-declaring connectors are refused");
+        assert_eq!(
+            err,
+            GatewayLaunchError::UnshieldedShieldPatterns {
+                connectors: vec!["ledger-a".to_string(), "ledger-b".to_string()],
+                patterns: vec![
+                    "iban".to_string(),
+                    "routing_number".to_string(),
+                    "tax_id_ein_ssn".to_string()
+                ],
+                why: "capture is off".to_string(),
+            }
+        );
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "refusing to launch: connector(s) [\"ledger-a\", \"ledger-b\"] declare \
+                 shield_patterns [\"iban\", \"routing_number\", \"tax_id_ein_ssn\"]"
+            ) && message.contains("(capture is off)"),
+            "{message}"
+        );
+
+        let stripe: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        refuse_shield_patterns_without_a_shielding_proxy(
+            [("ledger-plain", &plain), ("stripe-finance", &stripe)],
+            "capture is off",
+        )
+        .expect("connectors declaring no pattern are not refused");
     }
 }

@@ -799,6 +799,8 @@
     :platforms: all
     :END:
 
+    *WA3 (2026-11-13), what this milestone contributed:* WA3 adds the server-side preparation under an admitted contract as a library (=ah_execution_profiles::preparation::prepare_contract_workspace=, confined preparer, contract credential release; since 2026-11-14 it materializes the contract's recorded snapshot instead of re-resolving). The executor's dispatch calls it (=ah_rest_server::contract_preparation=, 2026-11-14) for a session whose contract pins a closure, before =provision_workspace()=, whose working-copy step then starts from the prepared workspace; it does not replace =provision_workspace()= itself. Nothing else of M8 is needed by WA3.
+
     Direct migration: replace the REST server's SnapshotCache with the new
     StartingPointProvider abstraction. The existing test suite validates
     correct behavior after the switch.

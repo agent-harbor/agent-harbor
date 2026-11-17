@@ -1115,6 +1115,7 @@ impl CommonAgentFlags {
             monitor_bootstrap: None,
             manager_feed: self.manager_feed,
             acp_stdio: false,
+            prefix_normalization: None,
             // The launcher names the agent: it is the agent that runs.
             launch_affinity: crate::agent::start::LaunchAffinityState {
                 agent_pinned: true,

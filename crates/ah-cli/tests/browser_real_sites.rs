@@ -16,8 +16,15 @@
 //! the three outcomes:
 //!
 //! - `pass.localhost`: a shop with a GET search form, a results page and
-//!   listing pages whose titles, prices and sellers carry a sentinel the
+//!   listing pages with schema.org `Product`/`Offer` JSON-LD (a price and an
+//!   availability) whose titles, prices and sellers carry a sentinel the
 //!   report must never contain;
+//! - `selectors.localhost`: listing pages without schema.org markup, read
+//!   through the site's configured listing, price and availability selectors;
+//! - `catalog.localhost`: a results page that holds the listings itself
+//!   (`listings_on_results`), read through configured selectors;
+//! - `noprice.localhost`: listing pages whose offer has no price;
+//! - `nolisting.localhost`: result pages that are no listing at all;
 //! - `challenge.localhost`: its search page is a bot-check interstitial with
 //!   a captcha widget;
 //! - `block.localhost`: answers `403` with an access-denied page;
@@ -55,6 +62,9 @@ use tempfile::TempDir;
 
 /// What every listing page carries, in its title, price, seller and URL.
 const SENTINEL: &str = "SENTINEL";
+
+/// The number in every listing's price, which only a private capture may hold.
+const PRICE_DIGITS: &str = "4242.17";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -319,9 +329,11 @@ fn pass_site() -> FixtureSite {
                 page(
                     &format!("LISTING-TITLE-{SENTINEL} lot"),
                     &format!(
-                        "<h1>LISTING-TITLE-{SENTINEL}</h1><p class=price>PRICE-{SENTINEL}-4242</p>\
+                        "<script type=\"application/ld+json\">{}</script>\
+                         <h1>LISTING-TITLE-{SENTINEL}</h1><p class=price>PRICE-{SENTINEL}-{PRICE_DIGITS}</p>\
                          <p class=seller>SELLER-{SENTINEL}</p>\
-                         <form method=post action=/cart><button>Add to cart</button></form>"
+                         <form method=post action=/cart><button>Add to cart</button></form>",
+                        json_ld_product(Some(PRICE_DIGITS), Some("https://schema.org/InStock"))
                     ),
                 ),
             );
@@ -340,6 +352,130 @@ fn pass_site() -> FixtureSite {
             ),
         )
     }))
+}
+
+/// A schema.org `Product` JSON-LD block with an `Offer` holding `price`
+/// and `availability` when given (<https://schema.org/Offer>).
+fn json_ld_product(price: Option<&str>, availability: Option<&str>) -> String {
+    let mut offer = serde_json::json!({ "@type": "Offer", "seller": format!("SELLER-{SENTINEL}") });
+    if let Some(price) = price {
+        offer["price"] = price.into();
+        offer["priceCurrency"] = "EUR".into();
+    }
+    if let Some(availability) = availability {
+        offer["availability"] = availability.into();
+    }
+    serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": format!("LISTING-TITLE-{SENTINEL}"),
+        "offers": offer,
+    })
+    .to_string()
+}
+
+/// A results page (`/search?...`) with `count` links to `/item/<n>` among
+/// sign-in and cart links, and a start page with a GET search form; every
+/// other page is `listing(target)`.
+fn shop_site(count: usize, listing: fn(&str) -> String) -> FixtureSite {
+    FixtureSite::start(Arc::new(move |target| {
+        if target.starts_with("/search?") {
+            let mut links = String::from(
+                "<nav><a href=\"/login\">Sign in</a> <a href=\"/cart\">Cart</a></nav><main>",
+            );
+            for n in 1..=count {
+                links.push_str(&format!(
+                    "<a href=\"/item/{n}\">LISTING-TITLE-{SENTINEL}-{n}</a> "
+                ));
+            }
+            links.push_str("</main>");
+            return (200, page("Search results", &links));
+        }
+        if target.starts_with("/item/") {
+            return (200, listing(target));
+        }
+        (
+            200,
+            page(
+                "Fixture shop",
+                "<form action=/search method=get><input type=text name=q><button>Search</button></form>",
+            ),
+        )
+    }))
+}
+
+/// Listings with no schema.org markup, read through configured selectors.
+fn selectors_site() -> FixtureSite {
+    shop_site(3, |_| {
+        page(
+            &format!("LISTING-TITLE-{SENTINEL}"),
+            &format!(
+                "<div class=lot-head><h1>LISTING-TITLE-{SENTINEL}</h1></div>\
+                 <span class=lot-price>{PRICE_DIGITS} EUR</span>\
+                 <span class=lot-stock>Auf Lager</span>"
+            ),
+        )
+    })
+}
+
+/// A catalog whose results page holds the listings themselves (no page per
+/// listing), as an auction list does. Its script draws the lots a second
+/// after the page is ready, and each price a second later still, into a
+/// web component's open shadow root, as a script-rendered catalog does.
+fn catalog_site() -> FixtureSite {
+    FixtureSite::start(Arc::new(|target| {
+        if target.starts_with("/search?") {
+            let mut lots = String::new();
+            for n in 1..=3 {
+                lots.push_str(&format!(
+                    "<li class=lot><b>LISTING-TITLE-{SENTINEL}-{n}</b>\
+                     <span class=lot-price>from </span>\
+                     <span class=lot-left>12:00:0{n} left</span>\
+                     <a href=/item/{n}>Details</a></li>"
+                ));
+            }
+            let lots = format!(
+                "<ul class=lots></ul><script>\
+                 setTimeout(() => {{\
+                   document.querySelector('.lots').innerHTML = {lots:?};\
+                   setTimeout(() => {{\
+                     for (const el of document.querySelectorAll('.lot-price'))\
+                       el.attachShadow({{ mode: 'open' }}).textContent = 'from {PRICE_DIGITS} EUR';\
+                   }}, 1000);\
+                 }}, 1000);</script>"
+            );
+            return (200, page(&format!("Auction list {SENTINEL}"), &lots));
+        }
+        (
+            200,
+            page(
+                "Fixture auction",
+                "<form action=/search method=get><input type=text name=q><button>Search</button></form>",
+            ),
+        )
+    }))
+}
+
+/// Listings (schema.org `Product`) whose offer has an availability but no
+/// price.
+fn noprice_site() -> FixtureSite {
+    shop_site(3, |_| {
+        page(
+            &format!("LISTING-TITLE-{SENTINEL}"),
+            &format!(
+                "<script type=\"application/ld+json\">{}</script><h1>LISTING-TITLE-{SENTINEL}</h1>\
+                 <p>Price on request</p>",
+                json_ld_product(None, Some("https://schema.org/InStock"))
+            ),
+        )
+    })
+}
+
+/// Result pages that are no listing: category pages without markup.
+fn nolisting_site() -> FixtureSite {
+    shop_site(3, |_| {
+        page("A category", "<h1>Category</h1><p>Browse our range</p>")
+    })
 }
 
 /// Its search page is a bot check with a captcha widget.
@@ -398,6 +534,18 @@ fn require_automation_host(world: &World) {
         ));
     }
 }
+
+/// The report's field names and reason tokens that contain a needle of
+/// [`real_site_suite_report_has_no_listing_data`], longest first.
+const REPORT_SCHEMA_WORDS: &[&str] = &[
+    "price_or_availability_unreadable",
+    "no_listing_found",
+    "availability_readable",
+    "availability_via",
+    "price_readable",
+    "price_via",
+    "listings",
+];
 
 /// Quick pacing for the tests: still jittered, just short.
 const PACING: &str =
@@ -690,13 +838,22 @@ fn real_site_suite_report_has_no_listing_data() {
         }
     }
     for (name, text) in &texts {
-        let lower = text.to_lowercase();
+        // The report's own field names and reason tokens say "listing" and
+        // "price" (`listings`, `price_readable`, ...); they are the schema,
+        // not page content, so they are taken out before the needles are
+        // looked for. Any listing word, price or slug anywhere else fails.
+        let mut lower = text.to_lowercase();
+        for schema_word in REPORT_SCHEMA_WORDS {
+            lower = lower.replace(schema_word, "");
+        }
         for needle in [
             SENTINEL.to_lowercase(),
             "listing".into(),
             "/item/".into(),
             "price".into(),
             "seller".into(),
+            PRICE_DIGITS.into(),
+            "instock".into(),
         ] {
             if lower.contains(&needle) {
                 world.fail(format!("{name} contains listing data ({needle})"));
@@ -836,5 +993,497 @@ fn real_site_suite_is_not_run_by_ci() {
                 "the justfile recipe {recipe} runs the real-site suite: {line}"
             );
         }
+    }
+}
+
+/// The one run directory under `$AH_HOME/browser-real-sites/captures`.
+fn capture_run_dir(world: &World) -> PathBuf {
+    let base = world.ah_home.join("browser-real-sites/captures");
+    let runs: Vec<PathBuf> = fs::read_dir(&base)
+        .unwrap_or_else(|err| world.fail(format!("no {}: {err}", base.display())))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    if runs.len() != 1 {
+        world.fail(format!("expected one capture run directory: {runs:?}"));
+    }
+    runs[0].clone()
+}
+
+fn listings<'a>(world: &World, report: &'a Value, id: &str) -> &'a Vec<Value> {
+    site(world, report, id)["attempts"][0]["listings"]
+        .as_array()
+        .unwrap_or_else(|| world.fail(format!("site {id} has no listings array")))
+}
+
+#[test]
+fn real_site_suite_captures_listing_and_reads_price_and_availability() {
+    let world = World::new("real_site_suite_captures_listing_and_reads_price_and_availability");
+    require_automation_host(&world);
+    let (pass, selectors, catalog) = (pass_site(), selectors_site(), catalog_site());
+    let mut suite = format!("[defaults]\nquery = \"disk\"\nresults = 2\n{PACING}");
+    suite.push_str(&site_entry(
+        "shop",
+        "dealer-shop",
+        &format!("http://pass.localhost:{}/start", pass.port),
+        "",
+    ));
+    suite.push_str(&site_entry(
+        "auction",
+        "server-auction",
+        &format!("http://selectors.localhost:{}/start", selectors.port),
+        "listing_selector = \".lot-head\"\nprice_selector = \".lot-price\"\n\
+         availability_selector = \".lot-stock\"\n",
+    ));
+    suite.push_str(&site_entry(
+        "lots",
+        "server-auction",
+        &format!("http://catalog.localhost:{}/start", catalog.port),
+        "listings_on_results = true\nlisting_selector = \".lot\"\n\
+         price_selector = \".lot .lot-price\"\navailability_selector = \".lot .lot-left\"\n",
+    ));
+    world.write_suite(&suite);
+
+    let report = world.run_suite("capture");
+
+    // The catalog: its results page is the listing; no further page opened.
+    expect_outcome(&world, &report, "lots", "pass", None);
+    let lots = listings(&world, &report, "lots");
+    if lots.len() != 1
+        || lots[0]["detected_by"] != "selector"
+        || lots[0]["price_via"] != "selector"
+        || lots[0]["availability_readable"] != true
+        || lots[0]["captured"] != true
+        || catalog.hits("/item/") != 0
+    {
+        world.fail(format!(
+            "the catalog's results page was not read as its listing: {lots:?}, {:?}",
+            catalog.requests()
+        ));
+    }
+
+    // schema.org Offer: both listings found, both read, both captured.
+    expect_outcome(&world, &report, "shop", "pass", None);
+    let shop = listings(&world, &report, "shop");
+    if shop.len() != 2
+        || shop.iter().any(|l| {
+            l["detected_by"] != "schema_org"
+                || l["price_readable"] != true
+                || l["price_via"] != "schema_org"
+                || l["availability_readable"] != true
+                || l["availability"] != "in_stock"
+                || l["captured"] != true
+        })
+        || site(&world, &report, "shop")["attempts"][0]["captures"] != 2
+    {
+        world.fail(format!(
+            "the shop's listings were not read and captured: {shop:?}"
+        ));
+    }
+    // The site's own selectors, no schema.org markup.
+    expect_outcome(&world, &report, "auction", "pass", None);
+    let auction = listings(&world, &report, "auction");
+    if auction.len() != 2
+        || auction.iter().any(|l| {
+            l["detected_by"] != "selector"
+                || l["price_via"] != "selector"
+                || l["availability_via"] != "selector"
+                || l["availability"] != "in_stock"
+                || l["captured"] != true
+        })
+    {
+        world.fail(format!(
+            "the selector site's listings were not read: {auction:?}"
+        ));
+    }
+
+    // The captures: a PNG and a reduced snapshot per listing, in the private
+    // capture directory, holding what the report must not.
+    let run = capture_run_dir(&world);
+    for (id, attempt, count) in [
+        ("shop", "attempt-1", 2),
+        ("auction", "attempt-1", 2),
+        ("lots", "attempt-1", 1),
+    ] {
+        for index in 0..count {
+            let dir = run.join(id).join(attempt);
+            let png = fs::read(dir.join(format!("listing-{index}.png")))
+                .unwrap_or_else(|err| world.fail(format!("{id}: no screenshot {index}: {err}")));
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                world.fail(format!("{id}: listing-{index}.png is not a PNG"));
+            }
+            let snapshot: Value = serde_json::from_str(
+                &fs::read_to_string(dir.join(format!("listing-{index}.json")))
+                    .unwrap_or_else(|err| world.fail(format!("{id}: no snapshot {index}: {err}"))),
+            )
+            .unwrap_or_else(|err| world.fail(format!("{id}: snapshot {index}: {err}")));
+            let url = snapshot["url"].as_str().unwrap_or_default();
+            let price = snapshot["price_text"].as_str().unwrap_or_default();
+            if !snapshot["title"].as_str().unwrap_or_default().contains(SENTINEL)
+                || !(url.contains("/item/") || url.contains("/search?"))
+                || !price.contains(PRICE_DIGITS)
+                || snapshot["availability_text"].as_str().unwrap_or_default().is_empty()
+            {
+                world.fail(format!(
+                    "{id}: the snapshot lacks its title, URL, price or availability: {snapshot}"
+                ));
+            }
+        }
+    }
+    // The summary counts them.
+    let summary = fs::read_to_string(world.report_dir().join("summary.txt")).unwrap();
+    if !summary.contains("listings 2 readable 2 captured 2") {
+        world.fail(format!(
+            "the summary does not count the listings: {summary}"
+        ));
+    }
+    expect_only_gets(
+        &world,
+        &[
+            ("pass", &pass),
+            ("selectors", &selectors),
+            ("catalog", &catalog),
+        ],
+    );
+}
+
+#[test]
+fn real_site_suite_listing_without_price_is_not_a_pass() {
+    let world = World::new("real_site_suite_listing_without_price_is_not_a_pass");
+    require_automation_host(&world);
+    let (noprice, nolisting) = (noprice_site(), nolisting_site());
+    let mut suite = format!("[defaults]\nquery = \"disk\"\nresults = 2\nretries = 2\n{PACING}");
+    suite.push_str(&site_entry(
+        "shop",
+        "dealer-shop",
+        &format!("http://noprice.localhost:{}/start", noprice.port),
+        "",
+    ));
+    suite.push_str(&site_entry(
+        "classifieds",
+        "classifieds",
+        &format!("http://nolisting.localhost:{}/start", nolisting.port),
+        "",
+    ));
+    world.write_suite(&suite);
+
+    // An error outcome exits 3, with the report written.
+    let dir = world.report_dir();
+    let output = world.run("no-price", &["--output-dir", dir.to_str().unwrap()], &[]);
+    if output.status.code() != Some(3) {
+        world.fail(format!(
+            "expected exit 3 (a site's outcome is error): {}",
+            output.status
+        ));
+    }
+    let report = world.read_report(&dir);
+
+    expect_outcome(
+        &world,
+        &report,
+        "shop",
+        "error",
+        Some("price_or_availability_unreadable"),
+    );
+    let shop = listings(&world, &report, "shop");
+    if shop.len() != 2
+        || shop
+            .iter()
+            .any(|l| l["price_readable"] != false || l["availability_readable"] != true)
+    {
+        world.fail(format!(
+            "the listings should read availability but no price: {shop:?}"
+        ));
+    }
+    expect_outcome(
+        &world,
+        &report,
+        "classifieds",
+        "error",
+        Some("no_listing_found"),
+    );
+    if !listings(&world, &report, "classifieds").is_empty() {
+        world.fail("a category page was taken for a listing");
+    }
+    // Judged, so not retried, whatever retries allows: one search each.
+    for (id, fixture) in [("shop", &noprice), ("classifieds", &nolisting)] {
+        let attempts = site(&world, &report, id)["attempts"].as_array().map(Vec::len);
+        if attempts != Some(1) || fixture.hits("/search?") != 1 {
+            world.fail(format!(
+                "{id} was retried: {attempts:?}, {:?}",
+                fixture.requests()
+            ));
+        }
+    }
+    expect_only_gets(&world, &[("noprice", &noprice), ("nolisting", &nolisting)]);
+}
+
+#[test]
+fn real_site_suite_capture_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("real_site_suite_capture_stays_private");
+    require_automation_host(&world);
+    let pass = pass_site();
+    let mut suite = format!("[defaults]\nquery = \"disk\"\nresults = 2\n{PACING}");
+    suite.push_str(&site_entry(
+        "shop",
+        "dealer-shop",
+        &format!("http://pass.localhost:{}/start", pass.port),
+        "",
+    ));
+    world.write_suite(&suite);
+
+    // A capture directory inside a git work tree, or inside the (shareable)
+    // report directory, is refused before any site is loaded.
+    let repo = world.tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let report_dir = world.report_dir();
+    for (label, capture) in [
+        ("capture-in-repo", repo.join("captures")),
+        ("capture-in-report", report_dir.join("captures")),
+    ] {
+        let output = world.run(
+            label,
+            &[
+                "--output-dir",
+                report_dir.to_str().unwrap(),
+                "--capture-dir",
+                capture.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success()
+            || !stderr.contains("refusing the capture directory")
+            || capture.exists()
+        {
+            world.fail(format!(
+                "{label}: the capture directory must be refused: {stderr}"
+            ));
+        }
+    }
+    if pass.connections.load(Ordering::SeqCst) != 0 {
+        world.fail("a refused run contacted the site");
+    }
+
+    let report = world.run_suite("private");
+    expect_outcome(&world, &report, "shop", "pass", None);
+
+    // Owner-only: every directory from the capture root down 0700, every
+    // file 0600.
+    let captures = world.ah_home.join("browser-real-sites/captures");
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let mut files = 0;
+    let mut stack = vec![captures.clone()];
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            if mode(&path) != 0o700 {
+                world.fail(format!("{} is {:o}, not 0700", path.display(), mode(&path)));
+            }
+            stack.extend(fs::read_dir(&path).unwrap().flatten().map(|e| e.path()));
+        } else {
+            files += 1;
+            if mode(&path) != 0o600 {
+                world.fail(format!("{} is {:o}, not 0600", path.display(), mode(&path)));
+            }
+        }
+    }
+    if files != 4 {
+        world.fail(format!(
+            "expected 2 screenshots and 2 snapshots, found {files} files"
+        ));
+    }
+
+    // The shareable report: counts only. No screenshot, no snapshot, no
+    // capture path, nothing of the listing.
+    let attempt = &site(&world, &report, "shop")["attempts"][0];
+    if attempt["captures"] != 2 {
+        world.fail(format!("the report should count 2 captures: {attempt}"));
+    }
+    let mut stack = vec![report_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8(bytes).unwrap_or_else(|_| {
+                world.fail(format!("{} is not text (a capture?)", path.display()))
+            });
+            let capture_path = captures.display().to_string();
+            for leak in [
+                SENTINEL,
+                PRICE_DIGITS,
+                "/item/",
+                "listing-0",
+                ".png",
+                capture_path.as_str(),
+            ] {
+                if text.contains(leak) {
+                    world.fail(format!("{} holds {leak}", path.display()));
+                }
+            }
+        }
+    }
+    expect_only_gets(&world, &[("pass", &pass)]);
+}
+
+/// A stand-in for `launchctl` / `systemctl` that records its arguments, so
+/// nothing is loaded into the real supervisor.
+fn fake_supervisor(world: &World) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = world.tmp.path().join("supervisor.log");
+    let tool = world.tmp.path().join("fake-supervisor");
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    (tool, log)
+}
+
+#[test]
+fn real_site_suite_schedule_install_and_remove() {
+    let world = World::new("real_site_suite_schedule_install_and_remove");
+    let home = world.tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let (tool, tool_log) = fake_supervisor(&world);
+    let suite = format!(
+        "[defaults]\nquery = \"disk\"\n{PACING}{}",
+        site_entry("shop", "dealer-shop", "http://pass.localhost:1/start", "")
+    );
+    world.write_suite(&suite);
+    let suite_before = fs::read(world.ah_home.join("browser-real-sites.toml")).unwrap();
+    let env = [
+        ("_AH_TEST_HOME", home.to_str().unwrap()),
+        ("AH_REAL_SITES_SCHEDULER_TOOL", tool.to_str().unwrap()),
+    ];
+    let (unit, loads, unloads): (PathBuf, &str, &str) = if cfg!(target_os = "macos") {
+        (
+            home.join("Library/LaunchAgents/com.agent-harbor.browser-real-sites.plist"),
+            "bootstrap gui/",
+            "bootout gui/",
+        )
+    } else {
+        (
+            home.join(".config/systemd/user/agent-harbor-browser-real-sites.timer"),
+            "--user enable --now agent-harbor-browser-real-sites.timer",
+            "--user disable --now agent-harbor-browser-real-sites.timer",
+        )
+    };
+    let schedule = |label: &str, args: &[&str], extra: &[(&str, &str)]| {
+        let mut all: Vec<(&str, &str)> = env.to_vec();
+        all.extend_from_slice(extra);
+        let mut argv = vec!["schedule"];
+        argv.extend_from_slice(args);
+        world.run(label, &argv, &all)
+    };
+
+    // Not installed by default.
+    let output = schedule("status-before", &["status", "--json"], &[]);
+    let state: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| world.fail(format!("status --json: {err}")));
+    if !output.status.success() || state["installed"] != false || unit.exists() {
+        world.fail(format!("a schedule exists before install: {state}"));
+    }
+
+    // Refused: under CI, too often, no interval.
+    for (label, args, extra) in [
+        (
+            "install-ci",
+            vec!["install", "--every", "6h"],
+            vec![("CI", "true")],
+        ),
+        (
+            "install-too-often",
+            vec!["install", "--every", "5m"],
+            vec![],
+        ),
+        ("install-no-every", vec!["install"], vec![]),
+    ] {
+        let output = schedule(label, &args, &extra);
+        if output.status.success() || unit.exists() {
+            world.fail(format!("{label}: install should be refused"));
+        }
+    }
+
+    let output = schedule("install", &["install", "--every", "6h"], &[]);
+    if !output.status.success() {
+        world.fail(format!("install failed: {}", output.status));
+    }
+    let text = fs::read_to_string(&unit)
+        .unwrap_or_else(|err| world.fail(format!("no unit at {}: {err}", unit.display())));
+    world.log(format!("unit:\n{text}"));
+    let interval = if cfg!(target_os = "macos") {
+        "<key>StartInterval</key>\n    <integer>21600</integer>"
+    } else {
+        "OnUnitActiveSec=21600s"
+    };
+    let ah = assert_cmd::cargo::cargo_bin("ah").canonicalize().unwrap();
+    if !text.contains(interval)
+        || (cfg!(target_os = "macos")
+            && (!text.contains(&ah.display().to_string())
+                || !text.contains("<string>real-sites</string>")
+                || !text.contains(&world.ah_home.display().to_string())))
+    {
+        world.fail(format!("the unit does not run the suite every 6h: {text}"));
+    }
+    // launchd's own parser accepts it.
+    if cfg!(target_os = "macos") {
+        let lint = Command::new("/usr/bin/plutil").arg("-lint").arg(&unit).output();
+        if !lint.as_ref().is_ok_and(|o| o.status.success()) {
+            world.fail(format!("plutil -lint rejects the plist: {lint:?}"));
+        }
+    }
+    let calls = fs::read_to_string(&tool_log).unwrap_or_default();
+    if !calls.lines().any(|l| l.starts_with(loads)) {
+        world.fail(format!("install did not load the unit: {calls:?}"));
+    }
+    let output = schedule("status-installed", &["status", "--json"], &[]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if state["installed"] != true || state["every_secs"] != 21600 || state["loaded"] != true {
+        world.fail(format!("status after install: {state}"));
+    }
+
+    let output = schedule("remove", &["remove"], &[]);
+    if !output.status.success() || unit.exists() {
+        world.fail(format!("remove left the unit: {}", output.status));
+    }
+    let calls = fs::read_to_string(&tool_log).unwrap_or_default();
+    if !calls.lines().any(|l| l.starts_with(unloads)) {
+        world.fail(format!("remove did not unload the unit: {calls:?}"));
+    }
+    let output = schedule("status-removed", &["status", "--json"], &[]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if state["installed"] != false {
+        world.fail(format!("status after remove: {state}"));
+    }
+
+    // With the test home and no stand-in, nothing would be run at all.
+    let output = world.run(
+        "status-no-tool",
+        &["schedule", "status", "--json"],
+        &[("_AH_TEST_HOME", home.to_str().unwrap())],
+    );
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if state["loaded"] != Value::Null {
+        world.fail(format!(
+            "a test-home status asked the real supervisor: {state}"
+        ));
+    }
+
+    // The suite file is untouched, and no unit stays behind.
+    if fs::read(world.ah_home.join("browser-real-sites.toml")).unwrap() != suite_before {
+        world.fail("the schedule changed the user's suite file");
+    }
+    let leftover: Vec<_> = fs::read_dir(unit.parent().unwrap()).unwrap().flatten().collect();
+    if !leftover.is_empty() {
+        world.fail(format!("units left behind: {leftover:?}"));
     }
 }

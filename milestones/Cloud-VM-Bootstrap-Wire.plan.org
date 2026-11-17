@@ -97,17 +97,21 @@
         to the input.
       status: passing
 
-    - test_name: aws_renderer_switches_to_second_stage_when_oversize
+    - test_name: aws_renderer_refuses_payload_over_the_in_band_limit
       file: crates/ah-cloud-bootstrap/tests/renderer.rs
       description: |
-        UNIT TEST. Construct a payload whose serialized form
-        exceeds AWS's 16 KiB UserData ceiling. Call the AWS
-        renderer. Assert the rendered output is a
-        =SecondStageDescriptor= (=pickup_url=, =pickup_token=,
-        =server_tls_pin_sha256= + ≤1 KiB JSON body), not the full
-        payload. Also confirms that without a =PickupTicket= the
-        renderer returns =RenderError::OversizeNoPickupTicket=
-        rather than silently truncating.
+        UNIT TEST. Replaced =aws_renderer_switches_to_second_stage_when_oversize=
+        on 2026-11-16, when the operator decided that AWS does not
+        use second-stage pickup (=Cloud-VM-Bootstrap-Wire.md= §3,
+        AWS note). Construct a payload whose rendered cloud-config
+        is over the 8 KiB AWS in-band limit and under EC2's 16 KiB.
+        Assert the AWS renderer advertises no second stage and an
+        8 KiB ceiling, and refuses the payload with
+        =RenderError::InBandPayloadTooLarge= naming the exact
+        rendered size and the limit, with and without a
+        =PickupTicket=. The second-stage switch itself stays covered
+        for the platforms that use it by
+        =every_bounded_userdata_platform_auto_switches_above_ceiling=.
       status: passing
 
     - test_name: tart_provision_writes_bootstrap_share_dir
@@ -153,7 +157,8 @@
     - crates/ah-cloud-bootstrap/src/nocloud.rs (NEW — minimal in-memory
       ISO9660 writer + parser; only the cidata slice cloud-init reads)
     - crates/ah-cloud-bootstrap/tests/renderer.rs (NEW — per-platform
-      round-trip + AWS oversize → second-stage)
+      round-trip + AWS oversize → second-stage; since 2026-11-16 AWS
+      oversize → refusal, AWS being in band only)
     - crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW —
       capability-bit conformance against the renderer surface)
     - crates/ah-vm/Cargo.toml (depend on ah-cloud-bootstrap)
@@ -840,7 +845,10 @@
         driven against the mock and the recovered payload is
         asserted byte-equal to the staged one; the bearer token
         observed by the mock matches the descriptor's
-        =pickup_token=.
+        =pickup_token=. The name is historical: since 2026-11-16 AWS
+        is in band only (=Cloud-VM-Bootstrap-Wire.md= §3), and the
+        descriptor exercised here is the one any second-stage
+        platform emits.
       status: passing
 
     - test_name: second_stage_tls_pin_mismatch_rejected
@@ -865,7 +873,12 @@
         is padded past =bootstrap_max_user_data_bytes=. Also
         verifies the renderer hard-errors (rather than silently
         emitting an oversize blob) when called without a
-        =PickupTicket=.
+        =PickupTicket=. Since 2026-11-16 AWS is not in the sweep (in
+        band only); its counterpart
+        =in_band_only_userdata_platforms_refuse_above_ceiling_even_with_a_ticket=
+        asserts that AWS is the one bounded in-band-only =UserData=
+        platform and refuses an oversize payload even when a ticket
+        is offered.
       status: passing
 
     - test_name: bootstrap_detects_second_stage_descriptor_in_carrier

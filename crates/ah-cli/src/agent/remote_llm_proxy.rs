@@ -103,6 +103,9 @@ pub struct RemoteLlmProxyLaunch {
     /// The Manager's feed stage for this launch (`ah agent start
     /// --manager-feed`), sent as `manager_feed`.
     manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    /// The Manager's prefix-normalization stage for this launch (`ah agent
+    /// start --prefix-normalization`), sent as `prefix_normalization`.
+    prefix_normalization: Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -147,6 +150,16 @@ impl RemoteLlmProxyLaunch {
         spec: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
     ) -> Self {
         self.manager_feed = spec;
+        self
+    }
+
+    /// Name the prefix-normalization stage the session's proxy runs
+    /// (FM-AREQ37).
+    pub fn with_prefix_normalization(
+        mut self,
+        spec: Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
+    ) -> Self {
+        self.prefix_normalization = spec;
         self
     }
 
@@ -725,6 +738,7 @@ pub fn resolve_for_launch(
         associated_account: None,
         continues_native_session: None,
         manager_feed: None,
+        prefix_normalization: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
@@ -792,7 +806,7 @@ pub async fn open_capture_session(
     let unfed_join = match (launch.manager_feed.as_ref(), joined_capture_session()) {
         (Some(spec), Some(joined)) => {
             joined.url == launch.proxy.url.origin()
-                && !joined_session_carries_manager_feed(&joined, spec)
+                && !joined_session_carries(&joined, "manager_feed", spec)
         }
         _ => false,
     };
@@ -800,6 +814,23 @@ pub async fn open_capture_session(
         anyhow::bail!(
             "--manager-feed: the capture session this launch joins was opened without the \
              Manager's feed stage, and a baseline without its stage would make model turns"
+        );
+    }
+    // FM-AREQ37: and likewise the prefix-normalization stage.
+    let unnormalized_join = match (
+        launch.prefix_normalization.as_ref(),
+        joined_capture_session(),
+    ) {
+        (Some(spec), Some(joined)) => {
+            joined.url == launch.proxy.url.origin()
+                && !joined_session_carries(&joined, "prefix_normalization", spec)
+        }
+        _ => false,
+    };
+    if unnormalized_join {
+        anyhow::bail!(
+            "--prefix-normalization: the capture session this launch joins was opened without \
+             the Manager's prefix-normalization stage"
         );
     }
     if launch.opened.is_some()
@@ -1494,6 +1525,7 @@ fn capture_params(
     CaptureSessionParams {
         continues_native_session: launch.continues_native_session.clone(),
         manager_feed: launch.manager_feed.clone(),
+        prefix_normalization: launch.prefix_normalization.clone(),
         ..session_params(
             agent,
             session_id,
@@ -1529,19 +1561,18 @@ fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClient
 }
 
 /// Whether the capture session a recorder opened (and this launch joins) was
-/// opened with exactly the Manager feed spec `spec`.
-fn joined_session_carries_manager_feed(
+/// opened with exactly `spec` in its request's `field` (`manager_feed`,
+/// `prefix_normalization`).
+fn joined_session_carries<T: serde::de::DeserializeOwned + PartialEq>(
     joined: &RecordedLlmProxy,
-    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+    field: &str,
+    spec: &T,
 ) -> bool {
     joined
         .capture_request
         .as_ref()
-        .and_then(|request| request.get("manager_feed"))
-        .and_then(|feed| {
-            serde_json::from_value::<ah_domain_types::manager_feed::ManagerFeedSpec>(feed.clone())
-                .ok()
-        })
+        .and_then(|request| request.get(field))
+        .and_then(|carried| serde_json::from_value::<T>(carried.clone()).ok())
         .is_some_and(|carried| &carried == spec)
 }
 
@@ -1557,6 +1588,7 @@ fn retries_without_continuation(
 ) -> bool {
     params.continues_native_session.is_some()
         && params.manager_feed.is_none()
+        && params.prefix_normalization.is_none()
         && refused_as_invalid_request(error)
 }
 
@@ -1591,6 +1623,7 @@ fn session_params(
         // Set by [`capture_params`] from the launch's arguments.
         continues_native_session: None,
         manager_feed: None,
+        prefix_normalization: None,
     }
 }
 
@@ -4488,6 +4521,15 @@ mod tests {
             message: None,
         };
         assert!(!retries_without_continuation(&params, &refused));
+        let normalized = CaptureSessionParams {
+            manager_feed: None,
+            prefix_normalization: Some(
+                ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork(
+                ),
+            ),
+            ..params.clone()
+        };
+        assert!(!retries_without_continuation(&normalized, &refused));
         let plain = CaptureSessionParams {
             manager_feed: None,
             ..params
@@ -4517,18 +4559,82 @@ mod tests {
         let with = |feed: &ah_domain_types::manager_feed::ManagerFeedSpec| {
             Some(serde_json::json!({ "agent": "claude", "manager_feed": feed }))
         };
-        assert!(joined_session_carries_manager_feed(
+        assert!(joined_session_carries(
             &joined(with(&spec)),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(
+        assert!(!joined_session_carries(
             &joined(with(&other)),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(
+        assert!(!joined_session_carries(
             &joined(Some(serde_json::json!({ "agent": "claude" }))),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(&joined(None), &spec));
+        assert!(!joined_session_carries(
+            &joined(None),
+            "manager_feed",
+            &spec
+        ));
+    }
+
+    /// The prefix-normalization spec rides the capture-session request
+    /// (FM-AREQ37), and a launch that joins a capture session its recorder
+    /// opened must find the same spec in that session's request.
+    #[test]
+    fn a_prefix_normalization_is_sent_and_a_joined_session_must_carry_it() {
+        use ah_domain_types::prefix_normalization::{PrefixNormalizationSpec, PrefixRule};
+        let spec = PrefixNormalizationSpec::agy_in_process_fork();
+        let params = CaptureSessionParams {
+            prefix_normalization: Some(spec.clone()),
+            ..session_params(AgentSoftware::AntiGravity, "s", None, None, None)
+        };
+        let body = serde_json::to_value(&params).expect("json");
+        assert_eq!(
+            body["prefix_normalization"]["rules"],
+            serde_json::json!(["agy_conversation_id", "agy_fork_notice"])
+        );
+        assert!(
+            serde_json::to_value(session_params(
+                AgentSoftware::AntiGravity,
+                "s",
+                None,
+                None,
+                None
+            ))
+            .expect("json")
+            .get("prefix_normalization")
+            .is_none()
+        );
+        let joined = |request: Option<serde_json::Value>| RecordedLlmProxy {
+            url: "https://proxy.example".into(),
+            capture_session_id: "cs_1".into(),
+            placeholder: None,
+            capture_request: request,
+        };
+        let with = |carried: &PrefixNormalizationSpec| {
+            Some(serde_json::json!({ "agent": "agy", "prefix_normalization": carried }))
+        };
+        let fewer = PrefixNormalizationSpec {
+            rules: vec![PrefixRule::AgyConversationId],
+        };
+        assert!(joined_session_carries(
+            &joined(with(&spec)),
+            "prefix_normalization",
+            &spec
+        ));
+        assert!(!joined_session_carries(
+            &joined(with(&fewer)),
+            "prefix_normalization",
+            &spec
+        ));
+        assert!(!joined_session_carries(
+            &joined(Some(serde_json::json!({ "agent": "agy" }))),
+            "prefix_normalization",
+            &spec
+        ));
     }
 }

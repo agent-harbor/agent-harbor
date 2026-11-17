@@ -339,6 +339,7 @@ impl AgentStartArgs {
             monitor_bootstrap: None,
             manager_feed: None,
             acp_stdio: false,
+            prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
             adopted_session_row: None,

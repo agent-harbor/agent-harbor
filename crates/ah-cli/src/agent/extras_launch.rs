@@ -763,26 +763,13 @@ pub fn department_shield_for_launch(
     route: &LlmTrafficRoute,
 ) -> Result<Vec<ShieldPattern>> {
     let patterns = connector_shield_patterns(resolved)?;
-    if let (false, LlmTrafficRoute::Unshielded { why }) = (patterns.is_empty(), route) {
-        let declaring: Vec<&str> = resolved
-            .iter()
-            .filter(|item| {
-                item.extra
-                    .manifest
-                    .connector_policy
-                    .as_ref()
-                    .is_some_and(|policy| !policy.shield_patterns.is_empty())
-            })
-            .map(|item| item.extra.name())
-            .collect();
-        let names: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
-        bail!(
-            "refusing to launch: connector(s) {declaring:?} declare shield_patterns {names:?}, \
-             which run in the session's LLM proxy, but this launch's LLM traffic does not pass \
-             through a shielding proxy ({why}). The connectors' data would reach the provider \
-             untokenized; launch with request capture on (no --no-monitoring, no provider \
-             endpoint override, no --llm-api-proxy-url), or without these connectors"
-        );
+    if let LlmTrafficRoute::Unshielded { why } = route {
+        // The refusal and its wording are shared with the REST server's task
+        // launch and the remote-executor delivery, which refuse the same way.
+        ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+            resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+            why,
+        )?;
     }
     Ok(patterns)
 }
