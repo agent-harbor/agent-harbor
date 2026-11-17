@@ -6852,6 +6852,22 @@ phase's questions:
   =depends_on=.
 - *Visibility per member:* each member sees only their own chats; coding
   sessions follow the session search's team filter.
+- *Keys: accepted.* Per-tenant history keys on the commercial platform
+  arrive with the per-tenant database; the history-key table
+  (=tenant_history_keys=) stays dropped (Encrypted-Chat-History-Database.md
+  "Keys").
+- *=pg_trgm=: yes.* The PostgreSQL content store requires the =pg_trgm=
+  extension for substring search (Encrypted-Chat-History-Database.md "The
+  PostgreSQL content store").
+- *Moves from OSS into the hosted platform wait for per-tenant databases:*
+  no import path is built into today's shared tables (Tenant-Data-Moves.md
+  Overview, Implementation Status, Open Questions).
+- *The database lift between commercial deployments* belongs to the
+  platform repo's =specs/Platform-On-Prem-Migration.md=;
+  Tenant-Data-Moves.md covers only moves between OSS and commercial
+  deployments and points to it. That spec does not yet specify a lift (read
+  at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
+  is an amendment made in the platform repo.
 
 *** Deliverables
 - [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
@@ -6863,13 +6879,16 @@ phase's questions:
   with the forced RLS floor and a Hosted-Tenant-Isolation class entry; the
   history keys are per tenant (the daemon's master key is tenant zero's).
   Drafted 2026-11-16, revised 2026-11-17 for the operator's decisions, reviewed by an
-  agent 2026-11-17 (Implementation Details); the keys amendment awaits
-  the operator's confirmation.
+  agent 2026-11-17 (Implementation Details); the keys amendment was
+  accepted by the operator 2026-11-17.
 - [-] Spec draft, for operator approval: moving a tenant's data between an
   OSS deployment and the commercial platform (hosted or on-premise), in
   both directions. Drafted 2026-11-16 as
   [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (Draft — awaiting operator approval); revised
-  2026-11-17 with the database lift between commercial deployments.
+  2026-11-17 with the database lift between commercial deployments, then
+  revised again for the operator's decisions of 2026-11-17: imports into
+  the commercial platform wait for per-tenant databases, and the lift moved
+  out to the platform repo's =specs/Platform-On-Prem-Migration.md=.
 - [X] Code, SDS3-independent (now): the sync-state tables in both dialects
   with =org_id= and =owner_user_id=, their hosted posture, the store's
   tenant and member scoping, and =open_store_for_tenant= on a single-user
@@ -6923,8 +6942,8 @@ blind index SDS3 removes (operator decision 2026-11-12). Amendments:
   commercial tenant's is its database's encryption key, which needs the
   database per tenant). The 2026-11-16 =tenant_history_keys= relation is
   withdrawn: sealing rows per tenant in a shared database protects nothing
-  beside plaintext =tsvector= columns. This amendment needs the operator's
-  confirmation.
+  beside plaintext =tsvector= columns. The operator accepted this
+  amendment on 2026-11-17.
 - Fleet-Session-Archive.md §4 "Tenancy and dialect": the =501= bullet names
   its FSA12 replacement; §8 records the PostgreSQL index decision.
 - Hosted-Tenant-Isolation.md: "Planned: tenant-scoped history (FSA12)" (the
@@ -6934,7 +6953,9 @@ blind index SDS3 removes (operator decision 2026-11-12). Amendments:
   Summary and Open decisions point to it.
 - Proposed-Database-Schema.md: item 13, revised.
 - Tenant-Data-Moves.md (draft): item moves between OSS and commercial; the
-  database lift between commercial deployments; per-member identity mapping
+  database lift between commercial deployments (removed again after the
+  operator's decision of 2026-11-17, which gives the lift to the platform
+  repo's =specs/Platform-On-Prem-Migration.md=); per-member identity mapping
   (a commercial → OSS move carries exactly the exporting member's chats).
 
 Not settled by SDS3: how it derives =history.sqlite='s SQLCipher key (FSA12
@@ -6958,7 +6979,9 @@ below; the database-per-tenant items wait):
   with the request's tenant and member on a single-user server, and the
   tenant passed to =index_recorded_sessions= instead of tenant zero;
 - waits for the database per tenant: per-tenant key handling, pool
-  selection by tenant, and the lift.
+  selection by tenant, and a tenant data move's import into the commercial
+  platform (the lift between commercial deployments is the platform repo's,
+  operator decision 2026-11-17).
 
 *Code phase, SDS3-independent part, 2026-11-17, gpu-server-002 (worktree
 =session-archive=, branch =session-archive= at =origin/agents=

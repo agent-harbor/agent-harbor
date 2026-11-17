@@ -416,7 +416,10 @@ Two more groups join the registry later:
   scopes it.
 - **With moves.** The relations of a tenant data move (`tenant_moves`,
   `tenant_move_items`, [Tenant-Data-Moves.md](Tenant-Data-Moves.md), a
-  draft) would be class R as well.
+  draft) would be class R as well. They arrive with the per-tenant
+  database: by the operator's decision of 2026-11-17, moves from OSS into
+  the commercial platform wait for it, and no import path is built into
+  today's shared tables.
 
 ## SECURITY DEFINER resolvers
 
@@ -1839,8 +1842,9 @@ assumes one shared database:
      before the tenant's database can be opened.
    - Ids that are unique today only because one table holds every tenant
      (`sessions.id`, `chat_sessions.session_id`) become unique per tenant
-     only. A move must check for collisions
-     ([Tenant-Data-Moves.md](Tenant-Data-Moves.md)).
+     only. A tenant data move writes only into the target tenant's own
+     database, so it resolves ids within that tenant
+     ([Tenant-Data-Moves.md](Tenant-Data-Moves.md#identity-mapping)).
 10. **Migration posture.**
     - Today `ah-migrate run --phase full-current` migrates and converges
       one database, before and after the platform pass, under one advisory
@@ -1906,7 +1910,15 @@ The plan this conflicts with most is the platform's
 `Confidential-Per-Org-Databases.milestones.org`: CPO.M3 ("Per-org physical
 database + TenantContext refactor") and CPO.M8 ("On-prem migration as
 sealed-DB lift"). Those milestones assume confidential organizations only.
-Under the 2026-11-17 requirement they apply to every tenant.
+Under the 2026-11-17 requirement they apply to every tenant. By the
+operator's decision of 2026-11-17, lifting a tenant's database between
+commercial deployments is specified in the platform repo's
+`specs/Platform-On-Prem-Migration.md`, not in
+[Tenant-Data-Moves.md](Tenant-Data-Moves.md), which covers only moves
+between OSS and commercial deployments. At the platform checkout's
+`8ec8983a` (2026-11-15) that spec describes an export bundle and no lift,
+so widening CPO.M8 to every tenant is an amendment made in the platform
+repo.
 
 ## Open decisions
 

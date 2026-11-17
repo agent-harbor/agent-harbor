@@ -1873,6 +1873,19 @@ Operator decisions (2026-11-17, Zahary Karadjov), each applied below:
 - **Interim scope.** FSA12 builds the parts that do not depend on SDS3 now.
   On a multi-tenant server the content routes keep answering `501` until
   the PostgreSQL content store exists.
+- **Keys: accepted.** Per-tenant history keys on the commercial platform
+  arrive with the per-tenant database. The history-key table of the
+  2026-11-16 draft (`tenant_history_keys`) stays dropped
+  ([Keys](#keys-fsa12)).
+- **`pg_trgm` is required** for substring search in the PostgreSQL content
+  store (below).
+- **Moves from OSS into the commercial platform wait for per-tenant
+  databases.** No import path is built into today's shared tables
+  ([Tenant-Data-Moves.md](./Tenant-Data-Moves.md)).
+- **The database lift between commercial deployments** belongs to the
+  platform repo's on-premise migration spec,
+  `specs/Platform-On-Prem-Migration.md`. Tenant-Data-Moves.md covers only
+  moves between OSS and commercial deployments.
 
 This section is written against the store SDS3 builds (`history.sqlite`,
 `Fts5HistoryStore`, [above](#-page-level-encryption-of-the-history-database-sds2-sds3)),
@@ -1995,8 +2008,10 @@ searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
   - Ranking: `ts_rank_cd` with the title weight, times recency, as SDS8's
     ranking does with `bm25()`.
   - Substrings, the counterpart of FTS5's `trigram` table: a `pg_trgm` GIN
-    index over the title and the body. `pg_trgm` is a contrib extension
-    that ships with PostgreSQL, so the deployment must allow it.
+    index over the title and the body. The content store requires the
+    `pg_trgm` extension (operator decision, 2026-11-17). It is a contrib
+    extension that ships with PostgreSQL, so every PostgreSQL deployment
+    that serves the content store, hosted or on-premise, must provide it.
 - **The query compiler.** `history::query` compiles to the FTS5 grammar
   today. It gains a `tsquery` target. The two must find the same
   conversations for the same query, and an equivalence test proves it, as
@@ -2123,7 +2138,10 @@ has many members.
     the sync envelopes) stay sealed under the server's configured history
     key, as today.
   - This narrows FSA12's deliverable "the history keys are per tenant" on
-    the commercial platform. The operator has not yet confirmed that.
+    the commercial platform. The operator accepted it on 2026-11-17:
+    per-tenant history keys arrive with the per-tenant database, and the
+    history-key table of the 2026-11-16 draft (`tenant_history_keys`)
+    stays dropped.
 - Not settled here: the platform's key management for tenant databases,
   and rotation. The confidential-database work owns them
   ([Hosted-Tenant-Isolation.md](./Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)).
