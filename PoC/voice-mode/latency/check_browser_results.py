@@ -4,6 +4,7 @@
 """Check a browser voice bench export (browser_bench.py; VMP-M7).
 
     python3 check_browser_results.py results/2026-11-03-m4-browser-local.json
+    python3 check_browser_results.py --host-mode m1-mini results/2026-11-17-m1-mini-browser-grok.json
 
 Exit 0 when every check holds, 1 with the problems listed otherwise. The
 checks, each against browser_bench's own definitions (the file cannot loosen
@@ -34,11 +35,30 @@ them):
 - the markdown has a row per utterance and per run (found by the first
   cell), says "Not a latency measurement" for a functional export, and
   latency/README.md links it.
+
+With --host-mode m1-mini (the operator's answer to Q15, decided 2026-11-16 by
+Zahary Karadjov: the 2026-11-04 m1-mini decision applies to this bench) the
+threshold must be guard.EverydayThreshold's exactly, and the export must be
+an m1-mini one (`host_mode`): a provider export is then a measurement (no
+--any-load diagnostic), every run's load record names m1-mini and carries its
+1-minute load and memory pressure before and after (no load limit), the
+note is browser_bench.EVERYDAY_NOTE, and the markdown carries
+guard.EVERYDAY_LABEL and, in each run's row, its load and memory pressure
+before and after. Without the option (m4, the default) nothing changes: the
+idle threshold applies, and an m1-mini export fails (its mode and threshold
+are not m4's). An export that records no host mode is an m4 one.
+
+An m1-mini export taken with `--max-load L` (the operator's decision of
+2026-11-17 by Zahary Karadjov, "load at most 16" for the Grok rerun) records
+`max_load`; every accepted run's 1-minute load before it must then be at
+most L (browser_bench.run_reasons). Only an m1-mini measurement may record
+one, and it must be a positive number.
 It prints the per-utterance table.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -55,9 +75,23 @@ README = HERE / "README.md"
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")
 
 
+def everyday_row_problems(run: dict, row: list[str] | None) -> list[str]:
+    """m1-mini: the run's markdown row shows the load and memory pressure the
+    run recorded, before and after (browser_bench.markdown's columns)."""
+    name = run.get("name", "?")
+    if row is None:
+        return []  # reported as a missing row
+    want = [bb.fmt(bb.load_of(run, "load_before")), bb.fmt(bb.load_of(run, "load_after")), bb.pressure_cell(run)]
+    if row[5:8] != want:
+        return [f"{name}: its markdown row does not show its load and memory pressure before / after ({want})"]
+    return []
+
+
 def run_problems(doc: dict, run: dict, threshold: guard.IdleThreshold) -> list[str]:
     name = run.get("name", "?")
-    out = [f"{name}: {r}" for r in bb.run_reasons(threshold, doc.get("kind"), run)]
+    max_load = doc.get("max_load")
+    max_load = max_load if isinstance(max_load, (int, float)) and not isinstance(max_load, bool) else None
+    out = [f"{name}: {r}" for r in bb.run_reasons(threshold, doc.get("kind"), run, max_load)]
     if run.get("rc") != 0:
         out.append(f"{name}: driver exit {run.get('rc')}")
     if run.get("service") != doc.get("service"):
@@ -98,7 +132,7 @@ def run_problems(doc: dict, run: dict, threshold: guard.IdleThreshold) -> list[s
     return out
 
 
-def check(path: Path, readme: Path = README) -> list[str]:
+def check(path: Path, readme: Path = README, host_mode: str = "m4") -> list[str]:
     try:
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as e:
@@ -108,21 +142,38 @@ def check(path: Path, readme: Path = README) -> list[str]:
         problems.append(f"schema {doc.get('schema')!r}, expected {bb.SCHEMA!r}")
     if doc.get("criterion") != bb.CRITERION:
         problems.append("the criterion is not browser_bench.CRITERION")
-    threshold = guard.IdleThreshold()
+    threshold = guard.threshold_for(host_mode)
+    everyday = host_mode == "m1-mini"
+    # Exactly the mode's current threshold: the browser bench never ran under
+    # a superseded one (guard.SUPERSEDED_THRESHOLDS are the conductor bench's).
     if doc.get("threshold") != threshold.as_dict():
-        problems.append("the idle threshold is not guard.IdleThreshold's")
+        problems.append(f"the threshold is not guard.{type(threshold).__name__}'s (--host-mode {host_mode})"
+                        if everyday else "the idle threshold is not guard.IdleThreshold's")
+    recorded_mode = doc.get("host_mode", "m4")  # an export that records none is an m4 one
+    if recorded_mode != host_mode:
+        problems.append(f"the export is an {recorded_mode} export, checked with --host-mode {host_mode}")
+    max_load = doc.get("max_load")
+    if max_load is not None:
+        if isinstance(max_load, bool) or not isinstance(max_load, (int, float)) or not max_load > 0:
+            problems.append(f"max_load {max_load!r} is not a positive load")
+        elif not (everyday and doc.get("kind") == "measurement"):
+            problems.append("max_load (--max-load) applies only to an m1-mini measurement")
     if doc.get("utterances") != bb.UTTERANCES:
         problems.append("the utterances are not browser_bench.UTTERANCES")
     service = doc.get("service")
     if service not in bb.SERVICES:
         problems.append(f"unknown service {service!r}")
     else:
-        allowed = {bb.kind_of(service), bb.kind_of(service, any_load=True)}
+        # m1-mini measures at any load, so it has no --any-load diagnostic.
+        allowed = {bb.kind_of(service)} | (set() if everyday else {bb.kind_of(service, any_load=True)})
         if doc.get("kind") not in allowed:
             problems.append(f"kind {doc.get('kind')!r}, but {service} runs are {' or '.join(sorted(map(repr, allowed)))}")
     not_latency = doc.get("kind") in ("functional", "diagnostic")
     if not_latency and doc.get("note") != bb.NOTES.get(doc.get("kind")):
         problems.append(f"a {doc.get('kind')} export must say it is not a latency measurement (browser_bench.NOTES)")
+    if everyday and doc.get("kind") == "measurement" and doc.get("note") != bb.EVERYDAY_NOTE:
+        problems.append("an m1-mini measurement must say it was judged by guard.EverydayThreshold "
+                        "(browser_bench.EVERYDAY_NOTE)")
     repeat = doc.get("repeat") if isinstance(doc.get("repeat"), int) else 0
     if repeat < 1:
         problems.append("no repeats")
@@ -149,7 +200,12 @@ def check(path: Path, readme: Path = README) -> list[str]:
         problems.append(f"{md.name} is missing")
         text = None
     if text is not None:
-        first_cells = {ln.split("|")[1].strip() for ln in text.splitlines() if ln.startswith("|") and ln.count("|") >= 3}
+        rows = {}
+        for ln in text.splitlines():
+            if ln.startswith("|") and ln.count("|") >= 3:
+                cells = [c.strip() for c in ln.split("|")[1:-1]]
+                rows.setdefault(cells[0], cells)
+        first_cells = set(rows)
         for utt in bb.UTTERANCES:
             if utt not in first_cells:
                 problems.append(f"{md.name} has no row for utterance {utt}")
@@ -158,6 +214,11 @@ def check(path: Path, readme: Path = README) -> list[str]:
                 problems.append(f"{md.name} has no row for run {r.get('name')}")
         if not_latency and "Not a latency measurement" not in text:
             problems.append(f"{md.name} does not say the {doc.get('kind')} run is not a latency measurement")
+        if everyday:
+            if guard.EVERYDAY_LABEL not in " ".join(text.split()):  # prettier may rewrap prose
+                problems.append(f"{md.name} does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
+            for r in runs:
+                problems += everyday_row_problems(r, rows.get(r.get("name")))
     try:
         if md.name not in readme.read_text():
             problems.append(f"latency/README.md does not link {md.name}")
@@ -167,12 +228,14 @@ def check(path: Path, readme: Path = README) -> list[str]:
 
 
 def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print(__doc__, file=sys.stderr)
-        return 2
-    path = Path(argv[0])
-    problems = check(path)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("export", type=Path, help="the export's .json")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold)")
+    args = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    path = args.export
+    problems = check(path, host_mode=args.host_mode)
     try:
         doc = json.loads(path.read_text())
         s = bb.summarize(doc.get("runs") or [])
@@ -182,6 +245,8 @@ def main(argv=None) -> int:
             print(f"{utt:<9}  {u['runs']:>4}  {bb.fmt(u['first_audible_median']):>6} "
                   f"{bb.fmt(u['first_audible_min']):>6} {bb.fmt(u['first_audible_max']):>6}")
         print(f"conductor host 1-min load {s['load_1min']}")
+        if args.host_mode == "m1-mini":
+            print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
     except (OSError, ValueError, KeyError, TypeError):
         pass
     for p in problems:
