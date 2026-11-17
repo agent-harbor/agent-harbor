@@ -77,8 +77,8 @@
      =$AH_HOME/daemon.sock=. Every caller (the recorder's spawn, the
      launchers, =ah agent start=) gets the same answer, so a launcher and the
      daemon it starts still agree.
-  2. An isolated daemon (=AH_HOME=, =AH_SOCKET_DIR= or a dev-mode worktree)
-     unlinks a socket path at startup only when nothing serves it, and
+  2. A daemon with a state root of its own (a non-empty =AH_HOME= or
+     =AH_SOCKET_DIR=) unlinks a socket path at startup only when nothing serves it, and
      otherwise refuses to start, naming the path and the serving pid. The
      user's own daemon still reclaims its default paths, so a stray daemon
      of an older build cannot keep it from starting; a hot-upgrade successor
@@ -90,7 +90,10 @@
   bind (=ah_server::lifecycle::bind_paths= still unlinks unconditionally), so
   a daemon that binds the path in that window is not detected; and
   =ah server start='s access point still unlinks the default ACP socket
-  unconditionally (=access_point.rs=).
+  unconditionally (=access_point.rs=); and a dev-mode worktree's daemon with
+  no =AH_HOME= still binds the per-user task-manager socket on Unix, so it
+  can still take it over (Local-State-Channels.md § State roots gives it an
+  =ah-dev/<checkout>= socket directory that the code does not implement).
 
 * Recovery on the affected host
 
