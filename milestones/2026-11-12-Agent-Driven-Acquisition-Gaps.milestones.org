@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -1642,3 +1642,42 @@ Must land before any session is granted the payment capability.
   ran against the real polkitd: =an_action_that_is_not_installed_is_unavailable_and_never_confirms=
   (an unregistered action is unavailable and never confirms). Everything
   else of the polkit path ran against the stand-in on a private bus.
+
+** AQ10: Hosted person credential and the /proc pipe hardening
+:PROPERTIES:
+:status: planned
+:depends_on: AQ9
+:complexity: medium
+:END:
+
+Serves APR-AREQ6 (hosted passkey, operator 2026-11-17) and closes
+=issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=.
+
+The live OS-prompt checks (a real polkit prompt with the action installed, the
+macOS and Windows prompts, a real =login-session= under sway) are accepted as
+covered by fakes for this campaign (operator, 2026-11-17). They run on a host
+before the payment capability is first granted there; that run is part of the
+grant, not of this milestone.
+
+*** Deliverables
+- [ ] On a hosted deployment the person credential is a WebAuthn passkey
+  assertion with user verification, bound to the request (challenge carries
+  the request id), required by the same routes as the local credential; the
+  payment capability becomes grantable there once a passkey is registered.
+- [ ] The daemon and the approval-surface browser are non-dumpable on Linux
+  (=PR_SET_DUMPABLE= 0; the browser through a preloaded constructor, since
+  =execve= resets it), so another process of the same user cannot open the
+  debugging pipe through =/proc=; the macOS and Windows equivalents are
+  recorded in the issue if not done here.
+
+*** Verification
+- test_name: hosted_decision_requires_passkey_with_user_verification
+  description: On a hosted server a decision without a passkey assertion, with an assertion lacking the UV flag, or with an assertion bound to another request is refused and audited; a UV assertion bound to the request succeeds.
+  status: pending
+- test_name: payment_capability_grantable_hosted_only_with_passkey
+  description: Granting the payment capability on a hosted server is refused until the person has a registered passkey, then allowed with a UV assertion.
+  status: pending
+- test_name: approval_surface_pipe_not_openable_through_proc
+  description: A second process of the same user cannot open the surface browser's debugging pipe file descriptors through /proc/<pid>/fd, while the server's driver still can.
+  status: pending
+

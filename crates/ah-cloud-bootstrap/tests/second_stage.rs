@@ -298,9 +298,69 @@ fn every_bounded_userdata_platform_auto_switches_above_ceiling() {
             platform.id()
         );
     }
+    // AWS left this sweep by the operator decision of 2026-11-16
+    // (Cloud-VM-Bootstrap-Wire.md §3): it is in band only. The other seven
+    // bounded UserData platforms (GCP, Azure, OCI, Hetzner, OVH,
+    // DigitalOcean, OpenStack) still switch.
     assert!(
-        tested >= 8,
-        "expected to sweep at least the 8 bounded UserData platforms; tested {tested}"
+        tested >= 7,
+        "expected to sweep at least the 7 bounded UserData platforms with second stage; \
+         tested {tested}"
+    );
+}
+
+/// The counterpart of the sweep above: a bounded `UserData` platform that
+/// does NOT advertise second stage (AWS, Cloud-VM-Bootstrap-Wire.md §3)
+/// never emits a descriptor, even when the daemon offers a pickup ticket; it
+/// refuses the oversize payload with `RenderError::InBandPayloadTooLarge`.
+#[test]
+fn in_band_only_userdata_platforms_refuse_above_ceiling_even_with_a_ticket() {
+    let ticket = PickupTicket {
+        pickup_url: "https://ap.example.com/api/v1/executors/bootstrap-pickup/vm-bi5".to_string(),
+        pickup_token: "eyJhbGciOi.test.token".to_string(),
+        pickup_token_expires_at: "2099-06-10T13:05:00Z".to_string(),
+        server_tls_pin_sha256: "0a".repeat(32),
+    };
+    let mut tested = Vec::new();
+    for platform in Platform::ALL {
+        let spec = spec_for(*platform);
+        if spec.carrier != BootstrapCarrier::UserData
+            || spec.max_user_data_bytes == u32::MAX
+            || spec.supports_second_stage
+        {
+            continue;
+        }
+        tested.push(platform.id());
+        let mut payload = sample_payload();
+        let mut i = 0u32;
+        while ah_cloud_bootstrap::render_cloud_init_yaml(&payload).expect("render").len()
+            <= spec.max_user_data_bytes as usize
+        {
+            payload.enrollment.feature_set_hint.push(format!("padding.feature.{i:06}"));
+            i += 1;
+        }
+        let ctx = RenderContext {
+            stage_dir: None,
+            pickup_ticket: Some(ticket.clone()),
+            k8s_namespace: None,
+            k8s_secret_name: None,
+        };
+        let err = renderer_for(*platform)
+            .render(&payload, &ctx)
+            .expect_err("an in-band-only platform must refuse an oversize payload");
+        assert!(
+            matches!(
+                err,
+                ah_cloud_bootstrap::RenderError::InBandPayloadTooLarge { .. }
+            ),
+            "platform {}: expected InBandPayloadTooLarge, got {err:?}",
+            platform.id()
+        );
+    }
+    assert_eq!(
+        tested,
+        vec!["aws"],
+        "AWS is the bounded in-band-only UserData platform"
     );
 }
 
@@ -310,9 +370,11 @@ async fn second_stage_round_trip_aws() {
     let staged_bytes = staged.to_json_bytes().expect("serialize sample payload");
     let (addr, leaf_pin, state) = spawn_mock_pickup_server(staged_bytes.clone()).await;
 
-    // The descriptor we'd see if AWS' UserData ceiling kicked in — the
-    // BI1 renderer's `aws_renderer_switches_to_second_stage_when_oversize`
-    // test already proves the producer side; here we drive the client.
+    // A descriptor as a second-stage platform's renderer emits it above its
+    // ceiling (the sweep above proves the producer side); here we drive the
+    // client. The test keeps its historical name, but the descriptor is not
+    // AWS-specific: AWS itself is in band only since the operator decision
+    // of 2026-11-16 (Cloud-VM-Bootstrap-Wire.md §3).
     let descriptor = SecondStageDescriptor::new(
         format!(
             "https://127.0.0.1:{}/api/v1/executors/bootstrap-pickup/{TEST_VM_ID}",
