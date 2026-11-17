@@ -30,7 +30,12 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+# WA3's contract preparation (`ah_execution_profiles::preparation`) is
+# tested here, where the plain Git adapter's binary is built
+# (`tests/wa3_contract_preparation.rs`), with the contract types it reads.
+ah-execution-profiles = { workspace = true }
 ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by
 # `ah-project-materializer` (another package's binary).
 ah-test-paths = { workspace = true }

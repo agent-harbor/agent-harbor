@@ -45,7 +45,7 @@ readings and their retention, AL18),
 | LD-3 | The definitions live here, in `specs/Loss-Metrics.md`, not in `Credentials-Management.md`.                                                                                                                                 | Manager's recommendation, 2026-11-15.                                                                                                                                                  |
 | LD-4 | The Codex part of ULL starts when the Codex limit series are live again (they have been flat 0 since about 2026-11-03; the operator and another manager are fixing that).                                                  | Operator, 2026-11-15.                                                                                                                                                                  |
 | LD-5 | The campaign's drivers run pinned to one Claude account that resets on 2026-11-16 (`fleet-campaign launch --account`), so their work burns its unspent quota.                                                              | Operator, 2026-11-15.                                                                                                                                                                  |
-| LD-6 | An account whose standing is not good is not pinned for the campaign's manual depletion, and its windows are not ULL (coordinator, 2026-11-15; the operator named `simeon-paunov` and `zahary-karadjov-agent-harbor-dev`). | Coordinator, 2026-11-15.                                                                                                                                                               |
+| LD-6 | An account whose standing is not good is not pinned for the campaign's manual depletion, and its windows are not ULL (coordinator, 2026-11-15; the operator named `account-A` and `account-B`). | Coordinator, 2026-11-15.                                                                                                                                                               |
 | LD-7 | The recorded baseline at the 5% threshold (LD-1) is 4 of 47 completed weekly windows (0.76 account-weeks). The original 7 was the count of windows that ended below 100% and were never limited, at any unspent share.     | Manager, 2026-11-16: the original 7 was the count of windows ended below 100% and never limited at any unspent share; at the 5% threshold the baseline is 4 of 47, 0.76 account-weeks. |
 
 Open: the cold-turn rule and the cache-lifetime table ([LOSS-AREQ3](#loss-areq3)) await the operator's
@@ -66,8 +66,8 @@ confirmation; `unknown` stays `unknown` until they do.
   is the sum of `unspent` over loss windows, in account-weeks for weekly windows. A window with no reading in
   its last six hours before the reset is `unknown`, never a loss. A window ended early by a banked-reset claim
   is reported with `cause="claimed"` and is not a loss. A window of an account whose standing is not good at
-  the rollover (suspended, disabled or payment-expired, for example `simeon-paunov` after its payment method
-  expired, and `zahary-karadjov-agent-harbor-dev` while it is suspended) is **not** a loss: its unspent quota
+  the rollover (suspended, disabled or payment-expired, for example `account-A` after its payment method
+  expired, and `account-B` while it is suspended) is **not** a loss: its unspent quota
   was unreachable, not wasted. It is reported with `outcome="unreachable"` and the recorded standing as
   `cause` (`suspended`, `payment_expired`, `disabled`). ULL takes the account's standing as an input, from the
   account-standing work of the Model-Access plan. Until that exists, a window counts as unreachable when the

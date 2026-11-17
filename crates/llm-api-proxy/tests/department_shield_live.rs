@@ -689,3 +689,79 @@ fn department_patterns_fail_closed_on_an_unscannable_body() {
         "control: a scannable body is forwarded, tokenized",
     );
 }
+
+/// A body over the department scan bound (`MAX_SHIELD_INPUT_BYTES`, 8 MiB) is
+/// blocked when department patterns are active, even though it is valid JSON
+/// carrying a value the walk would tokenize: it is never parsed, so connector
+/// data inside it cannot be sent unscanned. A body exactly at the bound is
+/// scanned and forwarded tokenized (the boundary control).
+#[test]
+fn department_patterns_block_a_body_over_8_mib() {
+    use ah_active_proxy::shield::MAX_SHIELD_INPUT_BYTES;
+
+    let mut log = TestLog::new("department_patterns_block_a_body_over_8_mib");
+    let class = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+    let components = build_shielding_components(
+        &ShieldingLaunch {
+            department_patterns: vec![ShieldPattern::Iban],
+            ..Default::default()
+        },
+        &class,
+    )
+    .expect("department patterns alone activate shielding");
+    let runtime = &components.request_shield_runtime;
+    log.ensure(
+        MAX_SHIELD_INPUT_BYTES == 8 * 1024 * 1024,
+        "the department scan bound is 8 MiB",
+    );
+    // A JSON body of exactly `len` bytes whose one string carries an IBAN,
+    // padded with spaces (which no detector claims).
+    let body_of = |len: usize| -> Vec<u8> {
+        let prefix = format!("{{\"text\":\"IBAN {IBAN} ");
+        let suffix = "\"}";
+        let pad = len - prefix.len() - suffix.len();
+        let body = format!("{prefix}{}{suffix}", " ".repeat(pad));
+        assert_eq!(body.len(), len);
+        body.into_bytes()
+    };
+
+    let over = body_of(MAX_SHIELD_INPUT_BYTES + 1);
+    match runtime.shield_outbound(&over) {
+        ShieldDecision::Blocked { reason } => {
+            log.line(format!("over the bound: blocked: {reason}"));
+            log.ensure(
+                reason.contains("shield_input_too_large"),
+                "the reason names the bound",
+            );
+        }
+        ShieldDecision::Forward { bytes, .. } => log.ensure(
+            false,
+            format!(
+                "over the bound: forwarded {} bytes (IBAN in cleartext: {})",
+                bytes.len(),
+                String::from_utf8_lossy(&bytes).contains(IBAN)
+            ),
+        ),
+    }
+
+    let at = body_of(MAX_SHIELD_INPUT_BYTES);
+    match runtime.shield_outbound(&at) {
+        ShieldDecision::Forward {
+            bytes, department, ..
+        } => {
+            let forwarded = String::from_utf8(bytes).unwrap();
+            log.line(format!(
+                "at the bound: forwarded, {} IBAN token(s)",
+                department.count(ShieldPattern::Iban)
+            ));
+            log.ensure(
+                department.count(ShieldPattern::Iban) == 1 && !forwarded.contains(IBAN),
+                "control: a body at the bound is scanned and forwarded tokenized",
+            );
+        }
+        ShieldDecision::Blocked { reason } => log.ensure(
+            false,
+            format!("control: a body at the bound was blocked: {reason}"),
+        ),
+    }
+}

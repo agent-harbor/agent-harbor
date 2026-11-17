@@ -239,6 +239,12 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah credentials refresh-usage",
         argv: &["credentials", "refresh-usage"],
     },
+    // Public-Telemetry-Badges M5: every category's `--show-*` / `--hide-*`
+    // pair and the REST target flags are declared in `specs/CLI/profile.md`.
+    DocumentedCommand {
+        heading: "ah profile badge",
+        argv: &["profile", "badge"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

@@ -498,22 +498,50 @@
 
 ** M6: Plan-cost oracle and plan-worth listing (Credentials-Management.md § Plan cost, AL-AREQ12)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :landed: b006b34dedfa (agents, 2026-11-17, through land_queue.py)
    :depends_on: M2 M5
    :END:
 
+   Progress 2026-11-15 (implementer, worktree merged to origin/agents 546a323b9dc). Built, with focused tests: the prior loader (=ah_llm_cost::plan_priors=); the Claude plan rule of the operator's decision of 2026-11-15 (=claude_plan_for=: =max_20x=, =default_claude_max_20x= and =ultra= are Ultra; =max_5x= and =default_claude_max_5x= are Max; a bare =max= is Max and an assumed tier; other labels are unpriced); the estimate engine (=ah_account_limits::plan_cost=, with the P10 residual harness =p10_residual=, tested on the synthetic fixture only); the served-request builder (=ah_llm_cost::plan_worth=); the real-cost basis =PlanEstimate= and =request_cost_with_plan= (=session_cost.rs=); the store join (=ah_rest_server::account_limits::plan_worth=: served usage from the =llm_usage= session events of every session, the weekly window's readings from =AccountLimitStore::history=, the listing row); the REST route =GET /api/v1/account-limits/plan-worth=; and the CLI verb =ah account-limits plan-worth [--json]= with the assumed-tier marker. Not built: the WebUI listing (it needs the rest-client types, a view-model, a component and its JS tests); the cache-mix rescale (deferred, issue =2026-11-15-the-plan-prior-mix-rescale-has-no-meter-weight-per-token-kind.org=; priors used unrescaled); the per-account =plan_price_usd_month= setting (the default from the prior row is used; no per-account store was found); and probe P10 (harness only; no live probe is run, and the probe table is marked ON HOLD). The listing reads this server's own store (=ReadMode::Local=); the hub relay path is not joined.
+
+*** Open question (for the operator)
+    - Which prior row, if any, each further stable =plan_tier= label takes (Credentials-Management.md § Plan cost, "Claude plan rows"). Labels other than the Claude spellings the rule names are unpriced until then.
+
 *** Deliverables
-    - [ ] Load crates/ah-llm-cost/data/plan-capacity-priors.toml (versioned, dated rows, weights); log-normal prior per (provider, plan, model class, window) rescaled to the account's cache mix.
-    - [ ] Served API-equivalent series per (account, model class, mode) joined with window observations; Theil-Sen K with spread; precision-weighted update with states prior / blended / measured and the 90% interval; step detection; background drain excluded and counted. Real cost is available from the first request for every plan with a prior row.
-    - [ ] plan_price_usd_month per account; plan cost per request; `ah account-limits plan-worth` and the WebUI listing.
-    - [ ] Probe P10 of Credentials-Management.md run on one account for one day.
+    - [ ] Load crates/ah-llm-cost/data/plan-capacity-priors.toml (versioned, dated rows, weights); log-normal prior per (provider, plan, model class, window) rescaled to the account's cache mix. Done: =ah_llm_cost::plan_priors= loads, validates and selects rows in force on a day, and derives a class's prior from =[weights]=. Not done: the rescale to the account's cache mix (BLOCKED on the meter weights; see the issue).
+    - [ ] Served API-equivalent series per (account, model class, mode) joined with window observations; Theil-Sen K with spread; precision-weighted update with states prior / blended / measured and the 90% interval; step detection; background drain excluded and counted. Real cost is available from the first request for every plan with a prior row. Done: =ah_account_limits::plan_cost= (the fit, spread, update, states, interval, steps, drain exclusion and counts) and the join with the stores (=ah_rest_server::account_limits::plan_worth=). Not done: the real-cost wiring (the cost meter; see the open items).
+    - [ ] plan_price_usd_month per account; plan cost per request; `ah account-limits plan-worth` and the WebUI listing. Done: the plan price default (=plan_price_usd_month=), =plan_cost_usd=, the store join, the REST route =GET /api/v1/account-limits/plan-worth=, the CLI verb =ah account-limits plan-worth [--json]= and the WebUI view-model (=webui/shared/src/viewmodel/plan-worth-vm.ts=). Not done: the account setting; the component that shows the view-model (not rendered anywhere yet); the per-request plan cost in the cost meter (see the open items).
+    - [ ] Probe P10 of Credentials-Management.md run on one account for one day. Not run: it needs a real account and a day of traffic (the probe table of Credentials-Management.md is marked ON HOLD until the operator approves the live probes).
 
 *** Verification
     - test_name: just test-rust-package ah-account-limits
       description: Synthetic windows with known capacity and injected background drain recover K within its stated spread.
-      status: pending
-      vacuity_guard: The fixture's true K differs between model classes.
-      negative_control: With drain not excluded the fit misses K by more than the spread.
+      status: passing (=tests/plan_cost.rs=, 9 of 9 under the package run; the full package run is recorded in the M6 report)
+      vacuity_guard: The fixture's true K differs between model classes (800 and 300 USD per week; =vacuity_guard_the_true_k_differs_between_model_classes=).
+      negative_control: With drain not excluded the fit misses K by more than the spread (=negative_control_without_drain_exclusion_misses_k_by_more_than_the_spread=: 668 against 800 USD, spread 16 USD).
+    - test_name: store join reads every session's llm_usage events (=served_requests_reads_every_session_and_keeps_other_classes=, ah-rest-server, in-memory database)
+      description: The join reads the llm_usage events of all sessions, skips other kinds, undecodable payloads and accountless records, and keeps a sonnet request as class =other= so its movement is not read as drain.
+      status: passing (review 2026-11-15)
+    - test_name: REST route GET /api/v1/account-limits/plan-worth (=e2e_plan_worth_lists_the_priced_claude_plan_over_rest=, tests/account_limits_api.rs)
+      description: Over a real server and database, the bare-max Claude account is priced as Claude Max, marked assumed, in the prior state at the weekly median; the unpriced plus-tier account has no row.
+      status: passing (review 2026-11-15)
+    - test_name: CLI verb (=plan_worth_is_the_account_position_verb_with_json=, =plan_worth_table_marks_the_assumed_tier_and_says_when_no_plan_is_priced=, ah-cli)
+      description: The verb parses with --json; the table marks an assumed tier and says when no plan is priced.
+      status: passing (review 2026-11-15)
+    - test_name: WebUI view-model (=webui/shared/src/viewmodel/plan-worth-vm.test.ts=)
+      description: Assumed-tier marker, interval and worth-per-dollar formatting, row order. The component that renders it is not built.
+      status: passing (review 2026-11-15)
+
+*** Open items (review 2026-11-15; each needs a decision or a later milestone)
+    - Cost meter: =request_cost_with_plan= (=session_cost.rs=) is called by nothing. The cost meter and the TUI do not yet show a subscription request's plan cost, so the status row's "real" figure stays =~$= for plan accounts. Wiring needs the per-account estimate in the TUI's ledger path (the REST join or the local store): a decision, not a small change.
+    - Basis bucket: =RealCostBasis::PlanEstimate= is not counted in the usage summary's =by_basis= (=usage_summary.rs=) or in the contract, so a request that gets it would be dropped from the basis counts. Add the bucket with the wiring above.
+    - WebUI component: the plans view that shows the listing is not built, and the spec's =WebUI dashboard's plans view= is not located in the webui tree. Decide where it lives.
+    - Listing scope: the listing covers the Claude =opus= class in standard mode only. AL-AREQ12 asks for every model class per plan; the =sonnet-5.5= traffic is now counted as =other= in the fit but has no row. Decide the classes and modes listed.
+    - CLI spec: =specs/CLI/account-limits.md= does not yet describe the =plan-worth= verb.
+    - Unpriced models: a request the price table does not price has no API-equivalent figure, so it is still left out of the record; its window movement is then read as drain.
+    - Mix rescale and the per-account =plan_price_usd_month= setting: deferred, as above.
+    - Probe P10: harness only; the probe table is on hold.
 
 ** M7: Account runway and the operator-initiated switch (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
    :PROPERTIES:
@@ -930,7 +958,8 @@
 
 ** M12b: WebUI parity, context breakdown with files and line ranges (WPAR-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :implemented_by: e558c86c8ed (agents, feat(webui): context breakdown in the context popup)
    :depends_on: M4 M12a
    :END:
 
@@ -982,7 +1011,8 @@
 
 ** M12d: WebUI parity, the account picker at task launch (WPAR-AREQ4, ACCP-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :implemented_by: 1651be09b2c (agents, feat(webui): account picker in the task entry card's launch options)
    :depends_on: M13
    :END:
 

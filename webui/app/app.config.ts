@@ -256,6 +256,21 @@ export default defineConfig({
             });
           },
         },
+        // The public telemetry badge (`GET /badges/users/:handle/telemetry.svg`)
+        // is served by the REST server outside `/api/v1`. Settings → Public
+        // Badge previews it with a path relative to the WebUI's own origin, as
+        // a deployed server (which serves the WebUI and the badge from one
+        // origin) answers it, so the dev server forwards it the same way.
+        '/badges': {
+          target: API_TARGET,
+          changeOrigin: true,
+          rewrite: (path: string) => path,
+          configure: (proxy: any, _options: any) => {
+            proxy.on('error', (err: any, _req: any, _res: any) => {
+              console.error('[Proxy Error]', err);
+            });
+          },
+        },
         ...(ADMIN_API_TARGET
           ? {
               '/admin': adminApiProxy(ADMIN_API_BEARER_TOKEN),

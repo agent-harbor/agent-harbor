@@ -48,14 +48,29 @@ impl Renderer for UserDataRenderer {
         payload: &BootstrapPayload,
         ctx: &RenderContext,
     ) -> Result<RenderedBootstrap, RenderError> {
-        // Compute the post-wrap size and fall back to second stage if it
-        // would overflow the platform's user-data ceiling.
-        let estimated = estimate_rendered_size(payload, self.spec.user_data_base64)?;
-        if (estimated as u64) > self.spec.max_user_data_bytes as u64 {
-            return emit_second_stage(self.spec, ctx);
+        if self.spec.supports_second_stage {
+            // Compute the post-wrap size and fall back to second stage if it
+            // would overflow the platform's user-data ceiling.
+            let estimated = estimate_rendered_size(payload, self.spec.user_data_base64)?;
+            if (estimated as u64) > self.spec.max_user_data_bytes as u64 {
+                return emit_second_stage(self.spec, ctx);
+            }
         }
         let yaml = render_cloud_init_yaml(payload)?;
         let bytes = yaml.into_bytes();
+        // An in-band-only platform has no fallback, so its ceiling is a hard
+        // refusal, checked on the exact rendered document (before base64)
+        // rather than on the estimate above: the measure
+        // `Cloud-VM-Bootstrap-Wire.md §3` states the AWS limit in.
+        if !self.spec.supports_second_stage
+            && (bytes.len() as u64) > self.spec.max_user_data_bytes as u64
+        {
+            return Err(RenderError::InBandPayloadTooLarge {
+                platform: self.spec.platform.id(),
+                rendered_bytes: bytes.len(),
+                limit_bytes: self.spec.max_user_data_bytes,
+            });
+        }
         if self.spec.user_data_base64 {
             let encoded = base64_encode(&bytes);
             Ok(RenderedBootstrap::UserData {

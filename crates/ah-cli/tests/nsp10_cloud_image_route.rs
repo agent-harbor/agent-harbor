@@ -821,6 +821,22 @@ fn e2e_nsp10_rest_cloud_image_route_reaches_the_aws_launcher() {
             Some(AMI),
             "the instance boots the artifact's image"
         );
+        // Size guard (Cloud-VM-Bootstrap-Wire.md §3, operator decision of
+        // 2026-11-16): AWS launches are in band only, so the real route's
+        // rendered cloud-config must stay within the 8 KiB in-band limit.
+        // The headroom is logged so its trend is visible.
+        let limit = ah_cloud_bootstrap::AWS_MAX_IN_BAND_USER_DATA_BYTES as usize;
+        log.line(format!(
+            "user data: {} bytes rendered, {} base64; in-band limit {limit}, headroom {}",
+            decoded.len(),
+            form["UserData"].len(),
+            limit.saturating_sub(decoded.len())
+        ));
+        assert!(
+            decoded.len() <= limit,
+            "the route's rendered user data ({} bytes) fits the AWS in-band limit ({limit})",
+            decoded.len()
+        );
         let payload = bootstrap_payload(&decoded);
         log.line(format!("payload enrollment: {:?}", payload.enrollment));
         let vm_name = vm_name_for_session(&session_id);

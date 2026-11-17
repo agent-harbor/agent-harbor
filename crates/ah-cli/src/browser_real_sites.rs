@@ -9,8 +9,16 @@
 //! pages) against each site of an operator-written suite file, through
 //! `ah browser run-script` on a persistent profile of its own per site, and
 //! classifies each site as `pass`, `challenge` or `block` (or `error` when
-//! the flow could not be judged). It writes a per-site report that holds no
-//! page content: HTTP statuses, timings, fixed reason tokens and counts.
+//! the flow could not be judged). A result page that is a listing (the
+//! site's own selectors, schema.org `Product`/`Offer` markup, or the site's
+//! listing-link pattern) is captured (a screenshot and a reduced snapshot)
+//! into the operator's private capture directory, and the flow reads whether
+//! its price and availability are readable; a `pass` needs one listing with
+//! both. It writes a per-site report that holds no page content: HTTP
+//! statuses, timings, fixed reason tokens, booleans and counts.
+//!
+//! [`crate::browser_real_sites_schedule`] installs the suite as a per-user
+//! recurring job (`ah browser real-sites schedule`), on request only.
 //!
 //! Guard rails, each enforced here rather than left to the operator:
 //!
@@ -23,7 +31,10 @@
 //!   Electron host refuses any unsafe request the pages send (defence in
 //!   depth: the flow itself only ever navigates with GET).
 //! - A blocked site is retried at most `retries` times (default 1), a
-//!   challenged one never.
+//!   challenged one never, nor one whose listings were judged
+//!   ([`AttemptReport::retryable`]).
+//! - Captures go only to a directory outside every git work tree, made
+//!   owner-only (`0700` directories, `0600` files); the report counts them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -58,7 +69,10 @@ const DEFAULT_RETRIES: u32 = 1;
 const MAX_RETRIES: u32 = 3;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const MIN_TIMEOUT_SECS: u64 = 10;
-const MAX_TIMEOUT_SECS: u64 = 1800;
+/// The Electron host runs a script for at most five minutes
+/// (`MAX_SCRIPT_TIMEOUT_MS` in `electron-app/src/main/automation-rpc.ts`);
+/// a longer attempt would be refused by the host, not run.
+const MAX_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_RESULTS: u32 = 3;
 const MAX_RESULTS: u32 = 10;
 const DEFAULT_MIN_DELAY_MS: u64 = 4_000;
@@ -81,6 +95,10 @@ pub enum SiteClass {
     DealerShop,
     Classifieds,
     ServerAuction,
+    /// A hosting provider's console: its pages are behind a sign-in, which
+    /// the person does once on the site's profile
+    /// (`ah browser real-sites sign-in`); the suite then only reads.
+    HostingConsole,
 }
 
 /// The mode the site's profile entry gets. `operator-only` is not offered:
@@ -147,6 +165,24 @@ pub struct SiteEntry {
     pub result_link_pattern: Option<String>,
     /// A CSS selector for result links (default `a[href]`).
     pub result_link_selector: Option<String>,
+    /// A CSS selector present only on the site's listing pages. Without it
+    /// (or where it matches nothing) a page is a listing when it carries
+    /// schema.org `Product`/`Offer` markup, or was reached through a link
+    /// that matched `result_link_pattern`.
+    pub listing_selector: Option<String>,
+    /// A CSS selector for a listing's price (its text, or its `content`
+    /// attribute, must hold a digit). Falls back to schema.org.
+    pub price_selector: Option<String>,
+    /// A CSS selector for a listing's availability. Falls back to schema.org.
+    pub availability_selector: Option<String>,
+    /// The results page itself holds the listings (a catalog with no page
+    /// per listing): it is read and captured as the listing, and no result
+    /// link is opened. Needs `listing_selector`.
+    pub listings_on_results: Option<bool>,
+    /// The site's sign-in page, for `ah browser real-sites sign-in`: the
+    /// person signs the site's profile in once through a handoff. Only that
+    /// command loads it; the suite never signs in.
+    pub sign_in_url: Option<String>,
     pub retries: Option<u32>,
     pub timeout_secs: Option<u64>,
 }
@@ -198,6 +234,11 @@ pub struct SitePlan {
     pub results: u32,
     pub result_link_pattern: Option<String>,
     pub result_link_selector: Option<String>,
+    pub listing_selector: Option<String>,
+    pub price_selector: Option<String>,
+    pub availability_selector: Option<String>,
+    pub listings_on_results: bool,
+    pub sign_in_url: Option<Url>,
     pub retries: u32,
     pub timeout_secs: u64,
 }
@@ -240,6 +281,22 @@ fn http_url(raw: &str, what: &str) -> Result<Url> {
         bail!("{what} {raw:?} has no host");
     }
     Ok(url)
+}
+
+/// Longest CSS selector a site may configure.
+const MAX_SELECTOR_CHARS: usize = 500;
+
+/// A configured CSS selector: trimmed, non-empty and of a sane size. Its
+/// syntax is the page's to judge: a selector the page rejects ends the
+/// flow with `invalid_selector`.
+fn selector(raw: Option<String>, what: &str) -> Result<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SELECTOR_CHARS || trimmed.contains('\n')
+    {
+        bail!("{what} must be one line of 1-{MAX_SELECTOR_CHARS} characters");
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn url_host(url: &Url) -> Result<String> {
@@ -336,6 +393,25 @@ impl SuiteFile {
         if retries > MAX_RETRIES {
             bail!("retries must be at most {MAX_RETRIES}: a blocked site is not retried harder");
         }
+        let result_link_selector = selector(entry.result_link_selector, "result_link_selector")?;
+        let listing_selector = selector(entry.listing_selector, "listing_selector")?;
+        let price_selector = selector(entry.price_selector, "price_selector")?;
+        let availability_selector = selector(entry.availability_selector, "availability_selector")?;
+        let listings_on_results = entry.listings_on_results.unwrap_or(false);
+        if listings_on_results && listing_selector.is_none() {
+            bail!("listings_on_results needs listing_selector (what marks a listing on the page)");
+        }
+        let sign_in_url = match &entry.sign_in_url {
+            Some(raw) => {
+                let url = http_url(raw, "sign_in_url")?;
+                let host = url_host(&url)?;
+                if !host_within(&host, &site) {
+                    bail!("sign_in_url's host {host} is not on site {site}");
+                }
+                Some(url)
+            }
+            None => None,
+        };
         let timeout_secs =
             entry.timeout_secs.or(defaults.timeout_secs).unwrap_or(DEFAULT_TIMEOUT_SECS);
         if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
@@ -351,7 +427,12 @@ impl SuiteFile {
             search_url: entry.search_url,
             results,
             result_link_pattern: entry.result_link_pattern,
-            result_link_selector: entry.result_link_selector,
+            result_link_selector,
+            listing_selector,
+            price_selector,
+            availability_selector,
+            listings_on_results,
+            sign_in_url,
             retries,
             timeout_secs,
         })
@@ -469,18 +550,94 @@ pub fn refusal_reason(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     None
 }
 
-/// The default report directory of a run started at `started`.
-pub fn default_report_dir(started: DateTime<Utc>) -> Result<PathBuf> {
+/// The suite's user-level data directory: `$AH_HOME/browser-real-sites`
+/// when `AH_HOME` is set, else `<local data dir>/agent-harbor/browser-real-sites`.
+pub fn suite_data_dir() -> Result<PathBuf> {
     let base = match env_path("AH_HOME") {
         Some(home) => home,
         None => ah_core::user_home::resolve_effective_local_data_dir()
-            .ok_or_else(|| anyhow!("no home directory to put the report in; pass --output-dir"))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "no home directory to put the report in; pass --output-dir and --capture-dir"
+                )
+            })?
             .join("agent-harbor"),
     };
-    Ok(base
-        .join("browser-real-sites")
-        .join("reports")
-        .join(started.format("%Y%m%dT%H%M%SZ").to_string()))
+    Ok(base.join("browser-real-sites"))
+}
+
+fn run_stamp(started: DateTime<Utc>) -> String {
+    started.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// The default report directory of a run started at `started`.
+pub fn default_report_dir(started: DateTime<Utc>) -> Result<PathBuf> {
+    Ok(suite_data_dir()?.join("reports").join(run_stamp(started)))
+}
+
+/// The default capture directory of a run started at `started`: beside the
+/// reports, never inside one, so a report directory can be shared whole
+/// while the captures (which hold listing content) stay private.
+pub fn default_capture_dir(started: DateTime<Utc>) -> Result<PathBuf> {
+    Ok(suite_data_dir()?.join("captures").join(run_stamp(started)))
+}
+
+/// Refuse `dir` (a `what` directory) when it is inside a git work tree.
+pub fn refuse_inside_work_tree(dir: &Path, what: &str) -> Result<()> {
+    if let Some(tree) = enclosing_git_work_tree(dir) {
+        bail!(
+            "refusing the {what} directory {}: it is inside the git work tree {}",
+            dir.display(),
+            tree.display()
+        );
+    }
+    Ok(())
+}
+
+/// Create `dir` (and its missing parents) owner-only: `0700` on Unix. An
+/// existing `dir` is narrowed to `0700` too; existing parents are left as
+/// they are.
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(())
+}
+
+/// Make everything below `dir` owner-only: directories `0700`, regular
+/// files `0600`. Symbolic links are left alone and never followed.
+pub fn restrict_tree(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let meta = fs::symlink_metadata(&current)
+                .with_context(|| format!("reading {}", current.display()))?;
+            if meta.is_dir() {
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("restricting {}", current.display()))?;
+                for entry in fs::read_dir(&current)? {
+                    stack.push(entry?.path());
+                }
+            } else if meta.is_file() {
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("restricting {}", current.display()))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -490,19 +647,104 @@ pub fn default_report_dir(started: DateTime<Utc>) -> Result<PathBuf> {
 /// The `siteModes` block of a site's profile: `read-only` everywhere but the
 /// site itself, which gets the configured mode.
 pub fn profile_site_modes(plan: &SitePlan) -> Value {
+    site_modes_with(plan, plan.mode, "ah browser real-sites")
+}
+
+fn site_modes_with(plan: &SitePlan, mode: FlowMode, note: &str) -> Value {
     json!({
         "default": "read-only",
         "sites": [{
             "site": plan.site,
-            "mode": plan.mode.as_site_mode(),
-            "note": "ah browser real-sites",
+            "mode": mode.as_site_mode(),
+            "note": note,
         }],
     })
 }
 
 /// Create (or update the site modes of) the site's persistent profile under
 /// `base_dir`. Other metadata, and the profile's cookies, are kept.
+/// A sign-in left pending by an interrupted `sign-in` is cleared with it.
 pub fn prepare_profile(base_dir: &Path, plan: &SitePlan) -> Result<String> {
+    write_profile_modes(base_dir, plan, profile_site_modes(plan), None)
+}
+
+/// The key of a profile's `metadata.json` under which an earlier version
+/// of `ah browser real-sites sign-in` (commit 1737e24c94) recorded a
+/// sign-in in progress: the owning process (`pid`, `pidStartTime`) and the
+/// site modes to put back (`restoreSiteModes`), written together with the
+/// site widened to `agent` on disk. The sign-in no longer writes either:
+/// its widening lives only in the memory of the Electron host it starts
+/// ([`crate::browser::run_person_sign_in`]). A profile such a version left
+/// behind (the sign-in was killed, crashed, or the host went down) is still
+/// put right: while the record names a process that is not alive,
+/// [`restore_interrupted_sign_in`] restores the recorded modes before
+/// `ah browser` drives the profile again.
+pub const SIGN_IN_PENDING_KEY: &str = "realSitesSignInPending";
+
+/// The `siteModes` to fall back to when a pending sign-in's record cannot
+/// be read: everything read-only (fail closed).
+fn all_read_only_site_modes() -> Value {
+    json!({ "default": "read-only" })
+}
+
+/// The process a pending sign-in record names, if it names one.
+fn pending_owner(pending: &Value) -> Option<ah_automation_sessions::ProcessRef> {
+    let pid = u32::try_from(pending["pid"].as_u64()?).ok()?;
+    let start_time = pending["pidStartTime"].as_u64()?;
+    Some(ah_automation_sessions::ProcessRef { pid, start_time })
+}
+
+/// Whether the pending sign-in record `pending` belongs to a process that is
+/// still running (the same `(pid, start time)`, so a reused PID does not
+/// count).
+fn pending_owner_alive(pending: &Value) -> bool {
+    pending_owner(pending).is_some_and(ah_automation_sessions::process_alive)
+}
+
+/// Fail closed after an interrupted `ah browser real-sites sign-in`: when
+/// the profile at `profile_dir` carries a [`SIGN_IN_PENDING_KEY`] record
+/// whose process is no longer running, write the recorded `siteModes` back
+/// (all read-only if the record is unreadable) and drop the record. A
+/// record of a running sign-in is left alone. Returns whether it restored.
+///
+/// `ah browser` calls this before it drives any profile, so a killed
+/// sign-in never leaves a site writable for the next agent script.
+pub fn restore_interrupted_sign_in(profile_dir: &Path) -> Result<bool> {
+    let path = profile_dir.join(METADATA_FILE_NAME);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut metadata = ProfileMetadata::read_from(&path)?;
+    let Some(pending) = metadata.extra.get(SIGN_IN_PENDING_KEY).cloned() else {
+        return Ok(false);
+    };
+    if pending_owner_alive(&pending) {
+        return Ok(false);
+    }
+    let restore = pending
+        .get("restoreSiteModes")
+        .filter(|modes| SitePolicy::from_config(Some(modes)).is_ok())
+        .cloned()
+        .unwrap_or_else(all_read_only_site_modes);
+    metadata.extra.insert(SITE_MODES_KEY.to_string(), restore);
+    metadata.extra.remove(SIGN_IN_PENDING_KEY);
+    metadata.updated_at = Utc::now();
+    metadata
+        .write_to(&path)
+        .with_context(|| format!("restoring the site modes of {}", path.display()))?;
+    Ok(true)
+}
+
+/// Write `modes` as the profile's `siteModes`, with `pending` as its
+/// [`SIGN_IN_PENDING_KEY`] record (or none), in one file write. Outside the
+/// tests (which write the records an earlier version left) `pending` is
+/// always `None`, so the write drops any such record.
+fn write_profile_modes(
+    base_dir: &Path,
+    plan: &SitePlan,
+    modes: Value,
+    pending: Option<Value>,
+) -> Result<String> {
     let name = plan.profile_name();
     agent_browser_profiles::validate_profile_name(&name)?;
     let dir = base_dir.join(&name);
@@ -519,9 +761,16 @@ pub fn prepare_profile(base_dir: &Path, plan: &SitePlan) -> Result<String> {
             ..ProfileMetadata::default()
         }
     };
-    let modes = profile_site_modes(plan);
     SitePolicy::from_config(Some(&modes)).map_err(|err| anyhow!("siteModes: {err}"))?;
     metadata.extra.insert(SITE_MODES_KEY.to_string(), modes);
+    match pending {
+        Some(pending) => {
+            metadata.extra.insert(SIGN_IN_PENDING_KEY.to_string(), pending);
+        }
+        None => {
+            metadata.extra.remove(SIGN_IN_PENDING_KEY);
+        }
+    }
     metadata.updated_at = Utc::now();
     metadata.write_to(&metadata_path)?;
     Ok(name)
@@ -569,6 +818,75 @@ impl Outcome {
     }
 }
 
+/// Reasons of an `error` whose flow ran to its end and judged the site's
+/// listings: another attempt would load the same pages to the same end, so
+/// it is not made.
+const JUDGED_REASONS: &[&str] = &[
+    "sign_in_required",
+    "no_listing_found",
+    "price_or_availability_unreadable",
+    "invalid_selector",
+];
+
+/// The normalized availability tokens a listing may report.
+const AVAILABILITY_TOKENS: &[&str] = &[
+    "in_stock",
+    "out_of_stock",
+    "limited",
+    "preorder",
+    "backorder",
+    "unknown",
+];
+
+/// How a listing, or its price or availability, was found.
+const DETECTOR_TOKENS: &[&str] = &["selector", "schema_org", "pattern"];
+
+/// One listing the flow opened. Booleans and fixed tokens only: the price
+/// and availability themselves are only ever in the private capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListingReport {
+    /// The result page's index (as in the `result` step's `index`).
+    pub index: u64,
+    /// `selector`, `schema_org` or `pattern`.
+    pub detected_by: Option<String>,
+    pub price_readable: bool,
+    /// Where the price was read: `selector` or `schema_org`.
+    pub price_via: Option<String>,
+    pub availability_readable: bool,
+    pub availability_via: Option<String>,
+    /// One of [`AVAILABILITY_TOKENS`].
+    pub availability: String,
+    /// Whether its screenshot and snapshot are both on disk.
+    pub captured: bool,
+}
+
+impl ListingReport {
+    /// Whether this listing shows what BRW-AREQ1 asks of one.
+    pub fn readable(&self) -> bool {
+        self.price_readable && self.availability_readable
+    }
+}
+
+fn token_in(value: &Value, allowed: &[&str]) -> Option<String> {
+    value.as_str().filter(|s| allowed.contains(s)).map(str::to_string)
+}
+
+/// Keep only the fields of a flow's listing that the report may hold.
+fn sanitize_listing(listing: &Value) -> Option<ListingReport> {
+    Some(ListingReport {
+        index: listing["index"].as_u64()?,
+        detected_by: token_in(&listing["detected_by"], DETECTOR_TOKENS),
+        price_readable: listing["price_readable"].as_bool().unwrap_or(false),
+        price_via: token_in(&listing["price_via"], DETECTOR_TOKENS),
+        availability_readable: listing["availability_readable"].as_bool().unwrap_or(false),
+        availability_via: token_in(&listing["availability_via"], DETECTOR_TOKENS),
+        availability: token_in(&listing["availability"], AVAILABILITY_TOKENS)
+            .unwrap_or_else(|| "unknown".into()),
+        // Set from the files on disk, not from the flow's word.
+        captured: false,
+    })
+}
+
 /// One attempt at a site's flow.
 #[derive(Debug, Clone, Serialize)]
 pub struct AttemptReport {
@@ -586,6 +904,38 @@ pub struct AttemptReport {
     pub steps: Vec<Value>,
     pub results_found: u64,
     pub results_opened: u64,
+    /// The result pages that were listings, in the order opened.
+    pub listings: Vec<ListingReport>,
+    /// Listings whose screenshot and snapshot were written to the capture
+    /// directory (counted, never quoted).
+    pub captures: u64,
+}
+
+impl AttemptReport {
+    /// Listings whose price and availability both read.
+    pub fn readable_listings(&self) -> usize {
+        self.listings.iter().filter(|l| l.readable()).count()
+    }
+
+    /// Whether another attempt may follow this one: never after a pass or a
+    /// challenge, nor after an error whose flow judged the listings
+    /// ([`JUDGED_REASONS`]); after a block or another error, yes.
+    pub fn retryable(&self) -> bool {
+        self.outcome.retryable()
+            && !(self.outcome == Outcome::Error
+                && self.reason.as_deref().is_some_and(|r| JUDGED_REASONS.contains(&r)))
+    }
+
+    /// Mark the listings whose capture files (`listing-<index>.png` and
+    /// `.json`) are in `dir`, and count them.
+    pub fn record_captures(&mut self, dir: &Path) {
+        for listing in &mut self.listings {
+            let stem = format!("listing-{}", listing.index);
+            listing.captured = dir.join(format!("{stem}.png")).is_file()
+                && dir.join(format!("{stem}.json")).is_file();
+        }
+        self.captures = self.listings.iter().filter(|l| l.captured).count() as u64;
+    }
 }
 
 /// A site's report.
@@ -617,7 +967,7 @@ pub fn run_with_retries(
             pause();
         }
         let report = attempt(number);
-        let retry = report.outcome.retryable();
+        let retry = report.retryable();
         attempts.push(report);
         if !retry {
             break;
@@ -685,6 +1035,8 @@ pub fn attempt_from_envelope(
         steps: Vec::new(),
         results_found: 0,
         results_opened: 0,
+        listings: Vec::new(),
+        captures: 0,
     };
     let payload = envelope.map(|e| &e["result"]["payload"]).filter(|p| p.is_object());
     match (exit_code, payload) {
@@ -698,6 +1050,16 @@ pub fn attempt_from_envelope(
                 .unwrap_or_default();
             report.results_found = payload["results_found"].as_u64().unwrap_or(0);
             report.results_opened = payload["results_opened"].as_u64().unwrap_or(0);
+            report.listings = payload["listings"]
+                .as_array()
+                .map(|listings| {
+                    listings
+                        .iter()
+                        .filter_map(sanitize_listing)
+                        .take(MAX_RESULTS as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         (Some(124), _) => report.reason = Some("timeout".into()),
         _ => {
@@ -723,6 +1085,11 @@ pub fn flow_script(plan: &SitePlan, pacing: &Pacing) -> Result<String> {
         "results": plan.results,
         "result_link_pattern": plan.result_link_pattern,
         "result_link_selector": plan.result_link_selector,
+        "listing_selector": plan.listing_selector,
+        "price_selector": plan.price_selector,
+        "availability_selector": plan.availability_selector,
+        "listings_on_results": plan.listings_on_results,
+        "capture": true,
         "min_delay_ms": pacing.min_delay_ms,
         "max_delay_ms": pacing.max_delay_ms,
         "settle_ms": pacing.settle_ms,
@@ -746,16 +1113,24 @@ impl ChildRunner {
         cmd
     }
 
+    /// One attempt; its captures go to `capture_dir` (owner-only).
     fn run_attempt(
         &self,
         plan: &SitePlan,
         profile: &str,
         script: &str,
         attempt: u32,
+        capture_dir: &Path,
     ) -> AttemptReport {
         let started_at = Utc::now();
         let started = Instant::now();
-        let artifacts = tempfile::tempdir().ok();
+        // Without its private capture directory the attempt does not run:
+        // the screenshots must not land anywhere else.
+        if create_private_dir(capture_dir).is_err() {
+            let mut report = attempt_from_envelope(attempt, started_at, Duration::ZERO, None, None);
+            report.reason = Some("capture_dir_failed".into());
+            return report;
+        }
         let mut cmd = self.base_command();
         cmd.args([
             "browser",
@@ -766,10 +1141,9 @@ impl ChildRunner {
             "--json",
             "--timeout",
         ])
-        .arg(plan.timeout_secs.to_string());
-        if let Some(dir) = &artifacts {
-            cmd.arg("--output-dir").arg(dir.path());
-        }
+        .arg(plan.timeout_secs.to_string())
+        .arg("--output-dir")
+        .arg(capture_dir);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let outcome = (|| -> Result<(Option<i32>, Vec<u8>)> {
             let mut child = cmd.spawn().context("starting ah browser run-script")?;
@@ -803,7 +1177,7 @@ impl ChildRunner {
             Ok((status, stdout))
         })();
         let wall = started.elapsed();
-        let report = match outcome {
+        let mut report = match outcome {
             Ok((code, stdout)) => {
                 let envelope: Option<Value> = serde_json::from_slice(&stdout).ok();
                 attempt_from_envelope(attempt, started_at, wall, code, envelope.as_ref())
@@ -815,6 +1189,11 @@ impl ChildRunner {
             }
         };
         self.kill_profile_instances(profile);
+        // The run-script child wrote the captures with the default umask.
+        let _ = restrict_tree(capture_dir);
+        report.record_captures(capture_dir);
+        // An attempt that captured nothing leaves no directory behind.
+        let _ = fs::remove_dir(capture_dir);
         report
     }
 
@@ -882,8 +1261,13 @@ impl SuiteReport {
                         .collect()
                 })
                 .unwrap_or_default();
+            let (listings, readable, captures) = site
+                .attempts
+                .last()
+                .map(|a| (a.listings.len(), a.readable_listings(), a.captures))
+                .unwrap_or_default();
             text.push_str(&format!(
-                "{:<20} {:<14} {:<9} {:<20} attempts {} ({:.1}s)  {}\n",
+                "{:<20} {:<14} {:<9} {:<32} attempts {} ({:.1}s)  {}  listings {} readable {} captured {}\n",
                 site.id,
                 serde_json::to_value(site.class)
                     .ok()
@@ -894,6 +1278,9 @@ impl SuiteReport {
                 site.attempts.len(),
                 site.wall_ms as f64 / 1000.0,
                 statuses.join(" "),
+                listings,
+                readable,
+                captures,
             ));
         }
         text
@@ -928,11 +1315,21 @@ impl SuiteReport {
 
 /// `ah browser real-sites`.
 #[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct RealSitesArgs {
+    #[command(subcommand)]
+    pub command: Option<RealSitesCommand>,
+
     /// Directory for the report (default: under the user's data directory,
     /// or `$AH_HOME/browser-real-sites/reports/<time>`)
     #[arg(long, value_name = "DIR")]
     pub output_dir: Option<PathBuf>,
+
+    /// Private directory for the listings' captures (default: beside the
+    /// reports, `.../browser-real-sites/captures/<time>`); never inside a
+    /// git work tree, made owner-only
+    #[arg(long, value_name = "DIR")]
+    pub capture_dir: Option<PathBuf>,
 
     /// Only the site with this id (repeatable)
     #[arg(long = "site", value_name = "ID")]
@@ -943,41 +1340,218 @@ pub struct RealSitesArgs {
     pub json: bool,
 }
 
+/// The subcommands of `ah browser real-sites`.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum RealSitesCommand {
+    /// Install, remove or show the suite's per-user recurring schedule
+    /// (opt-in: nothing is scheduled unless this installs it)
+    Schedule(crate::browser_real_sites_schedule::ScheduleArgs),
+    /// Hand a site's sign-in page to the person, once, on the site's suite
+    /// profile (a console); the suite then reads the signed-in pages
+    SignIn(SignInArgs),
+}
+
+/// `ah browser real-sites sign-in`.
+#[derive(Debug, Clone, Args)]
+pub struct SignInArgs {
+    /// The site (its `id` in the suite file); it must have `sign_in_url`
+    #[arg(long = "site", value_name = "ID")]
+    pub site: String,
+
+    /// How long the sign-in run may take, in seconds (60-300; the person has
+    /// this less 30 s)
+    #[arg(long, value_name = "SECS", default_value_t = DEFAULT_SIGN_IN_SECS)]
+    pub timeout: u64,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Time of a sign-in run kept for loading the page and reading the result.
+const SIGN_IN_MARGIN_SECS: u64 = 30;
+
+/// Default time the person has to sign in.
+const DEFAULT_SIGN_IN_SECS: u64 = MAX_TIMEOUT_SECS;
+
+/// The script of a sign-in: load the sign-in page (a GET), hand the page to
+/// the person, then report only whether the page left the sign-in page.
+const SIGN_IN_SCRIPT: &str = r#"
+const SIGN_IN = /(^|[/_.?=&-])(login|log-in|signin|sign-in|logon|sso|auth|oauth|authenticate)([/_.?=&-]|$)/i;
+const here = async () => browser.evaluate('location.pathname + location.search');
+await browser.goto(CFG.sign_in_url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+await ah.requestHumanAttention({
+  kind: 'login_expired',
+  title: 'Sign in for the real-site suite',
+  body: 'Sign this site in on the real-site suite profile ' + CFG.profile + '; the suite will then only read its pages.',
+  expect_response: false,
+  urgency: 'medium',
+  expires_in_secs: CFG.expires_in_secs,
+});
+const signedIn = !SIGN_IN.test(await here());
+ah.reportHandoffOutcome(signedIn, signedIn ? 'signed in' : 'still on the sign-in page');
+return { signed_in: signedIn };
+"#;
+
+/// What a sign-in runs, once its suite, site and profile are checked
+/// ([`SignInArgs::prepare`]).
+struct SignInRun {
+    profile: String,
+    /// The site whose `read-only` mode the Electron host lifts to `agent`
+    /// while the handoff waits on the person ([`sign_in_widened_site`]).
+    site: String,
+    script: String,
+    timeout: Duration,
+}
+
+/// The site a sign-in widens, in memory and while its handoff waits only:
+/// the site's own `siteModes` entry ([`profile_site_modes`]), which must be
+/// `read-only` there (the Electron host refuses any other).
+fn sign_in_widened_site(plan: &SitePlan) -> &str {
+    &plan.site
+}
+
+impl SignInArgs {
+    /// Check the suite, the site and the timeout, put right a profile an
+    /// interrupted sign-in of an earlier version left widened, and write
+    /// the site's configured modes: the only modes the profile ever has on
+    /// disk.
+    fn prepare(&self) -> Result<SignInRun> {
+        refuse_environment()?;
+        let (suite_file, suite) = load_suite()?;
+        let plan = suite.sites.iter().find(|s| s.id == self.site).ok_or_else(|| {
+            anyhow!(
+                "--site {}: no such site in {}",
+                self.site,
+                suite_file.display()
+            )
+        })?;
+        let sign_in_url = plan.sign_in_url.as_ref().ok_or_else(|| {
+            anyhow!(
+                "site {} has no sign_in_url in {}",
+                plan.id,
+                suite_file.display()
+            )
+        })?;
+        if !(60..=MAX_TIMEOUT_SECS).contains(&self.timeout) {
+            bail!("--timeout must be between 60 and {MAX_TIMEOUT_SECS} seconds");
+        }
+        let base_dir = agent_browser_profiles::resolve_base_dir()?;
+        let profile_dir = base_dir.join(plan.profile_name());
+        // A record an earlier version's sign-in left (commit 1737e24c94) is
+        // put right first; one whose process still runs keeps the profile.
+        restore_interrupted_sign_in(&profile_dir)?;
+        let metadata_path = profile_dir.join(METADATA_FILE_NAME);
+        if metadata_path.is_file()
+            && ProfileMetadata::read_from(&metadata_path)?
+                .extra
+                .contains_key(SIGN_IN_PENDING_KEY)
+        {
+            bail!("a sign-in of site {} is already running", plan.id);
+        }
+        let profile = prepare_profile(&base_dir, plan)?;
+        // The request expires before the run's own limit, so an unanswered
+        // sign-in ends as a handoff timeout rather than a killed run.
+        let cfg = json!({
+            "sign_in_url": sign_in_url.as_str(),
+            "profile": profile,
+            "expires_in_secs": self.timeout - SIGN_IN_MARGIN_SECS,
+        });
+        let script = format!(
+            "const CFG = Object.freeze({});\n{SIGN_IN_SCRIPT}",
+            serde_json::to_string(&cfg)?
+        );
+        Ok(SignInRun {
+            profile,
+            site: sign_in_widened_site(plan).to_string(),
+            script,
+            timeout: Duration::from_secs(self.timeout),
+        })
+    }
+
+    /// Run the sign-in; `Ok(true)` when the page left the sign-in page.
+    ///
+    /// The person's form may post only through the widening the run gives
+    /// the Electron host it starts itself, in memory, while the handoff
+    /// waits ([`crate::browser::run_person_sign_in`]). The profile's
+    /// `metadata.json` keeps the configured modes throughout, so any other
+    /// `ah browser` command on the profile, during the sign-in or after it,
+    /// is held to them, and a sign-in that is killed leaves nothing to put
+    /// back.
+    async fn run(self) -> Result<bool> {
+        let run = tokio::task::spawn_blocking(move || self.prepare())
+            .await
+            .context("the sign-in stopped")??;
+        let execution =
+            crate::browser::run_person_sign_in(&run.profile, &run.site, &run.script, run.timeout)
+                .await?;
+        if let Some(error) = execution.error {
+            // The operator's own terminal: the message may name the site.
+            bail!("the sign-in run failed: {}: {}", error.code, error.message);
+        }
+        Ok(execution.result.as_ref().is_some_and(|result| result["signed_in"] == true))
+    }
+}
+
+/// Read and validate the suite file of the user configuration.
+fn load_suite() -> Result<(PathBuf, Suite)> {
+    let suite_file = find_suite_file(&suite_candidates_from_env())?;
+    let text = fs::read_to_string(&suite_file)
+        .with_context(|| format!("reading {}", suite_file.display()))?;
+    let suite = SuiteFile::parse(&text)
+        .and_then(SuiteFile::validate)
+        .with_context(|| format!("in {}", suite_file.display()))?;
+    Ok((suite_file, suite))
+}
+
 impl RealSitesArgs {
     pub async fn run(self, global_json: bool) -> Result<()> {
         let json = self.json || global_json;
+        match self.command {
+            Some(RealSitesCommand::Schedule(args)) => return args.run(json),
+            Some(RealSitesCommand::SignIn(args)) => {
+                let site = args.site.clone();
+                let json = json || args.json;
+                let signed_in = args.run().await?;
+                if json {
+                    println!("{}", json!({ "site": site, "signed_in": signed_in }));
+                } else {
+                    println!(
+                        "{site}: {}",
+                        if signed_in {
+                            "signed in"
+                        } else {
+                            "not signed in"
+                        }
+                    );
+                }
+                if !signed_in {
+                    bail!("site {site} is not signed in: the page is still a sign-in page");
+                }
+                return Ok(());
+            }
+            None => {}
+        }
         let report = tokio::task::spawn_blocking(move || self.run_blocking())
             .await
             .context("the real-site suite stopped")??;
-        let (report, dir) = report;
+        let (report, dir, capture_dir) = report;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             print!("{}", report.summary());
         }
         eprintln!("report: {}", dir.display());
+        eprintln!("captures (private): {}", capture_dir.display());
         if report.sites.iter().any(|s| s.outcome == Outcome::Error) {
             std::process::exit(EXIT_SITE_ERROR);
         }
         Ok(())
     }
 
-    fn run_blocking(self) -> Result<(SuiteReport, PathBuf)> {
-        if let Some(reason) = refusal_reason(|name| std::env::var(name).ok()) {
-            bail!(reason);
-        }
-        if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
-            bail!(
-                "refusing to run inside an agent session: the real-site suite is the operator's, \
-                 run from a terminal"
-            );
-        }
-        let suite_file = find_suite_file(&suite_candidates_from_env())?;
-        let text = fs::read_to_string(&suite_file)
-            .with_context(|| format!("reading {}", suite_file.display()))?;
-        let mut suite = SuiteFile::parse(&text)
-            .and_then(SuiteFile::validate)
-            .with_context(|| format!("in {}", suite_file.display()))?;
+    fn run_blocking(self) -> Result<(SuiteReport, PathBuf, PathBuf)> {
+        refuse_environment()?;
+        let (suite_file, mut suite) = load_suite()?;
         if !self.sites.is_empty() {
             for wanted in &self.sites {
                 if !suite.sites.iter().any(|s| &s.id == wanted) {
@@ -991,13 +1565,21 @@ impl RealSitesArgs {
             Some(dir) => dir,
             None => default_report_dir(started_at)?,
         };
-        if let Some(tree) = enclosing_git_work_tree(&dir) {
+        refuse_inside_work_tree(&dir, "report")?;
+        let capture_dir = match self.capture_dir {
+            Some(dir) => std::path::absolute(&dir).unwrap_or(dir),
+            None => default_capture_dir(started_at)?,
+        };
+        refuse_inside_work_tree(&capture_dir, "capture")?;
+        if same_or_within(&capture_dir, &dir) {
             bail!(
-                "refusing the report directory {}: it is inside the git work tree {}",
-                dir.display(),
-                tree.display()
+                "refusing the capture directory {}: it is inside the report directory {}, which \
+                 is meant to be shareable",
+                capture_dir.display(),
+                dir.display()
             );
         }
+        create_private_dir(&capture_dir)?;
         let base_dir = agent_browser_profiles::resolve_base_dir()?;
         let runner = ChildRunner {
             ah_exe: std::env::current_exe().context("locating the ah binary")?,
@@ -1007,7 +1589,13 @@ impl RealSitesArgs {
             if index > 0 {
                 std::thread::sleep(suite.pacing.delay());
             }
-            sites.push(run_site(&runner, &base_dir, plan, &suite.pacing)?);
+            sites.push(run_site(
+                &runner,
+                &base_dir,
+                plan,
+                &suite.pacing,
+                &capture_dir.join(&plan.id),
+            )?);
         }
         let report = SuiteReport {
             started_at,
@@ -1017,8 +1605,31 @@ impl RealSitesArgs {
             sites,
         };
         report.write(&dir)?;
-        Ok((report, dir))
+        // A run that captured nothing leaves no empty directories behind.
+        let _ = fs::remove_dir(&capture_dir);
+        Ok((report, dir, capture_dir))
     }
+}
+
+/// Whether `path` is `dir` or below it, after both are made absolute.
+fn same_or_within(path: &Path, dir: &Path) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs(path).starts_with(abs(dir))
+}
+
+/// Refuse to run (or to install a schedule) under CI or inside an agent
+/// session: the suite is the operator's.
+pub fn refuse_environment() -> Result<()> {
+    if let Some(reason) = refusal_reason(|name| std::env::var(name).ok()) {
+        bail!(reason);
+    }
+    if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
+        bail!(
+            "refusing to run inside an agent session: the real-site suite is the operator's, \
+             run from a terminal"
+        );
+    }
+    Ok(())
 }
 
 fn run_site(
@@ -1026,6 +1637,7 @@ fn run_site(
     base_dir: &Path,
     plan: &SitePlan,
     pacing: &Pacing,
+    capture_dir: &Path,
 ) -> Result<SiteReport> {
     let started_at = Utc::now();
     let started = Instant::now();
@@ -1033,9 +1645,19 @@ fn run_site(
     let script = flow_script(plan, pacing)?;
     let attempts = run_with_retries(
         plan.retries,
-        |number| runner.run_attempt(plan, &profile, &script, number),
+        |number| {
+            runner.run_attempt(
+                plan,
+                &profile,
+                &script,
+                number,
+                &capture_dir.join(format!("attempt-{number}")),
+            )
+        },
         || std::thread::sleep(pacing.retry_delay()),
     );
+    // The site's directory goes when no attempt captured anything.
+    let _ = fs::remove_dir(capture_dir);
     let last = attempts.last().ok_or_else(|| anyhow!("no attempt ran"))?;
     Ok(SiteReport {
         id: plan.id.clone(),
@@ -1125,6 +1747,10 @@ retries = 0
                 SAMPLE.replace("https://www.shop.example/", "file:///etc/passwd"),
             ),
             ("unknown class", SAMPLE.replace("dealer-shop", "bank")),
+            (
+                "an attempt longer than the host runs a script",
+                SAMPLE.replace("retries = 0", "retries = 0\ntimeout_secs = 301"),
+            ),
         ];
         for (what, text) in cases {
             let result = SuiteFile::parse(&text).and_then(SuiteFile::validate);
@@ -1263,6 +1889,314 @@ retries = 0
         let refused = json!({ "error": { "code": "SITE_MODE_REFUSED", "message": "refused GET https://x/listing" } });
         let refused = attempt_from_envelope(1, Utc::now(), Duration::ZERO, Some(1), Some(&refused));
         assert_eq!(refused.reason.as_deref(), Some("site_mode_refused"));
+    }
+
+    #[test]
+    fn a_listing_reaches_the_report_as_booleans_and_tokens_only() {
+        let envelope = json!({
+            "result": { "payload": {
+                "outcome": "pass",
+                "steps": [],
+                "listings": [
+                    { "index": 0, "detected_by": "schema_org", "price_readable": true,
+                      "price_via": "schema_org", "availability_readable": true,
+                      "availability_via": "selector", "availability": "in_stock",
+                      "captured": true, "price": "EUR 98765.43", "title": "Listing", "url": "https://x/1",
+                      "snapshot": { "price_text": "98765.43" } },
+                    { "index": 1, "detected_by": "a page title", "price_readable": "yes",
+                      "availability": "In stock now", "availability_readable": false },
+                    { "detected_by": "selector" }
+                ]
+            }}
+        });
+        let report = attempt_from_envelope(1, Utc::now(), Duration::ZERO, Some(0), Some(&envelope));
+        assert_eq!(
+            report.listings.len(),
+            2,
+            "an entry without an index is dropped"
+        );
+        let first = &report.listings[0];
+        assert!(
+            first.readable() && !first.captured,
+            "captured comes from the disk only"
+        );
+        assert_eq!(first.availability, "in_stock");
+        let second = &report.listings[1];
+        assert_eq!(second.detected_by, None);
+        assert!(!second.price_readable, "a non-boolean is not readable");
+        assert_eq!(second.availability, "unknown");
+        let text = serde_json::to_string(&report).unwrap();
+        for leak in [
+            "EUR",
+            "98765",
+            "Listing",
+            "https://x",
+            "snapshot",
+            "In stock now",
+        ] {
+            assert!(!text.contains(leak), "{leak} reached the report: {text}");
+        }
+        assert_eq!(report.readable_listings(), 1);
+    }
+
+    #[test]
+    fn an_error_that_judged_the_listings_is_not_retried() {
+        for reason in JUDGED_REASONS {
+            let mut report = attempt(Outcome::Error);
+            report.reason = Some((*reason).to_string());
+            let attempts = run_with_retries(3, |_| report.clone(), || {});
+            assert_eq!(attempts.len(), 1, "{reason} was retried");
+        }
+        let mut timeout = attempt(Outcome::Error);
+        timeout.reason = Some("timeout".into());
+        assert!(timeout.retryable(), "a timeout is still retried");
+    }
+
+    #[test]
+    fn captures_are_counted_from_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut report = attempt(Outcome::Pass);
+        let listing = |index| ListingReport {
+            index,
+            detected_by: Some("schema_org".into()),
+            price_readable: true,
+            price_via: None,
+            availability_readable: true,
+            availability_via: None,
+            availability: "unknown".into(),
+            captured: true,
+        };
+        report.listings = vec![listing(0), listing(2)];
+        fs::write(tmp.path().join("listing-0.png"), b"png").unwrap();
+        fs::write(tmp.path().join("listing-0.json"), b"{}").unwrap();
+        fs::write(tmp.path().join("listing-2.json"), b"{}").unwrap();
+        report.record_captures(tmp.path());
+        assert_eq!(report.captures, 1);
+        assert!(report.listings[0].captured && !report.listings[1].captured);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_tree_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("captures/run/site");
+        create_private_dir(&dir).unwrap();
+        fs::create_dir_all(dir.join("attempt-1")).unwrap();
+        fs::write(dir.join("attempt-1/listing-0.png"), b"png").unwrap();
+        fs::set_permissions(
+            dir.join("attempt-1/listing-0.png"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        restrict_tree(&tmp.path().join("captures")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for d in [
+            "captures",
+            "captures/run",
+            "captures/run/site",
+            "captures/run/site/attempt-1",
+        ] {
+            assert_eq!(mode(&tmp.path().join(d)), 0o700, "{d}");
+        }
+        assert_eq!(mode(&dir.join("attempt-1/listing-0.png")), 0o600);
+    }
+
+    #[test]
+    fn listing_selectors_are_one_line_of_sane_length() {
+        let ok = SAMPLE.replace(
+            "retries = 0",
+            "retries = 0\nlisting_selector = \" .lot-detail \"\nprice_selector = \".price\"",
+        );
+        let suite = SuiteFile::parse(&ok).unwrap().validate().unwrap();
+        assert_eq!(
+            suite.sites[1].listing_selector.as_deref(),
+            Some(".lot-detail")
+        );
+        assert_eq!(suite.sites[1].price_selector.as_deref(), Some(".price"));
+        for bad in [
+            "\"\"".to_string(),
+            "\"   \"".to_string(),
+            format!("\"{}\"", "a".repeat(MAX_SELECTOR_CHARS + 1)),
+        ] {
+            let text = SAMPLE.replace(
+                "retries = 0",
+                &format!("retries = 0\navailability_selector = {bad}"),
+            );
+            assert!(
+                SuiteFile::parse(&text).and_then(SuiteFile::validate).is_err(),
+                "{bad} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_console_site_signs_in_on_its_own_site_and_reads_read_only() {
+        let console = SAMPLE.replace(
+            "class = \"server-auction\"",
+            "class = \"hosting-console\"\nsign_in_url = \"https://auction.example.net/login\"",
+        );
+        let suite = SuiteFile::parse(&console).unwrap().validate().unwrap();
+        let plan = &suite.sites[1];
+        assert_eq!(plan.class, SiteClass::HostingConsole);
+        assert_eq!(plan.mode, FlowMode::ReadOnly);
+        // The site the sign-in widens (in the Electron host's memory, while
+        // the person signs in) is the site's own entry of the profile, and
+        // that entry is read-only: the only kind the host lets a sign-in
+        // widen. Every other site stays read-only by default.
+        let modes = profile_site_modes(plan);
+        let entries = modes["sites"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{modes}");
+        assert_eq!(entries[0]["site"], sign_in_widened_site(plan));
+        assert_eq!(entries[0]["mode"], "read-only");
+        assert_eq!(modes["default"], "read-only");
+        let login = Url::parse("https://auction.example.net/login").unwrap();
+        let reading = SitePolicy::from_config(Some(&modes)).unwrap();
+        assert!(
+            !reading.permits(&login, "POST"),
+            "the suite reads the console read-only"
+        );
+        let elsewhere = console.replace(
+            "https://auction.example.net/login",
+            "https://sso.other.example/login",
+        );
+        assert!(
+            SuiteFile::parse(&elsewhere).and_then(SuiteFile::validate).is_err(),
+            "a sign-in page on another site is refused"
+        );
+    }
+
+    #[test]
+    fn listings_on_the_results_page_need_a_listing_selector() {
+        let without = SAMPLE.replace("retries = 0", "retries = 0\nlistings_on_results = true");
+        assert!(SuiteFile::parse(&without).and_then(SuiteFile::validate).is_err());
+        let with = SAMPLE.replace(
+            "retries = 0",
+            "retries = 0\nlistings_on_results = true\nlisting_selector = \".lot\"",
+        );
+        let suite = SuiteFile::parse(&with).unwrap().validate().unwrap();
+        assert!(suite.sites[1].listings_on_results && !suite.sites[0].listings_on_results);
+    }
+
+    #[test]
+    fn the_capture_directory_is_never_inside_the_report_directory() {
+        assert!(same_or_within(
+            Path::new("/r/report/captures"),
+            Path::new("/r/report")
+        ));
+        assert!(same_or_within(
+            Path::new("/r/report"),
+            Path::new("/r/report")
+        ));
+        assert!(!same_or_within(
+            Path::new("/r/captures"),
+            Path::new("/r/report")
+        ));
+    }
+
+    /// `(pid, start time)` of this process, and of one that has exited.
+    fn alive_and_dead_owners() -> (Value, Value) {
+        let me = std::process::id();
+        let me_started = ah_automation_sessions::read_process_info(me).unwrap().unwrap().start_time;
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = ah_automation_sessions::read_process_info(child.id())
+            .unwrap()
+            .unwrap()
+            .start_time;
+        let dead = json!({ "pid": child.id(), "pidStartTime": started });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        (json!({ "pid": me, "pidStartTime": me_started }), dead)
+    }
+
+    /// The `siteModes` an earlier version's sign-in (commit 1737e24c94)
+    /// wrote with its [`SIGN_IN_PENDING_KEY`] record: the site `agent`.
+    /// The sign-in writes neither any more; the tests write them to show
+    /// such a profile is still put right.
+    fn sign_in_site_modes(plan: &SitePlan) -> Value {
+        site_modes_with(
+            plan,
+            FlowMode::Agent,
+            "ah browser real-sites sign-in (the person signs in)",
+        )
+    }
+
+    fn site_modes_of(dir: &Path) -> Value {
+        let metadata = ProfileMetadata::read_from(dir.join(METADATA_FILE_NAME)).unwrap();
+        let mut out = json!({ "siteModes": metadata.extra.get(SITE_MODES_KEY).cloned() });
+        if let Some(pending) = metadata.extra.get(SIGN_IN_PENDING_KEY) {
+            out["pending"] = pending.clone();
+        }
+        out
+    }
+
+    /// A sign-in killed while its site was widened to `agent` (here: its
+    /// record names a process that has exited) is put back to the
+    /// configured mode by the next reader; a running sign-in's is not; an
+    /// unreadable record falls back to all read-only.
+    #[test]
+    fn an_interrupted_sign_in_is_restored_to_the_configured_mode() {
+        let console = SAMPLE.replace(
+            "class = \"server-auction\"",
+            "class = \"hosting-console\"\nsign_in_url = \"https://auction.example.net/login\"",
+        );
+        let suite = SuiteFile::parse(&console).unwrap().validate().unwrap();
+        let plan = &suite.sites[1];
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(plan.profile_name());
+        let login = Url::parse("https://auction.example.net/login").unwrap();
+        let posts = |dir: &Path| {
+            let modes = site_modes_of(dir)["siteModes"].clone();
+            SitePolicy::from_config(Some(&modes)).unwrap().permits(&login, "POST")
+        };
+        let (alive, dead) = alive_and_dead_owners();
+        let widen = |owner: &Value, restore: Value| {
+            let mut pending = owner.clone();
+            pending["restoreSiteModes"] = restore;
+            write_profile_modes(base.path(), plan, sign_in_site_modes(plan), Some(pending))
+                .unwrap();
+        };
+
+        // Nothing pending: nothing to do.
+        prepare_profile(base.path(), plan).unwrap();
+        assert!(!restore_interrupted_sign_in(&dir).unwrap());
+        assert!(!posts(&dir));
+
+        // The sign-in is still running: its widened mode stays.
+        widen(&alive, profile_site_modes(plan));
+        assert!(!restore_interrupted_sign_in(&dir).unwrap());
+        assert!(
+            posts(&dir),
+            "a running sign-in keeps the person's form working"
+        );
+
+        // The sign-in died: the configured mode is back, the record gone.
+        widen(&dead, profile_site_modes(plan));
+        assert!(posts(&dir));
+        assert!(restore_interrupted_sign_in(&dir).unwrap());
+        let after = site_modes_of(&dir);
+        assert!(
+            !posts(&dir),
+            "a killed sign-in left the site writable: {after}"
+        );
+        assert_eq!(after["siteModes"], profile_site_modes(plan));
+        assert!(after.get("pending").is_none(), "{after}");
+        assert!(!restore_interrupted_sign_in(&dir).unwrap());
+
+        // An unreadable record: everything read-only.
+        widen(&dead, json!({ "default": "bogus" }));
+        assert!(restore_interrupted_sign_in(&dir).unwrap());
+        assert_eq!(
+            site_modes_of(&dir)["siteModes"],
+            json!({ "default": "read-only" })
+        );
+        assert!(!posts(&dir));
+
+        // The suite's own profile preparation clears a record too.
+        widen(&dead, profile_site_modes(plan));
+        prepare_profile(base.path(), plan).unwrap();
+        assert!(site_modes_of(&dir).get("pending").is_none());
+        assert!(!posts(&dir));
     }
 
     #[test]
