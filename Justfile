@@ -4999,8 +4999,10 @@ test-git-hook-install:
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
 
-# What the landing queue did with your registered branch: its last landing
-# and recent bounces, read from the workspace record store.
+# The landing queue's own health (gate host, user unit, running since,
+# heartbeat, depth, last landing) and, per registered branch, its last landing
+# and recent bounces, read from the workspace record store. `--branch <b>`
+# shows that branch only, without the queue's health.
 land-status *args:
     cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 

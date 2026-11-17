@@ -10774,40 +10774,177 @@ fn prompt_delivery_error_has_reportable_operation(
             ))
 }
 
-/// Inject a prompt/message into a running session.
+/// Inject a prompt/message into a running session
+/// (`POST /api/v1/sessions/{id}/prompt`).
+///
+/// A direct session is delivered by its origin, over the origin's reverse
+/// stream, and the origin's answer is relayed ([`relay_direct_session_prompt`]);
+/// every other session is delivered here ([`deliver_admitted_prompt`]).
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
+) -> ServerResult<Response> {
+    let (session, participant) =
+        admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await?;
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return Ok(relay_direct_session_prompt(
+            &state,
+            &tenant_ctx,
+            &direct.origin_device_id,
+            &session_id,
+            payload,
+        )
+        .await);
+    }
+    deliver_admitted_prompt(
+        &state,
+        &tenant_ctx,
+        session_id,
+        session,
+        participant,
+        payload,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+/// Deliver a prompt to a session this server runs, never relaying it: what a
+/// daemon calls for the `prompt` request its reverse stream carries
+/// (specs/REST-Service/API.md § Send Prompt to Existing Session, "A direct
+/// session"). The checks and the delivery are [`prompt_session`]'s. Not
+/// relaying is what keeps a relayed prompt from being relayed again, whatever
+/// this server's own direct-session table holds.
+pub async fn prompt_session_here(
+    tenant_ctx: &TenantContext,
+    principal: &crate::middleware::tenant::RequestPrincipal,
+    state: &AppState,
+    session_id: String,
+    payload: SessionPromptRequest,
 ) -> ServerResult<Json<SessionPromptResponse>> {
-    let message = payload.prompt.trim();
-    if message.is_empty() {
+    let (session, participant) =
+        admit_prompt(state, tenant_ctx, principal, &session_id, &payload).await?;
+    deliver_admitted_prompt(state, tenant_ctx, session_id, session, participant, payload).await
+}
+
+/// The checks every prompt passes before it is delivered or relayed: a
+/// non-empty prompt, a well-formed operation id, a session of the caller's
+/// tenant and a `from` the caller may assert. Returns the session and the
+/// authorized sender.
+async fn admit_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &crate::middleware::tenant::RequestPrincipal,
+    session_id: &str,
+    payload: &SessionPromptRequest,
+) -> ServerResult<(InternalSession, Option<ah_rest_api_contract::Participant>)> {
+    if payload.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest("prompt cannot be empty".into()));
     }
     if let Some(operation_id) = payload.operation_id.as_deref() {
         validate_delivery_operation_id(operation_id)?;
     }
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
     // Multi-Participant-Sessions M0: authorize the additive `from` sender
     // against the caller's credential. Omitting `from` attributes the delivery
     // to the caller unchanged (back-compatible); an identity the caller is not
-    // authorized for is rejected before anything is recorded.
+    // authorized for is rejected before anything is recorded or relayed.
     let participant = match payload.from.as_ref() {
         Some(from) => Some(
             crate::handlers::running_agent::authorize_prompt_from_for_request(
-                &state,
-                &principal,
-                &tenant_ctx,
-                &session,
-                from,
+                state, principal, tenant_ctx, &session, from,
             )
             .await?,
         ),
         None => None,
     };
+    Ok((session, participant))
+}
+
+/// Relay a prompt for a direct session to its origin and answer what the
+/// origin answers (specs/REST-Service/API.md § Send Prompt to Existing
+/// Session, "A direct session"). Nothing is committed here: the origin owns
+/// the session's inbox, journal and context limit. The request always
+/// carries an operation id, so a `503` names the operation a retry must
+/// repeat; after `origin_no_answer` the prompt may or may not have been
+/// delivered, and the origin's journal answers that retry.
+async fn relay_direct_session_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    origin_device_id: &str,
+    session_id: &str,
+    mut payload: SessionPromptRequest,
+) -> Response {
+    let operation_id = payload
+        .operation_id
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+        .clone();
+    let answer = state
+        .daemon_channels
+        .request_prompt(
+            tenant_ctx.org_id().as_str(),
+            origin_device_id,
+            session_id,
+            payload,
+        )
+        .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "code": crate::handlers::direct_sessions::origin_error_code(&error),
+                    "message": error.to_string(),
+                    "operationId": operation_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        // Passed through as the origin sent it, so fields this server does
+        // not know survive. An answer that is not a JSON object cannot be a
+        // prompt response; the prompt may still have been delivered, so the
+        // caller is told which operation to retry.
+        if answer.body.is_object() {
+            return (status, Json(answer.body)).into_response();
+        }
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "code": "origin_malformed_answer",
+                "message": "the machine running this session sent an answer that is not a prompt response",
+                "operationId": operation_id,
+            })),
+        )
+            .into_response();
+    }
+    // A refusal is relayed with its status and body, and its Retry-After.
+    match direct_session_answer::<serde_json::Value>(Ok(answer), "prompt answer") {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(refusal)) => refusal,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Deliver a prompt [`admit_prompt`] admitted to a session this server runs.
+async fn deliver_admitted_prompt(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: String,
+    session: InternalSession,
+    participant: Option<ah_rest_api_contract::Participant>,
+    payload: SessionPromptRequest,
+) -> ServerResult<Json<SessionPromptResponse>> {
+    let message = payload.prompt.trim();
 
     // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
     // selects a dedicated structured live subscriber or the durable dormant
@@ -10868,7 +11005,7 @@ pub async fn prompt_session(
         }));
     }
     if !is_stable_retry {
-        let current_context = current_context_chars(&state, &session_id, &session.session).await?;
+        let current_context = current_context_chars(state, &session_id, &session.session).await?;
         if current_context + message_chars > MAX_CONTEXT_CHARS {
             let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
             let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);

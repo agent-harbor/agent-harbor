@@ -98,8 +98,17 @@ Notes on the table:
   m1-mini (brain export). On Grok, a message typed into voice mode joined the
   conversation and was answered aloud within 4.0 s (one check, 2026-11-17,
   m1-mini; plan VMP-M7); that is Grok answering a question, not Grok
-  speaking a finding. On ChatGPT that check failed: no text box was visible
-  after the spoken reply (2026-11-17).
+  speaking a finding. On ChatGPT a question typed into voice mode's "Type"
+  box after the spoken reply was answered aloud with voice mode kept on (the
+  second check, 2026-11-17, m1-mini; the first had looked only at a hidden
+  copy of the box); the page shows no transcript during voice mode, so
+  whether the message joined the conversation cannot be read from it.
+- **cloud, the brain's answer spoken: attempted, not measured.** The brain
+  bench with the Gemini Live talker (`brain_bench.py --cloud gemini`,
+  2026-11-17, m1-mini) stopped after its first of six runs: Agent Harbor's
+  account selection gave the brain an account whose organization refuses
+  Claude Code (`oauth_org_not_allowed`), so no valid run was made and
+  nothing was exported. How to finish it is the operator's decision.
 - **Where "first audible" is taken.** The conductor paths (gpu, cloud) time
   it at the input of the conductor's playback and run our own turn detection
   (Silero VAD and Smart Turn). The browser paths time it where the page
