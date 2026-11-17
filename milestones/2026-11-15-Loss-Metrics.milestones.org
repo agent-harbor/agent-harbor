@@ -4,7 +4,7 @@
   :PROPERTIES:
   :manager: @selection-and-accounts
   :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
-  :last_updated: 2026-11-16
+  :last_updated: 2026-11-17
   :current_milestone: LSM6
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
@@ -483,6 +483,14 @@
       falsifying_mutation: LOSS-MUT-8 turns it red (no cold turn is seen, no TYPE line).
       vacuity_guard: the exposition holds none of the series before the first turn.
 
+    - test_name: serve_remote_with_an_unreadable_cold_cache_ledger_counts_in_memory_and_leaves_the_file
+      file: crates/llm-api-proxy/tests/admin_surface.rs
+      description: The unreadable-ledger fallback, accepted by the manager 2026-11-17. The real serve-remote binary starts on a state directory whose cold-cache-ledger.jsonl has a damaged middle line (mode 0640): it serves two turns, /metrics counts them in memory, exactly one error-level log line reports the ledger, nothing panics, and after the process stops the ledger's bytes, inode, modification time and mode are unchanged.
+      status: passed (2026-11-17; see Evidence, Follow-up 2026-11-17)
+      allowed_mocks: simulated provider (tests/support/remote_proxy.rs), as for LOSS-T-16
+      falsifying_mutation: the fallback truncating the file (an empty write in the error arm of open_cold_cache_feed) turns it red on "the ledger's bytes are unchanged".
+      vacuity_guard: the in-memory counters are asserted on the same run, so a proxy that failed to start or served nothing fails earlier.
+
 *** Key Source Files
     - crates/llm-api-proxy/src/account_cache.rs
     - crates/llm-api-proxy/src/cold_cache_loss.rs
@@ -650,6 +658,35 @@
       except the documented fallback for an unreadable ledger (in memory, file untouched).
     - Status 2026-11-16: =completed=: all three authorised items are implemented and verified
       as above.
+    - Follow-up 2026-11-17 (lsm-b, branch lsm4-cold-cache-loss; the manager's decisions of
+      2026-11-17 recorded here):
+      (1) The unreadable-ledger fallback (in memory, file untouched, one error log; Spec: Design,
+      "Production wiring") is accepted by the manager. It is now tested end to end by
+      =serve_remote_with_an_unreadable_cold_cache_ledger_counts_in_memory_and_leaves_the_file=
+      (=tests/admin_surface.rs=, real serve-remote, a real damaged ledger; no permission trick,
+      so it means the same for root). Falsified: with an empty write added to the error arm of
+      =open_cold_cache_feed= the test fails on "the ledger's bytes are unchanged"; reverted
+      (marker count 0).
+      (2) The manager confirmed LOSS-T-16 (=serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart=)
+      as the production check of LSM4 on 2026-11-17.
+      (3) Open items, not closed by LSM4: (a) the =record_usage= hot-path cost. The hook flattens
+      the request JSON, hashes the prefix chain and appends one line to the ledger file under a
+      std mutex, on the async task that serves the exchange; the hook's documentation says it
+      must not block, and it can on a slow disk or a contended lock. It is unmeasured. A
+      measurement (per-turn time of =ColdCacheFeed::record= with a 1 MiB body, and under a
+      loaded disk) decides between leaving it, =spawn_blocking=, and a writer task behind a
+      channel. (b) The share of real turns that classify as continuations is unmeasured; there
+      is no recorded fleet traffic. LSM7's fleet check measures it: the cold-cache turns total
+      against the proxy's served-turns total, per account, after the deploy.
+      (4) Two test-isolation defects found while verifying, recorded, not fixed here:
+      =issues/2026-11-17-the-device-relay-single-flight-test-reads-requests-jsonl-before-the-proxy-has-appended-its-line.org=
+      and
+      =issues/2026-11-17-the-no-plaintext-directory-test-snapshots-the-shared-test-temp-directory-while-other-tests-write-to-it.org=.
+      Both predate LSM4 (the first fails the same with the cold-cache hook removed).
+      Reproduced 2026-11-17 on this tree: =binary(device_relay)= alone failed that test in 1 of
+      6 runs; the second issue's test failed in the second run of four binaries together and
+      passes alone. The "Not verified" item on =t_m20_data_handling= above (not re-run alone)
+      is answered: it passes alone.
 
 ** LSM5: Backtest against the recorded series
    :PROPERTIES:
