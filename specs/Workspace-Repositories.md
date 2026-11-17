@@ -548,10 +548,15 @@ another materializer: planning a Reprobuild workspace with the plain Git adapter
 would read the wrong membership file and silently follow nothing. ✓ Implemented by
 WA2b. Not covered: the server's contract preparation (WA3,
 `ah_rest_server::contract_preparation`) still prepares with the built-in plain Git
-materializer.
+materializer, so a session of a workspace that names another materializer is
+refused at preparation (a closure planned by another materializer is refused).
+Preparing such a session through the workspace's own materializer is a named
+follow-up deliverable of WA3's materializer, not part of WA2b, and is not
+implemented.
 
-**Reprobuild adapter.** ✓ Implemented by WA2b (conformance verified on macOS except
-`plan-is-pure`, which needs the Linux sandbox; the Linux run is pending)
+**Reprobuild adapter.** ✓ Implemented by WA2b (all twelve conformance checks pass on
+Linux, `plan-is-pure` included; on macOS, which has no session sandbox, eleven pass and
+`plan-is-pure` is reported as not verified)
 (`crates/ah-reprobuild-materializer`, the standalone `ah-reprobuild-materializer`
 executable, registered like any materializer and named `reprobuild`). It maps
 Reprobuild's projects, repo-sets, repo fragments and lock records onto the
