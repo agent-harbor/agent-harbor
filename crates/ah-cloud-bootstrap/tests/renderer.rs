@@ -7,17 +7,18 @@
 // target on unix to keep the Windows workspace build green.
 #![cfg(unix)]
 
-//! BI1 verification — per-platform renderer round-trip + AWS oversize
-//! second-stage fall-back.
+//! BI1 verification — per-platform renderer round-trip + the AWS in-band
+//! limit (AWS refuses an oversize payload; it has no second-stage
+//! fall-back since the operator decision of 2026-11-16).
 //!
 //! See `milestones/Cloud-VM-Bootstrap-Wire.plan.org` §BI1.
 
 use std::path::PathBuf;
 
 use ah_cloud_bootstrap::{
-    BootstrapCarrier, BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
-    PickupTicket, Platform, RenderContext, RenderedBootstrap, SECOND_STAGE_METHOD, UserDataKind,
-    base64_decode, nocloud, renderer_for,
+    AWS_MAX_IN_BAND_USER_DATA_BYTES, BootstrapCarrier, BootstrapPayload, CreatorCredential,
+    EnrollmentDetails, EnrollmentMethod, PickupTicket, Platform, RenderContext, RenderError,
+    RenderedBootstrap, UserDataKind, base64_decode, nocloud, renderer_for,
 };
 use tempfile::TempDir;
 
@@ -239,22 +240,35 @@ fn renderer_round_trip_per_platform() {
 }
 
 #[test]
-fn aws_renderer_switches_to_second_stage_when_oversize() {
+fn aws_renderer_refuses_payload_over_the_in_band_limit() {
+    // Cloud-VM-Bootstrap-Wire.md §3 (AWS note, operator decision
+    // 2026-11-16): AWS never uses second-stage pickup. A payload whose
+    // rendered cloud-config exceeds 8 KiB is refused, even when the caller
+    // supplies a pickup ticket, and the error names the size and the limit.
     let mut payload = sample_payload();
-    // Pad feature_set_hint until the serialized payload + cloud-init
-    // wrap exceeds AWS's 16 KiB UserData ceiling.
-    for i in 0..1024 {
+    // Pad past 8 KiB but stay well under EC2's own 16 KiB, so the test
+    // proves the 8 KiB in-band limit rather than the platform ceiling.
+    for i in 0..120 {
         payload.enrollment.feature_set_hint.push(format!(
             "padding.feature.{i:04}.this.is.an.identifier.designed.to.fill.bytes"
         ));
     }
-    let json_len = payload.to_json_bytes().unwrap().len();
+    let rendered_len = ah_cloud_bootstrap::render_cloud_init_yaml(&payload).unwrap().len();
     assert!(
-        json_len > 16 * 1024,
-        "padded payload must exceed AWS ceiling for this test to be meaningful (got {json_len} bytes)"
+        rendered_len > AWS_MAX_IN_BAND_USER_DATA_BYTES as usize && rendered_len < 16 * 1024,
+        "padded payload must sit between the 8 KiB in-band limit and EC2's 16 KiB \
+         (got {rendered_len} bytes)"
     );
 
     let renderer = renderer_for(Platform::Aws);
+    assert!(
+        !renderer.caps().bootstrap_supports_second_stage,
+        "AWS must not advertise second-stage pickup"
+    );
+    assert_eq!(
+        renderer.caps().bootstrap_max_user_data_bytes,
+        AWS_MAX_IN_BAND_USER_DATA_BYTES
+    );
     let ticket = PickupTicket {
         pickup_url: format!(
             "https://ap.example.com/api/v1/executors/bootstrap-pickup/{}",
@@ -264,52 +278,40 @@ fn aws_renderer_switches_to_second_stage_when_oversize() {
         pickup_token_expires_at: "2026-06-10T13:05:00Z".to_string(),
         server_tls_pin_sha256: "0a1b2c3d".to_string(),
     };
-    let ctx = RenderContext {
+    let with_ticket = RenderContext {
         stage_dir: None,
-        pickup_ticket: Some(ticket.clone()),
+        pickup_ticket: Some(ticket),
         k8s_namespace: None,
         k8s_secret_name: None,
     };
-    let rendered = renderer.render(&payload, &ctx).expect("render");
-    match rendered {
-        RenderedBootstrap::SecondStageDescriptor {
-            pickup_url,
-            pickup_token,
-            server_tls_pin_sha256,
-            json_bytes,
-        } => {
-            assert_eq!(pickup_url, ticket.pickup_url);
-            assert_eq!(pickup_token, ticket.pickup_token);
-            assert_eq!(server_tls_pin_sha256, ticket.server_tls_pin_sha256);
-            assert!(
-                json_bytes.len() <= 1024,
-                "descriptor too large: {}",
-                json_bytes.len()
-            );
-            // The on-the-wire JSON has the right discriminator.
-            let val: serde_json::Value = serde_json::from_slice(&json_bytes).expect("json");
-            assert_eq!(
-                val.get("method").and_then(|v| v.as_str()),
-                Some(SECOND_STAGE_METHOD)
-            );
+    for (label, ctx) in [
+        ("with a pickup ticket", with_ticket),
+        ("without one", RenderContext::default()),
+    ] {
+        let err = renderer
+            .render(&payload, &ctx)
+            .expect_err("an oversize AWS payload must be refused");
+        match &err {
+            RenderError::InBandPayloadTooLarge {
+                platform,
+                rendered_bytes,
+                limit_bytes,
+            } => {
+                assert_eq!(*platform, "aws", "{label}");
+                assert_eq!(
+                    *rendered_bytes, rendered_len,
+                    "{label}: exact rendered size"
+                );
+                assert_eq!(*limit_bytes, AWS_MAX_IN_BAND_USER_DATA_BYTES, "{label}");
+            }
+            other => panic!("{label}: expected InBandPayloadTooLarge, got {other:?}"),
         }
-        other => panic!(
-            "expected SecondStageDescriptor for oversize AWS payload, got {:?}",
-            std::mem::discriminant(&other)
-        ),
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&rendered_len.to_string()) && msg.contains("8192"),
+            "{label}: the error names the size and the limit: {msg}"
+        );
     }
-
-    // Without a pickup ticket, the same call MUST fail rather than
-    // silently emit a too-large user-data blob.
-    let ctx_no_ticket = RenderContext::default();
-    let err = renderer
-        .render(&payload, &ctx_no_ticket)
-        .expect_err("must refuse oversize without pickup ticket");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("pickup") || msg.contains("ceiling") || msg.contains("size"),
-        "expected oversize/ticket error, got: {msg}"
-    );
 }
 
 #[test]
