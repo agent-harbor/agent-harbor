@@ -1646,12 +1646,12 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Department Preset Bundles; `--with` Selection (item 1 and the packaging paragraph); Finance connector handlers (status); Implementation; Key Integration Tests
       summary: Decision K (approved 2026-11-15; this text is not approved). `finance-suite` also enables `xero-accounting`, in § Department Preset Bundles and in item 1's expansion example. A preset's `depends_on` is exactly its listed members, connectors in catalog order then the practice; the practices are the built-in practice Extensions of Enabled-Practices.md, which also resolves the workspace templates' practice hints; a preset never names an unpackaged Extension. All three presets are packaged; until M7d a launch enabling `finance-suite` or `marketing-suite` is refused under decision C, and `--without` cannot avoid it (item 3). The packaging paragraph no longer says the presets wait on K and notes that an installed Extension shadows the built-in. The finance status line marks the preset and practice done.
-      commits: pending
+      commits: 01cf5f586d
       approval: pending
     - spec: specs/Enabled-Practices.md
       sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
       summary: Decision K (approved 2026-11-15; this text is not approved). Adds `accounting-operations` and `marketing-operations` to the standard practice set as opt-in practices with no slot. The new section says each packages its department's operating loop (`ah-lib/skills/Accounting-Operations.md`, `Marketing-Operations.md`) as one `[[skills]]` entry with no options, `depends_on` or prompt fragments; that because a payload path may not leave its package, each ships a copy at `skills/<name>.md` that differs from the `ah-lib/skills/` source only in re-rooted relative links, kept so by a test; and that the department presets depend on them and four workspace templates bundle them, so a workspace created from one enables them. Shared with M5.
-      commits: pending
+      commits: 01cf5f586d
       approval: pending
 
 *** Verification
@@ -1949,12 +1949,12 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Department Preset Bundles; `--with` Selection (packaging paragraph); Marketing and CRM connector handlers (status)
       summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-suite` half of M4's entry: the preset is packaged with the members § Department Preset Bundles already listed (`hubspot-crm`, `google-analytics-search-console`, `cms-social-publisher`) and the `marketing-operations` practice; its launch is refused under decision C until M7d; the marketing status line marks the preset and practice done.
-      commits: pending
+      commits: 01cf5f586d
       approval: pending
     - spec: specs/Enabled-Practices.md
       sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
       summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-operations` half of M4's Enabled-Practices.md entry (one text for both practices): an opt-in practice with no slot packaging `ah-lib/skills/Marketing-Operations.md` as its one skill, a copy differing only in re-rooted links.
-      commits: pending
+      commits: 01cf5f586d
       approval: pending
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed); Manifest Validation Rules (`approval_category` pointer); Approval Proposals ("Who may decide" pointer); Catalog of Built-In Department SaaS Connectors (pointer)
