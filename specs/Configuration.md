@@ -3302,6 +3302,18 @@ snapshot navigation. The authoritative action list is the `TuiKeymapConfig` stru
 the config schema accepts any of its kebab-case action keys mapped to a chord
 string.
 
+### `[workspace-tools]` Section
+
+☐ Proposed (2026-10-23). The tools the session TUI opens in a task's workspace
+([TUI-PRD.md → Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)):
+`workspace-tools.terminal` (command template; default the login shell),
+`workspace-tools.changes` (command template; default none), `workspace-tools.editor`
+(command template; default `{editor} .`) and `workspace-tools.placement`
+(`new-window` | `split`; default `new-window`; `split` goes through the viewer's one split
+routine, [Clickable-Identifiers.md § Split routine](Clickable-Identifiers.md#split-routine)).
+Templates take `{workspace}`, `{branch}`, `{session}` and `{editor}`. `tui-user-shell` is a
+deprecated alias of `workspace-tools.terminal`.
+
 ### `[session-viewer]` Section
 
 Session-viewer and built-in-multiplexer behavior (`SessionViewer`,

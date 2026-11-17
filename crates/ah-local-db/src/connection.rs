@@ -509,12 +509,88 @@ async fn acquire_sqlite_migration_lock(
 /// that do block (a checkpoint, a file mid-recovery); the locked path follows.
 const SQLITE_CURRENCY_CHECK_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The SQLCipher key of a keyed database (`daemon.sqlite` under SDS3), shared
+/// by every pool and connection the open path builds.
+type DatabaseKey = Arc<ah_vault_crypto::SymmetricKey>;
+
+/// The first 16 bytes of every plaintext SQLite database file
+/// (<https://www.sqlite.org/fileformat.html#the_database_header>). A
+/// SQLCipher file starts with its random salt instead.
+const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// Whether `path` is a plaintext SQLite database: a file whose header is the
+/// plain SQLite magic. A missing or empty file is not (a keyed open creates it
+/// encrypted), and neither is a SQLCipher file.
+pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut header = [0u8; 16];
+    let mut read = 0;
+    while read < header.len() {
+        match file.read(&mut header[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+}
+
+/// `options` keyed with `key`, when there is one.
+fn with_database_key(
+    options: SqliteConnectOptions,
+    key: Option<&DatabaseKey>,
+) -> SqliteConnectOptions {
+    match key {
+        Some(key) => crate::sqlcipher::daemon_keyed_sqlite_connect_options(options, key),
+        None => options,
+    }
+}
+
+/// Convert the plaintext SQLite file behind `url` into a SQLCipher file keyed
+/// with `key`, when it is plaintext; a missing, empty or already encrypted
+/// file is left alone. The caller holds the migration lock.
+///
+/// The conversion is `sqlcipher_export` into a new file that then replaces the
+/// old one ([`crate::history::migration::encrypt_sqlite_in_place`]). A process
+/// that still holds the old file open keeps writing into the replaced inode,
+/// and those writes are lost: the migration lock serializes openers that
+/// migrate, not every open connection. Who may run the conversion, and when,
+/// is therefore the open question recorded in
+/// `specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)"; until it is settled, no production opener passes a key.
+async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::Result<()> {
+    let Some(path) = sqlite_file_path_from_url(url)? else {
+        return Ok(());
+    };
+    let plaintext = sqlite_file_is_plaintext(&path).map_err(|error| {
+        crate::Error::generic(format!(
+            "cannot read the header of {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !plaintext {
+        return Ok(());
+    }
+    tracing::info!(path = %path.display(), "encrypting a plaintext SQLite database with SQLCipher");
+    crate::history::migration::encrypt_sqlite_in_place(&path, key)
+        .await
+        .map_err(|error| {
+            crate::Error::generic(format!("failed to encrypt {}: {error}", path.display()))
+        })
+}
+
 /// Whether the SQLite file behind `url` exists, is in WAL mode and is already
 /// at this build's schema ([`ah_db_migrations::sqlite_migrations_are_current`]),
 /// judged through one read-only connection without the migration lock. Every
 /// doubt answers `false`: the caller then takes the lock and the full path,
 /// which creates, recreates, migrates or reports as before.
-async fn sqlite_file_is_current(url: &str) -> bool {
+///
+/// Under a key, a still-plaintext file is not current: the open must convert it.
+async fn sqlite_file_is_current(url: &str, key: Option<&DatabaseKey>) -> bool {
     let Ok(Some(path)) = sqlite_file_path_from_url(url) else {
         return false;
     };
@@ -524,10 +600,17 @@ async fn sqlite_file_is_current(url: &str) -> bool {
     let Ok(options) = sqlite_connect_options(url) else {
         return false;
     };
-    let options = options
-        .read_only(true)
-        .create_if_missing(false)
-        .busy_timeout(SQLITE_CURRENCY_CHECK_BUSY_TIMEOUT);
+    // A plaintext file under a key is not current: the open must convert it.
+    if key.is_some() && sqlite_file_is_plaintext(&path).unwrap_or(true) {
+        return false;
+    }
+    let options = with_database_key(
+        options
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(SQLITE_CURRENCY_CHECK_BUSY_TIMEOUT),
+        key,
+    );
     let Ok(mut connection) = sqlx::ConnectOptions::connect(&options).await else {
         return false;
     };
@@ -632,8 +715,9 @@ fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOpt
 async fn connect_sqlite_migration_pool(
     migration_url: &str,
     config: &PoolConfig,
+    key: Option<&DatabaseKey>,
 ) -> crate::Result<SqlitePool> {
-    let sqlite_options = sqlite_migration_connect_options(migration_url)?;
+    let sqlite_options = with_database_key(sqlite_migration_connect_options(migration_url)?, key);
 
     // Keep a 240s floor above sqlx's default 30s budget when pre-establishing
     // `min_connections`, and honor a larger caller-provided
@@ -667,6 +751,7 @@ async fn recreate_legacy_sqlite_database(
     migration_url: &str,
     is_in_memory: bool,
     config: &PoolConfig,
+    key: Option<&DatabaseKey>,
 ) -> crate::Result<SqlitePool> {
     let generation = {
         let mut connection = pool.acquire().await.map_err(|e| {
@@ -697,7 +782,7 @@ async fn recreate_legacy_sqlite_database(
     // serializes concurrent openers, this deletion included.
     pool.close().await;
     ah_db_migrations::delete_legacy_sqlite_database(&db_path, &evidence)?;
-    connect_sqlite_migration_pool(migration_url, config).await
+    connect_sqlite_migration_pool(migration_url, config, key).await
 }
 
 /// Migrate an already-open PostgreSQL database through the complete current
@@ -1294,15 +1379,20 @@ const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The read pool of a SQLite file database ([`Database::read_pool`]): lazily
 /// connected, each connection under the runtime pragmas and `query_only`.
-fn sqlite_read_only_pool(connect_options: AnyConnectOptions) -> AnyPool {
+fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<DatabaseKey>) -> AnyPool {
     use sqlx::Executor;
     AnyPoolOptions::new()
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
         .idle_timeout(Duration::from_secs(600))
-        .after_connect(|conn, _meta| {
+        .after_connect(move |conn, _meta| {
+            let key = key.clone();
             Box::pin(async move {
+                // `PRAGMA key` must be the first statement on the file.
+                if let Some(key) = &key {
+                    crate::sqlcipher::key_daemon_connection(conn, key).await?;
+                }
                 for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
                     conn.execute(statement).await.map_err(|error| {
                         sqlx::Error::Protocol(format!(
@@ -1437,6 +1527,32 @@ impl Database {
         Self::open(&sqlite_url_from_path(path)?, config).await
     }
 
+    /// [`Self::open_sqlite_path`] for a SQLCipher database keyed with `key`
+    /// (SDS3: `daemon.sqlite` under the daemon key).
+    ///
+    /// Every connection of every pool the open builds (the currency probe,
+    /// the migration pool, the runtime pool, the read pool) is keyed before it
+    /// runs anything else, with statement logging off
+    /// ([`crate::sqlcipher::key_daemon_connection`]). A file that is still
+    /// plaintext is converted once, under the migration lock, before it is
+    /// migrated; a new file is created encrypted. A wrong key fails the open
+    /// ("file is not a database"); so does opening an encrypted file without
+    /// one.
+    pub async fn open_sqlite_path_keyed(
+        path: &Path,
+        config: &PoolConfig,
+        key: ah_vault_crypto::SymmetricKey,
+    ) -> crate::Result<Self> {
+        Self::open_until(
+            &sqlite_url_from_path(path)?,
+            config,
+            None,
+            None,
+            Some(Arc::new(key)),
+        )
+        .await
+    }
+
     /// [`Self::open_sqlite_path`], waiting for another process's migration
     /// of the file only as `wait` allows ([`MigrationLockWait`]).
     pub async fn open_sqlite_path_with_migration_lock_wait(
@@ -1475,13 +1591,13 @@ impl Database {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
     {
         let MigrationLockWait::AtMost(bound) = wait else {
-            return Self::open_until(url, config, None, None);
+            return Self::open_until(url, config, None, None, None);
         };
         // One deadline for the lock and the rest of the open. The lock gives
         // up at it with the holder named; the timer, a moment later, ends an
         // open that got the lock but stalled after it.
         let deadline = tokio::time::Instant::now() + bound;
-        let open = Self::open_until(url, config, Some(deadline), Some(bound));
+        let open = Self::open_until(url, config, Some(deadline), Some(bound), None);
         let target = url.to_string();
         Box::pin(async move {
             match tokio::time::timeout_at(deadline + Duration::from_millis(250), open).await {
@@ -1507,6 +1623,7 @@ impl Database {
         config: &PoolConfig,
         deadline: Option<tokio::time::Instant>,
         write_wait: Option<Duration>,
+        key: Option<DatabaseKey>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
     {
         let url = url.to_string();
@@ -1563,6 +1680,11 @@ impl Database {
             // the database persists across connections. The format is:
             // "sqlite:file::memory:?mode=memory&cache=shared"
             let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url)?;
+            if key.is_some() && (backend != DatabaseBackend::Sqlite || is_in_memory) {
+                return Err(crate::Error::generic(
+                    "a database key applies to a SQLite file database only",
+                ));
+            }
 
             let migration_url = if backend == DatabaseBackend::Sqlite {
                 if is_in_memory {
@@ -1592,7 +1714,7 @@ impl Database {
             // (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
             let already_current = backend == DatabaseBackend::Sqlite
                 && !is_in_memory
-                && sqlite_file_is_current(&migration_url).await;
+                && sqlite_file_is_current(&migration_url, key.as_ref()).await;
 
             let _sqlite_migration_lock =
                 if backend == DatabaseBackend::Sqlite && !is_in_memory && !already_current {
@@ -1607,7 +1729,15 @@ impl Database {
                 // Migrations run on a SQLite-specific pool first because the
                 // migration runner needs a concrete `SqliteConnection`; the
                 // runtime `AnyPool` is opened afterwards on the same file.
-                let sqlite_pool = connect_sqlite_migration_pool(&migration_url, config).await?;
+                // SDS3: a key on a still-plaintext file converts it, once,
+                // under the migration lock, before any keyed connection
+                // touches it (a keyed open of a plaintext file fails with
+                // "file is not a database").
+                if let Some(key) = &key {
+                    convert_plaintext_sqlite_file(&migration_url, key).await?;
+                }
+                let sqlite_pool =
+                    connect_sqlite_migration_pool(&migration_url, config, key.as_ref()).await?;
 
                 // A database migrated by the retired incremental chain is
                 // deleted and recreated here, while the migration lock is held
@@ -1619,6 +1749,7 @@ impl Database {
                     &migration_url,
                     is_in_memory,
                     config,
+                    key.as_ref(),
                 )
                 .await?;
 
@@ -1718,9 +1849,16 @@ impl Database {
             if backend == DatabaseBackend::Sqlite {
                 use sqlx::Executor;
                 let busy_override = write_wait.map(sqlite_busy_timeout_statement);
+                let hook_key = key.clone();
                 pool_options = pool_options.after_connect(move |conn, _meta| {
                     let busy_override = busy_override.clone();
+                    let hook_key = hook_key.clone();
                     Box::pin(async move {
+                        // `PRAGMA key` must be the first statement on the file
+                        // (SDS3; `crate::sqlcipher`).
+                        if let Some(key) = &hook_key {
+                            crate::sqlcipher::key_daemon_connection(conn, key).await?;
+                        }
                         // Install the busy handler first so any subsequent pragma
                         // that touches database state observes the production
                         // contention budget.
@@ -1748,7 +1886,7 @@ impl Database {
             // on the same URL; opened lazily, so a process that never reads
             // through it opens no extra connection.
             let sqlite_read_pool = if backend == DatabaseBackend::Sqlite && !is_in_memory {
-                Some(sqlite_read_only_pool(connect_options.clone()))
+                Some(sqlite_read_only_pool(connect_options.clone(), key.clone()))
             } else {
                 None
             };

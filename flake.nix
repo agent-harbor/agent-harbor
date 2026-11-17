@@ -112,6 +112,19 @@
   inputs = {
     nixos-modules.url = "github:metacraft-labs/devops-modules";
 
+    # The `repro` the tests run (WA2b: the Reprobuild project materializer
+    # needs `repro ws projects resolve --at`, `repro ws restore` and the
+    # clone-object policies, which Reprobuild 0.2.13 introduced). It is the
+    # revision the workspace flake pins, taken the way that flake takes it:
+    # through `devops-modules`, the single source of truth for the Reprobuild
+    # revision across these repos. `nixos-modules` above pins an older
+    # Reprobuild (0.2.10) that has none of those commands, and moving it would
+    # rebuild the dev shell's world, so this second pin is used for `repro`
+    # alone. Roll it forward to the workspace flake's `devops-modules` revision
+    # (`nix flake update repro-pin`); the adapter's tests refuse a `repro`
+    # older than the minimum they name.
+    repro-pin.url = "github:metacraft-labs/devops-modules/88e4d74b07f58f341be48f2c4ddc0a28991a9028";
+
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 
     # Newer nixpkgs-unstable used ONLY to source up-to-date third-party ACP

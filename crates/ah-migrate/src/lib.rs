@@ -943,8 +943,8 @@ const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
 /// table and column grant first, so this grant is issued after it on every run
 /// and the converged column ACL is exactly these entries.
 const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id, enrollment_state, \
-     source_kind, source_repository, source_path, source_revision, enrolled_by, enrolled_at, \
-     unenrolled_by, unenrolled_at)";
+     source_kind, source_repository, source_path, source_revision, source_materializer, \
+     enrolled_by, enrolled_at, unenrolled_by, unenrolled_at)";
 
 /// Request-role privileges on `executor_features`, the executor capability
 /// inventory (Executor-Enrollment.md §6.8 "Feature-set storage"). Every row is

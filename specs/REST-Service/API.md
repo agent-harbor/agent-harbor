@@ -1362,6 +1362,38 @@ Response `404 Not Found` when the task does not exist.
 
 Response `200 OK` includes array of sessions and pagination metadata. Each session represents one agent-software/model pair working on a task.
 
+Filters by who a session is `[status:proposed]`
+([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),
+each combinable with the others and with paging, the total counting only the
+matching sessions:
+
+- `handle=<handle>`: the sessions shown with that handle (`handle` below,
+  [Session-Handles.md](../Session-Handles.md) SH-AREQ6). A full handle
+  `<qualifier>:<name>` matches that scope's sessions; a name, written `@<name>`
+  or bare, matches it in every scope. The session holding it now and those that
+  held it last (`"superseded": true`) all match, so a tmux window's sessions are
+  listed together. A child session, shown with its parent's handle and
+  `.<suffix>`, holds no handle of its own and is matched by no `handle` or
+  `manager` filter, its shown form included; `parentSessionId` lists it. A
+  full handle's qualifier compares case-insensitively, as the resolver
+  compares it. A value that is not a
+  handle or a name (SH-AREQ2) is refused with `400`.
+- `manager=<manager>`: the sessions whose handle's name ends in `@<manager>`,
+  the manager that launched them on a home fleet (Session-Handles.md D4:
+  `<window>@<manager>`). The value is the part after `@`, a name of SH-AREQ2
+  without `@`; any other is refused with `400`.
+- `parentSessionId=<id>`: the sessions that name `<id>` among their
+  `parentSessionIds`: its direct children (the session DAG of
+  [CLI/session.md § ah session children](../CLI/session.md#ah-session-children--ah-session-tree)).
+  The id is matched exactly.
+
+A server that stores no handles (a PostgreSQL store, until
+[Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org))
+matches no session by `handle` or `manager`. A server older than these
+filters ignores them and answers the unfiltered list, so a client checks each
+returned item against the filter it sent (every item carries `handle` and
+`parentSessionIds`).
+
 **Session Object Structure:**
 
 Each session object includes:
@@ -1538,7 +1570,7 @@ the machine and its last-seen time).
 
 - `GET /api/v1/sessions/{id}` → session details including current status, workspace summary, recent events, and change statistics.
 
-  **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
+  **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A reference the server could not read because its store failed (a busy or unavailable database) still reaches the route as sent, which may serve it or refuse the caller, but the route's `404` is then answered `503 Service Unavailable`: a store that cannot answer has not shown that the reference names nothing `[status:proposed]` ([issue](../../issues/2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org)). A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
 
 - `GET /api/v1/sessions/resolve?ref=<reference>` → the session a reference names ([Session-Handles.md](../Session-Handles.md) SH-AREQ7), tried in this order:
   1. an exact session id;
@@ -2418,7 +2450,12 @@ Idempotent: a task that is already terminal keeps the status it reached and repo
 Every session object in `GET /api/v1/sessions` and `GET /api/v1/sessions/{id}`
 carries `cacheWarmth` once the server has observed anything to estimate it from
 (a captured LLM request or an agent activity event): its prompt-cache warmth
-estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)).
+estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)). A
+list item omits it as well while the server is still reading the session's
+history to estimate it: the list does not wait for that read, and a later read
+or the session's `cache_warmth` frame (below) brings the estimate
+([Inbox-Prioritization.md § Where it lives](../Inbox-Prioritization.md#where-it-lives),
+`[status:proposed]`).
 
 ```json
 "cacheWarmth": {
