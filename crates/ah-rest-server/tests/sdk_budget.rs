@@ -178,6 +178,15 @@ impl SessionStore for CountingSessionStore {
         self.inner.update_session(session_id, session).await
     }
 
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        self.inner.transition_session_status(session_id, from, to).await
+    }
+
     async fn insert_session(
         &self,
         session: InternalSession,
