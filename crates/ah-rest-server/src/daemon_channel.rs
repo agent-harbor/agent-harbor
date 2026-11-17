@@ -40,7 +40,7 @@ use ah_connectivity::control_messages::{
 };
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
-    SessionFileDiffQuery, SessionFileQuery,
+    SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
 };
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
@@ -154,6 +154,19 @@ pub enum DaemonChannelRequest {
     /// unacknowledged, and the server sends it again on the origin's next
     /// stream ([`crate::session_deletion::tell_the_origin`]).
     SessionDeleted { id: String, session_id: String },
+    /// A message for the session, delivered by its origin as its own
+    /// `POST /api/v1/sessions/{id}/prompt` delivers `request` for a local
+    /// caller without a credential (specs/REST-Service/API.md § Send Prompt to
+    /// Existing Session, "A direct session"). The server always sets
+    /// `request.operation_id`, so a retry after no answer names the same
+    /// operation and the origin's journal delivers it at most once. It gets
+    /// the full [`DAEMON_ANSWER_TIMEOUT`]: a delivery may resume a dormant
+    /// session.
+    Prompt {
+        id: String,
+        session_id: String,
+        request: SessionPromptRequest,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -170,7 +183,8 @@ impl DaemonChannelRequest {
             | Self::FileMetadata { session_id, .. }
             | Self::FileContent { session_id, .. }
             | Self::FileDiff { session_id, .. }
-            | Self::SessionDeleted { session_id, .. } => Some(session_id),
+            | Self::SessionDeleted { session_id, .. }
+            | Self::Prompt { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -479,6 +493,24 @@ impl DaemonChannels {
         self.request_json(org_id, device_id, |id| DaemonChannelRequest::Participants {
             id,
             session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver `request` to `session_id`, as its own
+    /// `POST /api/v1/sessions/{id}/prompt` would. The caller sets
+    /// `request.operation_id`.
+    pub async fn request_prompt(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Prompt {
+            id,
+            session_id: session_id.to_string(),
+            request,
         })
         .await
     }
