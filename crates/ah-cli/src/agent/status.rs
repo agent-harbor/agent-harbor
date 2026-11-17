@@ -457,6 +457,29 @@ impl AgentStatusArgs {
                     e.soft_warn_percent
                 );
             }
+            SessionEvent::BudgetCircuitBreakerTripped(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PAUSED_BY_BUDGET ({} {} {} {}/{})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit),
+                    e.spent,
+                    e.limit
+                );
+            }
+            SessionEvent::BudgetOverrideApproved(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_OVERRIDE_APPROVED ({} {} +{} by {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    e.delta,
+                    String::from_utf8_lossy(&e.approved_by)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -753,6 +776,7 @@ fn format_status(status: &SessionStatus) -> String {
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
         SessionStatus::Interrupted => "Interrupted".to_string(),
+        SessionStatus::PausedByBudget => "Paused by budget".to_string(),
     }
 }
 

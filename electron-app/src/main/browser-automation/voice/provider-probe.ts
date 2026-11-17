@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * A read-only look at a provider's voice-mode page in the voice browser
- * (the same launch as a voice turn: fake microphone, silent output,
- * automation visible): whether it is signed in, whether it shows a bot
+ * (the same launch as a provider's voice turn: fake microphone, silent
+ * output, the `end-user` posture of voice-browser.ts): whether it is signed in, whether it shows a bot
  * challenge, and which of its controls look like voice controls. It is how
  * the adapters' voice-mode selectors are verified (VMP-M7) and how a page
  * state is described as evidence without a screenshot.
@@ -43,7 +43,12 @@ import {
   type VoiceLoginStatus,
   showsChallengePage,
 } from './provider-login.js';
-import { isolationProblems, launchVoiceBrowser, loginRefusal } from './voice-browser.js';
+import {
+  type VoiceBrowserWindow,
+  isolationProblems,
+  launchVoiceBrowser,
+  loginRefusal,
+} from './voice-browser.js';
 import { type VoiceModeControls, dismissOverlays } from './web-voice-session.js';
 
 /** Words that mark a control as a voice control (attributes or text). */
@@ -66,7 +71,11 @@ export interface PageState {
   location: string;
   /** Whether the page shows a known bot-challenge interstitial. */
   challenge: string | null;
-  /** `navigator.webdriver` as the page sees it (true: automation is not hidden). */
+  /**
+   * `navigator.webdriver` as the page sees it: false under the `end-user`
+   * posture every probe runs in (voice-browser.ts), so true means an
+   * automation tell reached the page.
+   */
   webdriver: boolean | null;
   /** Voice-like controls (VOICE_WORDS), in document order, at most 40. */
   controls: ProbedControl[];
@@ -93,7 +102,10 @@ export interface ProviderProbeReport {
   schema: 'agent-harbor.browser-voice-probe.v1';
   service: string;
   url: string;
+  /** Always false: the probe runs the `end-user` posture, which is headed. */
   headless: boolean;
+  /** The probe browser's window (voice-browser.ts `VoiceBrowserWindow`). */
+  window: VoiceBrowserWindow;
   at: string;
   login: VoiceLoginStatus | null;
   before: PageState | null;
@@ -203,7 +215,10 @@ export interface ProviderProbeOptions {
   click?: boolean;
   /** Wait after loading and after the click (ms, default 6000). */
   settleMs?: number;
-  headless?: boolean;
+  /** `offscreen` (default) or `visible`; the probe never runs headless. */
+  window?: Exclude<VoiceBrowserWindow, 'headless'>;
+  /** `chrome`: the installed Google Chrome (voice-browser.ts). */
+  channel?: 'chrome';
   executablePath?: string;
   /** The profile (a copy; used in place). */
   userDataDir?: string;
@@ -218,7 +233,7 @@ export async function probeProviderPage(
 ): Promise<ProviderProbeReport> {
   const url = options.url ?? options.controls.url;
   const settleMs = options.settleMs ?? 6000;
-  const headless = options.headless ?? true;
+  const window = options.window ?? 'offscreen';
   // The fake microphone plays 20 s of silence: the click probe may open it,
   // and it must hear nothing.
   const dir = mkdtempSync(join(tmpdir(), 'ah-voice-probe-'));
@@ -228,7 +243,8 @@ export async function probeProviderPage(
     schema: 'agent-harbor.browser-voice-probe.v1',
     service: options.controls.serviceId,
     url,
-    headless,
+    headless: false,
+    window,
     at: new Date().toISOString(),
     login: null,
     before: null,
@@ -247,7 +263,9 @@ export async function probeProviderPage(
   try {
     const browser = await launchVoiceBrowser({
       wavPath: silence,
-      headless,
+      posture: 'end-user',
+      window,
+      channel: options.channel,
       executablePath: options.executablePath,
       userDataDir: options.userDataDir,
     });

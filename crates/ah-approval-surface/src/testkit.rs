@@ -11,10 +11,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The host name the fixture shop is reached by.
 pub const SHOP_HOST: &str = "checkout.example.localhost";
@@ -206,12 +205,12 @@ impl Drop for FixtureShop {
     }
 }
 
-/// A headless Chromium with its debugging port on loopback, killed on drop.
+/// A headless Chromium hosting a surface, started the way the server starts
+/// one (driven over its debugging pipe, [`crate::browser::SurfaceBrowser`]),
+/// killed on drop.
 pub struct Browser {
-    child: Child,
-    /// The debugging port.
-    pub port: u16,
-    _profile: tempfile::TempDir,
+    surface: crate::browser::SurfaceBrowser,
+    profile: tempfile::TempDir,
 }
 
 /// The Chromium binary: `AH_TEST_CHROMIUM`, or the first of the usual names
@@ -238,58 +237,48 @@ pub fn chromium_binary() -> Result<PathBuf, String> {
 }
 
 impl Browser {
-    /// Launch Chromium on `start_url`, with `extra` arguments.
+    /// Launch Chromium on `start_url`, with `extra` arguments. Must be called
+    /// inside a Tokio runtime.
     pub fn launch(start_url: &str, extra: &[&str]) -> Result<Self, String> {
-        let binary = chromium_binary()?;
         let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let child = Command::new(binary)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--no-proxy-server",
-                "--remote-debugging-port=0",
-                "--remote-debugging-address=127.0.0.1",
-            ])
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(extra)
-            .arg(start_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        let mut extra_args: Vec<String> = [
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--no-proxy-server",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        extra_args.extend(extra.iter().map(|s| s.to_string()));
+        let surface =
+            crate::browser::SurfaceBrowser::launch(&crate::browser::SurfaceBrowserLaunch {
+                executable: chromium_binary()?,
+                user_data_dir: profile.path().to_path_buf(),
+                start_url: start_url.to_string(),
+                window_class: None,
+                extra_args,
+                env: Vec::new(),
+            })
             .map_err(|e| format!("cannot start Chromium: {e}"))?;
-        let mut browser = Self {
-            child,
-            port: 0,
-            _profile: profile,
-        };
-        // Chromium writes the port it picked as the first line of this file.
-        let active = browser._profile.path().join("DevToolsActivePort");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&active) {
-                if let Some(port) = text.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    browser.port = port;
-                    return Ok(browser);
-                }
-            }
-            if let Ok(Some(status)) = browser.child.try_wait() {
-                return Err(format!("Chromium exited at start: {status}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err("Chromium did not report its debugging port in 30 s".to_string())
+        Ok(Self { surface, profile })
     }
-}
 
-impl Drop for Browser {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// A driver attached to the browser's page (each call attaches a new
+    /// session over the same pipe).
+    pub async fn driver(&self) -> Result<crate::cdp::CdpPageDriver, String> {
+        self.surface.driver(Duration::from_secs(30)).await.map_err(|e| e.to_string())
+    }
+
+    /// The browser itself: its process and its pipe.
+    pub fn surface(&self) -> &crate::browser::SurfaceBrowser {
+        &self.surface
+    }
+
+    /// The browser's user-data directory.
+    pub fn profile(&self) -> &std::path::Path {
+        self.profile.path()
     }
 }

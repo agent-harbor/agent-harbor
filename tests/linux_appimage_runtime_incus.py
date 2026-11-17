@@ -15,14 +15,17 @@ signal.
 Before the container is created, the image's runtime is compared byte for byte
 with our toolset's (`--toolset`, default .result/appimage-toolset): the image
 must start with exactly `runtimes/runtime-x64`, our type2-runtime with the
-teardown fix (scripts/appimage-toolset.py verify-image).
+teardown and extract-and-run cleanup fixes (scripts/appimage-toolset.py
+verify-image).
 
 Host side (default mode): create the container (unprivileged, limits.cpu=4,
 limits.memory=8GiB, lowered CPU priority), give it an IPv4 route if the bridge's
 DHCP does not answer (a static address on the bridge's subnet, set inside the
 container only), install fuse3 (its setuid fusermount3; no libfuse 2: the
 static runtime needs none, and the run checks that the container has no
-libfuse.so.2), dbus-user-session, sway, waybar, zenity and Electron's libraries
+libfuse.so.2; only the migration step installs libfuse 2, for the previous
+build, whose runtime needs it, and removes it again before the build under
+test starts), dbus-user-session, sway, waybar, zenity and Electron's libraries
 with apt, push the image and these two scripts,
 run this script with --inside as root in the container, pull its evidence and
 delete the container. Nothing on the host is changed: no device, profile,
@@ -85,8 +88,11 @@ listings per step):
    Rule 4 (graphical session): the unit is PartOf= and After=
    graphical-session.target and installed into it (link under
    graphical-session.target.wants only); with --previous-image, the unit the
-   previous build wrote at the same image path (default.target, no PartOf=)
-   is rewritten and its default.target.wants link removed; every login start
+   previous build wrote at the same image path (default.target, no PartOf=;
+   the previous build runs with libfuse 2 installed for that step only, its
+   processes are ended after its unit's stop, and a dead mount its runtime
+   leaves there is recorded, not counted: that runtime still has the
+   teardown race) is rewritten and its default.target.wants link removed; every login start
    in the systemd-managed session succeeds the first time (NRestarts=0, no
    failure in the journal); every logout stops the unit before the
    compositor, without a failure.
@@ -182,6 +188,8 @@ PACKAGES = ["fuse3", "dbus-user-session", "sway", "waybar", "zenity", "libglib2.
             "libnss3", "libgtk-3-0t64", "libgbm1", "libasound2t64", "libxss1", "libxtst6",
             "libatk-bridge2.0-0t64", "libdrm2", "libsecret-1-0", "libnotify4", "xdg-utils", "procps",
             "psmisc", "fonts-dejavu-core", "python3"]
+# libfuse 2, which only the --previous-image build needs (see migration()).
+LIBFUSE2_PACKAGE = "libfuse2t64"
 CONTAINER_DIR = "/root/bpp"
 CONTAINER_EVIDENCE = "/root/evidence"
 SIGILL_ISSUE = "issues/2026-11-13-the-electron-gui-sometimes-dies-of-sigill-in-its-allocator-at-startup.org"
@@ -1037,11 +1045,22 @@ class Inside:
         run(["chown", "-R", f"{self.user}:{self.user}", str(config), str(self.work), str(self.staged)])
         self.observe("software", run(["sh", "-c", "systemctl --version | head -1; sway --version; waybar --version; "
                                       "dpkg-query -W fuse3 zenity; uname -r"], check=False).stdout)
-        libfuse2 = [line for line in run(["ldconfig", "-p"]).stdout.splitlines() if "libfuse.so.2" in line]
-        self.check("the container has no libfuse 2 (the static runtime needs none)", not libfuse2, libfuse2)
+        self.check("the container has no libfuse 2 (the static runtime needs none)", not self.libfuse2(),
+                   self.libfuse2())
         fusermount = Path("/usr/bin/fusermount3").stat()
         self.check("the container has a setuid-root fusermount3", fusermount.st_uid == 0
                    and bool(fusermount.st_mode & 0o4000), oct(fusermount.st_mode))
+
+    @staticmethod
+    def libfuse2() -> list[str]:
+        return [line for line in run(["ldconfig", "-p"]).stdout.splitlines() if "libfuse.so.2" in line]
+
+    @staticmethod
+    def apt(*args: str) -> str:
+        """apt-get in the container (as root), with the host side's options."""
+        result = run(["apt-get", "-o", "Acquire::ForceIPv4=true", "-q", "-y", *args], timeout=900,
+                     env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        return result.stdout[-4000:]
 
     def replace_image(self, source: Path) -> None:
         """Put `source` at the image's path as an update does: a new file renamed over it."""
@@ -1056,18 +1075,57 @@ class Inside:
         if self.previous is None:
             self.observe("migration", "skipped: no --previous-image")
             return
-        self.replace_image(self.previous)
-        gui = self.launch_gui("previous-build", self.image, GUI_ARGS)
-        old = read(self.unit_path) or ""
-        self.check("migration: the previous build registered into default.target without PartOf=",
-                   "WantedBy=default.target" in old.splitlines() and "PartOf=" not in old
-                   and (self.unit_path.parent / "default.target.wants" / UNIT).is_symlink(), old)
-        (self.out / "previous-build.service").write_text(old)
-        self.quit_gui(gui)
-        # The previous build's Tier 1 ends, as at a logout, so what follows
-        # checks the build under test, not a process of a replaced file.
-        self.systemctl("stop", UNIT)
-        self.replace_image(self.staged)
+        # The previous build is electron-builder 25.1.8's, whose AppImageKit
+        # runtime loads libfuse.so.2 (spec A10), as it did on every host it
+        # ran on. libfuse 2 is installed for this step only and removed before
+        # the build under test starts, which must run without it (design D).
+        (self.out / "apt-libfuse2-install.log").write_text(self.apt("install", "--no-install-recommends",
+                                                                   LIBFUSE2_PACKAGE))
+        try:
+            self.replace_image(self.previous)
+            gui = self.launch_gui("previous-build", self.image, GUI_ARGS)
+            old = read(self.unit_path) or ""
+            self.check("migration: the previous build registered into default.target without PartOf=",
+                       "WantedBy=default.target" in old.splitlines() and "PartOf=" not in old
+                       and (self.unit_path.parent / "default.target.wants" / UNIT).is_symlink(), old)
+            (self.out / "previous-build.service").write_text(old)
+            self.quit_gui(gui)
+            # The previous build's Tier 1 ends, as at a logout, so what follows
+            # checks the build under test, not a process of a replaced file.
+            self.systemctl("stop", UNIT)
+            # What else the previous build started from its mounts (the ah
+            # daemon its GUI spawned) ends too, so no process or mount of the
+            # previous build is left when the build under test starts. Every
+            # AppImage mount is the previous build's at this point.
+            previous_mounts = [state["mount"] for state in self.mount_states()
+                               if state["mount"].startswith("/tmp/.mount_")]
+            prefixes = tuple(mount + "/" for mount in previous_mounts)
+            leftovers = [pid for pid in self.user_pids() if (executable(pid) or "").startswith(prefixes)]
+            self.observe("migration: processes of the previous build ended after its unit's stop",
+                         {pid: cmdline(pid) for pid in leftovers})
+            for pid in leftovers:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            smoke.wait_for("the previous build's processes to exit",
+                           lambda: not any(Path(f"/proc/{pid}").exists() for pid in leftovers), timeout=60)
+            # Those stops run the previous build's runtime, which still has the
+            # teardown race our runtime fixes (spec A19), so they may leave a
+            # dead mount. It is recorded and removed here, not counted against
+            # the build under test; every later step's dead mounts are.
+            smoke.wait_for("the previous build's mounts to be unmounted or dead",
+                           lambda: all(state["mount"] not in previous_mounts or "not connected" in state["stat"]
+                                       for state in self.mount_states()) or None, timeout=60)
+            left = [mount for mount in self.dead_mounts() if mount in previous_mounts]
+            self.observe("migration: dead FUSE mounts the previous build's runtime left (not counted)", left)
+            for mount in left:
+                run(["fusermount3", "-u", "-z", mount], check=False)
+        finally:
+            (self.out / "apt-libfuse2-purge.log").write_text(self.apt("purge", "--auto-remove", LIBFUSE2_PACKAGE))
+            self.replace_image(self.staged)
+        self.check("migration: libfuse 2 is removed again before the build under test starts",
+                   not self.libfuse2(), self.libfuse2())
 
     def fuse_mode(self) -> None:
         image = self.image

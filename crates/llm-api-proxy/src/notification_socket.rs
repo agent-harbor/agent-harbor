@@ -156,9 +156,10 @@ pub enum ExpectedEventRequest {
     /// union indices of the earlier variants are unchanged.
     LlmUsageTiming(LlmUsageTimingData),
     /// A spend circuit-breaker signal of the session, raised by the turn that
-    /// crossed a limit (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
-    /// recorder writes `SessionEvent::SpendWarning` for a soft threshold; the
-    /// breaker-armed kind writes no event in M3. Appended last
+    /// crossed a limit or by a turn the gate refused
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the recorder writes
+    /// `SessionEvent::SpendWarning` for a soft threshold and
+    /// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker. Appended last
     /// so the SSZ union indices of the earlier variants are unchanged.
     SpendSignal(SpendSignalData),
 }

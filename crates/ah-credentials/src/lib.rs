@@ -50,6 +50,10 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
+// The ULL backtest over the recorded series (milestone LSM5): test support,
+// same gate as the replay reader it reads.
+#[cfg(any(test, feature = "test-support"))]
+pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;

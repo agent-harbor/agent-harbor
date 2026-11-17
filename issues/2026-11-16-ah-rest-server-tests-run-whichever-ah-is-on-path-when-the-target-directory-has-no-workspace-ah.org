@@ -1,0 +1,58 @@
+#+TITLE: ah-rest-server tests run whichever =ah= is on PATH when the target directory holds no workspace-built =ah=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a0 (agents), Linux, debug build in a freshly pruned target directory; =ah= on PATH is =/nix/store/v35zcz736cp6731bbhvgnyp0f46980dd-agent-harbor-cli-0.6.17/bin/ah=
+  :area: crates/ah-core/src/agent_executor.rs (=ah_full_path=, =workspace_ah_from_current_exe=), crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server -E 'binary(rest_session_releases_git_workspace_after_restart)' --test-threads 8=
+  failed all five tests of the binary:
+
+  - =rest_session_releases_its_git_workspace_on_stop_after_a_restart=,
+    =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart= and
+    =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=:
+    "the stand-in agent must be built beside ah (cargo build -p mock-agent
+    --bin mock-agent): /nix/store/v35zcz73…-agent-harbor-cli-0.6.17/bin/mock-agent";
+  - =test_session_supervision_rest_workspace_obligation_guard_still_refuses_unreserved_ids=:
+    "error: unexpected argument '--branch-id' found" from =ah branch create=.
+
+  Both messages name the Nix-installed 0.6.17 release, not the checkout's
+  build. The tests resolve =ah= with =ah_core::agent_executor::ah_full_path()=
+  (test file line 374 and the two later uses). That function uses =AH_BIN= if
+  set, then an =ah= built beside the test binary's =deps/= directory
+  (=workspace_ah_from_current_exe=), then =which::which("ah")=, and only then
+  the current executable. =cargo nextest run -p ah-rest-server= does not build
+  the =ah-cli= binary. So when the target directory holds no =ah= (here it had
+  just been pruned by =prune-cargo-target-units=), the tests silently pick up
+  whatever =ah= is first on PATH: here a release without =mock-agent= beside
+  it and without the =--branch-id= option they exercise.
+
+  This is why the binary passes or fails depending on the environment rather
+  than on the code: the same commit passes after any earlier build of =ah=
+  into the same target directory (=issues/2026-11-13-a-stopped-or-interrupted-session-loses-its-git-worktree-at-session-end-and-at-daemon-restart.org=
+  records three of these tests passing on 2026-11-15), and fails in a pruned
+  or fresh one. The Login-First Onboarding M2 review (2026-11-07) saw this
+  binary as environment-sensitive and did not record why.
+
+* Expected
+
+  Not specified. *Proposed:* a test that runs =ah= runs the checkout's own
+  build, never an unrelated =ah= from PATH. Either the package declares the
+  build it needs (the test sets =AH_BIN= from a binary it builds, or the
+  recipe builds =ah-cli= first, as =electron-test-production= does for its
+  bundle), or =ah_full_path= under the test harness refuses the PATH
+  fallback with an error that says which binary is missing, instead of
+  running a different version.
+
+* Reproduce
+
+  #+begin_src sh
+  # with a release `ah` first on PATH and no debug `ah` in the target dir
+  just test-rust-package-focused ah-rest-server \
+    -E 'binary(rest_session_releases_git_workspace_after_restart)' --test-threads 8
+  #+end_src

@@ -17,10 +17,16 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct DockerProbe;
 
-async fn read_docker_version() -> Option<String> {
-    use tokio::process::Command;
-    let mut command = Command::new("docker");
+fn docker_version_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("docker");
+    // Its plugins are whatever the host installed.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut command);
     command.args(["version", "--format", "{{.Client.Version}}"]);
+    command
+}
+
+async fn read_docker_version() -> Option<String> {
+    let command = docker_version_command();
     let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
@@ -65,10 +71,16 @@ impl Probe for DockerProbe {
 #[derive(Debug, Default)]
 pub struct PodmanProbe;
 
-async fn read_podman_version() -> Option<String> {
-    use tokio::process::Command;
-    let mut command = Command::new("podman");
+fn podman_version_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("podman");
+    // Its plugins are whatever the host installed.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut command);
     command.args(["version", "--format", "{{.Client.Version}}"]);
+    command
+}
+
+async fn read_podman_version() -> Option<String> {
+    let command = podman_version_command();
     let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
@@ -136,6 +148,19 @@ impl Probe for GvisorProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_probes_inherit_no_server_secret() {
+        use ah_proc_contain::server_secrets::command_is_scrubbed;
+        assert!(
+            command_is_scrubbed(docker_version_command().as_std()),
+            "docker"
+        );
+        assert!(
+            command_is_scrubbed(podman_version_command().as_std()),
+            "podman"
+        );
+    }
 
     #[test]
     fn ids_non_empty() {

@@ -1,0 +1,55 @@
+#+TITLE: Seven ah-cli parse tests overflow the test thread's stack again at f8a3b6e7f7
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ f8a3b6e7f7 (=agents=), clean and with an unrelated uncommitted change alike; Linux, debug test profile, =just test-rust-package ah-cli --lib= in the dev shell under =env -i=
+  :area: =crates/ah-cli= unit tests that parse the full clap command tree on the test thread: =enroll/mod.rs=, =login/enrollment.rs=, =session_cmd.rs=
+  :owner: agent-harbor (ah-cli command tree; the commits between e515c40225 and f8a3b6e7f7 that grew it)
+  :END:
+
+* Observed
+
+  Seven unit tests abort with "thread '…' has overflowed its stack" (SIGABRT,
+  about 2.1 s each) on a clean =f8a3b6e7f7=:
+
+  - =enroll::tests::bootstrap_token_file_is_read_trimmed_and_exclusive=
+  - =login::enrollment::tests::test_login_m6_api_key_file_is_only_a_sign_in=
+  - =login::enrollment::tests::test_login_m6_plain_login_parses_as_before=
+  - =login::enrollment::tests::test_login_m6_subcommands_parse=
+  - =login::enrollment::tests::test_login_m6_unattended_form_parses=
+  - =login::enrollment::tests::test_login_m6_unattended_form_refuses_sign_in_flags=
+  - =session_cmd::tests::session_list_prints_and_filters_runner_behind=
+
+  All seven passed at =e515c40225= (=ah-cli --lib= 4012 of 4014, its two
+  failures being other tests), and the tests themselves did not change
+  between the two commits, so the command tree grew past the budget in the
+  224 commits between them. The same seven fail with an uncommitted change
+  that adds one hidden =bool= flag to =ah agent start=, and fail without it.
+
+  Measured with =-E= naming the seven and =--lib=, building only the
+  =ah-cli= lib test binary, from a worktree of =f8a3b6e7f7= with =platform=
+  at its pin =1764ec4a88=: 7 run, 0 passed, 7 failed, each "has overflowed
+  its stack".
+
+* Expected
+
+  The parse tests pass in a debug build, as
+  =2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org=
+  restored (resolved 2026-10-23, with a margin of about 190 KiB that it said
+  every inline option spends). Either the tests parse on the entrypoint
+  stack (=crate::on_ah_main_stack=, as the whole-CLI lib tests were moved in
+  bfd94631cb), or the variants added since take their options from their own
+  =#[derive(Args)]= structs so the =augment_subcommands= frame shrinks
+  again. Raising =RUST_MIN_STACK= in the test environment would hide the
+  defect.
+
+* Related
+
+  - 2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org (resolved)
+  - 2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org (resolved)
+  - 2026-10-27-ah-session-new-overflows-the-ah-main-thread-stack-in-a-debug-build.org
+
+  Recorded by HS-M4 unit U4's review round 12 (codetracer-pm
+  =milestones/Self-Healing-Pipeline.milestones.org=).

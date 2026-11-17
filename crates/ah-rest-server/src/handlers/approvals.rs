@@ -26,6 +26,14 @@
 //! from a header. An attempt that fails either check is refused with `403`
 //! and audited on the request, which stays as it was.
 //!
+//! The person credential (APR-AREQ6, [`require_person_credential`]). On a
+//! single-user daemon, with or without REST authentication, a decision also
+//! needs the person's UI credential and an operating-system confirmation of
+//! the person bound to the request (`crate::person_credential`): a process of
+//! the same user that reaches the loopback port with no credential, or with
+//! one but without the person's confirmation, is refused and audited like an
+//! agent.
+//!
 //! Routes:
 //! - POST /api/v1/approval-requests                    - raise a request
 //! - GET  /api/v1/approval-requests                    - list requests
@@ -54,6 +62,7 @@ use ah_rest_api_contract::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use tracing::warn;
@@ -411,7 +420,7 @@ pub(crate) async fn expire_record(
     };
     if updated.kind == RequestKind::Approval {
         if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
-            retire_surface(&updated.id.0.to_string());
+            retire_surface(state, tenant, &updated.id.0.to_string());
         }
         if let Some(pending) = &pending_grant {
             cancel_use(
@@ -736,6 +745,7 @@ async fn raise_approval_for_session_with(
             && approval_document(&record).is_ok_and(|d| d.covered_by.is_some());
         if record.is_pending() || covered_payment {
             crate::handlers::login::maybe_auto_provision_approval_surface(
+                state,
                 &record.id.0.to_string(),
                 tenant.org_id().as_str(),
                 &surface.url,
@@ -789,7 +799,11 @@ fn validate_surface(surface: &ApprovalSurface, step: &ApprovalStep) -> ServerRes
 /// Tear down a request's surface once the request is over: its browser, its
 /// noVNC host and its registry entries. A request without a surface has
 /// nothing to tear down.
-pub(crate) fn retire_surface(request_id: &str) {
+pub(crate) fn retire_surface(state: &AppState, tenant: &TenantContext, request_id: &str) {
+    // The person's confirmations of the request end with it, and dropping the
+    // server's end of the debugging pipe ends the browser.
+    state.person_credentials.revoke(tenant.org_id().as_str(), request_id);
+    state.approval_surface_hosts.remove(request_id);
     let request_id = request_id.to_string();
     tokio::spawn(async move {
         crate::handlers::login::reap_login_surface(&request_id).await;
@@ -1006,7 +1020,7 @@ pub(crate) async fn settle_granted_step(
     if approval_document(&updated)
         .is_ok_and(|d| d.surface.as_ref().is_some_and(|s| s.payment_method.is_none()))
     {
-        retire_surface(&updated.id.0.to_string());
+        retire_surface(state, tenant, &updated.id.0.to_string());
     }
     if let (Some(session_id), Ok(document)) =
         (updated.session_id.as_deref(), approval_document(&updated))
@@ -1202,6 +1216,118 @@ async fn refuse(
     ServerError::Forbidden(reason.to_string())
 }
 
+/// Whether a person credential may be granted now, or only one already given
+/// is accepted ([`require_person_credential`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirmation<'a> {
+    /// Ask the operating system to confirm the person when the UI credential
+    /// holds no confirmation for the request yet; `purpose` completes the
+    /// prompt's "Confirm it is you …" (deciding, opening the page of).
+    Ask { purpose: &'a str },
+    /// Accept only a confirmation given before (the heartbeat, the remote
+    /// view, which cannot show a prompt to anyone).
+    Existing,
+}
+
+/// The longest part of a request's summary shown in the operating system's
+/// prompt.
+const PROMPT_SUMMARY_CHARS: usize = 120;
+
+/// Require the person credential of APR-AREQ6 for acting on `record`
+/// (`crate::person_credential`): on a single-user daemon, the person's UI
+/// credential on the request, holding an operating-system confirmation of the
+/// person for this request, asked for now if `confirmation` allows it. A
+/// refusal is a `403` naming APR-AREQ6; with [`Confirmation::Ask`] it is also
+/// audited on the request (the person acted on it), otherwise only in the
+/// audit log, so a viewer's retries do not grow the request's record.
+///
+/// A multi-tenant deployment has no UI credential and no person's operating
+/// system to ask; there the caller's validated credential decides as before,
+/// and the deployment does not meet APR-AREQ6 (no payment capability,
+/// `crate::person_credential::apr_areq6_status`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn require_person_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    caller: &Caller,
+    category: &str,
+    headers: &HeaderMap,
+    method: &Method,
+    confirmation: Confirmation<'_>,
+) -> ServerResult<()> {
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        return Ok(());
+    }
+    let request_id = record.id.0.to_string();
+    let org = tenant.org_id().as_str().to_string();
+    let refusal = match crate::data_auth::person_ui_credential(state, headers, method) {
+        None => {
+            "acting on an approval request needs the person credential (APR-AREQ6): a signed-in \
+                 Agent Harbor UI confirmed by the operating system; this request carried no UI \
+                 credential"
+                .to_string()
+        }
+        Some(credential) if state.person_credentials.holds(&org, &request_id, &credential) => {
+            return Ok(());
+        }
+        Some(credential) => match confirmation {
+            Confirmation::Existing => format!(
+                "acting on approval request {request_id} needs the person credential (APR-AREQ6): \
+                 the person has not confirmed it through the operating system from this UI"
+            ),
+            Confirmation::Ask { purpose } => {
+                let summary: String = approval_document(record)
+                    .map(|document| document.step.summary)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(PROMPT_SUMMARY_CHARS)
+                    .collect();
+                let reason = format!(
+                    "confirm it is you {purpose} Agent Harbor approval request {request_id}: {summary}"
+                );
+                match state
+                    .person_credentials
+                    .confirm(&org, &request_id, &credential, &reason)
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(
+                            target: "ah_audit",
+                            event = "person_confirmed",
+                            request_id = %request_id,
+                            actor = %caller.id,
+                            ui_credential = %credential.short(),
+                            "the operating system confirmed the person for an approval request"
+                        );
+                        return Ok(());
+                    }
+                    Err(refusal) => refusal.0,
+                }
+            }
+        },
+    };
+    match confirmation {
+        Confirmation::Ask { .. } => {
+            Err(refuse(state, tenant, record, caller, category, &refusal).await)
+        }
+        Confirmation::Existing => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "person_credential_refused",
+                request_id = %request_id,
+                actor = %caller.id,
+                reason = %refusal,
+                "an approval surface was refused without the person credential"
+            );
+            Err(ServerError::Forbidden(refusal))
+        }
+    }
+}
+
 /// POST /api/v1/approval-requests/{id}/decision
 ///
 /// A person holding the request's category approves it, edits a text step and
@@ -1209,6 +1335,8 @@ async fn refuse(
 /// without the grant, is refused and the attempt audited; the request stays
 /// `Pending`. The decision is audited and delivered to the parked session
 /// through `Session::deliver`, which resumes it.
+// One parameter per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1216,6 +1344,7 @@ pub async fn decide_approval_request(
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> ServerResult<Json<ApprovalRequest>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -1327,6 +1456,23 @@ pub async fn decide_approval_request(
         },
     };
 
+    // Only the person decides, even on the agent's own host (APR-AREQ6): the
+    // operating system confirms them, for this request, before anything is
+    // written. Asked last, so nobody is prompted for a decision refused anyway.
+    require_person_credential(
+        &state,
+        &tenant,
+        &record,
+        &caller,
+        &document.category,
+        &headers,
+        &Method::POST,
+        Confirmation::Ask {
+            purpose: "deciding",
+        },
+    )
+    .await?;
+
     let decision = ApprovalDecisionRecord {
         outcome,
         decided_by: caller.id.clone(),
@@ -1370,9 +1516,13 @@ pub async fn decide_approval_request(
         )
         .await;
     }
-    // The person's answer ends the surface.
+    // The person's answer ends the surface, and their confirmation with it.
     if document.surface.is_some() {
-        retire_surface(&updated.id.0.to_string());
+        retire_surface(&state, &tenant, &updated.id.0.to_string());
+    } else {
+        state
+            .person_credentials
+            .revoke(tenant.org_id().as_str(), &updated.id.0.to_string());
     }
     // A reminder on a tracked email thread is the server's own message: it
     // leaves now when approved, and the session is told so instead of being
@@ -1524,7 +1674,7 @@ pub(crate) async fn withdraw_loaded(
         .await;
     }
     if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
-        retire_surface(&updated.id.0.to_string());
+        retire_surface(state, tenant, &updated.id.0.to_string());
     }
     if let Some(session_id) = updated.session_id.as_deref() {
         // A person's withdrawal releases the parked session; the requester's own

@@ -396,12 +396,14 @@ pub struct CookieMetadata {
 /// the `-wal` file (<https://www.sqlite.org/uri.html#uriimmutable>). Rows
 /// with a NULL host or name are skipped.
 ///
-/// A WAL-mode store whose `-wal` or `-shm` file is absent (Firefox's
-/// `cookies.sqlite` after the browser closed) is read as an immutable
-/// snapshot straight away: a read-only connection to it would *create* the
-/// missing files in the profile directory, and the survey writes nothing
-/// there. With no `-wal` file there is no WAL content to honour, so the
-/// snapshot is the consistent state. See [`wal_sidecars_missing`].
+/// The survey creates and writes no file in the profile directory: the store
+/// is opened with [`ForeignOpenOptions::without_side_files`]. A plain
+/// read-only connection to a WAL-mode store (Firefox's `cookies.sqlite`)
+/// would create a missing `-wal`/`-shm` file and write the WAL index into an
+/// existing `-shm` (<https://www.sqlite.org/wal.html#readonly>). That open
+/// reads a closed WAL store (no `-wal`) as an immutable snapshot, reads a
+/// live one through its `-shm` without writing it, and opens a
+/// rollback-journal store plainly. The immutable retry above is unchanged.
 pub(crate) fn read_cookie_metadata_rows(
     db_path: &Path,
     tables: &'static [&'static str],
@@ -440,14 +442,7 @@ pub(crate) fn read_cookie_metadata_rows(
         Ok(cookies)
     };
 
-    let options = ForeignOpenOptions::new().checking_tables(tables);
-    if wal_sidecars_missing(db_path) {
-        debug!(
-            path = %db_path.display(),
-            "WAL-mode cookie store without -wal/-shm files; reading it as an immutable snapshot"
-        );
-        return read(options.immutable());
-    }
+    let options = ForeignOpenOptions::new().without_side_files().checking_tables(tables);
     match read(options) {
         Ok(cookies) => Ok(cookies),
         Err(first) => {
@@ -458,34 +453,6 @@ pub(crate) fn read_cookie_metadata_rows(
             read(options.immutable())
         }
     }
-}
-
-/// Whether `db_path` is a WAL-mode SQLite database whose `-wal` or `-shm`
-/// file does not exist.
-///
-/// Bytes 18 and 19 of the database header are the file-format write and read
-/// versions; 2 means WAL mode
-/// (<https://www.sqlite.org/fileformat.html#file_format_version_numbers>).
-/// A read-only connection to such a database creates the missing sidecar
-/// files when the directory is writable
-/// (<https://www.sqlite.org/wal.html#readonly>). A file that cannot be read or
-/// is too short for a header is reported as `false`, leaving the diagnosis to
-/// the SQLite open.
-fn wal_sidecars_missing(db_path: &Path) -> bool {
-    let mut header = [0u8; 20];
-    let is_wal = std::fs::File::open(db_path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map(|()| header[18] == 2 || header[19] == 2)
-        .unwrap_or(false);
-    if !is_wal {
-        return false;
-    }
-    let sidecar = |suffix: &str| {
-        let mut name = db_path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    !sidecar("-wal").exists() || !sidecar("-shm").exists()
 }
 
 // ---------------------------------------------------------------------------

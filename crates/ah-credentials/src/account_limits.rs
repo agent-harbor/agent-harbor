@@ -495,20 +495,9 @@ pub async fn clear_imported_snapshots(
 /// `accounts.toml` document, whether the accounts are written as
 /// `[[accounts]]` tables or as an inline array. Whether it was there.
 fn remove_rate_limits_table(document: &mut toml_edit::Document, index: usize) -> bool {
-    use toml_edit::{Item, TableLike, Value};
-    let account: Option<&mut dyn TableLike> = match document.get_mut("accounts") {
-        Some(Item::ArrayOfTables(tables)) => {
-            tables.get_mut(index).map(|table| table as &mut dyn TableLike)
-        }
-        Some(Item::Value(Value::Array(array))) => array
-            .get_mut(index)
-            .and_then(Value::as_inline_table_mut)
-            .map(|table| table as &mut dyn TableLike),
-        _ => None,
-    };
-    account
+    crate::storage::registry_document_account_mut(document, index)
         .and_then(|account| account.get_mut("telemetry"))
-        .and_then(Item::as_table_like_mut)
+        .and_then(toml_edit::Item::as_table_like_mut)
         .and_then(|telemetry| telemetry.remove("rate-limits"))
         .is_some()
 }

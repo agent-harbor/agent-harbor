@@ -12,7 +12,8 @@
 //!   under, over every window, which the pre-turn gate reads
 //!   (`ah_llm_cost::SpendEnforcer`);
 //! * `spend_budget_overrides`: the audit log of approved top-ups (milestone
-//!   M5 writes it; this module does not).
+//!   M5 writes it; this module reads the approvals a person made
+//!   ([`SpendLedgerStore::approved_usd_microdollars_since`])).
 //!
 //! [`SpendLedgerStore::record_turn`] writes the entry and every rollup in one
 //! transaction, so a reader never sees a turn counted in one scope and not in
@@ -575,6 +576,39 @@ impl<'a> SpendLedgerStore<'a> {
         }
         found.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(found)
+    }
+
+    /// The USD top-ups `person_id` of `org_id` approved at or after
+    /// `since_ms`, summed in microdollars from `spend_budget_overrides`: how
+    /// much of their `[org.spend]` monthly envelope is already used when
+    /// `since_ms` is the start of the calendar month
+    /// (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+    /// Notification Routing" and § "Authority Check and Audit Trail"). Token
+    /// top-ups carry no USD amount and are not counted.
+    pub async fn approved_usd_microdollars_since(
+        &self,
+        org_id: &str,
+        person_id: &str,
+        since_ms: i64,
+    ) -> Result<u64> {
+        let sql = portable(
+            self.pool,
+            // The cast keeps one integer type on both backends: PostgreSQL's
+            // SUM over BIGINT is NUMERIC.
+            "SELECT CAST(COALESCE(SUM(delta_microdollars), 0) AS BIGINT) AS approved \
+             FROM spend_budget_overrides \
+             WHERE org_id = ? AND approved_by_person_id = ? AND unit = 'usd' \
+             AND created_at_ms >= ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(person_id)
+            .bind(since_ms)
+            .fetch_one(self.pool)
+            .await?;
+        let approved: i64 = row.try_get("approved")?;
+        Ok(u64::try_from(approved).unwrap_or(0))
     }
 
     /// The entries of one session of `org_id`, oldest first.

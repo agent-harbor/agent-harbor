@@ -492,6 +492,17 @@ pub struct ServerConfig {
     /// Path to SQLite database
     pub database_path: String,
 
+    /// The hub's own database is a PostgreSQL database served in the
+    /// explicitly selected **single-owner PostgreSQL** mode
+    /// (`specs/One-Click-Cloud-Launchers.md` § Database Profile Selection):
+    /// `database_path` is then a PostgreSQL URL, opened through
+    /// `ah_local_db::Database::open_single_owner_postgres`, and
+    /// [`Self::deployment_mode`] is [`DeploymentMode::SingleUser`] (one owner
+    /// principal, no JWT tenancy). Set only by
+    /// [`Self::with_single_owner_postgres`]; never inferred from a URL, so a
+    /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
+    pub single_owner_postgres: bool,
+
     /// Enable CORS headers for development
     pub enable_cors: bool,
 
@@ -1385,6 +1396,56 @@ impl Default for ExecutionConfig {
     }
 }
 
+impl ServerConfig {
+    /// Select the single-owner PostgreSQL deployment mode on `url`.
+    ///
+    /// This is the only way into the mode. It sets the database to `url`, the
+    /// deployment mode to [`DeploymentMode::SingleUser`] (the owner principal:
+    /// no JWT tenancy, every request scoped to the default tenant) and marks the
+    /// database to be opened by `Database::open_single_owner_postgres`. A URL
+    /// that is not a PostgreSQL URL is refused here, so a typo cannot turn the
+    /// mode into an SQLite hub that silently stores nothing in PostgreSQL.
+    pub fn with_single_owner_postgres(mut self, url: &str) -> Result<Self, String> {
+        let url = url.trim();
+        if !is_postgres(url) {
+            return Err(format!(
+                "single-owner PostgreSQL mode needs a postgres:// or postgresql:// URL, got `{}`",
+                redact_url_credentials(url)
+            ));
+        }
+        self.database_path = url.to_string();
+        self.deployment_mode = DeploymentMode::SingleUser;
+        self.single_owner_postgres = true;
+        Ok(self)
+    }
+}
+
+/// `url` with any password removed, for error messages and logs.
+pub fn redact_url_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    // The authority ends at the first `/`, `?` or `#`; an `@` after that
+    // belongs to the path or query, not to userinfo.
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |offset| authority_start + offset);
+    let authority = &url[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => match authority[..at].split_once(':') {
+            Some((user, _password)) => format!(
+                "{}{}:***{}",
+                &url[..authority_start],
+                user,
+                &url[authority_start + at..]
+            ),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         let database_path = ":memory:".to_string();
@@ -1395,6 +1456,7 @@ impl Default for ServerConfig {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
             database_path,
+            single_owner_postgres: false,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1947,6 +2009,76 @@ mod tests {
     };
     use uuid::Uuid;
 
+    /// A key file another user owns is refused whatever its mode: a root server
+    /// would otherwise accept a 0600 file that user can rewrite. By the decision
+    /// itself: a test cannot make a file another user's without privilege.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_owned_by_another_user_is_refused() {
+        let problem = key_file_access_problem(0o100600, 1000, 0).expect("another user's");
+        assert!(problem.contains("owned by uid 1000"), "{problem}");
+        assert!(key_file_access_problem(0o100600, 1000, 1000).is_none());
+        assert!(key_file_access_problem(0o100640, 1000, 1000).is_some());
+    }
+
+    /// Of the database names a hosted server refuses, the `AH_*` ones are the
+    /// server's and scrubbed. The generic ones no server reads as its own: they
+    /// are the operator's and a project's, and reach a launch.
+    #[test]
+    fn the_database_names_are_scrubbed_from_every_launch() {
+        for name in FORBIDDEN_HOSTED_SERVING_DATABASE_ENV {
+            assert_eq!(
+                ah_core::server_secrets::is_server_secret(name),
+                name.starts_with("AH_"),
+                "{name}"
+            );
+        }
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_SERVING_DATABASE_URL"
+        ));
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_WORKER_DATABASE_URL"
+        ));
+        assert!(!ah_core::server_secrets::is_server_secret("DATABASE_URL"));
+        assert!(!ah_core::server_secrets::is_server_secret("PGHOST"));
+    }
+
+    /// `AH_API_KEY_FILE`: a key its group or others can access, a directory and
+    /// a FIFO are refused before anything is read; a private file, and a
+    /// symbolic link to one, are read.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_must_be_a_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |path: &std::path::Path| {
+            ApiKeySources {
+                api_key_file: Some(path.to_path_buf()),
+                ..Default::default()
+            }
+            .resolve()
+        };
+        let key = dir.path().join("key");
+        std::fs::write(&key, "the-key\n").unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = resolve(&key).unwrap_err();
+            assert!(error.contains("group or others"), "{mode:o}: {error}");
+            assert!(!error.contains("the-key"), "{error}");
+        }
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resolve(&key).unwrap().0.as_deref(), Some("the-key"));
+        let link = dir.path().join("link");
+        symlink(&key, &link).unwrap();
+        assert_eq!(resolve(&link).unwrap().0.as_deref(), Some("the-key"));
+
+        assert!(resolve(dir.path()).is_err(), "a directory");
+        let fifo = dir.path().join("fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(resolve(&fifo).unwrap_err().contains("not a regular file"));
+    }
+
     pub(super) struct TestLog {
         path: PathBuf,
         file: File,
@@ -2245,10 +2377,7 @@ impl ApiKeySources {
             }
             (Some(key), None) => Some(key.clone()),
             (None, Some(path)) => {
-                let raw =
-                    zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
-                        format!("read API key file {}: {error}", path.display())
-                    })?);
+                let raw = zeroize::Zeroizing::new(read_private_key_file(path)?);
                 let key = raw.trim();
                 if key.is_empty() {
                     return Err(format!("API key file {} is empty", path.display()));
@@ -2265,6 +2394,65 @@ impl ApiKeySources {
             .map_err(|error| format!("load named API keys: {error}"))?;
         Ok((api_key, named))
     }
+}
+
+/// Read a key file only if it is a regular file (a symbolic link to one is
+/// followed, as a provisioning system's secrets are) that neither its group nor
+/// others can access. Checked on the opened descriptor, so what is checked is
+/// what is read; opened non-blocking, so a FIFO in its place cannot hang the
+/// server's start. A key anyone else can read is not a credential.
+fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "API key file {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(problem) =
+            key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
+        {
+            return Err(format!("API key file {} {problem}", path.display()));
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    Ok(raw)
+}
+
+/// Why a key file with this `st_mode` and owner must not be used by `euid`: it
+/// is another user's (who can rewrite it, so a root server would accept a key
+/// that user chose), or its group or others can access it.
+#[cfg(unix)]
+fn key_file_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    if owner != euid {
+        return Some(format!(
+            "is owned by uid {owner}, not by this server's uid {euid}"
+        ));
+    }
+    let mode = mode & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "is accessible to its group or others (mode {mode:03o}); it must be its owner's alone"
+        )
+    })
 }
 
 /// Auth section of TOML config
@@ -3289,6 +3477,11 @@ mod toml_tests {
         let dir = tempfile::tempdir().unwrap();
         let key_file = dir.path().join("api-key");
         std::fs::write(&key_file, "  shared-key-from-file\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
@@ -3325,6 +3518,11 @@ mod toml_tests {
         assert!(both.resolve().is_err());
         let empty_file = dir.path().join("empty");
         std::fs::write(&empty_file, "\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(
             ApiKeySources {
                 api_key_file: Some(empty_file),
@@ -3409,6 +3607,65 @@ mod toml_tests {
 
         // Should be MultiTenant despite SQLite default
         assert_eq!(merged.deployment_mode, DeploymentMode::MultiTenant);
+    }
+
+    /// Single-owner PostgreSQL mode is selected only by
+    /// `ServerConfig::with_single_owner_postgres`: a PostgreSQL URL alone keeps
+    /// its multi-tenant meaning, and the explicit selection gets the owner
+    /// principal (single-user semantics) and refuses a non-PostgreSQL URL.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn single_owner_postgres_is_selected_explicitly_never_from_a_url() {
+        let url = "postgresql://hub@127.0.0.1:5432/hub";
+        // The inference is unchanged.
+        assert_eq!(
+            DeploymentMode::from_database_url(url),
+            DeploymentMode::MultiTenant
+        );
+        let by_url = ServerConfig {
+            database_path: url.to_string(),
+            ..ServerConfig::default()
+        };
+        assert!(
+            !by_url.single_owner_postgres,
+            "a URL in database_path never selects the mode"
+        );
+
+        let selected = ServerConfig::default().with_single_owner_postgres(url).expect("selected");
+        assert!(selected.single_owner_postgres);
+        assert_eq!(selected.database_path, url);
+        assert_eq!(selected.deployment_mode, DeploymentMode::SingleUser);
+        assert!(!selected.deployment_mode.requires_jwt());
+
+        let refused = ServerConfig::default()
+            .with_single_owner_postgres("mysql://u:hunter2@h/db")
+            .expect_err("not a PostgreSQL URL");
+        assert!(
+            !refused.contains("hunter2"),
+            "no password in the refusal: {refused}"
+        );
+        assert!(ServerConfig::default().with_single_owner_postgres("sqlite:/x.db").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn redact_url_credentials_masks_only_the_password() {
+        assert_eq!(
+            redact_url_credentials("postgres://u:pw@h:5/db"),
+            "postgres://u:***@h:5/db"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://u@h/db"),
+            "postgres://u@h/db"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://u:pw@h/db?user=a@b"),
+            "postgres://u:***@h/db?user=a@b"
+        );
+        assert_eq!(
+            redact_url_credentials("postgresql:///ah?host=/run/postgresql&user=ah"),
+            "postgresql:///ah?host=/run/postgresql&user=ah"
+        );
     }
 
     #[test]

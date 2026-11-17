@@ -301,70 +301,182 @@ pub fn load_entry(request_id: &str) -> Option<LoginSurfaceEntry> {
     serde_json::from_str(&data).ok()
 }
 
-/// What the server needs to drive the surface of an **approval request**
-/// (APR-AREQ3 of `specs/Interactive-Login-Requests.md`), beside the request's
-/// ordinary [`LoginSurfaceEntry`]: the loopback DevTools port of the Chromium
-/// hosting the prepared page. Written by `ah desktop login-session
-/// --approval-surface` when it launches the browser, removed with the surface.
+// ---------------------------------------------------------------------------
+// The private sockets of an approval request's remote view (APR-AREQ6)
+
+/// The prefix of a remote-view endpoint (`RemoteViewConfig::server_endpoint`,
+/// `RemoteViewConfig::web_client_url`, `ah desktop login-session --vnc` /
+/// `--novnc`) that names a Unix-domain socket path instead of a TCP
+/// `host:port`.
+pub const UNIX_ENDPOINT_PREFIX: &str = "unix:";
+
+/// Overrides the directory under which approval surfaces' sockets are created
+/// (a test points it at a temporary directory of its own).
+pub const APPROVAL_SURFACE_SOCKET_DIR_ENV: &str = "AH_APPROVAL_SURFACE_SOCKET_DIR";
+
+/// The socket path an endpoint names, when it is a [`UNIX_ENDPOINT_PREFIX`]
+/// endpoint with an absolute path; `None` for a TCP endpoint or a relative path.
+pub fn unix_endpoint_path(endpoint: &str) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(endpoint.strip_prefix(UNIX_ENDPOINT_PREFIX)?);
+    path.is_absolute().then_some(path)
+}
+
+/// The endpoint string naming the Unix-domain socket at `path`.
+pub fn unix_endpoint(path: &std::path::Path) -> String {
+    format!("{UNIX_ENDPOINT_PREFIX}{}", path.display())
+}
+
+/// The directory under which every approval surface's sockets live:
+/// [`APPROVAL_SURFACE_SOCKET_DIR_ENV`] when set to an absolute path, otherwise
+/// `ah-approval-surfaces` in the user's runtime directory (`$XDG_RUNTIME_DIR`,
+/// or `/run/user/<uid>`). `None` when the user has no runtime directory: the
+/// system temporary directory is shared by every user, so it is never used.
 ///
-/// The port is the only way to drive the page, so it is for the server alone:
-/// it is bound to loopback, recorded only in this entry, and never returned by
-/// any route; an agent's actions reach the page through the server's guard
-/// (`ah-approval-surface`), which refuses payment, identity and address fields.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalSurfaceEntry {
-    /// The approval request id (the registry key).
-    pub request_id: String,
-    /// The loopback port of the browser's DevTools endpoint.
-    pub cdp_port: u16,
-}
-
-/// On-disk path of an approval request's [`ApprovalSurfaceEntry`]:
-/// `{registry}/login-approval-{id}`, beside the request's other surface
-/// sidecars (`login-pid-{id}`, `login-heartbeat-{id}`), so a reap removes it
-/// with them. `None` for an id that could escape the registry directory.
-pub fn approval_entry_path(request_id: &str) -> Option<std::path::PathBuf> {
-    // `entry_path` applies the traversal rules; reuse them rather than copy.
-    entry_path(request_id)?;
-    Some(registry_dir().join(format!("login-approval-{request_id}")))
-}
-
-/// Read the [`ApprovalSurfaceEntry`] of `request_id`, refusing to read through
-/// a symlink or a non-regular file. `None` when there is none or it is
-/// malformed.
-pub fn load_approval_entry(request_id: &str) -> Option<ApprovalSurfaceEntry> {
-    let path = approval_entry_path(request_id)?;
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return None;
+/// The user's runtime directory is owner-only (`0700`, per the XDG Base
+/// Directory Specification,
+/// <https://specifications.freedesktop.org/basedir-spec/latest/#variables>),
+/// and an agent's Linux sandbox hides it whole, with the rest of the host's
+/// `/run` (`sandbox_fs::policy::plan_write_policy`, "Host session IPC is
+/// hidden in every posture").
+pub fn approval_surface_sockets_root() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os(APPROVAL_SURFACE_SOCKET_DIR_ENV) {
+        let dir = std::path::PathBuf::from(dir);
+        return dir.is_absolute().then_some(dir);
     }
-    let entry: ApprovalSurfaceEntry =
-        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-    (entry.request_id == request_id).then_some(entry)
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute());
+    #[cfg(unix)]
+    let runtime = runtime.or_else(|| {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::path::PathBuf::from(format!("/run/user/{uid}"));
+        dir.is_dir().then_some(dir)
+    });
+    Some(runtime?.join("ah-approval-surfaces"))
 }
 
-/// Write the [`ApprovalSurfaceEntry`] of its request: to a temporary file in
-/// the registry directory (created owner-only on Unix), then renamed into place.
-pub fn store_approval_entry(entry: &ApprovalSurfaceEntry) -> std::io::Result<()> {
-    let path = approval_entry_path(&entry.request_id).ok_or_else(|| {
+/// The directory of approval request `request_id`'s sockets: one directory per
+/// request under [`approval_surface_sockets_root`]. `None` for an id that could
+/// escape it (the rules of [`entry_path`]) or when there is no root.
+pub fn approval_surface_socket_dir(request_id: &str) -> Option<std::path::PathBuf> {
+    entry_path(request_id)?;
+    Some(approval_surface_sockets_root()?.join(request_id))
+}
+
+/// The socket `wayvnc` serves approval request `request_id`'s display on.
+pub fn approval_surface_vnc_socket(request_id: &str) -> Option<std::path::PathBuf> {
+    Some(approval_surface_socket_dir(request_id)?.join("vnc.sock"))
+}
+
+/// The socket the noVNC bridge (`websockify`) serves approval request
+/// `request_id`'s remote view on, and the only upstream the daemon's
+/// `/novnc/{request_id}/…` proxy forwards that request's surface to.
+pub fn approval_surface_novnc_socket(request_id: &str) -> Option<std::path::PathBuf> {
+    Some(approval_surface_socket_dir(request_id)?.join("novnc.sock"))
+}
+
+/// Whether `dir` is a directory (not a symlink to one) owned by this process's
+/// effective user and closed to everyone else (no group or other permission
+/// bits): the only kind of directory an approval surface's sockets are placed
+/// in, because connecting to a Unix-domain socket needs search permission on
+/// every directory above it (<https://man7.org/linux/man-pages/man7/unix.7.html>,
+/// "Pathname socket ownership and permissions").
+#[cfg(unix)]
+pub fn check_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: &str| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} {why}", dir.display()),
+        ))
+    };
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return refuse("is not a directory");
+    }
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return refuse("is not owned by this user");
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return refuse("is open to other users (its mode must be 0700)");
+    }
+    Ok(())
+}
+
+/// Create `dir` owner-only (`0700`), or close an existing one of this user's to
+/// everyone else, and check it ([`check_private_dir`]).
+#[cfg(unix)]
+fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(dir)?;
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 != 0
+            {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    check_private_dir(dir)
+}
+
+/// Create (or reuse) the private directory of approval request `request_id`'s
+/// sockets, and every directory from [`approval_surface_sockets_root`] down,
+/// each owner-only ([`check_private_dir`]). Stale sockets of an earlier surface
+/// of the request are removed. Answers the directory.
+#[cfg(unix)]
+pub fn prepare_approval_surface_socket_dir(
+    request_id: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let root = approval_surface_sockets_root().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the user has no runtime directory (XDG_RUNTIME_DIR) for an approval surface's sockets",
+        )
+    })?;
+    let dir = approval_surface_socket_dir(request_id).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid request id")
     })?;
-    let dir = registry_dir();
-    std::fs::create_dir_all(&dir)?;
-    let temporary = dir.join(format!(".login-approval-{}.tmp", entry.request_id));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    make_private_dir(&root)?;
+    make_private_dir(&dir)?;
+    for socket in [
+        approval_surface_vnc_socket(request_id),
+        approval_surface_novnc_socket(request_id),
+    ]
+    .into_iter()
+    .flatten()
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        match std::fs::remove_file(&socket) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
-    use std::io::Write;
-    let mut file = options.open(&temporary)?;
-    file.write_all(&serde_json::to_vec(entry).map_err(std::io::Error::other)?)?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, &path)
+    Ok(dir)
+}
+
+/// Remove approval request `request_id`'s sockets and their directory, if any
+/// (the surface was reaped). Best effort.
+pub fn remove_approval_surface_socket_dir(request_id: &str) {
+    for socket in [
+        approval_surface_vnc_socket(request_id),
+        approval_surface_novnc_socket(request_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = std::fs::remove_file(socket);
+    }
+    if let Some(dir) = approval_surface_socket_dir(request_id) {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 #[cfg(test)]
@@ -537,21 +649,49 @@ mod tests {
     }
 
     #[test]
-    fn approval_surface_entry_paths_cannot_escape_the_registry_and_sit_beside_the_sidecars() {
-        for bad in ["", ".", "..", "a/b", "a\\b", "../x"] {
-            assert!(approval_entry_path(bad).is_none(), "{bad:?}");
-        }
-        let path = approval_entry_path("42").expect("a plain id");
-        assert_eq!(path.parent(), Some(registry_dir().as_path()));
+    fn a_unix_endpoint_names_an_absolute_socket_path_and_a_tcp_one_none() {
         assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some("login-approval-42")
+            unix_endpoint_path("unix:/run/user/1/s/novnc.sock"),
+            Some(std::path::Path::new("/run/user/1/s/novnc.sock"))
         );
-        let entry = ApprovalSurfaceEntry {
-            request_id: "42".into(),
-            cdp_port: 9222,
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        assert_eq!(json, r#"{"requestId":"42","cdpPort":9222}"#);
+        for not_unix in ["127.0.0.1:6080", "unix:relative.sock", "unix:", "/abs.sock"] {
+            assert_eq!(unix_endpoint_path(not_unix), None, "{not_unix:?}");
+        }
+        let path = std::path::Path::new("/run/user/1/s/vnc.sock");
+        assert_eq!(unix_endpoint_path(&unix_endpoint(path)), Some(path));
+    }
+
+    /// APR-AREQ6: an approval surface's sockets sit only in a directory closed
+    /// to other users; a looser directory of this user's is closed, a symlink
+    /// is refused.
+    #[cfg(unix)]
+    #[test]
+    fn approval_surface_sockets_live_only_in_an_owner_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("surfaces");
+        make_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            check_private_dir(&dir).is_err(),
+            "a 0755 directory is not private"
+        );
+        make_private_dir(&dir).unwrap();
+        check_private_dir(&dir).unwrap();
+
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_private_dir(&link).is_err(), "a symlink is refused");
+        assert!(make_private_dir(&link).is_err(), "a symlink is refused");
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(make_private_dir(&file).is_err(), "a file is refused");
+
+        for bad in ["", ".", "..", "a/b"] {
+            assert!(approval_surface_socket_dir(bad).is_none(), "{bad:?}");
+        }
     }
 }

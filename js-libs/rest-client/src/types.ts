@@ -713,7 +713,27 @@ export type SessionStatus =
    * `stopped`, which now means only a deliberate stop; neither ends the
    * session (`specs/Session-Activity-States.md`, NI-OD5).
    */
-  | 'interrupted';
+  | 'interrupted'
+  /**
+   * A hard spend circuit-breaker paused the session; a budget approval resumes
+   * it. Not terminal. Its pause metadata is a `BudgetPauseState`
+   * (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+   */
+  | 'paused_by_budget';
+
+/**
+ * The pause metadata of a `paused_by_budget` session. Amounts are the unit's
+ * integer: microdollars for `usd`, tokens for `tokens`.
+ */
+export interface BudgetPauseState {
+  trippedAtMs: number;
+  scope: string;
+  window: string;
+  unit: string;
+  limitValue: number;
+  spentValue: number;
+  suggestedTopUp: number;
+}
 
 /**
  * Starting-point selection mode exposed by REST sessions.
@@ -1144,7 +1164,8 @@ export type InboxItemKind =
   | 'permission_gate'
   | 'login_request'
   | 'approval_request'
-  | 'async_feedback';
+  | 'async_feedback'
+  | 'budget_approval_required';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1188,6 +1209,15 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /** The budget approval of a `budget_approval_required` item. */
+  budget?: {
+    pause: BudgetPauseState;
+    campaignId?: string;
+    /** Every session paused on the cap, earliest first. */
+    pausedSessions: string[];
+    /** Seconds left at `generatedAt` before the prompt cache expires. */
+    cacheExpiresInSecs?: number;
+  };
   /**
    * The connected server the item lives on, on a daemon that merges its
    * fleet's inboxes; absent for the daemon's own items. With `id`, it

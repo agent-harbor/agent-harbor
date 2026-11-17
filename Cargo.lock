@@ -1081,13 +1081,12 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
- "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tracing",
  "url",
  "zeroize",
@@ -1382,10 +1381,12 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-active-proxy",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-approval-surface",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1544,6 +1545,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "ignore",
  "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
@@ -1919,6 +1921,7 @@ dependencies = [
 name = "ah-container-runtime"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -2529,6 +2532,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-sqlite",
  "libc",
  "libsqlite3-sys",
  "rusqlite",
@@ -2786,6 +2790,14 @@ name = "ah-hosted-catalog"
 version = "0.6.17"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-identifiers"
+version = "0.6.17"
+dependencies = [
+ "ah-identifiers",
+ "ahash",
 ]
 
 [[package]]
@@ -3523,6 +3535,7 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
@@ -3630,6 +3643,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-identifiers",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
@@ -4844,11 +4858,15 @@ version = "0.6.17"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
+ "futures",
+ "libc",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.52.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
@@ -11689,6 +11707,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12855,6 +12889,7 @@ name = "llm-api-proxy"
 version = "0.6.17"
 dependencies = [
  "ah-account-limits",
+ "ah-active-proxy",
  "ah-agents",
  "ah-breakage-report",
  "ah-cmdtrace-allowlist",

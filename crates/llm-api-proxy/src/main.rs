@@ -27,9 +27,7 @@ use llm_api_proxy::notification_socket::{
 };
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ExtendedProviderDefinition, ModelMapping};
-use llm_api_proxy::request_shield::RequestShieldRuntime;
-use llm_api_proxy::response_rehydrate::ResponseRehydrator;
-use llm_api_proxy::secret_shielding::ResolvedSecrets;
+use llm_api_proxy::shielding_launch::ShieldingComponents;
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -983,9 +981,17 @@ enum Commands {
         #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
         secret_shield_mode: Option<String>,
 
-        /// Explicit secret value to shield. Repeatable.
+        /// Explicit secret value to shield. Repeatable. On a command line any
+        /// process of the same user can read it, so `ah` uses
+        /// `--shield-secrets-file` instead.
         #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
         shield_secret: Vec<String>,
+
+        /// A file of secret values to shield, a JSON array of strings, read once
+        /// at start and removed with its directory: the values never appear on a
+        /// command line or in an environment (`shield_secrets_file`).
+        #[arg(long = "shield-secrets-file", value_name = "PATH")]
+        shield_secrets_file: Option<std::path::PathBuf>,
 
         /// File/glob to extract known secret values from. Repeatable.
         #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
@@ -999,6 +1005,24 @@ enum Commands {
         /// in outbound bodies (M3). Off by default.
         #[arg(long = "shield-patterns", default_value_t = false)]
         shield_patterns: bool,
+
+        /// A department shield pattern of the session's connectors (Department
+        /// SaaS Connectors M7f, decision E). Repeatable; the launcher passes the
+        /// union of the effective connectors' `shield_patterns`. Each name must
+        /// be in the department registry (`iban`, `routing_number`,
+        /// `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`,
+        /// `contract_signatory_pii`): an unknown name refuses the launch before
+        /// anything is created. With any pattern the session's shielding is
+        /// active and `strict` whatever `--secret-shield-mode` says, and the
+        /// detected values are tokenized into the same placeholder map as the
+        /// declared secrets. Distinct from the boolean `--shield-patterns`
+        /// (the backstop for undeclared secrets).
+        #[arg(
+            long = "shield-department-pattern",
+            value_name = "NAME",
+            action = clap::ArgAction::Append
+        )]
+        shield_department_patterns: Vec<String>,
 
         /// The session's **trust class** (TPWI M16 deliverable 2).
         ///
@@ -1192,6 +1216,19 @@ enum Commands {
         #[arg(long = "manager-feed", value_name = "JSON")]
         manager_feed: Option<String>,
 
+        /// The Manager forks' prefix-normalization stage (`FM-AREQ37`;
+        /// specs/Active-Proxy.md § "Prefix normalization (Manager forks)"),
+        /// as the JSON of a `PrefixNormalizationSpec` the Manager host
+        /// resolved for this launch (e.g. `{"rules":["agy_conversation_id",
+        /// "agy_fork_notice"]}`). The rules it names then rewrite the
+        /// session's requests before they are forwarded, each rewrite
+        /// recorded in `<out-dir>/synthesized-turns.jsonl`. A spec that does
+        /// not parse or validate fails the launch: a Manager agent launched
+        /// without its stage would write its forks' prefixes again on every
+        /// event.
+        #[arg(long = "prefix-normalization", value_name = "JSON")]
+        prefix_normalization: Option<String>,
+
         /// The session's Active Proxy response note (Agent Notification
         /// Channel M5, the `proxy-inject` tier), as the JSON of a
         /// `ProxyNoteSpec` the launcher resolved from the agent's capability
@@ -1219,12 +1256,14 @@ enum Commands {
             conflicts_with_all = [
                 "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
-                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
-                "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret",
+                "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
+                "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "prefix_normalization", "proxy_note",
                 "collection_mode",
             ]
         )]
@@ -1525,9 +1564,62 @@ enum Commands {
     },
 }
 
+/// The `--shield-secrets-file` path in a command line that did not parse, when
+/// it names a file in a directory `ah` made for one
+/// ([`llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX`]). Only such a
+/// file is removed: a command line that did not parse may not mean what its
+/// words say, and a file the operator named by hand is theirs.
+fn unparsed_shield_secrets_file(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shield-secrets-file" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(value) =
+            arg.to_str().and_then(|arg| arg.strip_prefix("--shield-secrets-file="))
+        {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found.filter(|path| {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX)
+            })
+    })
+}
+
+fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::OsString>) {
+    if let Some(path) = unparsed_shield_secrets_file(args) {
+        if let Err(error) = llm_api_proxy::secret_shielding::remove_secrets_file(&path) {
+            // The command line did not parse, so logging is not set up: the
+            // failure goes to stderr, through `Write` so that a closed stderr is
+            // not a panic (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {error}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `ah` wrote a secrets file for `--shield-secrets-file` that this
+            // process was to take; it exits before taking it, so it removes it
+            // here, or the values would stay on disk.
+            remove_unparsed_shield_secrets_file(std::env::args_os());
+            error.exit();
+        }
+    };
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1627,9 +1719,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
+            shield_secrets_file,
             shield_from,
             shield_env,
             shield_patterns,
+            shield_department_patterns,
             session_trust_class,
             agent,
             agent_version,
@@ -1651,6 +1745,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             collection_mode,
             monitor_bootstrap,
             manager_feed,
+            prefix_normalization,
             proxy_note,
             remote_proxy,
             remote_proxy_ca,
@@ -1728,10 +1823,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
-                    secrets: shield_secret,
+                    secrets: {
+                        let mut secrets = shield_secret;
+                        if let Some(path) = shield_secrets_file.as_deref() {
+                            secrets
+                                .extend(llm_api_proxy::secret_shielding::take_secrets_file(path)?);
+                        }
+                        secrets
+                    },
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,
+                    department_patterns: shield_department_patterns,
                     trust_class: session_trust_class,
                 },
                 agent,
@@ -1759,6 +1862,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 manager_feed,
+                prefix_normalization,
                 proxy_note,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -2924,29 +3028,14 @@ struct SecretShieldingCliArgs {
     env: Vec<String>,
     /// Enable the M3 pattern/entropy backstop for undeclared secrets.
     patterns: bool,
+    /// `--shield-department-pattern` names, unresolved (Department SaaS
+    /// Connectors M7f). Resolved in the registry at the top of the launch,
+    /// before any side effect, so an unknown name refuses it.
+    department_patterns: Vec<String>,
     /// `--session-trust-class`; `None` means `trusted-local` (the pre-M16
     /// default). An unrecognized spelling is a hard error, never a default — see
     /// [`resolve_session_trust_class`].
     trust_class: Option<String>,
-}
-
-/// The active shielding components for a session: a request-path runtime (M1
-/// known-value tokenizer + M3 backstop + strict gate) and, **only for a
-/// trusted-local session**, a response-path rehydrator built from the SAME shared
-/// value↔placeholder map, so a placeholder minted on the request reverses exactly
-/// on the response.
-struct ShieldingComponents {
-    request_shield_runtime: Arc<RequestShieldRuntime>,
-    /// The session's telemetry scanner over the same known values, so an
-    /// exported span carries the placeholder the provider saw
-    /// (`specs/OpenTelemetry-Observability-Export.md` § "Structural Rules").
-    telemetry_shield: ah_otel::TelemetryShield,
-    /// `None` for a `third_party_no_store` session. Not "disabled": TPWI M16
-    /// deliverable 2 requires the reversible un-shield to be structurally
-    /// unavailable, and
-    /// [`ResponseRehydrator::for_trusted_local`] takes a witness such a session
-    /// cannot obtain — so this is `None` because there was nothing to construct.
-    response_rehydrator: Option<Arc<ResponseRehydrator>>,
 }
 
 /// Resolve `--session-trust-class` against the executor-propagated grant marker.
@@ -2968,78 +3057,26 @@ fn resolve_trust_class_from_flag_and_env(
     resolve_session_trust_class(raw, third_party_grant_presence_from_env())
 }
 
-/// Build the shielding components from the launch CLI flags. Returns `None` when
-/// shielding is disabled (mode `off`/unset), or when `on` mode resolves no known
-/// values and the pattern backstop is off (nothing to do). In `strict` mode, or
-/// whenever the pattern backstop is enabled, the runtime is built even with no
-/// known values so the strict fail-closed gate and the backstop still run.
+/// Build the shielding components from the launch CLI flags and the
+/// already-resolved department patterns
+/// ([`llm_api_proxy::shielding_launch::build_shielding_components`], which
+/// documents when it returns `None`).
 fn build_shielding_components(
     args: &SecretShieldingCliArgs,
+    department_patterns: &[ah_active_proxy::shield::ShieldPattern],
     trust_class: &SessionTrustClass,
 ) -> Option<ShieldingComponents> {
-    use ah_config_types::secret_shielding::{
-        SecretShieldMode, SecretShieldingConfig, SecretSource,
-    };
-
-    let mode = match args.mode.as_deref() {
-        Some("on") => SecretShieldMode::On,
-        Some("strict") => SecretShieldMode::Strict,
-        // `off`, None, or anything unrecognized → shielding inactive.
-        _ => return None,
-    };
-
-    let config = SecretShieldingConfig {
-        mode: Some(mode),
-        patterns: Some(args.patterns),
-        secrets: vec![SecretSource {
-            from_files: args.from.clone(),
-            from_env: args.env.clone(),
-            values: args.secrets.clone(),
-            min_length: None,
-        }],
-    };
-
-    // Resolve known values and pre-assign each a stable placeholder in a single
-    // shared PlaceholderMap. Both the request runtime (M1+M3) and the response
-    // rehydrator (M2) are derived from this same ResolvedSecrets, so the maps
-    // are identical and reversible.
-    let resolved = ResolvedSecrets::resolve(&config);
-    if resolved.known_values().is_empty() && mode != SecretShieldMode::Strict && !args.patterns {
-        // `on` mode with nothing to shield and no backstop: nothing to do.
-        tracing::info!(
-            mode = ?resolved.mode(),
-            "secret-shielding: mode active but no known values, no backstop; transform inactive"
-        );
-        return None;
-    }
-
-    let request_shield_runtime = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
-    // M5: the response rehydrator references the SAME live shared map the request
-    // runtime mints into, so backstop-minted (undeclared-secret) placeholders are
-    // rehydrated on the response path too — not just the pre-assigned known ones.
-    //
-    // TPWI M16 deliverable 2: for a `third_party_no_store` session there is no
-    // rehydrator, because `trusted_local()` yields no witness to construct one
-    // with. The request path still shields; only the reversal is absent.
-    let response_rehydrator = trust_class.trusted_local().map(|witness| {
-        Arc::new(ResponseRehydrator::for_trusted_local(
-            witness,
-            request_shield_runtime.shared_map(),
-        ))
-    });
-    tracing::info!(
-        mode = ?resolved.mode(),
-        secrets = resolved.known_values().len(),
-        patterns = resolved.patterns_enabled(),
-        trust_class = %trust_class,
-        un_shield_available = response_rehydrator.is_some(),
-        "secret-shielding: request runtime active"
-    );
-    Some(ShieldingComponents {
-        request_shield_runtime,
-        response_rehydrator,
-        telemetry_shield: llm_api_proxy::secret_shielding::telemetry_shield(Some(&resolved)),
-    })
+    llm_api_proxy::shielding_launch::build_shielding_components(
+        &llm_api_proxy::shielding_launch::ShieldingLaunch {
+            mode: args.mode.clone(),
+            secrets: args.secrets.clone(),
+            from: args.from.clone(),
+            env: args.env.clone(),
+            patterns: args.patterns,
+            department_patterns: department_patterns.to_vec(),
+        },
+        trust_class,
+    )
 }
 
 /// The session's monitor bootstrap from `--monitor-bootstrap` (Agent
@@ -3100,6 +3137,30 @@ fn build_manager_feed(
     let stage =
         llm_api_proxy::manager_feed::FeedStage::new(spec, Some(std::sync::Arc::new(ledger)))
             .context("the --manager-feed spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
+}
+
+/// The session's prefix-normalization stage from `--prefix-normalization`
+/// (`FM-AREQ37`, specs/Active-Proxy.md § "Prefix normalization"), its ledger
+/// the capture directory's synthesized-turn ledger. An error fails the
+/// launch, as for `--manager-feed`: the Manager asked for the stage, and a
+/// session run without it would pay its forks' prefixes on every event.
+fn build_prefix_normalization(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::prefix_normalization::PrefixNormalizer>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::prefix_normalization::PrefixNormalizationSpec =
+        serde_json::from_str(json).context("the --prefix-normalization spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --prefix-normalization")?;
+    let stage = llm_api_proxy::prefix_normalization::PrefixNormalizer::new(
+        spec,
+        std::sync::Arc::new(ledger),
+    )
+    .context("the --prefix-normalization spec is invalid")?;
     Ok(std::sync::Arc::new(stage))
 }
 
@@ -3414,6 +3475,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     manager_feed_json: Option<String>,
+    prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -3450,6 +3512,19 @@ async fn run_raw_tls_mitm_launch(
     // a `?` and not an `unwrap_or_else`.
     let session_trust = resolve_trust_class_from_flag_and_env(
         secret_shielding.trust_class.as_deref(),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e.to_string(),
+        ))
+    })?;
+    // Department SaaS Connectors M7f: the connectors' department patterns are
+    // resolved in the registry here, beside the trust class and before any side
+    // effect, so an unknown name refuses the launch instead of running a
+    // session in which that pattern silently does not apply.
+    let department_patterns = ah_active_proxy::shield::resolve_patterns(
+        &secret_shielding.department_patterns,
     )
     .map_err(|e| -> Box<dyn std::error::Error> {
         Box::new(std::io::Error::new(
@@ -3931,7 +4006,8 @@ async fn run_raw_tls_mitm_launch(
     //
     // `session_trust` was resolved at the very top of this function, before any
     // side effect — see the comment there for why the position matters.
-    let shielding = build_shielding_components(&secret_shielding, &session_trust);
+    let shielding =
+        build_shielding_components(&secret_shielding, &department_patterns, &session_trust);
     let (request_shield_runtime, response_rehydrator, telemetry_shield) = match shielding {
         Some(components) => (
             Some(components.request_shield_runtime),
@@ -4032,6 +4108,10 @@ async fn run_raw_tls_mitm_launch(
         .as_deref()
         .map(|json| build_manager_feed(json, &out_dir))
         .transpose()?;
+    let prefix_normalization = prefix_normalization_json
+        .as_deref()
+        .map(|json| build_prefix_normalization(json, &out_dir))
+        .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
@@ -4084,6 +4164,10 @@ async fn run_raw_tls_mitm_launch(
     let proxy = proxy.with_overload_policy(overload_policy);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
+        None => proxy,
+    };
+    let proxy = match prefix_normalization {
+        Some(stage) => proxy.with_prefix_normalization(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -7674,6 +7758,7 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
+        llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
         broadcast_llm_api_call_openai(
             response.provider_payload(),
             &request_id,
@@ -8849,6 +8934,7 @@ async fn handle_gemini_generate_content_inner(
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 extract_and_broadcast_gemini_events(&gemini_payload, &request_id, tx);
             }
 
@@ -8972,6 +9058,7 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -10527,6 +10614,11 @@ async fn handle_anthropic_messages(
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
             if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
+                // The spend signals of a settled or refused turn
+                // (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
+                // recorder writes `SpendWarning` and
+                // `BudgetCircuitBreakerTripped` from them.
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -14214,6 +14306,76 @@ timeline:
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
     }
 
+    /// `FM-AREQ37`: `--prefix-normalization` carries the Manager host's
+    /// spec, the stage records into the capture directory's ledger, and a spec
+    /// that does not parse or validate fails the launch. It cannot be combined
+    /// with `--remote-proxy`, whose relay rewrites nothing.
+    #[test]
+    fn raw_mitm_launch_builds_the_prefix_normalization_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#;
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--prefix-normalization",
+            spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --prefix-normalization");
+        let Commands::RawTlsMitmLaunch {
+            prefix_normalization,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(prefix_normalization.as_deref(), Some(spec));
+        let stage = build_prefix_normalization(spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec(),
+            &ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork()
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_prefix_normalization("{not json", out_dir.path()).is_err());
+        assert!(build_prefix_normalization(r#"{"rules":[]}"#, out_dir.path()).is_err());
+        assert!(
+            build_prefix_normalization(r#"{"rules":["codex_item_id"]}"#, out_dir.path()).is_err()
+        );
+        let relay = |with_stage: bool| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if with_stage {
+                args.extend(["--prefix-normalization", spec]);
+            }
+            args.extend(["--", "agy"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(relay(false).is_ok(), "the relay's own arguments parse");
+        assert!(relay(true).is_err(), "the relay applies no local stage");
+    }
+
     /// `FM-AREQ36`: `--manager-feed` carries the Manager host's spec, the
     /// stage records into the capture directory's ledger, and a spec that does
     /// not parse or validate fails the launch (never a baseline without its
@@ -14374,7 +14536,8 @@ timeline:
         // off / unset: no components, whatever the trust class.
         for class in [&trusted, &third_party] {
             assert!(
-                build_shielding_components(&SecretShieldingCliArgs::default(), class).is_none()
+                build_shielding_components(&SecretShieldingCliArgs::default(), &[], class)
+                    .is_none()
             );
             assert!(
                 build_shielding_components(
@@ -14383,6 +14546,7 @@ timeline:
                         secrets: vec!["a-declared-secret-value".to_string()],
                         ..Default::default()
                     },
+                    &[],
                     class
                 )
                 .is_none()
@@ -14394,6 +14558,7 @@ timeline:
                         mode: Some("on".to_string()),
                         ..Default::default()
                     },
+                    &[],
                     class
                 )
                 .is_none()
@@ -14412,6 +14577,7 @@ timeline:
                         secrets: vec![secret.to_string()],
                         ..Default::default()
                     },
+                    &[],
                     class,
                 )
                 .unwrap_or_else(|| panic!("{label} must activate shielding"));

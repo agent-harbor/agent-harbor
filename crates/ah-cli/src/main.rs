@@ -213,6 +213,9 @@ fn main() -> Result<()> {
         report_command_supervisor_exit(&exit);
         std::process::exit(exit.code);
     }
+    // Before anything is started and while this is the only thread: nothing this
+    // process starts may inherit what the server handed it.
+    ah_proc_contain::launch_secrets::take_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and

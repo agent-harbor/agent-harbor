@@ -13,12 +13,20 @@
 //! window carries an application identity the screen-activity exclusions never
 //! capture (`ah_screen_activity::exclusions::approval_surface_app_id`).
 //!
+//! The server drives the browser over its debugging pipe, whose other end only
+//! the server holds (`crate::approval_surface_hosts`); the browser opens no
+//! debugging port and writes no `DevToolsActivePort` file (APR-AREQ6). The
+//! person's handle, the heartbeat and the `/novnc/` view need the person
+//! credential of the request (`crate::person_credential`): the handle asks the
+//! operating system to confirm the person, the heartbeat and the view accept
+//! only a confirmation already given.
+//!
 //! Agent Harbor prepares the page; the agent's actions reach it only through
 //! [`post_surface_action`], whose guard (`ah_approval_surface::GuardedSurface`)
 //! navigates, clicks and fills ordinary fields but **never types into a
 //! payment, identity or address field**; every refusal is audited on the
-//! request. The agent has no raw keyboard, no script, no DevTools port and no
-//! noVNC handle ([`get_approval_surface`] is a person's).
+//! request. The agent has no raw keyboard, no script, no DevTools endpoint and
+//! no noVNC handle ([`get_approval_surface`] is a person's).
 //!
 //! Without the payment capability the person pays on the surface. With a
 //! payment grant that covered the request (`coveredBy`: within the grant's caps
@@ -55,14 +63,15 @@ use ah_rest_api_contract::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
 };
 use tracing::warn;
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::approvals::{
-    Caller, approval_document, audit_entry, load_request, now_timestamp, push_audit,
-    release_session, request_response, require_person, resolve_caller, retire_surface, set_field,
-    store_error,
+    Caller, Confirmation, approval_document, audit_entry, load_request, now_timestamp, push_audit,
+    release_session, request_response, require_person, require_person_credential, resolve_caller,
+    retire_surface, set_field, store_error,
 };
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::sdk_auth::SdkAuthContext;
@@ -112,16 +121,10 @@ fn open_surface(
     )))
 }
 
-/// Connect to the browser that hosts request `id`'s surface.
-async fn connect_surface(id: &str) -> ServerResult<CdpPageDriver> {
-    let entry = ah_domain_types::login_surface::load_approval_entry(id).ok_or_else(|| {
-        ServerError::ServiceUnavailable(format!(
-            "the surface of approval request {id} is not ready: its browser has not reported in"
-        ))
-    })?;
-    CdpPageDriver::connect(entry.cdp_port)
-        .await
-        .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))
+/// The driver of the browser that hosts request `id`'s surface, over the
+/// debugging pipe the server holds.
+async fn connect_surface(state: &AppState, id: &str) -> ServerResult<CdpPageDriver> {
+    state.approval_surface_hosts.driver(id).await
 }
 
 /// Record a refusal on the request (which stays as it was) and answer `403`.
@@ -190,7 +193,11 @@ fn class_name(class: FieldClass) -> &'static str {
 /// chosen by the viewer's environment as a login surface's is
 /// ([`LoginSurface::for_viewer`]): the request-scoped, owner-checked `/novnc/`
 /// path, or a local window. An agent's credential is refused: the handle is
-/// full control of the page, payment fields included.
+/// full control of the page, payment fields included. On a single-user daemon
+/// it also needs the person credential (APR-AREQ6): the person's UI credential,
+/// confirmed by the operating system for this request, asked for here.
+// One parameter per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn get_approval_surface(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -199,6 +206,7 @@ pub async fn get_approval_surface(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(viewer): Query<LoginSurfaceViewerQuery>,
+    headers: HeaderMap,
 ) -> ServerResult<Json<LoginSurfaceResponse>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     require_person(
@@ -218,6 +226,19 @@ pub async fn get_approval_surface(
             record.status
         )));
     }
+    require_person_credential(
+        &state,
+        &tenant,
+        &record,
+        &caller,
+        &document.category,
+        &headers,
+        &Method::GET,
+        Confirmation::Ask {
+            purpose: "opening the page of",
+        },
+    )
+    .await?;
     let request_id = record.id.0.to_string();
     let surface = LoginSurface::for_viewer(
         &request_id,
@@ -243,7 +264,9 @@ pub async fn get_approval_surface(
 /// A viewer's liveness ping while the surface is open, as a login surface has
 /// (`specs/Login-Surface-Lifecycle.md`): the idle reaper keeps the surface
 /// while pings arrive, and a surface that was reaped or died while the request
-/// is still pending is provisioned again. A person's, like the handle.
+/// is still pending is provisioned again. A person's, like the handle: it
+/// needs the person credential the handle earned (APR-AREQ6), and never asks
+/// for one.
 pub async fn post_approval_surface_heartbeat(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -251,6 +274,7 @@ pub async fn post_approval_surface_heartbeat(
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> ServerResult<axum::http::StatusCode> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     require_person(
@@ -267,10 +291,29 @@ pub async fn post_approval_surface_heartbeat(
     if !record.is_pending() {
         return Ok(axum::http::StatusCode::NO_CONTENT);
     }
+    require_person_credential(
+        &state,
+        &tenant,
+        &record,
+        &caller,
+        &document.category,
+        &headers,
+        &Method::POST,
+        Confirmation::Existing,
+    )
+    .await?;
     let request_id = record.id.0.to_string();
     crate::handlers::login::touch_surface_heartbeat(&request_id);
-    if !crate::handlers::login::login_session_alive(&request_id) {
+    let session_alive = crate::handlers::login::login_session_alive(&request_id);
+    if session_alive && !state.approval_surface_hosts.is_live(&request_id) {
+        // A display host whose browser the server no longer holds the pipe of
+        // (the browser was closed, or the daemon restarted) cannot be driven:
+        // replace it.
+        crate::handlers::login::reap_login_surface(&request_id).await;
+    }
+    if !session_alive || !state.approval_surface_hosts.is_live(&request_id) {
         crate::handlers::login::maybe_auto_provision_approval_surface(
+            &state,
             &request_id,
             tenant.org_id().as_str(),
             &surface.url,
@@ -308,7 +351,7 @@ pub async fn post_surface_action(
     let request_id = record.id.0.to_string();
     // An agent at work keeps the surface warm, as a viewer's heartbeat does.
     crate::handlers::login::touch_surface_heartbeat(&request_id);
-    let mut guard = GuardedSurface::new(connect_surface(&request_id).await?);
+    let mut guard = GuardedSurface::new(connect_surface(&state, &request_id).await?);
 
     let mut result = SurfaceActionResult::default();
     match action {
@@ -445,6 +488,12 @@ async fn fill_payment(
             denied("no payment grant covered this request, so a person pays on the surface");
         return Err(refuse_action(state, tenant, record, caller, "fill payment", &error).await);
     };
+    // A request covered before this deployment stopped meeting APR-AREQ6 is
+    // paid by the person, like any other.
+    if let Err(why) = crate::person_credential::apr_areq6_status(state) {
+        let error = denied(&crate::person_credential::payment_refusal(&why));
+        return Err(refuse_action(state, tenant, record, caller, "fill payment", &error).await);
+    }
     let Some(site) = document.step.site.as_deref() else {
         return Err(ServerError::BadRequest(
             "a payment request must name its site (step.site)".to_string(),
@@ -593,7 +642,7 @@ pub async fn verify_surface_completion(
         )));
     }
     let request_id = record.id.0.to_string();
-    let mut guard = GuardedSurface::new(connect_surface(&request_id).await?);
+    let mut guard = GuardedSurface::new(connect_surface(&state, &request_id).await?);
     let page = guard.url().await.map_err(action_error)?;
     if !url_is_under(&page, confirmation) {
         return Err(ServerError::Conflict(
@@ -634,7 +683,7 @@ pub async fn verify_surface_completion(
         })
         .await
         .map_err(store_error)?;
-    retire_surface(&updated.id.0.to_string());
+    retire_surface(&state, &tenant, &updated.id.0.to_string());
     if let Some(session_id) = updated.session_id.as_deref() {
         let message = format!(
             "Approval request {} is complete: the person completed this step on the prepared page and Agent Harbor verified the confirmation page. Do not repeat it: {}",

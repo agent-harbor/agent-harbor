@@ -374,34 +374,14 @@ async fn publish_notices(
     notices: Vec<DraftApprovalNotice>,
 ) -> usize {
     use ah_notification_routing::{
-        BasicNotificationRouter, ContentFormat, NewNotification, NotificationKind,
-        NotificationPayload, NotificationRecipient, NotificationRouter, NotificationSource, Trust,
-        Urgency,
+        ContentFormat, NewNotification, NotificationKind, NotificationPayload,
+        NotificationRecipient, NotificationSource, Trust, Urgency,
     };
     if notices.is_empty() {
         return 0;
     }
     let org_id = tenant.org_id().as_str().to_string();
-    let router: Option<std::sync::Arc<dyn NotificationRouter>> =
-        match state.suggestion_notifier.clone() {
-            Some(router) => Some(router),
-            None => match (
-                state.notification_routes.clone(),
-                state.notification_resolver.clone(),
-            ) {
-                (Some(store), Some(resolver)) => Some(std::sync::Arc::new(
-                    BasicNotificationRouter::with_resolver_and_awaiters(
-                        store,
-                        state.notification_sinks.clone(),
-                        resolver,
-                        state.notification_awaiters.clone(),
-                        org_id.clone(),
-                    ),
-                )),
-                _ => None,
-            },
-        };
-    let Some(router) = router else {
+    let Some(router) = crate::notification_routes::in_process_router(state, &org_id) else {
         tracing::info!(
             count = notices.len(),
             "no notification store is wired: connector proposal approvals are listable but not \
