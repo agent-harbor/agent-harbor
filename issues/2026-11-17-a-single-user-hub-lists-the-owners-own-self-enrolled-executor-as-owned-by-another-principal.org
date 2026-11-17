@@ -1,0 +1,144 @@
+#+TITLE: A single-user hub lists the owner's own self-enrolled executor as owned by another principal whenever it is missing from the in-memory host registry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: the fleet hub on macbook-2012 (=ah server start=, single-user, =AH_API_KEY_FILE= owner key plus =AH_API_KEYS_DIR= named per-host keys), after its restart from pin 21 (agent-harbor 0957d4d60c) onto pin 22 (5176e8f358) at 2026-11-17 02:48Z
+  :area: crates/ah-rest-server/src/handlers/executors.rs (=executor_use_entitlement=), crates/ah-rest-server/src/handlers/capabilities.rs (=list_executors_legacy=)
+  :spec: specs/Executor-Enrollment.md § 2.4.5 (owner scoping), specs/REST-Service/API.md § =GET /api/v1/executors= (=capabilities.entitled=, =entitlementReason=)
+  :related: [[file:2026-11-05-an-executor-disconnect-clears-the-state-of-another-connection-with-the-same-executor-id.org][2026-11-05-an-executor-disconnect-clears-the-state-of-another-connection-with-the-same-executor-id]] (one way an executor drops out of the host registry while it stays connected)
+  :END:
+
+* Observed
+
+  Before the restart, executor =byo-304700aefe91e7b7-e33606996d82e5713074cd8ed1793495=
+  was usable and =…9fc124fc…= and =…b7b0d9a5…= were listed
+  =not usable (owned-by-another-principal)=. After it, the verdicts
+  swapped: =GET /api/v1/executors= (with the nixos-ci-bare-003 named key)
+  answers, for e336…:
+
+  #+begin_example
+  "source":"auto","capabilities":{"os":"linux","arch":"x86_64",…,
+   "entitled":false,"entitlementReason":"owned-by-another-principal"}
+  #+end_example
+
+  and =entitled: true= for the twelve others, all =source: auto=, all
+  =healthy=. All thirteen are the operator's own machines, enrolled by
+  =ah login= against this hub.
+
+  Nobody's ownership changed. No migration between 0957d4d60c and
+  5176e8f358 touches =issued_svids= or =executor_gateways=, and the
+  caller's principal is the same for every key on this hub: the owner key
+  and every named key authenticate as the deployment owner with no user id
+  (=ApiKeyIdentity::user_id= is =None=, =auth.rs=).
+
+* Cause
+
+  The listing decides =entitled= in two different ways depending on where
+  the executor is found (=list_executors_legacy=):
+
+  - an executor in the in-memory host registry (=state.host_registry=,
+    filled when its =Hello= arrives) is judged with =owner_user_id: None=,
+    so it is always usable;
+  - an executor known only from its gateway lease is judged against the
+    owner on its issued SVID. On a single-user hub a machine enrolled by
+    a request with no user id (=ah login= with the owner key or a named
+    key, and no =X-User-Id= attribution) carries
+    =owner_user_id = "single-user"= (=owner_principal=, the id the
+    self-enroll mint anchors the deployment owner to), and
+    =executor_use_entitlement= compares it with the caller's raw
+    =user_id=, which is =None= for the owner. =Some("single-user") != None=,
+    so the owner is told their own machine belongs to someone else.
+  - an executor found in both places keeps the registry's verdict: the
+    gateway arm fills in its provenance and capabilities but never applies
+    its owner. So even a machine bound to another principal lists as
+    usable while it is in the registry, and as
+    =owned-by-another-principal= when it drops out.
+
+  Placement does not have this defect: =create_task= and the SDK launch
+  normalize the caller with =owner_principal= before the owner-scoped
+  match, so they compare ="single-user"= with ="single-user"=. (The
+  listing still differs from placement on team-shared machines; see
+  Suggested direction 5.) The listing
+  is the one reader that compares a normalized owner with an
+  unnormalized caller, which is exactly the disagreement
+  =owner_principal='s documentation says the single function exists to
+  prevent.
+
+  The flip across the restart is which executors happened to be in the
+  host registry. The registry is rebuilt from scratch on start and keyed
+  by name only: =DynamicHostRegistry::unregister= removes every entry with
+  that name, so an old connection's teardown also removes a newer
+  connection's registration (the related 2026-11-05 issue). An executor
+  that is connected and holding its gateway lease can therefore be absent
+  from the registry; =…9fc124fc…= and =…b7b0d9a5…= were absent before the
+  restart, and e336… is absent now. Which ones end up absent depends on
+  reconnect timing, so the "owned-by-another-principal" verdict moves
+  between machines on every restart.
+
+  Which owner e336… carries is inferred, not read: the hub database is
+  root-owned. The client on nixos-ci-bare-003 sends no =X-User-Id= (its
+  =~/.config/agent-harbor/= has no =user_id=), and the twelve usable
+  machines tell nothing about their owners, because before the fix any
+  owned machine reached through the gateway arm was refused to a caller
+  with no user id. An operator can confirm it read-only with
+  =sudo sqlite3 -readonly /var/lib/agent-harbor-hub/daemon.sqlite "SELECT vm_id, owner_user_id, issued_at, revoked_at FROM issued_svids WHERE vm_id LIKE 'byo-304700aefe91e7b7-%' ORDER BY vm_id, issued_at"=;
+  the expected owner is =single-user= throughout.
+
+* Expected
+
+  Executor-Enrollment.md § 2.4.5: a self-enrolled executor is owner-scoped,
+  "placement only considers it for sessions whose requesting principal is
+  its enrolling user". On a single-user deployment the enrolling user and
+  the owner calling with the owner key or a named key are the same one
+  principal, so =GET /api/v1/executors= must report the machine
+  =entitled: true=, and its verdict must not depend on whether the
+  executor is in the host registry. API.md's =entitlementReason=
+  =owned-by-another-principal= is for an executor another principal
+  enrolled; on a single-user hub that is only one bound to an explicit
+  other id.
+
+* Suggested direction
+
+  1. =executor_use_entitlement= compares the executor's owner with
+     =owner_principal(caller.mode, caller.user_id)=, the same normalization
+     the enrollment mint and placement use. A multi-tenant caller with no
+     user id stays =None= and is still refused (fail-closed).
+  2. An executor found in both the registry and the gateway leases is
+     judged against its gateway owner, so its verdict is the same wherever
+     the listing found it.
+  3. Amend Executor-Enrollment.md § 2.4.5 to say how a single-user
+     deployment names a request with no user id, and that the fleet
+     listing's verdict reads the same principal as placement.
+  4. The registry-membership flip is the related 2026-11-05 issue. With (1)
+     and (2) in place it no longer changes an executor's entitlement, but it
+     still makes =fleet.required_hosts= fail for a connected executor, so it
+     stays open.
+  5. Not covered here: placement also admits a machine its owner shared
+     with a team the caller is a live member of
+     (=executor_team_authorizations=), and the listing's verdict does not
+     read team sharing, so such a machine still lists as
+     =owned-by-another-principal= to a teammate who may be placed on it.
+
+* Evidence
+
+  - =GET /api/v1/executors= on =http://macbook-2012.home.arpa:39030= at
+    2026-11-17 (after the 02:48Z restart): 13 executors, all =source: auto=;
+    only e336… has =entitled: false=.
+  - =crates/ah-rest-server/src/handlers/executors.rs=,
+    =executor_use_entitlement=: =if caller.user_id != Some(owner)=.
+  - =crates/ah-rest-server/src/handlers/capabilities.rs=: the registry arm
+    passes =owner_user_id: None=; the gateway arm passes the SVID's
+    =owner_user_id=, except for an id the registry already listed, whose
+    verdict it keeps; the caller is =principal.user_id= unnormalized.
+  - =crates/ah-rest-server/src/handlers/executor_enrollment.rs=,
+    =owner_principal= and =SINGLE_USER_PRINCIPAL_ID= (="single-user"=);
+    =crates/ah-rest-server/src/handlers/tasks.rs= (=owner_user= for
+    single-user placement) and =handlers/sdk.rs= normalize with it.
+  - =crates/ah-rest-server/src/auth.rs=, =ApiKeyIdentity=: "=None= for the
+    shared key and for named keys: the deployment owner."
+  - The hub's own journal (=ah-fleet-hub.service=) is not readable without
+    root, so which reconnect removed e336… from the registry is not
+    confirmed. An operator can confirm it read-only with
+    =sudo journalctl -u ah-fleet-hub.service --since "2026-11-17 04:46" | grep e33606996d82e5713074cd8ed1793495 | grep -E "registered executor as an assignable|released executor-gateway|no recognizable OS"=.
