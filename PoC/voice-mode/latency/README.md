@@ -1228,11 +1228,14 @@ and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
 CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
 was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
 question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
-chime when voice mode opens (before the speech; not counted). The latency
-result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
-the voice browser a bot-challenge page headless and its sign-in page headed,
-and Gemini shows Google's consent gate, which the voice path does not answer
-(VMP-M7).
+chime when voice mode opens (before the speech; not counted). Grok's latency
+result is the m1-mini export below, not an idle m4 (the operator dropped the
+idle-m4 Grok deliverable on 2026-11-17). On 2026-11-03 ChatGPT and Gemini
+were not run: ChatGPT showed the voice browser, which then did not hide
+automation, a bot-challenge page headless and its sign-in page headed, and
+Gemini showed Google's consent gate, which the voice path does not answer
+(VMP-M7). ChatGPT ran on m1-mini on 2026-11-17 (below); Gemini, signed in
+since, offers no voice conversation on its web page (below).
 
 Grok on m1-mini, 2026-11-17, everyday-use figures (Q15), load at most 16.
 Everyday-use figures: measured on m1-mini, the operator's desktop, under its
@@ -1290,6 +1293,20 @@ transcript it is not known whether the shorter ones are whole replies or
 end at a pause the turn took as the end, so only the first audible reply
 is claimed. The typed-question side channel was not
 verified: after the spoken reply no composer was visible.
+
+Gemini on m1-mini, 2026-11-17: not measured. Under option O1 (decided
+2026-11-17 by Zahary Karadjov) the operator signed a new managed profile,
+`gemini`, in to gemini.google.com in the installed Google Chrome on its own
+directory, keeping the whole profile. A read-only probe then opened a
+per-run copy in the voice browser (installed Chrome, `end-user` posture):
+signed in, but the page offers no Live or voice-conversation control, only
+"Dictate (⌘⇧D)", so there is no voice mode to bench. The operator's terms
+make that the finding, with no workaround. Desktop Gemini Live is started
+from Chrome's own UI, which page automation cannot reach
+(`specs/Voice-Backend-System.md`, "Web Interface Grounding"); Gemini Live is
+measured through its API instead ("Cloud talker" below). Details: the plan's
+VMP-M7 Implementation Details, "Gemini O1: a same-browser sign-in
+(2026-11-17)".
 
 ## Cloud talker: Gemini Live on m1-mini (VMP-M8): everyday-use figures (2026-11-16)
 
