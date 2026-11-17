@@ -24,9 +24,10 @@
     never =Ctrl+Shift+6= in the hosts that take =Ctrl+6= (the recorder uses
     =ah_tui::live_keys::LeaderForm::detect=);
   - the palette lists every recorder command with its keys, among them
-    "Show the context breakdown" (=Ctrl+6 c=) and "Show the session cost"
-    (=Ctrl+6 $=), which the attach viewer has no popup for: =c= and =$= after
-    the leader are written to the session. (Before M10 it listed the context
+    "Show the context breakdown" (=Ctrl+6 c=), "Show the session cost"
+    (=Ctrl+6 $=) and, since M15, "Show the Agent Harbor versions"
+    (=Ctrl+6 v=), which the attach viewer has no popup for: =c=, =$= and =v=
+    after the leader are written to the session. (Before M10 it listed the context
     breakdown as =Ctrl+^ F2=, which it did not handle either.)
 
 * Expected

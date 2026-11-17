@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 mod version;
 /// Where to find artifacts this workspace built (honors CARGO_TARGET_DIR).
 mod workspace_artifacts;
-pub use version::{BuildInfo, build_info, version_string};
+pub use version::{BuildInfo, build_info, long_version_string, version_string};
 
 pub mod account_limits;
 pub mod accounts;

@@ -1963,6 +1963,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            ah_version: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -5013,6 +5014,15 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The version line of the `ah` binary that runs this recorder, as
+    /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
+    /// `long_version_string`): the live viewer's leader-mode row and its
+    /// version popup show it (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ12). Set in process by that binary, never a flag; `None`
+    /// reads `unknown`.
+    #[arg(skip)]
+    pub ah_version: Option<String>,
 
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
@@ -12905,6 +12915,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        // The version item and the version popup (SVSB-AREQ12): the `ah`
+        // binary's version, this process's daemon, and the agent CLI's
+        // version the launcher probed.
+        switchable.set_version_sources(crate::view_model::version_popup::VersionSources {
+            local: args
+                .ah_version
+                .as_deref()
+                .map(crate::view_model::version_popup::LocalVersion::from_version_line),
+            daemon_pid_file: None,
+            agent_software: facts.agent_software,
+            agent_version: args.agent_version.clone(),
+        });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
@@ -15445,9 +15467,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
-        needs_redraw |=
-            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
+        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
+        // flags are taken (`|`, not `||`), so neither is left set.
+        needs_redraw |= viewer_setup
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
 
         if needs_redraw {
             frame_pacer.request();

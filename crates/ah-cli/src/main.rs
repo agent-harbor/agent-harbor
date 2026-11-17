@@ -937,6 +937,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                // The live viewer's version item and popup name this binary's
+                // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+                args.ah_version = Some(ah_cli::long_version_string());
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
