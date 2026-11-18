@@ -164,6 +164,8 @@ export default defineConfig({
       },
       testMatch: [
         '**/layout-navigation.spec.ts',
+        // FM16 (RS-AREQ9..13): the changes sidebar's AREQs tab and scopes on /changes (mock ChangesApi).
+        '**/review-sidebar-areqs.spec.ts',
         '**/accessibility.spec.ts',
         '**/localstorage-persistence.spec.ts',
         '**/draft-debug.spec.ts',

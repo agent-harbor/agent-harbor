@@ -93,7 +93,9 @@ export interface ScopedAreq {
 
 /** RS-AREQ9 block 2, "In this scope": the record's AREQ changes joined to the ledger. */
 export function areqsInScope(record: ReviewRecord, ledger: readonly Areq[]): ScopedAreq[] {
-  const byId = new Map(ledger.map(a => [a.id, a]));
+  // A record names `<NS>-AREQ<n>`; the ledger's key is `<repo>:<ID>`, so join on the entry's id.
+  const byId = new Map<string, Areq>();
+  for (const a of ledger) if (a.id && !byId.has(a.id)) byId.set(a.id, a);
   return record.areq_changes.map(change => {
     const areq = byId.get(change.id);
     return { id: change.id, change: change.change, path: change.path, ...(areq ? { areq } : {}) };
@@ -129,12 +131,12 @@ export function scopeGroups(data: ScopeData, grouping: BranchGrouping): ScopeGro
     return data.branches.map(b => ({
       key: b.branch,
       label: b.branch,
-      subtitle: [b.repo, b.session_alias ?? b.session_id].filter(Boolean).join(' · '),
+      subtitle: [b.repo, b.sessionAlias ?? b.sessionId].filter(Boolean).join(' · '),
       stageLabel: STAGE_LABELS[b.stage],
       record: b.record,
     }));
   }
-  const grouped = grouping === 'commit' ? data.branch.by_commit : data.branch.by_milestone;
+  const grouped = grouping === 'commit' ? data.branch.byCommit : data.branch.byMilestone;
   if (grouped.length === 0) {
     return [
       {
@@ -193,7 +195,8 @@ export function chooseInitialTab(input: {
 }
 
 /** Compact age of an AREQ in its stage: `3d`, `5h`, `15m`; empty for an unreadable time. */
-export function ageInStage(since: string, now: number): string {
+export function ageInStage(since: string | null | undefined, now: number): string {
+  if (!since) return '';
   const ms = now - Date.parse(since);
   if (!Number.isFinite(ms) || ms < 0) return '';
   const minutes = Math.floor(ms / 60_000);

@@ -20,13 +20,14 @@ import {
 
 function areq(id: string, stage: Areq['stage'], extra: Partial<Areq> = {}): Areq {
   return {
+    key: `agent-harbor:${id}`,
     id,
     repo: 'agent-harbor',
-    spec_path: 'specs/X.md',
+    specPath: 'specs/X.md',
     title: id,
     text: `text of ${id}`,
     stage,
-    stage_since: '2026-11-15T00:00:00Z',
+    stageSince: '2026-11-15T00:00:00Z',
     stuck: false,
     milestones: [],
     sessions: [],
@@ -52,8 +53,8 @@ function branch(
     branch: name,
     stage: 'working',
     record: rec,
-    by_milestone: [],
-    by_commit: [],
+    byMilestone: [],
+    byCommit: [],
     ...extra,
   };
 }
@@ -158,7 +159,7 @@ describe('scopeGroups (RS-AREQ10)', () => {
         kind: 'manager',
         branches: [
           branch('ux-home', record({ spec_files: [file('s.md', 'spec')] }), { stage: 'working' }),
-          branch('ux-ledger', record({}), { stage: 'landing', session_alias: 'ledger' }),
+          branch('ux-ledger', record({}), { stage: 'landing', sessionAlias: 'ledger' }),
         ],
       },
       'milestone',
@@ -170,8 +171,8 @@ describe('scopeGroups (RS-AREQ10)', () => {
 
   it('branch scope groups per milestone by default and per commit on request', () => {
     const b = branch('ux-changes', record({}), {
-      by_milestone: [milestoneGroup],
-      by_commit: [commitGroup],
+      byMilestone: [milestoneGroup],
+      byCommit: [commitGroup],
     });
     expect(scopeGroups({ kind: 'branch', branch: b }, 'milestone').map(g => g.key)).toEqual([
       'FM16',

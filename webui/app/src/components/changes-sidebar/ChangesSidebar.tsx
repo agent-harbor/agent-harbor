@@ -13,7 +13,18 @@
  * changes; nothing here is a dismissible notification.
  */
 
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
+import { createStore, reconcile } from 'solid-js/store';
 
 import type {
   Areq,
@@ -66,7 +77,9 @@ const BTN_PRIMARY =
   'rounded border border-cyan-500/60 bg-cyan-500/10 px-2 py-0.5 text-xs font-medium text-brand transition-colors hover:bg-cyan-500/20 disabled:opacity-50';
 
 export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
-  const [areqs, setAreqs] = createSignal<Areq[]>([]);
+  // A store reconciled by id keeps each AREQ's object identity across polls, so a card's
+  // open Reword editor, draft and reject reason survive the 5 s refresh.
+  const [areqs, setAreqs] = createStore<Areq[]>([]);
   const [scopeData, setScopeData] = createSignal<ScopeData | undefined>();
   const [needsYou, setNeedsYou] = createSignal<NeedsYouItem[]>([]);
   const [error, setError] = createSignal<string | undefined>();
@@ -80,14 +93,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
-  const ledger = createMemo(() => splitAreqs(areqs()));
+  const ledger = createMemo(() => splitAreqs(areqs));
   const groups = createMemo<ScopeGroup[]>(() => {
     const data = scopeData();
     return data ? scopeGroups(data, grouping()) : [];
   });
 
+  // Refreshes can overlap (the timer, an action, a scope change); only the newest may apply.
+  let refreshSeq = 0;
+
   async function refresh(): Promise<void> {
     const scope = props.scope;
+    const seq = ++refreshSeq;
     try {
       const [list, data, needs] = await Promise.all([
         props.api.listAreqs(),
@@ -100,7 +117,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
               .then((branch): ScopeData => ({ kind: 'branch', branch })),
         props.api.needsYou(scope).catch(() => [] as NeedsYouItem[]),
       ]);
-      setAreqs(list);
+      if (seq !== refreshSeq) return;
+      setAreqs(reconcile(list.items, { key: 'key' }));
       setScopeData(data);
       setNeedsYou(needs);
       setError(undefined);
@@ -109,15 +127,31 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       if (!userPickedTab()) {
         setTab(
           chooseInitialTab({
-            needsApproval: splitAreqs(list).needsApproval.length,
+            needsApproval: splitAreqs(list.items).needsApproval.length,
             groups: scopeGroups(data, grouping()),
           }),
         );
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === refreshSeq) setError(e instanceof Error ? e.message : String(e));
     }
   }
+
+  // A new scope (another session, or Manager instead of a branch) must not show the old one's data.
+  createEffect(
+    on(
+      () => JSON.stringify(props.scope),
+      () => {
+        setScopeData(undefined);
+        setNeedsYou([]);
+        setLoaded(false);
+        setUserPickedTab(false);
+        setGrouping(DEFAULT_BRANCH_GROUPING);
+        void refresh();
+      },
+      { defer: true },
+    ),
+  );
 
   onMount(() => {
     void refresh();
@@ -205,7 +239,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
               api={props.api}
               ledger={ledger()}
               groups={groups()}
-              allAreqs={areqs()}
+              allAreqs={areqs}
               undeliveredOpen={undeliveredOpen()}
               onToggleUndelivered={() => setUndeliveredOpen(v => !v)}
               undeliveredBy={undeliveredBy()}
@@ -250,14 +284,14 @@ function NeedsYouStrip(props: {
                 <button
                   type="button"
                   class="min-w-0 flex-1 text-left text-heading hover:text-brand"
-                  onClick={() => props.onOpenSession?.(item.session_id)}
+                  onClick={() => props.onOpenSession?.(item.sessionId)}
                 >
                   <span class="block truncate">{item.title}</span>
                   <Show when={item.question}>
                     <span class="block truncate text-muted">{item.question}</span>
                   </Show>
                 </button>
-                <span class="text-muted">{item.session_alias ?? item.session_id}</span>
+                <span class="text-muted">{item.sessionAlias ?? item.sessionId}</span>
               </li>
             )}
           </For>
@@ -411,7 +445,7 @@ function ProposedAreqCard(props: {
   onChanged: () => Promise<void>;
   onOpenConversation: ((id: string) => void) | undefined;
 }): JSX.Element {
-  const id = () => props.areq.id;
+  const id = () => props.areq.key;
   const [editing, setEditing] = createSignal(false);
   const [draft, setDraft] = createSignal(props.areq.text);
   const [rejecting, setRejecting] = createSignal(false);
@@ -444,10 +478,10 @@ function ProposedAreqCard(props: {
         <div class="min-w-0 flex-1">
           <div class="truncate text-xs font-medium text-heading">{props.areq.title}</div>
           <div class="truncate font-mono text-[11px] text-muted">
-            {props.areq.repo} · {props.areq.spec_path}
+            {props.areq.repo} · {props.areq.specPath}
           </div>
         </div>
-        <Show when={props.areq.conversation_id}>
+        <Show when={props.areq.conversationId}>
           {conversation => (
             <button
               type="button"
@@ -503,7 +537,7 @@ function ProposedAreqCard(props: {
                 disabled={busy()}
                 data-testid={`areq-save-${id()}`}
                 onClick={() =>
-                  void run(() => props.api.rewordAreq(id(), draft())).then(ok => {
+                  void run(() => props.api.rewordAreq(id(), { text: draft() })).then(ok => {
                     if (ok) setEditing(false);
                   })
                 }
@@ -589,17 +623,15 @@ function UndeliveredAreqCard(props: {
   return (
     <article
       class="rounded border border-bdr-subtle bg-surface-page p-2"
-      data-testid={`areq-card-${a().id}`}
+      data-testid={`areq-card-${a().key}`}
     >
       <header class="flex items-center gap-2 text-xs">
-        <span class="font-mono text-heading">
-          {a().id.startsWith('proposal:') ? 'new' : a().id}
-        </span>
+        <span class="font-mono text-heading">{a().id ?? 'new'}</span>
         <span class="truncate text-secondary">{a().title}</span>
         <Show when={a().stuck}>
           <span
             class="ml-auto rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
-            data-testid={`areq-stuck-${a().id}`}
+            data-testid={`areq-stuck-${a().key}`}
           >
             stuck
           </span>
@@ -608,7 +640,7 @@ function UndeliveredAreqCard(props: {
       <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px] text-muted">
         <dt>Stage</dt>
         <dd>
-          {stageLabel(a().stage)} · {ageInStage(a().stage_since, Date.now())}
+          {stageLabel(a().stage)} · {ageInStage(a().stageSince, Date.now())}
         </dd>
         <Show when={a().initiative}>
           <dt>Initiative</dt>

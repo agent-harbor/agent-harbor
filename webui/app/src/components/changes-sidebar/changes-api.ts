@@ -40,25 +40,62 @@ export const AREQ_STAGE_ORDER: readonly AreqStage[] = [
 export interface MilestoneRef {
   file: string;
   id: string;
+  title?: string;
+  status?: string;
 }
 
+export type LandingState = 'pending' | 'queued' | 'landed' | 'pr_open' | 'merged' | 'failed';
+
+export interface AreqApproval {
+  at: string;
+  /** The number approval assigned (proposals). */
+  assignedId?: string | null;
+  landing?: {
+    state: LandingState;
+    repo: string;
+    branch?: string | null;
+    via: 'land_queue' | 'pull_request';
+    url?: string | null;
+    message?: string | null;
+  } | null;
+}
+
+/**
+ * `ux-ledger`'s `AreqEntry` (`~/ah/ux-ledger-api.md` §1, authoritative): camelCase.
+ * `key` is `<repo>:<ID>` or `proposal:<slug>`; URL-encode it.
+ */
 export interface Areq {
-  /** `<NS>-AREQ<n>`, or a provisional `proposal:<slug>` for a proposal. */
-  id: string;
+  key: string;
+  /** `null` for a proposal. */
+  id: string | null;
+  namespace?: string;
   repo: string;
-  spec_path: string;
+  specPath: string;
   title: string;
   text: string;
   stage: AreqStage;
-  /** RFC 3339 time the AREQ entered its stage. */
-  stage_since: string;
+  /** RFC 3339; `null` when unknown. */
+  stageSince: string | null;
   stuck: boolean;
-  initiative?: string;
+  supersededBy?: string | null;
+  global?: boolean;
+  branches?: string[];
   milestones: MilestoneRef[];
   sessions: string[];
-  conversation_id?: string;
-  origin?: string;
-  reject_reason?: string;
+  initiative?: string | null;
+  conversationId?: string | null;
+  origin?: string | null;
+  approval?: AreqApproval | null;
+  rejection?: { reason?: string | null; at: string } | null;
+}
+
+export interface AreqList {
+  /** Changes whenever any entry changes; clients poll and compare. */
+  revision: string;
+  computedAt?: string;
+  complete?: boolean;
+  errors?: { repo: string; message: string }[];
+  items: Areq[];
 }
 
 export type ChangeStatus = 'added' | 'modified' | 'deleted';
@@ -104,19 +141,20 @@ export type BranchStage = 'working' | 'waiting_for_review' | 'landing';
 export interface BranchChanges {
   repo: string;
   branch: string;
-  session_id?: string;
-  session_alias?: string;
+  sessionId?: string | null;
+  sessionAlias?: string | null;
   stage: BranchStage;
+  /** `review_record.rs`'s record; its shipped fields stay snake_case. */
   record: ReviewRecord;
-  by_milestone: ChangeGroup[];
-  by_commit: ChangeGroup[];
+  byMilestone: ChangeGroup[];
+  byCommit: ChangeGroup[];
 }
 
 export interface NeedsYouItem {
   id: string;
   kind: 'feedback' | 'approval';
-  session_id: string;
-  session_alias?: string;
+  sessionId: string;
+  sessionAlias?: string | null;
   title: string;
   question?: string;
   since: string;
@@ -128,10 +166,11 @@ export type ChangesScope =
   | { kind: 'branch'; sessionId: string };
 
 export interface ChangesApi {
-  listAreqs(): Promise<Areq[]>;
-  approveAreq(id: string): Promise<Areq>;
-  rejectAreq(id: string, reason?: string): Promise<Areq>;
-  rewordAreq(id: string, text: string): Promise<Areq>;
+  listAreqs(): Promise<AreqList>;
+  approveAreq(key: string, reworded?: { title?: string; text?: string }): Promise<Areq>;
+  rejectAreq(key: string, reason?: string): Promise<Areq>;
+  /** Reword in place (`PATCH`); allowed while the AREQ is proposed. */
+  rewordAreq(key: string, patch: { title?: string; text?: string }): Promise<Areq>;
   /** Every active branch the Manager created (optionally those of one conversation). */
   managerChanges(conversationId?: string): Promise<BranchChanges[]>;
   sessionChanges(sessionId: string): Promise<BranchChanges>;
@@ -190,14 +229,14 @@ export function createHttpChangesApi(options?: {
     return (await response.json()) as T;
   }
 
-  const areqPath = (id: string) => `/api/v1/areqs/${encodeURIComponent(id)}`;
+  const areqPath = (key: string) => `/api/v1/areqs/${encodeURIComponent(key)}`;
 
   return {
-    listAreqs: async () => (await call<{ items: Areq[] }>('GET', '/api/v1/areqs')).items,
-    approveAreq: id => call<Areq>('POST', `${areqPath(id)}/approve`, {}),
-    rejectAreq: (id, reason) =>
-      call<Areq>('POST', `${areqPath(id)}/reject`, reason ? { reason } : {}),
-    rewordAreq: (id, text) => call<Areq>('PUT', `${areqPath(id)}/text`, { text }),
+    listAreqs: () => call<AreqList>('GET', '/api/v1/areqs'),
+    approveAreq: (key, reworded) => call<Areq>('POST', `${areqPath(key)}/approve`, reworded ?? {}),
+    rejectAreq: (key, reason) =>
+      call<Areq>('POST', `${areqPath(key)}/reject`, reason ? { reason } : {}),
+    rewordAreq: (key, patch) => call<Areq>('PATCH', areqPath(key), patch),
     managerChanges: async conversationId =>
       (
         await call<{ branches: BranchChanges[] }>(

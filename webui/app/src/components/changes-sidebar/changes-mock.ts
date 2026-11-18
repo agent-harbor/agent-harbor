@@ -60,56 +60,60 @@ export interface MockChangesFixture {
 export function createMockFixture(now: number = Date.now()): MockChangesFixture {
   const areqs: Areq[] = [
     {
-      id: 'proposal:operator-notified-on-stuck-plans',
+      key: 'proposal:operator-notified-on-stuck-plans',
+      id: null,
       repo: 'agent-harbor',
-      spec_path: 'specs/Manager-Agent.md',
+      specPath: 'specs/Manager-Agent.md',
       title: 'A plan waiting on an approval is raised to the operator',
       text: 'A plan that cites an approved AREQ and waits on an approval for more than three days is raised in the conversation it came from.',
       stage: 'proposed',
-      stage_since: ago(2 * 3600 * 1000, now),
+      stageSince: ago(2 * 3600 * 1000, now),
       stuck: false,
       sessions: [],
       milestones: [],
-      conversation_id: 'conv-ledger',
+      conversationId: 'conv-ledger',
       origin: '"quite often the plan gets stuck in a session somewhere waiting for approval"',
     },
     {
-      id: 'proposal:sidebar-follows-page-scope',
+      key: 'proposal:sidebar-follows-page-scope',
+      id: null,
       repo: 'agent-harbor',
-      spec_path: 'specs/Task-Details-Review-Sidebar.md',
+      specPath: 'specs/Task-Details-Review-Sidebar.md',
       title: 'The changes sidebar follows the page scope',
       text: 'The sidebar groups changes by active branch on the Manager conversation and by milestone on a branch session.',
       stage: 'proposed',
-      stage_since: ago(30 * 60 * 1000, now),
+      stageSince: ago(30 * 60 * 1000, now),
       stuck: false,
       sessions: [],
       milestones: [],
-      conversation_id: 'conv-home',
+      conversationId: 'conv-home',
     },
     {
+      key: 'agent-harbor:FM-AREQ41',
       id: 'FM-AREQ41',
       repo: 'agent-harbor',
-      spec_path: 'specs/Manager-Agent.md',
+      specPath: 'specs/Manager-Agent.md',
       title: 'AREQs are found in every spec file of every workspace repository',
       text: 'The ledger reads committed AREQs, AREQs on a branch and proposals.',
       stage: 'approved',
-      stage_since: ago(1 * DAY, now),
+      stageSince: ago(1 * DAY, now),
       stuck: false,
       initiative: 'Manager UX',
       milestones: [
         { file: 'milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org', id: 'FM15' },
       ],
       sessions: ['ux-ledger'],
-      conversation_id: 'conv-ledger',
+      conversationId: 'conv-ledger',
     },
     {
+      key: 'agent-harbor:FM-AREQ44',
       id: 'FM-AREQ44',
       repo: 'agent-harbor',
-      spec_path: 'specs/Manager-Agent.md',
+      specPath: 'specs/Manager-Agent.md',
       title: 'The undelivered inventory',
       text: 'Every approved AREQ not yet shipped is in the inventory, grouped by stage and initiative.',
       stage: 'planned',
-      stage_since: ago(4 * DAY, now),
+      stageSince: ago(4 * DAY, now),
       stuck: true,
       initiative: 'Manager UX',
       milestones: [
@@ -118,26 +122,28 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
       sessions: ['ux-changes', 'ux-ledger'],
     },
     {
+      key: 'agent-harbor:RS-AREQ7',
       id: 'RS-AREQ7',
       repo: 'agent-harbor',
-      spec_path: 'specs/Task-Details-Review-Sidebar.md',
+      specPath: 'specs/Task-Details-Review-Sidebar.md',
       title: 'The TUI prints the same record',
       text: 'The TUI changes pane prints the same review record.',
       stage: 'implemented',
-      stage_since: ago(5 * 3600 * 1000, now),
+      stageSince: ago(5 * 3600 * 1000, now),
       stuck: false,
       initiative: 'Review Sidebar',
       milestones: [{ file: 'milestones/Task-Details-Review-Sidebar.milestones.org', id: 'RS4' }],
       sessions: [],
     },
     {
+      key: 'agent-harbor:WHOME-AREQ1',
       id: 'WHOME-AREQ1',
       repo: 'agent-harbor',
-      spec_path: 'specs/WebUI-PRD.md',
+      specPath: 'specs/WebUI-PRD.md',
       title: 'The home page is a conversation with the Manager',
       text: 'The default route is the chat-centric home page.',
       stage: 'planned',
-      stage_since: ago(DAY, now),
+      stageSince: ago(DAY, now),
       stuck: false,
       initiative: 'Manager UX',
       milestones: [
@@ -146,13 +152,14 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
       sessions: ['ux-home'],
     },
     {
+      key: 'agent-harbor:FM-AREQ10',
       id: 'FM-AREQ10',
       repo: 'agent-harbor',
-      spec_path: 'specs/Manager-Agent.md',
+      specPath: 'specs/Manager-Agent.md',
       title: 'A shipped requirement',
       text: 'Already in a release; never shown as undelivered.',
       stage: 'shipped',
-      stage_since: ago(20 * DAY, now),
+      stageSince: ago(20 * DAY, now),
       stuck: false,
       milestones: [],
       sessions: [],
@@ -170,7 +177,7 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
     {
       repo: 'agent-harbor',
       branch: 'ux-changes',
-      session_alias: 'ux-changes',
+      sessionAlias: 'ux-changes',
       stage: 'working',
       record: record({
         areq_changes: [
@@ -198,7 +205,7 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
           ),
         ],
       }),
-      by_milestone: [
+      byMilestone: [
         {
           key: 'FM16',
           label: 'The changes sidebar: AREQs category, scopes, approve and reword',
@@ -234,7 +241,7 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
           }),
         },
       ],
-      by_commit: [
+      byCommit: [
         {
           key: 'a1b2c3d4e5f6',
           label: 'feat(webui): changes sidebar view-model',
@@ -265,7 +272,7 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
     {
       repo: 'agent-harbor',
       branch: 'ux-home',
-      session_alias: 'ux-home',
+      sessionAlias: 'ux-home',
       stage: 'waiting_for_review',
       record: record({
         areq_changes: [{ id: 'WHOME-AREQ1', path: 'specs/WebUI-PRD.md', change: 'modified' }],
@@ -275,13 +282,13 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
           file('webui/app/src/routes/(app)/home.tsx', 'implementation', 'added'),
         ],
       }),
-      by_milestone: [],
-      by_commit: [],
+      byMilestone: [],
+      byCommit: [],
     },
     {
       repo: 'agent-harbor',
       branch: 'ux-ledger',
-      session_alias: 'ux-ledger',
+      sessionAlias: 'ux-ledger',
       stage: 'landing',
       record: record({
         areq_changes: [{ id: 'FM-AREQ41', path: 'specs/Manager-Agent.md', change: 'modified' }],
@@ -290,8 +297,8 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
           file('crates/ah-areq-ledger/tests/rebuild_equals_incremental.rs', 'test', 'added'),
         ],
       }),
-      by_milestone: [],
-      by_commit: [],
+      byMilestone: [],
+      byCommit: [],
     },
   ];
 
@@ -299,8 +306,8 @@ export function createMockFixture(now: number = Date.now()): MockChangesFixture 
     {
       id: 'fb-1',
       kind: 'feedback',
-      session_id: 'ux-ledger',
-      session_alias: 'ux-ledger',
+      sessionId: 'ux-ledger',
+      sessionAlias: 'ux-ledger',
       title: 'Where should the AREQ record store live?',
       question: '.ah/areqs in the workspace root repository, or per-repository?',
       since: ago(40 * 60 * 1000, now),
@@ -321,43 +328,67 @@ export function createMockChangesApi(options?: MockChangesOptions): ChangesApi &
   readonly state: MockChangesFixture;
 } {
   const state = structuredClone(options?.fixture ?? createMockFixture());
+  let revision = 1;
   const delay = <T>(value: T): Promise<T> =>
     options?.latencyMs
       ? new Promise(resolve => setTimeout(() => resolve(value), options.latencyMs))
       : Promise.resolve(value);
 
-  const find = (id: string): Areq => {
-    const found = state.areqs.find(a => a.id === id);
-    if (!found) throw new Error(`unknown AREQ ${id}`);
+  const find = (key: string): Areq => {
+    const found = state.areqs.find(a => a.key === key);
+    if (!found) throw new Error(`unknown AREQ ${key}`);
     return found;
+  };
+  const requireProposed = (areq: Areq): Areq => {
+    if (areq.stage !== 'proposed') throw new Error(`AREQ ${areq.key} is not proposed`);
+    return areq;
   };
 
   return {
     state,
-    listAreqs: () => delay(structuredClone(state.areqs)),
-    approveAreq: id => {
-      const areq = find(id);
+    listAreqs: () =>
+      delay({
+        revision: `mock-${revision}`,
+        items: structuredClone(state.areqs),
+      }),
+    approveAreq: (key, reworded) => {
+      const areq = requireProposed(find(key));
+      if (reworded?.title) areq.title = reworded.title;
+      if (reworded?.text) areq.text = reworded.text;
       areq.stage = 'approved';
-      areq.stage_since = new Date().toISOString();
+      areq.stageSince = new Date().toISOString();
+      areq.approval = {
+        at: areq.stageSince,
+        landing: {
+          state: 'queued',
+          repo: areq.repo,
+          branch: 'areq/approve-' + key.replace(/[^a-z0-9]+/gi, '-').toLowerCase(),
+          via: 'land_queue',
+        },
+      };
+      revision += 1;
       return delay(structuredClone(areq));
     },
-    rejectAreq: (id, reason) => {
-      const areq = find(id);
+    rejectAreq: (key, reason) => {
+      const areq = requireProposed(find(key));
       areq.stage = 'rejected';
-      areq.stage_since = new Date().toISOString();
-      if (reason) areq.reject_reason = reason;
+      areq.stageSince = new Date().toISOString();
+      areq.rejection = { at: areq.stageSince, ...(reason ? { reason } : {}) };
+      revision += 1;
       return delay(structuredClone(areq));
     },
-    rewordAreq: (id, text) => {
-      const areq = find(id);
-      areq.text = text;
+    rewordAreq: (key, patch) => {
+      const areq = requireProposed(find(key));
+      if (patch.title !== undefined) areq.title = patch.title;
+      if (patch.text !== undefined) areq.text = patch.text;
+      revision += 1;
       return delay(structuredClone(areq));
     },
     // The mock does not model per-conversation branches: the filter is accepted and ignored.
     managerChanges: () => delay(structuredClone(state.branches)),
     sessionChanges: sessionId => {
       const found =
-        state.branches.find(b => b.session_id === sessionId || b.session_alias === sessionId) ??
+        state.branches.find(b => b.sessionId === sessionId || b.sessionAlias === sessionId) ??
         state.branches[0];
       if (!found) return Promise.reject(new Error(`no branch for ${sessionId}`));
       return delay(structuredClone(found));

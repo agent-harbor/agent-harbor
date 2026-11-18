@@ -8,7 +8,7 @@
  * page behaves as before until the operator opens "Changes".
  */
 
-import { Show, createSignal, type JSX } from 'solid-js';
+import { Show, children, createSignal, type JSX } from 'solid-js';
 
 import { ChangesSidebar } from './ChangesSidebar';
 import { resolveChangesApi } from './changes-client';
@@ -25,13 +25,16 @@ export interface FilesOrChangesProps {
 
 export function FilesOrChanges(props: FilesOrChangesProps): JSX.Element {
   const [panel, setPanel] = createSignal<'files' | 'changes'>(TASK_PAGE_DEFAULT_RIGHT_PANEL);
+  // Build the page's file panels once: they are used as the no-session fallback and inside the
+  // switch, and reading `props.files` twice would build (and lose the state of) two subtrees.
+  const files = children(() => props.files);
   const search = () => (typeof window !== 'undefined' ? window.location.search : '');
 
   const tabClass = (active: boolean) =>
     `px-2 py-1 text-xs ${active ? 'font-medium text-heading' : 'text-secondary hover:text-heading'}`;
 
   return (
-    <Show when={props.sessionId} fallback={props.files}>
+    <Show when={props.sessionId} fallback={files()}>
       {sessionId => (
         <div class="flex min-h-0 flex-1 flex-col" data-testid="files-or-changes">
           <div
@@ -60,7 +63,7 @@ export function FilesOrChanges(props: FilesOrChangesProps): JSX.Element {
           </div>
           {/* Files stays mounted (hidden) so its filters and loaded diffs survive a switch. */}
           <div class="flex min-h-0 flex-1 flex-col" classList={{ hidden: panel() !== 'files' }}>
-            {props.files}
+            {files()}
           </div>
           <Show when={panel() === 'changes'}>
             <ChangesSidebar
