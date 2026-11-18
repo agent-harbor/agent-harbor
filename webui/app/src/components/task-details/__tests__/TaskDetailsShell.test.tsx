@@ -199,6 +199,11 @@ describe('TaskDetailsShell', () => {
       expect(visible()).toBe(false);
     });
 
+    it('turns off the double-tap zoom, so a double tap on a touch screen maximizes', () => {
+      const { toggle } = renderToggle();
+      expect(toggle.className.split(/\s+/)).toContain('touch-manipulation');
+    });
+
     it('names both actions in its accessible name and tooltip', () => {
       const { toggle, doubleClick } = renderToggle();
       expect(toggle.getAttribute('aria-label')).toBe(

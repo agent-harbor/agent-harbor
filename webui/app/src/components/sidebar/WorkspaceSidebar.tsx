@@ -646,7 +646,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
             </>
           }
           second={
-            <Show when={kind() === 'plan' && props.node.branch}>
+            <Show when={kind() === 'plan' && (props.node.branchLabel ?? props.node.branch)}>
               {branch => (
                 <div
                   class="truncate pl-[1.125rem] font-mono text-[10px] text-muted"

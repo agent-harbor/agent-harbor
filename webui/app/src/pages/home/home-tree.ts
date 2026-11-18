@@ -81,6 +81,13 @@ export interface InitiativeNode {
   kind?: 'plan' | 'branch' | 'workdir';
   /** The workspace branch, when known (the second, muted line of a plan's row). */
   branch?: string;
+  /** The branch's repository name, when known. */
+  repo?: string;
+  /**
+   * The branch as the row names it: `branch (repo)` when another row has a
+   * branch of the same name in another repository, else absent (the name alone).
+   */
+  branchLabel?: string;
   /** The branch's live sessions no campaign names (absent: none). */
   sessions?: SessionNode[];
   /** The most recent activity of a session under it (ISO 8601; absent: none known). */
@@ -245,6 +252,7 @@ export function buildHomeTree(input: {
       inbox: 0,
       kind: 'plan',
       ...(where ? { branch: where.branch } : {}),
+      ...(where?.repo ? { repo: where.repo } : {}),
     };
     rows.push(node);
     if (where) planRows.push({ where, node });
@@ -279,6 +287,7 @@ export function buildHomeTree(input: {
             inbox: 0,
             kind: 'branch',
             branch: where.branch,
+            ...(where.repo ? { repo: where.repo } : {}),
             sessions: [],
           }
         : {
@@ -296,6 +305,17 @@ export function buildHomeTree(input: {
     row.sessions!.push(root);
   }
   rows.push(...loose.values());
+
+  // The same branch name in two repositories: each row names its repository.
+  const branchRows = new Map<string, number>();
+  for (const row of rows) {
+    if (row.branch) branchRows.set(row.branch, (branchRows.get(row.branch) ?? 0) + 1);
+  }
+  for (const row of rows) {
+    if (!row.branch || !row.repo || (branchRows.get(row.branch) ?? 0) < 2) continue;
+    row.branchLabel = `${row.branch} (${row.repo})`;
+    if (row.kind === 'branch') row.title = row.branchLabel;
+  }
 
   for (const row of rows) {
     const forests = [...row.campaigns.map(c => c.sessions), row.sessions ?? []];

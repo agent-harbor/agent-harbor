@@ -152,6 +152,8 @@ export function TaskDetailsSidebarToggleButton(
     if (props.onMaximizedChange && isMaximizeKey(e)) e.preventDefault();
   };
 
+  // `touch-manipulation`: a double tap on a touch screen is the button's
+  // double click (maximize), never the browser's double-tap zoom.
   return (
     <button
       type="button"
@@ -160,7 +162,7 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        rounded p-1.5 transition-colors duration-150 cursor-pointer
+        rounded p-1.5 transition-colors duration-150 cursor-pointer touch-manipulation select-none
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
         ${props.active ? 'text-brand' : 'text-muted hover:text-primary'}
         ${props.class ?? ''}

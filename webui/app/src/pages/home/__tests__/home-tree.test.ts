@@ -234,13 +234,15 @@ describe('active branches (the operator, 2026-11-18)', () => {
     expect(row.title).toBe('Manager UX');
     expect(row.branch).toBe('agents');
     expect(row.sessions!.map(s => s.id)).toEqual(['on-agents']);
-    // The same branch name in another repository is another branch.
+    // The same branch name in another repository is another branch, and
+    // each row names its repository.
     const other = tree.initiatives.find(i => i.id !== 'i1')!;
     expect([other.kind, other.title, other.sessions!.map(s => s.id)]).toEqual([
       'branch',
-      'agents',
+      'agents (elsewhere)',
       ['other-repo'],
     ]);
+    expect(row.branchLabel).toBe('agents (agent-harbor)');
     // One row per branch.
     expect(tree.initiatives.filter(i => i.branch === 'agents' && i.kind === 'plan')).toHaveLength(
       1,
@@ -266,6 +268,23 @@ describe('active branches (the operator, 2026-11-18)', () => {
     expect(tree.initiatives[0]!.title).toBe('Manager UX · Fleet');
     expect(tree.initiatives[0]!.campaigns.map(c => c.id)).toEqual(['k1', 'k2', 'k3']);
     expect(tree.initiatives[0]!.undeliveredAreqs).toBe(4);
+  });
+
+  it('names the repository of plan-less branches that share a name, and only then', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [
+        sess({ id: 'a', branch: 'main', repo: 'https://github.com/x/one.git' }),
+        sess({ id: 'b', branch: 'main', repo: 'git@github.com:x/two.git' }),
+        sess({ id: 'c', branch: 'solo', repo: 'https://github.com/x/one.git' }),
+      ],
+    });
+    expect(tree.initiatives.map(i => [i.id, i.title, i.sessions!.map(s => s.id)])).toEqual([
+      ['branch:one:main', 'main (one)', ['a']],
+      ['branch:two:main', 'main (two)', ['b']],
+      ['branch:one:solo', 'solo', ['c']],
+    ]);
   });
 
   it('keeps an initiative whose campaigns disagree on the branch as its own row', () => {
