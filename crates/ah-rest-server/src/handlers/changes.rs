@@ -123,12 +123,25 @@ fn registry_source(
 
 /// Whether a handle names a Manager role's session: `fleet-manager`, or a campaign
 /// manager's `<plan>-manager` / `manager-<plan>` alias (Manager-Agent.md § Manager Roles).
-/// ☐ Open for agent-upgrades: the registry has no explicit role mark yet; this one
-/// function is the place to change when it does.
+/// Only the fallback of [`is_manager_session`].
 pub fn is_manager_handle(handle: &str) -> bool {
     let name = handle.rsplit_once(':').map_or(handle, |(_, n)| n);
     let name = name.split('@').next().unwrap_or(name);
     name == "fleet-manager" || name.ends_with("-manager") || name.starts_with("manager-")
+}
+
+/// Whether a session is a Manager session: the task label `ah.manager.role` is the role
+/// mark (the one the inbox and the Manager-only command gate read); a session without it
+/// falls back to the handle-name heuristic ([`is_manager_handle`]), for Managers started
+/// before the label existed. (agent-upgrades, 2026-11-18.) The one place to change the rule.
+pub fn is_manager_session(
+    labels: &std::collections::HashMap<String, String>,
+    handle: Option<&str>,
+) -> bool {
+    match labels.get(crate::manager_session::MANAGER_ROLE_LABEL) {
+        Some(role) => !role.trim().is_empty(),
+        None => handle.is_some_and(is_manager_handle),
+    }
 }
 
 fn stage_of(status: &SessionStatus) -> (BranchStage, bool) {
@@ -168,7 +181,7 @@ impl SessionDirectory for StoreDirectory {
                 let handle = handles.get(&s.id).map(|h| h.display.clone());
                 let (stage, active) = stage_of(&s.status);
                 SessionRecord {
-                    is_manager: handle.as_deref().is_some_and(is_manager_handle),
+                    is_manager: is_manager_session(&s.task.labels, handle.as_deref()),
                     handle,
                     parent_session_ids: s.parent_session_ids.clone(),
                     workspace: (!s.workspace.mount_path.is_empty())
@@ -336,6 +349,37 @@ mod tests {
         assert!(is_manager_handle("host:manager-fm16"));
         assert!(!is_manager_handle("host:ux-ledger@agent-upgrades"));
         assert!(!is_manager_handle("host:managerial"));
+    }
+
+    #[test]
+    fn the_role_label_marks_a_manager_session_and_the_handle_is_only_a_fallback() {
+        use std::collections::HashMap;
+        let label = |v: &str| {
+            HashMap::from([(
+                crate::manager_session::MANAGER_ROLE_LABEL.to_string(),
+                v.to_string(),
+            )])
+        };
+        // the label wins, whatever the handle says
+        assert!(is_manager_session(
+            &label("evaluation"),
+            Some("host:ux-ledger")
+        ));
+        assert!(is_manager_session(&label("fleet"), None));
+        assert!(
+            !is_manager_session(&label(" "), Some("host:fleet-manager")),
+            "an empty label is a label: not a Manager, no fallback"
+        );
+        // no label: the handle heuristic decides
+        assert!(is_manager_session(
+            &HashMap::new(),
+            Some("host:fleet-manager")
+        ));
+        assert!(!is_manager_session(
+            &HashMap::new(),
+            Some("host:ux-ledger@boss")
+        ));
+        assert!(!is_manager_session(&HashMap::new(), None));
     }
 
     #[tokio::test]
