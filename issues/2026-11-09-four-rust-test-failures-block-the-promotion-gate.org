@@ -2158,3 +2158,134 @@
    157 and no temp root last draw. The log path named in the darwin shard's
    first failure message is in the artifact, byte for byte, which is how the
    =sample(1)= cause above was found without shell access to the runner.
+
+* The =c57ec2ca1d= draw: 6 of 10, and only one red is about this repository
+
+  Runs 44226093686 (CI), 44226093659 (Nix CI) and 44226093789 (Deploy sites)
+  on head =c57ec2ca1d=.
+
+  | required context                | verdict | what it was                                              |
+  |---------------------------------+---------+----------------------------------------------------------|
+  | Build devshell \vert aarch64-darwin  | SUCCESS | 1 min                                                    |
+  | Build devshell \vert x86_64-linux    | SUCCESS |                                                          |
+  | Build package \vert aarch64-darwin   | SUCCESS |                                                          |
+  | Deploy Docs site                | SUCCESS |                                                          |
+  | Deploy Website                  | SUCCESS | the flake-rate item (16) did not recur                   |
+  | webui                           | SUCCESS |                                                          |
+  | Rust tests                      | FAILURE | darwin: 4 of 21194; linux: killed mid-run by its runner   |
+  | lint                            | FAILURE | killed mid-run by its runner                             |
+  | Deploy WebUI                    | FAILURE | stopped by gpu-server-002's storage pool guard           |
+  | Build package \vert x86_64-linux     | FAILURE | one rustc, one core, still killed                        |
+
+  Three of the four reds are host events with no bearing on the diff. The
+  fourth is the ninth draw of a job that is also red on =dev= itself.
+
+** =Rust tests=, darwin: ten failures became four, and all four are the same class
+
+   Job 134541997841 on =m3-agent-harbor-001=, 101 minutes: *21194 tests,
+   21190 passed, 4 failed*. All ten =sample(1)= failures of the previous draw
+   are gone -- the 30 s L2 budget and the degradation-keyed fallback held on
+   the host where =sample= never answers at all. What is left is four
+   assertions that each assume a quiet machine, three of them seen here for
+   the first time because the shard had never got this far before.
+
+   1. =ah-command-trace-server anti_halting::tests::test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=:
+      "hang_deadlock: reached L3, degraded=true", left =WaitingForEvent=,
+      right =DeadlockOrContention=. The previous fix lowered the *confidence*
+      a blind diagnosis must carry and left the *category* strict. Without
+      stacks, macOS sees a thread waiting on something that never arrives,
+      which is exactly =WaitingForEvent=; with them it is contention on a
+      lock. The fixture table now says so per fixture (=blind_category=), and
+      the bundle is read before the category is asserted rather than after,
+      so both assertions are keyed to what the ladder could actually see.
+
+   2. =ah-hang-diag macos::tests::test_macos_l1_separates_spinning_polling_and_quiescent=:
+      =spin.confidence= 0.5 against the documented 0.8. The log in the
+      artifact gives the whole cause in one line -- the window measured "68%
+      CPU and 0 system calls/s over 408 ms". L1 calls a window a spin at
+      =BUSY_CPU_FRACTION= (80%) or more, and 68% is neither a spin nor a
+      poll, so the reading fell through to L0's single snapshot: the right
+      category, =BusyLoop=, at half confidence. On a runner using all 16
+      cores the fixture does not get a whole one. The test now takes the best
+      of three readings and keys its floor to the engine's own measurement:
+      where the fixture did get a core, the documented 0.8 is still required.
+
+   3. =ah-stall-detector integration_tests::test_complete_workflow=: a stall
+      timeout of *1 ms*, after which the test asserted that a workspace it
+      had just updated was not stalled. =detect_stall= compares the
+      baseline's real-time age against that timeout, so the assertion was a
+      race the test loses on a loaded host. The two phases are now 60 s and a
+      baseline aged 600 s -- the same shape as the four clock-free rewrites
+      earlier in this campaign.
+
+   4. =ah-agents claude_code::session_verify::tests::claude_outcomes_are_told_apart_and_the_environment_is_scrubbed=:
+      "the installed =.../truncated/claude= lists neither --settings nor
+      --setting-sources in its --help". The stand-in is a =/bin/sh= script
+      that answers =--help= in a millisecond; what actually happened is that
+      the probe did not come back within its 15 s budget, and
+      =hardening_flags= turned *every* probe failure into "no flags". That is
+      a product bug, not just a test one: the refusal names the operator's
+      Claude Code version when the truth is that the probe could not be run.
+      It now retries once, is never given longer than the verification's own
+      budget, and reports a failed probe as [[file:crates/ah-agents/src/claude_code/session_verify.rs][=ClaudeVerifyError::HelpProbe=]] --
+      with a test that proves the two refusals are told apart.
+
+** =Rust tests=, linux: no test failed; the runner was shut down under it
+
+   Job 134541997771 on =gpu-server-001-agent-harbor-001=. The disk guard
+   printed "79GiB free >= 40GiB floor -- no escalation", so the 8 GiB floor
+   of the previous push was never even reached, and no test failed. At
+   05:03:55Z, 17 minutes into =test-plugin-host=, the job ended with "The
+   runner has received a shutdown signal"; nextest counted the test it
+   interrupted (=malformed_envelopes_are_protocol_violations=, SIGINT at
+   5.5 s) as a failure, and 13 of 169 never ran.
+
+** =lint=: the same thing, 35 minutes later, on the other GPU host
+
+   Job 134539508047 on =gpu-server-002-agent-harbor-001=, killed at 05:39:14Z
+   inside =test-nix-gc-roots= by the same "runner has received a shutdown
+   signal". Two runners on two hosts, both the host's =-001= runner, 35
+   minutes apart, and no other job in the draw saw it. That is a deliberate
+   restart of those two units, not a crash -- operator item.
+
+** =Deploy WebUI=: stopped by the pool guard, with the guard saying so
+
+   Job 134539508128: "gpu-server-002: the runner pool
+   =zfs_root/root/var/lib/incus-storage= has 15.6 GiB free (guard floor
+   16 GiB), so the host stopped this job, the largest writer on the pool.
+   This is an infrastructure failure", exit 143. This is item (15)'s guard
+   doing its job on a second host.
+
+** =Build package \vert x86_64-linux=: the bound is disproven, and the job is red on =dev= too
+
+   Job 134539507178 on =garm-tuuew6ihn3cq=. The self-bound ran, and by
+   accident ran at its strictest: =nproc= was not on that step's PATH, so the
+   detection chain's last resort reported *one* CPU and the build was bounded
+   to *one derivation on one core*. Forty-nine minutes later a single rustc
+   compiling =ah-rest-server (lib)= was killed by a deadly signal anyway.
+
+   One compiler at a time is the politest a build can be, so no =jobs x
+   cores= this repository can choose fixes this. The bound is therefore off
+   again in =nix-ci.yml= -- the mechanism, its tests and its CAREFUL notes
+   stay, and the operator can turn it on by setting the repository variable
+   =AH_NIX_BUILD_HOST_SHARE= without a commit. The CPU detection now tries
+   four ways and *refuses* rather than bounding a build to one core because
+   it could not count them.
+
+   And the context is not this branch's: =Build package \vert x86_64-linux= is
+   the only failing job in the two most recent =nix-ci= runs on =dev= itself
+   -- 40530772341 (2026-10-27, =gpu-server-001-agent-harbor-002=) and
+   38203691326 (2026-10-12, =garm-h2nsrihts2gz=) -- and the last green one is
+   38154020521, of *2026-10-11*. Nine draws here, three host classes, and a
+   month of the same job failing on =dev= make this an infrastructure
+   question: the incus runners get no memory reservation, and the bare hosts
+   have 125 GiB with 32 of it held by ZFS ARC. It belongs to operator items
+   (6)/(13), and it is the strongest argument yet for item (5).
+
+** The artifact came from one shard only
+
+   =test-logs-aarch64-darwin-1=: 4679 files, 3 MiB, with the =ah-hang-diag=
+   log that named the 68% window and the bundle that named the deadlock
+   category. The linux shard uploaded nothing: its runner was shut down
+   before the upload step, which is the one thing a killed job cannot be
+   asked to do.
