@@ -200,26 +200,26 @@ describe('the left sidebar', () => {
     expect(sidebar.textContent).not.toContain('Other sessions');
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
-    // Waiting on the operator first, then the most recently active.
+    // By the inbox priority waiting in them, then how many wait, then by name;
+    // each row titled by its branch.
     expect(
       rows.map(r => [
         r.getAttribute('data-kind'),
         r.querySelector('[data-row-title]')!.textContent,
       ]),
     ).toEqual([
-      ['plan', 'Manager UX'],
-      ['branch', 'oauth2-refresh'],
+      ['plan', 'agents'],
+      ['plan', 'fleet-capacity'],
       ['branch', 'hub-https'],
+      ['branch', 'oauth2-refresh'],
       ['workdir', '~/ah (no branch)'],
-      ['plan', 'Self-hosted fleet'],
     ]);
-    // A plan's row: its title, then its branch, muted and monospace.
-    const branch = row('initiative:Manager UX', 'initiative')!.querySelector(
-      '[data-testid="branch-name"]',
-    )!;
-    expect(branch.textContent).toBe('agents');
-    expect(branch.className).toContain('font-mono');
-    expect(branch.className).toContain('text-muted');
+    // A plan's row: its branch, then the plan's title, muted.
+    const planRow = row('initiative:Manager UX', 'initiative')!;
+    const plan = planRow.querySelector('[data-testid="initiative-plan-title"]')!;
+    expect(plan.textContent).toBe('Manager UX');
+    expect(plan.className).toContain('text-muted');
+    expect(planRow.querySelector('[data-row-title]')!.textContent).toBe('agents');
     // The session on the plan's branch is in the plan's row, not a row of its own.
     expect(
       group.querySelector(

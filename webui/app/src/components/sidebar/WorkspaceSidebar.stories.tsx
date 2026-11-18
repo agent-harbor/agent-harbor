@@ -22,6 +22,8 @@
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import type { SessionPriority } from '@agent-harbor/rest-client';
+
 import { TaskDetailsShell, TaskDetailsSidebarToggleButton } from '../task-details/TaskDetailsShell';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
@@ -48,13 +50,22 @@ type Story = StoryObj<typeof meta>;
  */
 function sidebar(
   selection: SidebarSelection,
-  options: { tree?: WorkspaceTreeApi; width?: number | 'shell'; expanded?: boolean } = {},
+  options: {
+    tree?: WorkspaceTreeApi;
+    width?: number | 'shell';
+    expanded?: boolean;
+    /** The inbox's effective priority of waiting sessions (orders Active branches). */
+    inboxPriorities?: Record<string, SessionPriority>;
+  } = {},
 ) {
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
     options.expanded ? 'left' : null,
   );
   const vm = createWorkspaceSidebarVM(
-    createStandInWorkspaceSidebarServices(options.tree ? { tree: options.tree } : {}),
+    createStandInWorkspaceSidebarServices({
+      ...(options.tree ? { tree: options.tree } : {}),
+      ...(options.inboxPriorities ? { inboxPriorities: options.inboxPriorities } : {}),
+    }),
     {
       selection: () => selection,
       fullWidth: () => expanded() === 'left',
@@ -119,6 +130,21 @@ export const Default: Story = {
  */
 export const NestedSessionSelected: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-ux-ledger-explore' }),
+};
+
+/**
+ * Active branches follow the inbox (the operator, 2026-11-19): `hub-https`
+ * waits at urgent and `oauth2-refresh` at high, so they lead; then the
+ * branches whose sessions wait at normal; then the rest by name. Each row is
+ * titled by its branch, a plan's title its muted second line. The order is
+ * calm: it re-sorts at most once a minute, or when a priority class changes.
+ */
+export const InboxOrder: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'session', id: 'sess-hub-https' },
+      { inboxPriorities: { 'sess-hub-https': 'urgent', 'session-detail': 'high' } },
+    ),
 };
 
 /** A new workspace: nothing yet. */

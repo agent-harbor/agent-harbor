@@ -13,7 +13,17 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildHomeTree, sessionToTreeSession, taskListStatus } from '../home-tree';
+import type { SessionPriority } from '@agent-harbor/rest-client';
+
+import {
+  BRANCH_RESORT_MS,
+  buildHomeTree,
+  calmBranchOrder,
+  sessionToTreeSession,
+  taskListStatus,
+  type BranchOrderState,
+  type InitiativeNode,
+} from '../home-tree';
 import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
 const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
@@ -325,18 +335,75 @@ describe('active branches (the operator, 2026-11-18)', () => {
     );
   });
 
-  it('orders branches waiting on the operator first, then the most recently active', () => {
+  it('orders branches by the inbox priority waiting in them, then how many wait, then by name, never by activity', () => {
     const tree = buildHomeTree({
       conversations: [],
       initiatives: [],
       sessions: [
-        sess({ id: 'old', branch: 'old', lastActivityAt: '2026-11-18T08:00:00Z' }),
-        sess({ id: 'new', branch: 'new', lastActivityAt: '2026-11-18T10:00:00Z' }),
-        sess({ id: 'ask', branch: 'ask', inbox: 1, lastActivityAt: '2026-11-18T07:00:00Z' }),
+        sess({ id: 'z', branch: 'zeta', lastActivityAt: '2026-11-18T10:00:00Z' }),
+        sess({ id: 'a', branch: 'alpha', lastActivityAt: '2026-11-18T08:00:00Z' }),
+        sess({ id: 'n1', branch: 'normal-two', inbox: 1 }),
+        sess({ id: 'n2', branch: 'normal-two', inbox: 1 }),
+        sess({ id: 'n3', branch: 'normal-one', inbox: 1 }),
+        sess({ id: 'u', branch: 'urgent', inbox: 0 }),
+        sess({ id: 'l', branch: 'low', inbox: 1 }),
       ],
+      // The inbox's effective priorities; `u` waits on an item the badge does not count.
+      inboxPriority: id => ({ u: 'urgent', l: 'low' })[id] as SessionPriority | undefined,
     });
-    expect(tree.initiatives.map(i => i.title)).toEqual(['ask', 'new', 'old']);
-    expect(tree.initiatives[0]!.inbox).toBe(1);
+    expect(tree.initiatives.map(i => [i.title, i.inboxPriority ?? null, i.waiting])).toEqual([
+      ['urgent', 'urgent', 1],
+      ['normal-two', 'normal', 2],
+      ['normal-one', 'normal', 1],
+      ['low', 'low', 1],
+      ['alpha', null, 0],
+      ['zeta', null, 0],
+    ]);
+  });
+
+  it("keeps the branches' order between reads until a minute has passed or a priority class changes", () => {
+    const build = (
+      sessions: Parameters<typeof sess>[0][],
+      inboxPriority?: Record<string, SessionPriority>,
+    ) =>
+      buildHomeTree({
+        conversations: [],
+        initiatives: [],
+        sessions: sessions.map(sess),
+        ...(inboxPriority ? { inboxPriority: (id: string) => inboxPriority[id] } : {}),
+      }).initiatives;
+    const titles = (rows: InitiativeNode[]) => rows.map(r => r.title);
+    const base = [
+      { id: 'b', branch: 'bravo', inbox: 1 },
+      { id: 'c', branch: 'charlie', inbox: 1 },
+    ];
+    let state: BranchOrderState | null = null;
+    const show = (rows: InitiativeNode[], now: number) => {
+      const calm = calmBranchOrder(rows, state, now);
+      state = calm.state;
+      return titles(calm.rows);
+    };
+    expect(show(build(base), 0)).toEqual(['bravo', 'charlie']);
+    // charlie gets a second waiting session: same class, more waiting — the order holds.
+    const more = [...base, { id: 'c2', branch: 'charlie', inbox: 1 }];
+    expect(show(build(more), 5_000)).toEqual(['bravo', 'charlie']);
+    // A new branch goes in at its sorted place among the kept rows.
+    expect(show(build([...more, { id: 'a', branch: 'alpha', inbox: 1 }]), 10_000)).toEqual([
+      'alpha',
+      'bravo',
+      'charlie',
+    ]);
+    // A minute after the last sort, it re-sorts.
+    expect(
+      show(build([...more, { id: 'a', branch: 'alpha', inbox: 1 }]), BRANCH_RESORT_MS),
+    ).toEqual(['charlie', 'alpha', 'bravo']);
+    // A priority class change re-sorts at once.
+    expect(
+      show(
+        build([...more, { id: 'a', branch: 'alpha', inbox: 1 }], { b: 'urgent' }),
+        BRANCH_RESORT_MS + 1_000,
+      ),
+    ).toEqual(['bravo', 'charlie', 'alpha']);
   });
 
   it('reads the branch, repository, directory and activity of a REST session', () => {
