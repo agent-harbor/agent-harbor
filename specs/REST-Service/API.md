@@ -7986,9 +7986,10 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
     closed serde enum. That is the intended failure mode — loud, at the
     boundary — and it is what the URL version exists to let a deployment
     schedule.
-    ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): within
-    the supported window, a client reads an unknown value as unknown for that
-    item instead (§ Hub/client version compatibility, HCC-AREQ3 rule 2).
+    Amended 2026-11-18 (operator, adopting the recommendation of
+    § Hub/client version compatibility): within the supported window, a
+    client reads an unknown value as unknown for that item instead
+    (HCC-AREQ3 rule 2).
 - **No row migration accompanies an added status.** Every session recorded
   before `finished` and `reclaimed` existed used the outcome statuses, and those
   keep exactly their previous meaning; the new values describe states those rows
@@ -8024,10 +8025,24 @@ the other.
 
 The decision is that a server and a client of different builds work together,
 for the fleet and for users who do not run the latest release. HCC-AREQ1 to
-HCC-AREQ6 turn it into requirements. Each states what the operator decided
-and, separately, the parameters this spec proposes; a parameter marked
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator) is not
-decided until the operator approves it.
+HCC-AREQ6 turn it into requirements.
+
+**Operator's answers, 2026-11-18** (relayed by agent-upgrades), on the
+parameters this section first proposed:
+
+> I think we need to go for at least 3 months of supporting users in the
+> wild. We can drop the support for internal pins as soon as the entire fleet
+> is upgraded and demonstrated to run stable for 3 days. […] Happy to take
+> your recommendation on everything else.
+
+So the window's length is the operator's own rule (HCC-AREQ1), and every other
+parameter below was the recommendation of agent-upgrades (pin-canary-spec),
+adopted by the operator in the same answer; each is marked "Decided
+(operator, 2026-11-18, adopting the recommendation)". The same answer makes
+breaking-change tracking part of the release notes
+([Versioning-Strategy.md § Release Manager](../Versioning-Strategy.md#release-manager))
+and has the release channels publish what this section needs
+([Packaging.md § Release Metadata](../Packaging.md#release-metadata)).
 
 ##### HCC-AREQ1: A supported version window, in both directions
 
@@ -8038,32 +8053,50 @@ a client works against every server inside the same window, whichever of the
 two is newer. Outside the window each side refuses the other with a clear
 message (HCC-AREQ4); it never misbehaves silently.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): the window
-is counted in **API revisions**, not in product versions, so that fleet pins
+**The window**, decided by the operator on 2026-11-18 (quoted above):
+
+- **Users in the wild:** every release published in the previous 3 months,
+  and never fewer than every patch release of the previous minor line. That
+  is the minimum: a floor may stay further back, and advances only as
+  HCC-AREQ6 says.
+- **Internal pins:** every fleet pin until the entire fleet runs a newer pin
+  and has run stable on it for 3 days. "The entire fleet" is every host in a
+  ring of [Live-Upgrades.md § Canary Rollout](../Live-Upgrades.md#canary-rollout),
+  the hub among them, so a host that lags (eli-pc, a Mac awaiting automatic
+  deployment) holds the older pin's support. "Stable for 3 days" is the
+  promotion gate of that section holding on every fleet host and the hub
+  for 72 consecutive hours (LU-AREQ16). Once it has, support for the older
+  pins may be dropped; it is not dropped by itself.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the window is
+counted in **API revisions**, not in product versions, so that fleet pins
 (a patch bump each, [Versioning-Strategy.md § Fleet Builds](../Versioning-Strategy.md#fleet-builds))
-and releases share one rule:
+and releases share one measure:
 
 - Every build declares `apiRevision`, an integer that grows by one whenever a
   build adds anything another build could observe on these protocols (a
   route, a field, an enum value, an SSE event type, an SSZ variant, a
   capability). A build that changes nothing visible keeps its predecessor's
   revision.
-- Every build declares `minClientRevision` and `minServerRevision`, the
-  oldest peer revisions it still supports (its **floors**).
-- **Fleet window:** the floors cover every pin cut in the previous 14 days,
-  and never fewer than the two pins before the current one (N-1 and N-2).
-  Reasons: a canary ring runs one pin ahead of the rest (Live-Upgrades.md
-  § Canary Rollout), and a host that was asleep or is bumped by hand (eli-pc,
-  the Macs awaiting automatic deployment) can lag by days, during which pins
-  have been cut almost daily (22 pins between 2026-11-03 and 2026-11-17).
-- **Release window (users in the wild):** the floors cover every release
-  published in the previous 6 months, and never fewer than the previous minor
-  release line. A user who upgrades their client and not the server their
-  team runs, or the reverse, keeps a working installation for that long.
-- A floor advances only as HCC-AREQ6 says.
+- Every build declares its window as two floors and a list:
+  `minPinRevision`, the fleet floor; `minReleaseRevision`, the release floor;
+  and `releasedRevisions`, the revisions of the releases at or above the
+  release floor, generated at build time from the release tags. A peer is
+  inside the window when its revision is at or above the fleet floor, or is
+  one of `releasedRevisions`. The same window applies to a peer whether it is
+  the build's client or its server.
+- Because internal pins are newer than the latest release, the fleet floor is
+  normally above the release floor: dropping internal pins refuses a build
+  whose revision only internal pins carried, while every release in its
+  3 months stays served.
+- A build raises `minPinRevision` to the revision of pin N only when, at the
+  build's cut, the rollout record shows the entire fleet on N or newer and
+  the 3 days of LU-AREQ16 passed; the actions repository's CI checks it from
+  the record (Live-Upgrades.md § Pin files).
 
 _Rationale:_ the operator's decision; pins are cut faster than every host can
-follow, and a release cannot be withdrawn from users who installed it.
+follow, a release cannot be withdrawn from users who installed it, and an
+internal pin needs support only while the fleet still runs it.
 
 _Observed by:_ the compatibility matrix (HCC-AREQ5) passes for the window's
 edges on every pin and every release.
@@ -8079,12 +8112,12 @@ reconnects. A server learns each client's component, build and revision from
 every request and every long-lived connection, and keeps them, so the operator
 can see which builds are connected.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator), building on
+Decided (operator, 2026-11-18, adopting the recommendation), building on
 what exists:
 
 - **Server to client.** `GET /api/v1/version` (unauthenticated, § Health and
   Version) gains an additive `api` object:
-  `{"revision": 23, "minClientRevision": 21, "capabilities": ["sessions.direct.upgrade-marks", "proxy.usage.batch", ...]}`.
+  `{"revision": 23, "window": {"minPinRevision": 22, "minReleaseRevision": 17, "releasedRevisions": [17, 19, 21]}, "capabilities": ["sessions.direct.upgrade-marks", "proxy.usage.batch", ...]}`.
   Every response of a server also carries the header
   `AH-Api-Revision: <revision>`, so a client notices a server upgraded under
   it (the header changes) and reads `GET /api/v1/version` again without
@@ -8129,7 +8162,7 @@ additive ships only as a new, additive alternative beside the old form, and
 the old form is removed only once every floor inside the window is past it
 (HCC-AREQ6).
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): the
+Decided (operator, 2026-11-18, adopting the recommendation): the
 classification, per protocol.
 
 | Change                                                                           | Additive?                                                                                                           |
@@ -8154,9 +8187,9 @@ Clients follow three rules so that additive changes stay additive:
    that is the existing rule (an unknown status is non-terminal). This
    replaces, for the window, the "fail to deserialize" consequence above:
    a closed enum that fails a whole list or stream on one new value breaks
-   every older client in the wild at once. ☐ This amends the paragraph
-   "Enum variants may be added within a version" above and needs the
-   operator's approval like the rest of this section.
+   every older client in the wild at once. This amends the paragraph
+   "Enum variants may be added within a version" above (operator,
+   2026-11-18, adopting the recommendation).
 3. A client treats a timeout or a `5xx` from a server as a failure to back off
    from (HCC-AREQ4), never as a reason to retry at once.
 
@@ -8181,7 +8214,7 @@ Fleet-Observability's, owned by observability-mgr).
 - **Outside the window,** the newer side refuses with one clear message
   naming both versions and what to upgrade. A server refuses a client below
   its floor with `426 Upgrade Required`, Problem+JSON type
-  `…/errors/client-too-old`, carrying `minClientRevision` and the server's
+  `…/errors/client-too-old`, carrying the server's `window` and its
   version. A client refuses a server below its own floor the same way on its
   side, before it sends anything else. Either refusal is logged once at WARN
   per connection and shown by `ah hubs status` as `incompatible`.
@@ -8193,7 +8226,7 @@ Fleet-Observability's, owned by observability-mgr).
   failures for the back-off; an `incompatible` peer is retried no more than
   every 10 minutes and at once only when either side's revision changes.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): the back-off
+Decided (operator, 2026-11-18, adopting the recommendation): the back-off
 starts at 1 s and caps at 60 s, the existing executor reconnect range
 (dotfiles `docs/agent-harbor-deployment.md` § 7); a client process that is
 only reconnecting uses on average under 2 % of one core over any minute.
@@ -8215,14 +8248,16 @@ clients against the candidate's server and the candidate's clients against
 the previous build's server, on the fleet end-to-end harness
 (`tests/fleet-e2e/`), with real binaries of both builds.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator):
+Decided (operator, 2026-11-18, adopting the recommendation):
 
 - **Builds.** The candidate C; P, the current stable pin (or, for a release,
-  the previous release); F, the oldest build inside the window (HCC-AREQ1).
+  the previous release); F, the oldest release inside the window
+  (HCC-AREQ1); and, when the fleet floor is below P, the oldest pin the
+  fleet window still covers.
   The old builds come from the binary cache at their pin's revision, so the
   matrix builds nothing old.
 - **Pairs.** Server C with clients P and F; server P and server F with
-  clients C. Four pairs per run.
+  clients C. Four pairs per run, six with the oldest supported pin.
 - **Scenario,** on each pair, against the scenario mock agent: a direct
   session launched, registered and followed over SSE; its events uploaded
   across a server restart; a session attached from another host; the remote
@@ -8246,20 +8281,27 @@ each release.
 ##### HCC-AREQ6: Users in the wild are told before support for their version ends
 
 ☐ Not met. Decided: "we cannot guarantee that agent harbor users in the wild
-will use the latest agent harbor version".
+will use the latest agent harbor version", and "at least 3 months of
+supporting users in the wild".
 
-A floor moves only by a release that says so, after a notice period, and a
-user whose client or server will fall outside the window learns it from Agent
-Harbor itself before it happens.
+A release floor moves only by a release that says so, after a notice period,
+and a user whose client or server will fall outside the window learns it from
+Agent Harbor itself before it happens. (The fleet floor follows the fleet's
+own rule in HCC-AREQ1 and needs no notice: only the fleet runs internal pins.)
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator):
+Decided (operator, 2026-11-18, adopting the recommendation):
 
-- A floor advances only at a minor release, never at a patch release or a
-  fleet pin, and only to a revision that has been in a published release for
-  at least 6 months (HCC-AREQ1).
+- The release floor advances only at a minor release, never at a patch
+  release or a fleet pin, and only to a revision that every release
+  published in the previous 3 months has reached (HCC-AREQ1).
 - The release that will advance it, and the one before it, say so in their
   release notes under "Breaking changes", with the revision and the release
-  that the new floor equals.
+  that the new floor equals. The release manager (Versioning-Strategy.md
+  § Release Manager) writes those entries from the tracked breaking changes.
+- The release channels publish the window of every release in its metadata
+  (Packaging.md § Release Metadata), so a user's update tooling, and a user
+  fleet's own canary rollout, see before installing that a release will
+  refuse their other builds.
 - A server lists, per client build, the clients it saw in the previous 30
   days (HCC-AREQ2), so the operator of a server sees who a planned floor
   would refuse before releasing it.
