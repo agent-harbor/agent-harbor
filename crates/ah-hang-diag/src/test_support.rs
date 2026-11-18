@@ -20,6 +20,21 @@ use ah_hang_diag_fixtures::{FixtureCommand, FixtureProcess, FixtureStdin};
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a `sample(1)` run may take in a test, where production's L2
+/// allows it 3 s.
+///
+/// CAREFUL: the reason for the difference, and the run that paid for it, are
+/// in `engine::tests_macos`'s `TEST_L2_BUDGET`. In short: `sample` spends one
+/// second sampling and the rest symbolicating, and on a Mac carrying 14 CI
+/// runners the rest is unbounded. A test that wants to see a real sample has
+/// to wait for one; a test that cannot get one must say so rather than fail
+/// opaquely, which is why every caller below also handles
+/// [`SampleToolError::Timeout`].
+///
+/// [`SampleToolError::Timeout`]: crate::stack::macos::SampleToolError::Timeout
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SAMPLE_BUDGET: Duration = Duration::from_secs(30);
+
 /// Per-test log file; its path and size are named in assertion messages.
 pub(crate) struct TestLog {
     path: PathBuf,

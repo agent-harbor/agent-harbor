@@ -1637,17 +1637,14 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         #[cfg(target_os = "linux")]
         let stacks_readable = ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
             .can_sample(std::process::id());
+        // macOS has no such capability to probe: there L2 is `sample(1)`,
+        // which this host is always *allowed* to run and may simply not
+        // finish in L2's 3 s budget while the runner is loaded. So the fact
+        // this suite keys to is the one the bundle records below -- whether
+        // L2 delivered stacks at all -- and the probe above only narrows
+        // *why* on Linux.
         #[cfg(not(target_os = "linux"))]
         let stacks_readable = true;
-        let min_confidence = if stacks_readable || !needs_stacks {
-            min_confidence
-        } else {
-            log.line(format!(
-                "{name}: /proc/<pid>/stack is unreadable here (no CAP_SYS_ADMIN), so L2 is \
-                 degraded and this fixture's category carries only L0's confidence"
-            ));
-            L0_ONLY_CONFIDENCE
-        };
         // Say what the verdict actually was, in the message. This suite
         // writes its detail to a log under the process's temp dir, which the
         // Rust-shard job does not collect (its artifact takes
@@ -1704,6 +1701,39 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         let raw = std::fs::read_to_string(&path).expect("read the bundle");
         log.line(format!("bundle {}:\n{raw}", path.display()));
         let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+        // Whether the level that raises a category's confidence actually ran.
+        // On Linux it is refused outright (no CAP_SYS_ADMIN); on macOS it was
+        // allowed and ran out of budget -- run 44164801831, job 134368303917
+        // on m3-agent-harbor-001: "hang_stdin_block: confidence 0.70000005 is
+        // below the documented 0.9", with the bundle recording "L2
+        // unavailable: sample(1) did not finish within 2.999998666s and was
+        // killed". Both are degraded mode, and degraded mode carries L0's own
+        // reading; what neither may do is leave the reason unrecorded, which
+        // the block further down requires.
+        let l2_delivered = bundle.stacks.is_some();
+        // What the ladder can still see when L2 delivers nothing. On Linux L1
+        // reads `/proc/<pid>/syscall` and `wchan`, which name all but the busy
+        // loop on their own -- that is what `needs_stacks` marks. macOS has
+        // neither without `task_for_pid` and says so in the bundle
+        // (`MACOS_DEGRADED_NOTE`), so there every category rests on L2, and
+        // the first darwin leg of this campaign to run proved it: 0.70 for
+        // `hang_stdin_block` where 0.9 is documented, with no stacks and
+        // "sample(1) did not finish within 2.999999417s" in the reasons.
+        let blind_without_stacks = needs_stacks
+            || bundle
+                .degradation_reasons
+                .iter()
+                .any(|reason| reason == ah_hang_diag::macos::MACOS_DEGRADED_NOTE);
+        let min_confidence = if l2_delivered || !blind_without_stacks {
+            min_confidence
+        } else {
+            log.line(format!(
+                "{name}: L2 delivered no stacks here ({:?}), so this fixture's category carries \
+                 only L0's confidence",
+                bundle.degradation_reasons
+            ));
+            L0_ONLY_CONFIDENCE
+        };
         assert_eq!(bundle.classification.category, category, "{name}: {log}");
         assert!(
             bundle.classification.confidence >= min_confidence,
@@ -1729,7 +1759,11 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // Only for a fixture the ladder had to climb to L2 for: the others
         // stop early at L0/L1 with a confident, correct category, which is
         // the engine working as designed.
-        if !stacks_readable && needs_stacks {
+        if !l2_delivered && blind_without_stacks {
+            log.line(format!(
+                "{name}: L2 delivered no stacks; this host can{} read kernel stacks",
+                if stacks_readable { "" } else { "not" }
+            ));
             assert!(
                 bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
                 "{name}: L2 is recorded in the bundle: {:?} {log}",

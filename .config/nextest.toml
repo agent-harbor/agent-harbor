@@ -631,6 +631,18 @@ test-group = 'shared-pgcrypto-authority'
 # for these tests).
 filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
 test-group = 'hang-diagnosis-fixtures'
+# On macOS L2 is `sample(1)`: one second of sampling plus symbolication, and
+# on a Mac carrying 14 CI runners the symbolication is the unbounded part.
+# These tests therefore give the ladder a 30s L2 budget and a 45s whole-
+# diagnosis budget (`engine::tests_macos`'s `TEST_L2_BUDGET`, which records
+# the run that bought the number), where production allows 3s. The default
+# budget here kills at 60s (`period = 30s`, `terminate-after = 2`), which a
+# single degraded diagnosis plus its fixture spawn can reach on its own.
+# 120s x 2 leaves the whole-diagnosis budget nearly three times the room it
+# can use and still ends a genuine hang, at 240s. The Linux legs are
+# unaffected: there L2 is a `/proc` read that either works or is refused at
+# once.
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Fleet-Connect M13's two-machine walk. It signs in on two real machines over

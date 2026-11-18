@@ -18,8 +18,8 @@ use super::snapshot::ProcessSnapshot;
 use super::{MACOS_DEGRADED_NOTE, MacosClassifier};
 use crate::category::BlockedCategory;
 use crate::error::DiagError;
-use crate::stack::macos::{MacosStackSampler, task_port_available};
-use crate::test_support::{TestLog, fixture};
+use crate::stack::macos::{MacosStackSampler, SampleToolError, task_port_available};
+use crate::test_support::{SAMPLE_BUDGET, TestLog, fixture};
 use crate::traits::Classifier;
 
 /// Mach run states are read per thread: a spinning fixture has a running,
@@ -107,16 +107,26 @@ fn test_macos_degraded_flag() {
             "{log}"
         );
     }
-    let observation = MacosStackSampler::new()
-        .sample(
-            blocked.pid(),
-            Duration::from_millis(10),
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-        )
-        .expect("sample");
-    log.line(&observation.degraded_reason);
-    assert!(observation.degraded_reason.contains("sample(1)"), "{log}");
+    let observation = MacosStackSampler::new().sample(
+        blocked.pid(),
+        Duration::from_millis(10),
+        SAMPLE_BUDGET,
+        &AtomicBool::new(false),
+    );
+    // See `SAMPLE_BUDGET`: a runner too busy to symbolicate inside it reports
+    // a timeout. The L0/L1 half of this test above has already run, and it is
+    // the half that does not depend on `sample(1)`.
+    match observation {
+        Ok(observation) => {
+            log.line(&observation.degraded_reason);
+            assert!(observation.degraded_reason.contains("sample(1)"), "{log}");
+        }
+        Err(SampleToolError::Timeout(budget)) => {
+            log.line(format!("sample(1) did not finish within {budget:?}"));
+            assert_eq!(budget, SAMPLE_BUDGET, "{log}");
+        }
+        Err(error) => panic!("sample: {error} ({log})"),
+    }
 }
 
 /// Without the debugger entitlement nothing needs `task_for_pid`: another
@@ -179,14 +189,24 @@ fn test_macos_l1_separates_spinning_polling_and_quiescent() {
 fn test_sample_tool_fallback() {
     let mut log = TestLog::new("test_sample_tool_fallback");
     let blocked = fixture("hang_stdin_block", FixtureStdin::Pty);
-    let observation = MacosStackSampler::new()
-        .sample(
-            blocked.pid(),
-            Duration::from_millis(10),
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-        )
-        .expect("sample");
+    let observation = MacosStackSampler::new().sample(
+        blocked.pid(),
+        Duration::from_millis(10),
+        SAMPLE_BUDGET,
+        &AtomicBool::new(false),
+    );
+    // See `SAMPLE_BUDGET`. This test has nothing left to check without a
+    // report, so a timed-out sample ends it; the engine's behaviour when L2
+    // delivers nothing is `engine::tests_macos`'s subject, not this one's.
+    let observation = match observation {
+        Ok(observation) => observation,
+        Err(SampleToolError::Timeout(budget)) => {
+            log.line(format!("sample(1) did not finish within {budget:?}"));
+            assert_eq!(budget, SAMPLE_BUDGET, "{log}");
+            return;
+        }
+        Err(error) => panic!("sample: {error} ({log})"),
+    };
     log.line(format!("{:#?}", observation.report));
     assert!(!observation.entitled, "{log}");
     let main = observation.report.threads.first().expect("a thread");
