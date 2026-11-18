@@ -1,0 +1,27 @@
+{
+  "protocol_version": 1,
+  "operation": "produce",
+  "params": {
+    "tenant": "org-a",
+    "members": {
+      "app": {
+        "revision": "1111111111111111111111111111111111111111",
+        "path": "app"
+      },
+      "lib": {
+        "revision": "2222222222222222222222222222222222222222",
+        "path": "libs/lib"
+      }
+    },
+    "configuration": {
+      "profile": "debug",
+      "features": [
+        "fast"
+      ]
+    },
+    "toolchain": {
+      "rustc": "1.94.1"
+    },
+    "workspace_root": "/var/lib/agent-harbor/workspaces/ws_01JC0000000000000000000000"
+  }
+}

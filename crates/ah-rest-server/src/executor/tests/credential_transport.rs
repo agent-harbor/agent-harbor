@@ -32,6 +32,8 @@ fn every_agent_software_has_an_explicit_credential_transport_category() {
             AgentSoftware::Qwen,
             AgentSoftware::Grok,
             AgentSoftware::Muse,
+            AgentSoftware::CursorCli,
+            AgentSoftware::AntiGravity,
         ])
     );
     let compatibility: HashSet<_> = AgentSoftware::all()
@@ -45,9 +47,7 @@ fn every_agent_software_has_an_explicit_credential_transport_category() {
     assert_eq!(
         compatibility,
         HashSet::from([
-            AgentSoftware::CursorCli,
             AgentSoftware::Cursor,
-            AgentSoftware::AntiGravity,
             AgentSoftware::Antigravity,
             AgentSoftware::Acp,
             AgentSoftware::CloudCodex,
@@ -230,7 +230,8 @@ fn cloud_guest_env_carries_only_the_session_key() {
 /// CVA-AREQ2: what cannot be carried is refused with the reason, so the
 /// route refuses before anything boots: a placeholder (which on this host
 /// resolves to the operator's own key, here exported), a key not in hand, an
-/// agent whose key travels only in argv, and Muse, whose endpoint does.
+/// agent whose key travels only in argv, Muse and Cursor CLI, whose endpoint
+/// does, and `agy`, which reads no provider endpoint or key.
 #[test]
 #[serial_test::serial(env)]
 fn cloud_guest_env_refuses_what_it_cannot_carry() {
@@ -254,9 +255,14 @@ fn cloud_guest_env_refuses_what_it_cannot_carry() {
     };
     assert!(refusal(AgentSoftware::Claude, &not_retained).contains("key is not in hand"));
 
-    let argv_only = refusal(AgentSoftware::CursorCli, &test_llm_provider(None));
+    let argv_only = refusal(AgentSoftware::Cursor, &test_llm_provider(None));
     assert!(argv_only.contains("`--llm-api-key`"), "{argv_only}");
 
-    let muse = refusal(AgentSoftware::Muse, &test_llm_provider(None));
-    assert!(muse.contains("`--llm-api`"), "{muse}");
+    for endpoint_on_argv in [AgentSoftware::Muse, AgentSoftware::CursorCli] {
+        let refused = refusal(endpoint_on_argv, &test_llm_provider(None));
+        assert!(refused.contains("`--llm-api`"), "{refused}");
+    }
+
+    let agy = refusal(AgentSoftware::AntiGravity, &test_llm_provider(None));
+    assert!(agy.contains("own stored login"), "{agy}");
 }

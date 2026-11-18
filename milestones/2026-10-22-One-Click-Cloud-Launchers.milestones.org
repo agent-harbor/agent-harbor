@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 is partially completed: M1's PostgreSQL deliverable is implemented and verified (single-owner PostgreSQL mode, operator decision 2026-11-15); M1 cannot be completed until the operator decides whether the notification-routing store and the file-addressed per-host daemon state also move to PostgreSQL (approval: pending in Spec Changes, and the last unticked deliverable); then M2 automatic TLS provisioning (ACME and the internal CA with the _fp_ pin that ah login must verify)
-  :last_updated: 2026-11-16
-  :current_milestone: M1
+  :next_steps: M2 automatic TLS provisioning (ACME and the internal CA with the _fp_ pin that ah login must verify)
+  :last_updated: 2026-11-18
+  :current_milestone: M2
   :manager: @fm-mgr
   :executive_summary: Provide 1-click cloud marketplace launchers, pre-baked appliance images, and Terraform/IaC modules for deploying the self-hosted Agent Harbor OSS fleet hub across AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud, with automatic TLS provisioning, persistent /var/lib/ah block storage, and single-use bootstrap-token onboarding via ah login --server.
   :END:
@@ -39,7 +39,7 @@
 
 ** M1: Base OSS Hub appliance module, persistent /var/lib/ah volume layout, and ah server bootstrap-token
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
@@ -47,7 +47,7 @@
 *** Deliverables
     - [X] Extend =nix/nixos-modules/ah-fleet-hub.nix= and systemd packaging units to enforce the =/var/lib/ah= directory hierarchy (=config/=, =identity/=, =bootstrap/=, =api-keys/=, =db/=, =recordings/=, =vault/=, =acme/=) with =RequiresMountsFor=/var/lib/ah=, and a selectable =database.backend= that provisions either =sqlite= (WAL + hourly zstd backup) or =postgresql= (=ah-postgresql.nix=) on the volume.
     - [X] With =database.backend = "postgresql"=, the hub's own state (=daemon.sqlite= today) lives in that PostgreSQL, through the explicitly selected single-owner PostgreSQL deployment mode (=AH_HUB_POSTGRES_URL=; an owner principal, no JWT tenancy or row-level security), which the NixOS module selects over the local socket with peer authentication. Operator decision 2026-11-15 (relayed by fm-mgr); see the Spec Changes below.
-    - [ ] Port the two stores of the SQLite hub that the single-owner PostgreSQL mode leaves on SQLite (the notification-routing store and the per-host daemon state addressed by file path), or record them as a limit of the profile. Not part of the 2026-11-15 decision: the specification's open point is =approval: pending= below, and nothing is implemented for it.
+    - [X] The notification-routing store AND the notification inbox are in the hub's PostgreSQL in the single-owner PostgreSQL mode (=/api/v1/notification-routes= and =/api/v1/notifications= read and write =notification_routes=, =notifications= and =notification_deliveries= there, instead of answering 503, with the inbox tables split out of the agent-notification queue's SQLite file), and the per-host daemon state addressed by file path (the agent-notification queue writer, the recorder's own database, the account-limits snapshot import) stays on local SQLite by design, documented as per-machine state rather than a limit. Operator decisions 2026-11-17 (relayed by fm-mgr); see the Spec Changes below. Implemented in =postgres_routes.rs=, =postgres_inbox.rs= and =pg-migrations/=; verified under Verification below.
     - [X] Implement =ah server bootstrap-token= in =crates/ah-cli= and =POST /api/v1/auth/bootstrap-token/redeem= in =crates/ah-rest-server=, storing only the SHA-256 verifier hash on disk and atomically minting the owner's durable API key while shredding the bootstrap token on first redemption (=410 Gone= on replay).
     - [X] Extend =ah login --server <url> --bootstrap-token <token>= to redeem the bootstrap token, write the =[servers.<name>]= catalog entry, store the exchanged session, and self-enroll the local workstation executor.
 
@@ -55,27 +55,37 @@
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Database Profile Selection (sqlite vs postgresql); Single-owner PostgreSQL mode
       summary: With database.backend = "postgresql" the hub's own state lives in that PostgreSQL through an explicitly selected single-owner PostgreSQL deployment mode (the owner principal, no JWT tenancy or row-level security), selected by AH_HUB_POSTGRES_URL and passed by the NixOS module over the local socket with peer authentication; it migrates on every start and refuses, never falling back to SQLite, an empty or non-PostgreSQL selection, an unreachable database or one carrying the hosted security layer.
-      commits: uncommitted
+      commits: b55517b95da
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/One-Click-Cloud-Launchers.md
-      sections: Single-owner PostgreSQL mode (what stays on SQLite)
-      summary: The notification-routing store and the per-host daemon state addressed by file path (the agent-notification queue writer, the recorder's own database, the account-limits snapshot import) stay on SQLite in the single-owner PostgreSQL mode for now; whether they move to PostgreSQL or remain a documented limit of the profile is not settled by the 2026-11-15 decision.
-      commits: uncommitted
-      approval: pending
+      sections: Single-owner PostgreSQL mode (where each store lives)
+      summary: In the single-owner PostgreSQL mode the hub state of the notification subsystem lives in the hub's PostgreSQL: the routing store (the notification_routes table behind /api/v1/notification-routes and the resolver) and the inbox tables (notifications and notification_deliveries behind /api/v1/notifications), the inbox split out of the agent-notification queue's SQLite file; the owning crate creates and validates them on every start (pg-migrations, advisory lock, column refusal) and the hub never falls back to SQLite. The per-host daemon state addressed by file path (the agent-notification queue writer, the recorder's own database, the account-limits snapshot import) stays on local SQLite by design, as per-machine state rather than a limit of the profile. Nothing flows from the per-host queue into the hub inbox: the router writes the inbox when it publishes, and the agent-session sink writes the queue as one of that notification's deliveries.
+      commits: a353fc54e08
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
+    - spec: specs/Notification-Routing.md
+      sections: Database Schema (Storage by deployment profile)
+      summary: States where the notification tables live per deployment profile: all in the daemon's SQLite file by default; in the single-owner PostgreSQL mode notification_routes, notifications and notification_deliveries are in the hub's PostgreSQL (the SQLite copies never read or written, same columns, org_id predicate on every query) while the agent-notification queue stays in the host's local SQLite file by design, with no data flowing from the queue into the inbox.
+      commits: a353fc54e08
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/CLI/server.md
       sections: ah server start (ENVIRONMENT (hub database))
       summary: Adds the AH_HUB_POSTGRES_URL environment variable of ah server start: the only selector of the single-owner PostgreSQL mode, its startup refusals, and that with it set the fleet service shares the database, --db-path stops naming a database and --db-url is refused.
-      commits: uncommitted
+      commits: b55517b95da
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/CLI/server.md
+      sections: ah server start (ENVIRONMENT (hub database)), second amendment
+      summary: With the 2026-11-17 placement decisions, --db-path / AH_DAEMON_DB_PATH in the single-owner PostgreSQL mode no longer names nothing: it names the machine's own SQLite file, which keeps only per-machine state (the agent-notification queue, the recorder's database, the account-limits import), while the notification routing store and inbox are in the PostgreSQL database.
+      commits: 4be522b7087
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Proposed-Database-Schema.md
       sections: Deployment Modes
       summary: The default deployment mode inferred from the database URL is unchanged, but the OSS hub may explicitly select the single-user semantics on PostgreSQL (the single-owner PostgreSQL mode); a PostgreSQL URL alone never selects it.
-      commits: uncommitted
+      commits: b55517b95da
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Self-Hosted-Fleet.md
       sections: Goal
       summary: States that the single-user OSS server is SQLite or, when the operator selects it, the same single-owner server on PostgreSQL.
-      commits: uncommitted
+      commits: b55517b95da
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
 *** Verification
@@ -112,6 +122,30 @@
       file: nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
       description: The postgresql profile end to end in a VM: PostgreSQL's cluster on the volume (through a bind mount, the volume root staying 0700 ah:ah), the mode selected only through the unit's environment over the local socket with peer authentication and no password, the hub's own non-superuser role owning a database holding the hub schema with no policies, another local role refused, the bootstrap token redeeming once, the owner key authenticating, and a REST write in PostgreSQL surviving a hub restart
       status: passing (2026-11-16, real KVM VM via run-fleet-hub-test.sh volume against a locally built debug `ah`; the flake check was not built. Booting it found module bugs fixed in ah-fleet-hub.nix: tmpfiles rules run before a late volume mount, and postgres cannot traverse the 0700 volume root)
+    - test_name: routes_round_trip_in_postgres_and_never_touch_sqlite
+      file: crates/ah-notification-routing/tests/postgres_routes.rs
+      description: Against a real PostgreSQL, NotificationStore with its routes in PostgreSQL creates, reads, patches and deletes a route, and between every step the PostgreSQL notification_routes table holds exactly the expected row while the per-host SQLite file's notification_routes table has none (it fails if routing still writes SQLite); the same file covers tenant scoping, filters and ordering (routes_are_tenant_scoped_and_filtered_in_postgres) and the idempotent, concurrent-safe, drift-refusing schema runner (the_routing_schema_migrates_once_and_refuses_drift); embedded_postgres_routing_migrations_match_tree in embedded_set.rs pins pg-migrations/ to what the crate embeds
+      status: passing (2026-11-17, just test-rust-package-focused ah-notification-routing, 319 passed including the inbox tests below, real PostgreSQL 16 from scripts/with-ephemeral-postgres.sh)
+    - test_name: test_single_owner_postgres_hub_keeps_notification_routes_in_postgres
+      file: crates/ah-cli/tests/single_owner_postgres_hub.rs
+      description: A real `ah server start` with AH_HUB_POSTGRES_URL serves /api/v1/notification-routes (401 without a credential, 200 with the owner key, where it answered 503 before): create, list in priority order, get, patch and delete through REST, each state read back from the hub's PostgreSQL notification_routes table, no row-level security introduced, and the hub's per-host SQLite file never receives a routing row (the assertion that fails if routing still writes SQLite in this mode)
+      status: passing (2026-11-18, focused ah-cli run of single_owner_postgres_hub, login_bootstrap_token_e2e and login_api_key_e2e: 9 passed)
+    - test_name: inbox_round_trips_in_postgres_and_never_touches_sqlite
+      file: crates/ah-notification-routing/tests/postgres_routes.rs
+      description: (also inbox_is_tenant_scoped_and_filtered_in_postgres, the_inbox_schema_refuses_drift and the_notifications_table_drift_and_a_newer_schema_are_refused in the same file) Against a real PostgreSQL, a NotificationStore with its hub state in PostgreSQL runs every inbox write path (create notification and delivery, delivery transitions, payload extras read-modify-write, recipient and state changes, acknowledge, expire and retract, idempotency key and correlation lookups, the reaper's candidate query) and asserts the PostgreSQL rows after each step AND that the per-host SQLite file's notifications and notification_deliveries tables hold zero rows (it fails if the inbox still writes SQLite); the org_id predicate, the filters, the unique idempotency key and the refusal of a table that lost a column are covered; embedded_postgres_routing_migrations_match_tree (embedded_set.rs) pins pg-migrations/ (now two files, head version 2) to what the crate embeds
+      status: passing (2026-11-17, just test-rust-package-focused ah-notification-routing, 319 passed, real PostgreSQL)
+    - test_name: test_single_owner_postgres_hub_keeps_notification_inbox_in_postgres
+      file: crates/ah-cli/tests/single_owner_postgres_hub.rs
+      description: A real `ah server start` with AH_HUB_POSTGRES_URL: items published through POST /api/v1/notifications (the real write path) are rows of the PostgreSQL notifications and notification_deliveries tables (states completed and awaiting_response read back), list, get and acknowledge work against them, and the hub's per-host SQLite file holds ZERO rows in both tables (the assertions that fail if inbox items still land in SQLite)
+      status: passing (2026-11-18, in the same focused ah-cli run: 9 passed)
+    - test_name: webui_inbox_publish_and_list
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+      description: (whole packages ah-rest-server and ah-local-db after the inbox change, plus notification_routes_crud and the other notification endpoint tests) The server wiring (DefaultServerDependencies::new_single_owner_postgres (the per-host database path), store opened per-host then with_postgres_hub_at_url, hosted and SQLite behaviour unchanged) compiles and the existing notification endpoint tests (notification_inbox, notification_routes_crud, ...) still pass on SQLite
+      status: passing for the change (2026-11-18: ah-local-db 830/830; ah-rest-server compiles and runs, and its 103 failing tests are the same tests that fail on the unmodified HEAD, 5 pass on both, so the change adds none. The pre-existing failures are stack overflows of debug test threads and timeouts, recorded in issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org, issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org and, for e2e_gw_operation_contract_and_idempotency (baseline: timeout waiting for the TypeScript driver; this tree: stack overflow), issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org)
+    - test_name: nix build .#checks.x86_64-linux.ah-fleet-hub-volume-test, pghub routing and inbox subtests (locally: just test-nixos-fleet-hub-volume)
+      file: nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
+      description: In the pghub VM a route created and patched over REST is a row of the hub's PostgreSQL (read over the peer-authenticated socket), the per-host /var/lib/ah/db/daemon.sqlite holds no route, the route survives a hub restart and a delete removes the row; and an item published over REST and acknowledged is a row of notifications and notification_deliveries there, the per-host SQLite file holds no inbox row, and the item survives a restart (subtest: the inbox is in PostgreSQL, not in the per-host SQLite file)
+      status: passing (2026-11-18, just test-nixos-fleet-hub-volume with KVM: nixos_test_fleet_hub_appliance_volume passed, including the pghub routing and inbox subtests; the flake check was not built)
 
 *** Implementation Details
     - Keep the plaintext bootstrap token only in tmpfs (=/run/ah-bootstrap/initial-token=, mode =0600=) for =sudo ah server bootstrap-token= inspection and unlink both the tmpfs file and =/var/lib/ah/bootstrap/bootstrap-token.hash= in the redemption transaction.
@@ -121,7 +155,7 @@
     - Single-owner PostgreSQL mode (operator decision 2026-11-15, relayed by fm-mgr). =ah_local_db::Database::open_single_owner_postgres= (=crates/ah-local-db/src/connection.rs=) refuses a hosted database (=ah_security= schema or any row-level-security policy) before migrating, migrates with the PostgreSQL set under the advisory lock, and attaches =SingleOwnerTenantContext=, an org-context provider that establishes nothing, so tenant transactions run as the owner. =ServerConfig::with_single_owner_postgres= (=crates/ah-rest-server/src/config.rs=) is the only way to set =single_owner_postgres=; it gives =DeploymentMode::SingleUser= semantics and =DeploymentMode::from_database_url= is untouched, so a PostgreSQL URL alone is still MultiTenant. =ah server start= resolves the selection from =AH_HUB_POSTGRES_URL= only (=crates/ah-cli/src/daemon/hub_database.rs=) and every database the daemon opens on its own state (REST, lease/presence/shard/command stores, reconcilers, pre-warm, and the fleet QUIC service in =access_point.rs=) goes through it; an empty, non-PostgreSQL or unreachable selection stops the start, never falling back to SQLite. The NixOS module sets the variable to the local-socket peer-authenticated URL of a role and database named for the hub account, and =ah-postgresql.nix= gained =database.peerAuthUsers=.
     - Found by the VM test and fixed in the module: tmpfiles rules create =/var/lib/ah/postgresql= before a late-attaching volume is mounted, so =ah-hub-postgres-dir.service= asserts the directories after the mount; =postgres= cannot traverse the hub account's 0700 volume root, so PostgreSQL's unit bind-mounts =/var/lib/ah/postgresql= at =/run/ah-postgresql= (=database.dataDir=), keeping the specified modes. The VM test lowers only =shared_buffers= and =effectiveCacheSize= for its 3 GiB machine.
     - Found by the end-to-end test: on PostgreSQL the executor inventory (=GET /api/v1/executors=) called the hosted SECURITY DEFINER resolver =executor_gateway_presence()=, which only a hosted-prepared database has, and answered 500. =GatewayRows::for_connection= (=crates/ah-local-db/src/executor_gateways.rs=) now asks the database whether the resolver is installed and reads =executor_gateways= directly otherwise; hosted databases keep the resolver.
-    - Still on SQLite in this mode, =approval: pending= (see Spec Changes): the notification-routing store (=/api/v1/notification-routes= answers 503) and the per-host daemon state addressed by file path. Nothing was implemented for them.
+    - Routing store and inbox on PostgreSQL (operator decisions 2026-11-17, relayed by fm-mgr). =ah_notification_routing::NotificationStore= keeps its routes (=RouteBackend=) and its inbox tables (=InboxBackend=, =crates/ah-notification-routing/src/store.rs=) behind backends: SQLite by default, or, through =with_postgres_hub_at_url=, the =notification_routes=, =notifications= and =notification_deliveries= tables of the hub's PostgreSQL (=postgres_routes.rs= runs the schema, =postgres_inbox.rs= is the PostgreSQL half of every inbox method; schema =pg-migrations/0001_notification_routes.sql= and =0002_notification_inbox.sql=, applied by the crate's own runner under a transaction-scoped advisory lock with exact column validation of all three tables, so the hosted multi-tenant migration set and its tenant classification are untouched). The statements are the SQLite ones with PostgreSQL placeholders and types, every query keeps the =org_id= predicate, and both backends decode through =RawRoute=, =RawNotification= and =RawDelivery=. The TTL reaper and the WebUI inbox sink's liveness probe now go through the store (=expirable_notifications=, =inbox_is_reachable=) instead of reading the SQLite pool. =DefaultServerDependencies::build= attaches it when =ServerConfig::single_owner_postgres= is set and fails the build if it cannot, never falling back to SQLite. The agent-notification queue (=agent_session_events=, reader cursors), the recorder's own database and the account-limits import stay on the machine's own SQLite file by design (per-machine state): the per-host path is an option of =DefaultServerDependencies::new_single_owner_postgres= (passed by =ah server start= from the daemon database path; not a =ServerConfig= field, which would grow every debug-build test's start-up frames), and the mode refuses to build without it rather than answering 503. There is no flow from the per-host queue into the inbox to define: the router writes the inbox when it publishes, and the agent-session sink writes the queue as one delivery of the same notification. The SQLite behaviour of the other modes is unchanged.
     - The NixOS appliance mode is verified by evaluation (=ah-fleet-hub-volume-eval-test=) and by booting it in a VM (=ah-fleet-hub-volume-test=): the mount enforcement, first-boot ordering, redemption and snapshot job were exercised on a real systemd. Not covered by a VM: the module's own =fileSystems= declaration from =dataVolume.device= (the test framework replaces it) and the packaged (non-debug) =ah=. The =postgresql= profile has a third machine (=pghub=) in the same test.
 
 *** Key Source Files

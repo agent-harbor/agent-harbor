@@ -4,14 +4,17 @@
  *
  * TaskListItem — Compact single-line task entry for the task history sidebar.
  *
- * Renders a task as a compact row: status dot + truncated prompt + optional
- * progress bar. Used in the collapsible left sidebar of the 3-column Task
- * Details layout.
+ * Renders a task as a compact row: status dot + truncated prompt. With
+ * milestone progress the dot is a small pie (`ProgressDot`): the state's colour,
+ * the part done a brighter wedge, so the row stays one line (operator,
+ * 2026-11-18). Used in the collapsible left sidebar of the 3-column Task
+ * Details layout and in the home tree.
  */
 
 import { Show, type JSX } from 'solid-js';
 
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
+import { ProgressDot, type ProgressDotTone } from './ProgressDot.js';
 
 export interface TaskListItemProps {
   /** Unique session identifier */
@@ -42,17 +45,23 @@ export interface TaskListItemProps {
   onClick?: (sessionId: string) => void;
 }
 
-const DEFAULT_STYLE = { dot: 'bg-status-neutral', label: 'Queued' };
+interface StatusStyle {
+  tone: ProgressDotTone;
+  pulse?: boolean;
+  label: string;
+}
 
-const STATUS_STYLES: Record<string, { dot: string; label: string }> = {
-  running: { dot: 'bg-status-active animate-pulse', label: 'Running' },
-  completed: { dot: 'bg-status-success', label: 'Done' },
-  failed: { dot: 'bg-status-error', label: 'Failed' },
+const DEFAULT_STYLE: StatusStyle = { tone: 'idle', label: 'Queued' };
+
+const STATUS_STYLES: Record<string, StatusStyle> = {
+  running: { tone: 'running', pulse: true, label: 'Running' },
+  completed: { tone: 'done', label: 'Done' },
+  failed: { tone: 'failed', label: 'Failed' },
   queued: DEFAULT_STYLE,
-  paused: { dot: 'bg-status-warning', label: 'Paused' },
-  stopping: { dot: 'bg-status-warning', label: 'Stopping' },
-  cancelled: { dot: 'bg-status-neutral', label: 'Cancelled' },
-  provisioning: { dot: 'bg-brand animate-pulse', label: 'Starting' },
+  paused: { tone: 'waiting', label: 'Paused' },
+  stopping: { tone: 'waiting', label: 'Stopping' },
+  cancelled: { tone: 'idle', label: 'Cancelled' },
+  provisioning: { tone: 'starting', pulse: true, label: 'Starting' },
 };
 
 export function TaskListItem(props: TaskListItemProps): JSX.Element {
@@ -76,9 +85,16 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
     >
       {/* Main row: status dot + prompt */}
       <div class="flex items-center gap-2 min-w-0">
-        <span
-          class={`w-2 h-2 rounded-full flex-shrink-0 ${statusStyle().dot}`}
-          title={statusStyle().label}
+        <ProgressDot
+          tone={statusStyle().tone}
+          fraction={props.progressPercent != null ? props.progressPercent / 100 : undefined}
+          pulse={statusStyle().pulse === true && props.progressPercent == null}
+          title={
+            props.progressPercent != null
+              ? `${statusStyle().label} · ${props.progressLabel ?? `${Math.round(props.progressPercent)}% done`}`
+              : statusStyle().label
+          }
+          testId={`task-list-item-status-${props.sessionId}`}
         />
         <span
           class={`
@@ -110,23 +126,6 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
             {handle().text}
           </div>
         )}
-      </Show>
-
-      {/* Progress bar (shown for running tasks with milestone data) */}
-      <Show when={props.progressPercent != null}>
-        <div class="mt-1.5 ml-4">
-          <div class="flex items-center gap-2">
-            <div class="flex-1 h-1 rounded-full bg-surface-hover overflow-hidden">
-              <div
-                class="h-full rounded-full bg-brand transition-all duration-500"
-                style={{ width: `${props.progressPercent}%` }}
-              />
-            </div>
-            <Show when={props.progressLabel}>
-              <span class="text-[9px] text-muted whitespace-nowrap">{props.progressLabel}</span>
-            </Show>
-          </div>
-        </div>
       </Show>
     </button>
   );

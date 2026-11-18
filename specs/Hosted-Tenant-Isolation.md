@@ -1927,10 +1927,9 @@ operator's decision of 2026-11-17, lifting a tenant's database between
 commercial deployments is specified in the platform repo's
 `specs/Platform-On-Prem-Migration.md`, not in
 [Tenant-Data-Moves.md](Tenant-Data-Moves.md), which covers only moves
-between OSS and commercial deployments. At the platform checkout's
-`8ec8983a` (2026-11-15) that spec describes an export bundle and no lift,
-so widening CPO.M8 to every tenant is an amendment made in the platform
-repo.
+between OSS and commercial deployments. The lift for every tenant is drafted
+there, awaiting approval, in § "Tenant database lift" (platform `7ca1f49e`,
+2026-11-18), with CPO.M8 widened to every tenant.
 
 ## Open decisions
 

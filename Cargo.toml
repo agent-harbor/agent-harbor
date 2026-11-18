@@ -82,6 +82,9 @@ members = [
   # ingest service. Pure by default; it must never depend on ah-credentials.
   "crates/ah-breakage-report",
   "crates/ah-browser-detect",
+  # The cache algebra backend contract, reference backends, artifact records
+  # and conformance suite (Named Starting Points, NSP2)
+  "crates/ah-cache-algebra",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -155,6 +158,7 @@ members = [
   "crates/ah-followerd",
   # SDS2: hardened read-only opens of SQLite databases Agent Harbor did not
   # create (browser cookie stores, third-party agent session stores).
+  "crates/ah-foreign-helper",
   "crates/ah-foreign-sqlite",
   "crates/ah-fs-snapshots",
   "crates/ah-fs-snapshots-daemon",
@@ -241,6 +245,8 @@ members = [
   "crates/ah-mux",
   "crates/ah-mux-ah",
   "crates/ah-mux-core",
+  # Named starting-point definitions: schema, catalog, resolution (NSP1)
+  "crates/ah-named-starting-points",
   # TPWI M23: the non-replaceable native root of trust (external measurement,
   # transparency-log inclusion, the old-verifier-gates-the-upgrade rule, and the
   # `local_device_secret` M9's two-factor derivation requires).
@@ -552,6 +558,7 @@ ah-badge-attribution = { path = "./crates/ah-badge-attribution" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
+ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
@@ -596,6 +603,7 @@ ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
+ah-foreign-helper = { path = "./crates/ah-foreign-helper" }
 ah-foreign-sqlite = { path = "./crates/ah-foreign-sqlite" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
@@ -630,6 +638,7 @@ ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
+ah-named-starting-points = { path = "./crates/ah-named-starting-points" }
 ah-native-root = { path = "./crates/ah-native-root" }
 ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-org-context = { path = "./crates/ah-org-context" }
@@ -840,7 +849,10 @@ once_cell = "1.19"
 # `ah lint` evaluates ah-lib/specs/{milestones-file,manager-journal}
 # .schema.toml with it, and nix/packages.nix builds the `oq` CLI from the
 # same revision. Move the pin only to a reviewed, published revision.
-oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8" }
+# The package is `org-query` (the CLI's is `org-query-cli`, operator
+# decision 2026-11-17); its library keeps the crate name `oq_core`, so code
+# still imports `oq_core::`.
+org-query = { git = "https://github.com/agent-harbor/oq.git", rev = "e6c2c57710ef913763614c1070a932de73ea91ab" }
 overlay-enforcement = { path = "./tests/overlay-enforcement" }
 pkg-config = "0.3"
 predicates = "3.1"
@@ -1178,7 +1190,7 @@ opt-level = 2
 # in-process lint of every tracked plan (`milestone_lint_exclude_list`) ran
 # past nextest's 600s budget (2026-11-13). The engine crates are optimised in
 # debug builds so the debug `ah` the pre-commit hook builds stays usable.
-[profile.dev.package.oq-core]
+[profile.dev.package.org-query]
 opt-level = 3
 
 [profile.dev.package.jaq-core]

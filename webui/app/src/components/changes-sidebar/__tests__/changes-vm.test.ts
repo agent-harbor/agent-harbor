@@ -12,6 +12,9 @@ import {
   areqsInScope,
   chooseInitialTab,
   filesForTab,
+  managerCommentText,
+  patchLineCounts,
+  reflowParagraphs,
   scopeGroups,
   sidebarTabs,
   splitAreqs,
@@ -228,6 +231,11 @@ describe('chooseInitialTab (RS-AREQ13)', () => {
   it('falls back to AREQs when there is nothing at all', () => {
     expect(chooseInitialTab(none)).toBe('areqs');
   });
+
+  it("falls back to the page's own Code view when it has one", () => {
+    expect(chooseInitialTab({ ...none, fallback: 'code' })).toBe('code');
+    expect(chooseInitialTab({ ...none, needsApproval: 1, fallback: 'code' })).toBe('areqs');
+  });
 });
 
 describe('ageInStage', () => {
@@ -237,5 +245,56 @@ describe('ageInStage', () => {
     expect(ageInStage('2026-11-18T09:00:00Z', now)).toBe('3h');
     expect(ageInStage('2026-11-18T11:45:00Z', now)).toBe('15m');
     expect(ageInStage('not a date', now)).toBe('');
+  });
+});
+
+describe('AREQ card text', () => {
+  it("undoes the spec file's hard line breaks inside a paragraph", () => {
+    const text =
+      'A plan that cites an approved AREQ\nand waits on an approval\nis raised.\n\nSecond\nparagraph.';
+    expect(reflowParagraphs(text)).toEqual([
+      'A plan that cites an approved AREQ and waits on an approval is raised.',
+      'Second paragraph.',
+    ]);
+  });
+
+  it('keeps list items, their continuation lines and code fences', () => {
+    const text = 'Intro:\n- one\n  continued\n- two\n\n```\na\n  b\n```';
+    expect(reflowParagraphs(text)).toEqual([
+      'Intro:',
+      '- one continued',
+      '- two',
+      '```\na\n  b\n```',
+    ]);
+  });
+});
+
+describe('managerCommentText', () => {
+  it('names the AREQ and the field, quotes the selection, then the comment', () => {
+    expect(
+      managerCommentText({
+        target: { kind: 'areq', key: 'proposal:x', title: 'X', field: 'text' },
+        quote: 'three days',
+        comment: 'One day.',
+      }),
+    ).toBe('Comment on AREQ proposal:x ("X"), its text:\n\n> three days\n\nOne day.');
+  });
+
+  it('names the file, the lines and the branch of a diff range', () => {
+    const text = managerCommentText({
+      target: { kind: 'diff', path: 'src/a.ts', lines: { from: 3, to: 5 }, branch: 'ux-changes' },
+      quote: 'a\nb',
+      comment: 'Why?',
+    });
+    expect(text).toBe('Comment on src/a.ts, lines 3–5 on branch ux-changes:\n\n> a\n> b\n\nWhy?');
+  });
+});
+
+describe('patchLineCounts', () => {
+  it('counts added and removed lines, not the file headers', () => {
+    expect(patchLineCounts('--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c\n d')).toEqual({
+      added: 2,
+      removed: 1,
+    });
   });
 });

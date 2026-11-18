@@ -332,6 +332,27 @@ describe('M13: useFocusManagement Hook', () => {
 // =============================================================================
 
 describe('M13: useKeyboardNavigation Hook', () => {
+  it('leaves Ctrl, Cmd and Alt chords to the page (Cmd/Ctrl+K is the search)', () => {
+    createRoot(dispose => {
+      const handlers: KeyboardNavigationHandlers = { onNext: vi.fn(), onPrevious: vi.fn() };
+      const { handleKeyDown } = useKeyboardNavigation(handlers, {
+        nextKeys: ['ArrowDown', 'j'],
+        previousKeys: ['ArrowUp', 'k'],
+      });
+      for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
+        const event = new KeyboardEvent('keydown', { key: 'k', ...mod });
+        handleKeyDown(event);
+        expect(event.defaultPrevented).toBe(false);
+        handleKeyDown(new KeyboardEvent('keydown', { key: 'j', ...mod }));
+      }
+      expect(handlers.onPrevious).not.toHaveBeenCalled();
+      expect(handlers.onNext).not.toHaveBeenCalled();
+      handleKeyDown(new KeyboardEvent('keydown', { key: 'k' }));
+      expect(handlers.onPrevious).toHaveBeenCalledTimes(1);
+      dispose();
+    });
+  });
+
   it('test_keyboard_navigation_handles_keys', () => {
     // Verifies keyboard events are handled correctly
     createRoot(dispose => {

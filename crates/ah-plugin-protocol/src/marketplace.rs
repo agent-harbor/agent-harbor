@@ -26,6 +26,7 @@
 
 use crate::capabilities::{CapabilityBroker, CapabilityGrants, TenantId};
 use crate::messages::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
+use crate::plugin_options::{OptionDeclError, declared_options};
 use crate::services::{InterfaceVersion, VersionReq};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -94,6 +95,12 @@ pub enum InstallError {
     /// A requested capability grant was declined, so the install was aborted.
     #[error("install of `{plugin}` aborted: capability `{capability}` was not granted")]
     CapabilityDenied { plugin: String, capability: String },
+    /// The manifest's `options` declaration is invalid (an unknown type,
+    /// `secret-ref`, a duplicate key, a `default` invalid for its type, ...;
+    /// `specs/Plugin-Framework.md` § Plugin Options). The error names the
+    /// option.
+    #[error(transparent)]
+    InvalidOptions(#[from] OptionDeclError),
 }
 
 /// The parsed extra bundle (`ah-extra.json`): a marketplace entry that may bundle
@@ -263,6 +270,10 @@ pub fn plan_install(host: &HostContract, manifest: &Value) -> Result<InstallPlan
             }
         }
     }
+
+    // The declared options must be valid: a plugin whose settings schema is
+    // broken is never enabled, rather than failing when its values resolve.
+    declared_options(&plugin_id, manifest)?;
 
     let caps = manifest.get("capabilities").cloned().unwrap_or(Value::Null);
     Ok(InstallPlan {

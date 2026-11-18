@@ -3,16 +3,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Which center-panel view a Task Details page opens on: the agent's native
- * terminal or the Activity timeline (specs/WebUI-PRD.md, "View switch
- * (Activity ⇄ Terminal, Coding Sessions)", amended 2026-11-04).
+ * terminal or the Rich Text view, the activity timeline (specs/WebUI-PRD.md,
+ * "View switch (Activity ⇄ Terminal, Coding Sessions)", amended 2026-11-04;
+ * the operator renamed the Activity tab "Rich Text" on 2026-11-18, the id
+ * stays `activity` so stored choices still apply).
  *
  * - The Terminal is the default for a session that has one: every coding
  *   session whose agent runs under a PTY, live or ended with a recording.
  * - A session with no terminal — an ACP launch, or an ended session whose
- *   recording held no terminal output — opens on Activity.
+ *   recording held no terminal output — opens on Rich Text.
  * - A click on either tab is the viewer's choice. It is kept per browser and
  *   wins over the default on every session page afterwards, except that a
- *   session with no terminal still shows Activity.
+ *   session with no terminal still shows Rich Text.
  */
 
 export type CenterView = 'activity' | 'terminal';

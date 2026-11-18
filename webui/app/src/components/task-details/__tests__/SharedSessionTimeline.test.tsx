@@ -167,7 +167,7 @@ function recordedChange(overrides: Partial<SessionFsSnapshot> = {}): SessionFsSn
 const fsSnapshotList: ListSessionFsSnapshotsResponse = {
   snapshots: [
     // fs-A is already used by a branch → a branch point in the tree; proves the
-    // read-only browser suppresses its per-snapshot "Create Branch" affordance.
+    // read-only browser suppresses its per-snapshot "Create fork" affordance.
     recordedChange({ id: 'fs-A', label: 'wrote src/main.rs', usedInBranches: ['exp/alt'] }),
     recordedChange({ id: 'fs-B', label: 'ran cargo build' }),
   ],
@@ -222,13 +222,13 @@ describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a mom
     expect(browser.textContent).toContain('ran cargo build');
     expect(browser.textContent).toContain('Current');
 
-    // Read-only: even though fs-A is a branch point, NO "Create Branch" button
+    // Read-only: even though fs-A is a branch point, NO "Create fork" button
     // is reachable, and the reclamation (delete) surface is not rendered.
-    expect(screen.queryByText('Create Branch')).toBeNull();
+    expect(screen.queryByText('Create fork')).toBeNull();
     expect(screen.queryByTestId('snapshot-reclamation')).toBeNull();
     expect(screen.queryByTestId('reclamation-delete-selected')).toBeNull();
     // The branch-point badge is preserved for context (read-only ≠ hidden).
-    expect(browser.textContent).toContain('Branch Point');
+    expect(browser.textContent).toContain('Fork Point');
   });
 
   it('shows no tree browser when the boundary omits the fs-snapshot list', async () => {
@@ -324,13 +324,13 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
     expect(fetchBranches).toHaveBeenCalledTimes(1);
 
     // The branch side-panel renders with both fetched branches.
-    await waitFor(() => expect(browser.textContent).toContain('Branches (2)'));
+    await waitFor(() => expect(browser.textContent).toContain('Forks (2)'));
     expect(browser.textContent).toContain('experiment/alt-auth');
     expect(browser.textContent).toContain('experiment/perf');
 
     // Read-only: supplying the branch list unlocks NO branch mutation — no
     // create-branch and no delete-branch affordance anywhere in the browser.
-    expect(screen.queryByText('Create Branch')).toBeNull();
+    expect(screen.queryByText('Create fork')).toBeNull();
     expect(screen.queryByText('Delete Branch')).toBeNull();
     expect(screen.queryByTestId('snapshot-reclamation')).toBeNull();
   });
@@ -366,6 +366,6 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
     // The snapshot browser still mounts (no crash); the branch panel is simply
     // absent because the branch list degraded to empty.
     const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
-    expect(browser.textContent).not.toContain('Branches (');
+    expect(browser.textContent).not.toContain('Forks (');
   });
 });

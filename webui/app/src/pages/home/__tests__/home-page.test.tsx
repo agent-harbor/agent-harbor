@@ -18,6 +18,8 @@ import { createHomePageVM, type HomePageVM } from '../home-page-vm';
 import { createFixtureHomeApi } from '../fixture-api';
 import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
+import { createMockChangesApi } from '../../../components/changes-sidebar/changes-mock';
+import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
 
 afterEach(() => cleanup());
 
@@ -26,7 +28,7 @@ function setup(
     conversationId?: string;
     mocked?: string[];
     api?: Partial<HomeApi>;
-    changesSidebar?: HomeServices['changesSidebar'];
+    changes?: HomeServices['changes'];
     notice?: string;
   } = {},
 ) {
@@ -38,8 +40,9 @@ function setup(
     mocked: () => opts.mocked ?? [],
     navigate,
     pollMs: 0,
+    sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
     models: () => ['claude-opus', 'gpt-5'],
-    ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.changes ? { changes: opts.changes } : {}),
     ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
@@ -58,7 +61,7 @@ function setup(
 describe('the new-conversation page (WHOME-AREQ1)', () => {
   it('shows the tree, an empty chat with the input, and the changes sidebar', async () => {
     setup();
-    expect(await screen.findByTestId('home-tree')).toBeTruthy();
+    expect(await screen.findByTestId('left-sidebar')).toBeTruthy();
     expect(screen.getByTestId('home-new-conversation')).toBeTruthy();
     expect(screen.getByTestId('instructions-input')).toBeTruthy();
     expect(screen.getByTestId('home-changes-sidebar')).toBeTruthy();
@@ -73,14 +76,17 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
 
   it('lists conversations, then initiatives with per-campaign progress (WHOME-AREQ2)', async () => {
     setup();
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="conversation"]').length).toBe(3));
     const groups = [...tree.querySelectorAll('[data-group]')].map(g =>
       g.getAttribute('data-group'),
     );
     expect(groups.slice(0, 2)).toEqual(['conversations', 'initiatives']);
     await waitFor(() =>
-      expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
+      expect(
+        tree.querySelectorAll('[data-node="initiative"] [data-testid="initiative-progress-dot"]')
+          .length,
+      ).toBe(2),
     );
   });
 
@@ -96,7 +102,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
           title: `Plan ${n}`,
           repo: 'agent-harbor',
           planPath: `milestones/p${n}.milestones.org`,
-          branch: 'agents',
+          // Each on its own branch: plans on one branch share one row.
+          branch: `plan-${n}`,
           state: 'running',
           milestonesCompleted: n,
           milestonesTotal: 20,
@@ -107,32 +114,116 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       ],
     }));
     setup({ api: { listInitiatives: async () => many } });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
-    expect(tree.querySelector('[data-testid="campaign-progress"]')?.textContent).not.toContain(
-      'Plan 0',
+    // A lone plan is one row: its title once, its progress as the row's pie dot.
+    const first = tree.querySelector(
+      '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
+    )!;
+    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
+    // Its branch is the second, muted line.
+    expect(first.querySelector('[data-testid="branch-name"]')!.textContent).toBe('plan-0');
+    expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
+      'Show all 24 active branches',
     );
     fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
-    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+    // The 20 plans, and the fixture's plan-less branches (its sessions on `agents` among them) and directory.
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(24);
   });
 
-  it('expands an initiative down to its campaigns and sessions', async () => {
+  it("renders sessions as rows with the task page's TaskListItem spacing", async () => {
     setup();
-    const tree = await screen.findByTestId('home-tree');
-    const toggle = await waitFor(() => {
-      const t = tree.querySelector('[data-node="initiative"] [data-testid="tree-toggle"]');
-      if (!t) throw new Error('no initiative yet');
-      return t as HTMLElement;
+    const tree = await screen.findByTestId('left-sidebar');
+    const row = await waitFor(() => {
+      const r = tree.querySelector('[data-node="session"][data-id="sess-typeahead"]');
+      if (!r) throw new Error('no row yet');
+      return r;
     });
-    expect(tree.querySelector('[data-node="campaign"]')).toBeNull();
-    fireEvent.click(toggle);
-    expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
+    expect(row.className).toMatch(/\bpx-3\b/);
+    expect(row.className).toMatch(/\bpy-2\b/);
+    expect(row.className).toMatch(/\brounded-lg\b/);
   });
 
-  it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
+  it('draws progress as a pie in the status dot, with no fill or bar', async () => {
+    setup();
+    const tree = await screen.findByTestId('left-sidebar');
+    const pct = (e: Element) => Math.round(Number(e.getAttribute('data-fraction')) * 100);
+    const dot = await waitFor(() => {
+      const d = tree.querySelector(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
+      );
+      if (!d) throw new Error('no dot yet');
+      return d;
+    });
+    // Manager UX: 9/19 + 12/16 = 21/35 milestones.
+    expect(pct(dot)).toBe(60);
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
+    expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
+    expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
+    // The campaigns show under their initiative, with no chevron.
+    const campaignDots = [
+      ...tree.querySelectorAll(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="campaign-progress-dot"]',
+      ),
+    ];
+    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
+    expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
+  });
+
+  it("maximizes the sidebar in place from its toggle's double click, and back, never navigating (WHOME-AREQ3)", async () => {
     const { navigate } = setup();
-    fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
+    const shell = await screen.findByTestId('home-page');
+    const toggle = screen.getByTestId('task-details-left-sidebar-toggle');
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(toggle.hasAttribute('data-maximized')).toBe(true);
+    // At the full width the rows are the dashboard's cards.
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('left-sidebar').querySelector('[data-testid="task-card"]'),
+      ).toBeTruthy(),
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.dblClick(toggle);
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('widens the sidebar from a double-click on its edge, without navigating', async () => {
+    const { navigate } = setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.dblClick(screen.getByTestId('task-details-left-resize-handle'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("maximizes the changes sidebar from its toggle's double click, and a click hides it", async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
+    expect(screen.queryByTestId('home-changes-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    // A (keyboard) click, maximized, hides it and leaves the maximized state.
+    fireEvent.click(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+  });
+
+  it('has resize handles between the columns', async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-left-resize-handle')).toBeTruthy();
+    expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {
@@ -173,8 +264,57 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
     cleanup();
     setup();
-    await screen.findByTestId('home-tree');
+    await screen.findByTestId('left-sidebar');
     expect(screen.queryByTestId('home-deployment-note')).toBeNull();
+  });
+
+  it("is laid out in the task page's shell, whose toggles hide the tree and the changes", async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-task-list-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+  });
+
+  it('shows the tree loading until its reads settle, then says what is empty', async () => {
+    let settle!: () => void;
+    const gate = new Promise<void>(resolve => (settle = resolve));
+    setup({
+      api: {
+        listConversations: async () => {
+          await gate;
+          return [];
+        },
+        listInitiatives: async () => [],
+        listSessions: async () => [],
+      },
+    });
+    expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
+    settle();
+    await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
+    expect(screen.getByTestId('left-sidebar').textContent).toContain('No conversations yet.');
+  });
+
+  it('stops showing the tree loading when the conversation list fails', async () => {
+    setup({ api: { listConversations: () => Promise.reject(new Error('GET …: 500')) } });
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+
+  it('keeps the tree visible at every width, unlike the task page list', async () => {
+    setup();
+    const panel = await screen.findByTestId('task-details-task-list-panel');
+    expect(panel.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
+  it('marks the changes column as a landmark', async () => {
+    setup();
+    await screen.findByTestId('left-sidebar');
+    expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
   });
 
   it('says which data is a fixture', async () => {
@@ -214,11 +354,11 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
 
   it('marks the open conversation selected in the tree', async () => {
     setup({ conversationId: 'conv-areq-ledger' });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() =>
       expect(
         tree
-          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"] [data-row-title]')
           ?.getAttribute('aria-current'),
       ).toBe('page'),
     );
@@ -227,7 +367,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
   it('settles a conversation from its header, which sinks it below the active ones', async () => {
     setup({ conversationId: 'conv-release-0617' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
-    const tree = screen.getByTestId('home-tree');
+    const tree = screen.getByTestId('left-sidebar');
     await waitFor(() =>
       expect(
         tree
@@ -244,7 +384,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
     expect(
       screen
-        .getByTestId('home-tree')
+        .getByTestId('left-sidebar')
         .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
         ?.getAttribute('data-state'),
     ).toBe('active');
@@ -263,9 +403,14 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
 describe('robustness (review of increment 1)', () => {
   it('keeps the rows of the tree and the chat across a refresh', async () => {
     const { vm } = setup({ conversationId: 'conv-areq-ledger' });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     const chat = screen.getByTestId('home-chat');
     await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(
+        tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]'),
+      ).toBeTruthy(),
+    );
     const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
     const turn = chat.querySelector('[data-turn="1"]');
     expect(row && turn).toBeTruthy();
@@ -360,22 +505,16 @@ describe('robustness (review of increment 1)', () => {
   });
 
   describe('the changes sidebar (WHOME-AREQ6)', () => {
-    it("mounts ux-changes' sidebar in the right column with the page's scope", async () => {
-      const { setConversationId } = setup({
-        changesSidebar: props => (
-          <div data-testid="fake-changes" data-scope={JSON.stringify(props.scope)} />
-        ),
-      });
-      const fake = await screen.findByTestId('fake-changes');
+    it('shows the changes sidebar over its service, in the Manager scope of the open conversation', async () => {
+      const changes = createMockChangesApi();
+      const managerChanges = vi.spyOn(changes, 'managerChanges');
+      const { setConversationId } = setup({ changes });
+      const sidebar = await screen.findByTestId('changes-sidebar');
+      expect(sidebar.getAttribute('data-scope')).toBe('manager');
       expect(screen.queryByTestId('home-changes-placeholder')).toBeNull();
-      expect(JSON.parse(fake.getAttribute('data-scope')!)).toEqual({ kind: 'manager' });
+      await waitFor(() => expect(managerChanges).toHaveBeenCalledWith(undefined));
       setConversationId('conv-areq-ledger');
-      await waitFor(() =>
-        expect(JSON.parse(screen.getByTestId('fake-changes').getAttribute('data-scope')!)).toEqual({
-          kind: 'manager',
-          conversationId: 'conv-areq-ledger',
-        }),
-      );
+      await waitFor(() => expect(managerChanges).toHaveBeenCalledWith('conv-areq-ledger'));
     });
   });
 });

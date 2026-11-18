@@ -11,7 +11,7 @@
 //!
 //! This replaces the TypeScript startup phase with a Rust-native prompt builder.
 
-use ah_semantic_index::{QueryOptions, RankedResult, SemanticIndex, SqliteSemanticIndex};
+use ah_semantic_index::{QueryOptions, RankedResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tracing::{debug, warn};
@@ -177,30 +177,30 @@ pub async fn query_semantic_index(
         return Vec::new();
     }
 
-    let index = match SqliteSemanticIndex::open(&db_path).await {
-        Ok(idx) => idx,
-        Err(e) => {
-            warn!(error = %e, "failed to open semantic index");
-            return Vec::new();
-        }
-    };
-
     let options = QueryOptions {
         limit: Some(limit),
         ..Default::default()
     };
 
-    match index.query(task_prompt, &options).await {
-        Ok(results) => {
+    // The index lives in a workspace an agent can write: in the daemon the
+    // read runs in the foreign-database helper (`query_index`, SDS3).
+    match ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
+        db_path,
+        query: Some(task_prompt.to_owned()),
+        options,
+    })
+    .await
+    {
+        Ok(answer) => {
             debug!(
-                hits = results.len(),
+                hits = answer.results.len(),
                 query = %task_prompt.chars().take(80).collect::<String>(),
                 "semantic search completed for manager prompt"
             );
-            results
+            answer.results
         }
         Err(e) => {
-            warn!(error = %e, "semantic search query failed");
+            warn!(error = %e, "semantic search failed");
             Vec::new()
         }
     }

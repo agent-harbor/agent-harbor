@@ -1131,13 +1131,7 @@ mod tests {
                             host: "127.0.0.1".to_string(),
                             port,
                         }),
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )
                 .expect("write the pid file");

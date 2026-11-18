@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "operation": "export",
+  "result": {
+    "bundle": "/tmp/ah-bundles/app.bundle",
+    "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "artifacts": [
+      "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  }
+}

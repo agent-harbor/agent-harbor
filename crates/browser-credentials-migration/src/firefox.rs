@@ -80,6 +80,15 @@ impl FirefoxCookieStore {
     /// expiry thousands of years away, a value too large to be a plausible
     /// second count (beyond the year 5000) is read as milliseconds.
     pub fn read_cookie_metadata(&self) -> Result<Vec<CookieMetadata>, CookieError> {
+        ah_foreign_helper::run_or_inline(
+            crate::FIREFOX_COOKIES_METADATA_OPERATION,
+            self.profile_dir.clone(),
+            |profile_dir: PathBuf| Self::new(profile_dir).read_cookie_metadata_in_process(),
+        )
+    }
+
+    /// [`Self::read_cookie_metadata`] in this process: what the helper runs.
+    pub fn read_cookie_metadata_in_process(&self) -> Result<Vec<CookieMetadata>, CookieError> {
         crate::read_cookie_metadata_rows(
             &self.cookie_db_path(),
             &["moz_cookies"],
@@ -120,71 +129,17 @@ impl CookieReader for FirefoxCookieStore {
     }
 
     fn read_cookies(&self, domains: &[&str]) -> Result<Vec<Cookie>, CookieError> {
-        let conn = self.open_readonly()?;
-        let expanded = Self::expand_domains(domains);
-
-        if expanded.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let placeholders: Vec<&str> = expanded.iter().map(|_| "?").collect();
-        let sql = format!(
-            "SELECT host, name, value, path, expiry, \
-                    isSecure, isHttpOnly, sameSite, \
-                    creationTime, lastAccessed \
-             FROM moz_cookies WHERE host IN ({})",
-            placeholders.join(", ")
-        );
-
-        let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::types::ToSql> =
-            expanded.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
-
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let host: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let value: String = row.get(2)?;
-            let path: String = row.get(3)?;
-            let expiry: i64 = row.get(4)?;
-            let is_secure: bool = row.get(5)?;
-            let is_httponly: bool = row.get(6)?;
-            let same_site: i32 = row.get(7)?;
-            // Firefox stores creationTime and lastAccessed in microseconds since Unix epoch
-            let creation_time: i64 = row.get(8)?;
-            let last_accessed: i64 = row.get(9)?;
-
-            let expires = if expiry == 0 {
-                CookieExpiry::Session
-            } else {
-                // Firefox expiry is already in Unix seconds
-                CookieExpiry::AtUnixSeconds(expiry)
-            };
-
-            Ok(Cookie {
-                domain: host,
-                name,
-                path,
-                value: CookieValue::Plaintext(value),
-                expires,
-                secure: is_secure,
-                http_only: is_httponly,
-                same_site: SameSite::from_firefox(same_site),
-                // Convert Firefox microseconds to seconds
-                created: creation_time / 1_000_000,
-                last_accessed: last_accessed / 1_000_000,
-            })
-        })?;
-
-        let mut cookies = Vec::new();
-        for row in rows {
-            match row {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => warn!("Failed to read Firefox cookie row: {e}"),
-            }
-        }
-
-        debug!(count = cookies.len(), "Read cookies from Firefox store");
-        Ok(cookies)
+        ah_foreign_helper::run_or_inline(
+            crate::FIREFOX_COOKIES_READ_OPERATION,
+            (
+                self.profile_dir.clone(),
+                domains.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(),
+            ),
+            |(profile_dir, domains): (PathBuf, Vec<String>)| {
+                let domains: Vec<&str> = domains.iter().map(String::as_str).collect();
+                Self::new(profile_dir).read_cookies_in_process(&domains)
+            },
+        )
     }
 }
 
@@ -488,6 +443,80 @@ fn resolve_firefox_profile_path(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// [`CookieReader::read_cookies`] run in this process; the trait method sends
+/// it to the foreign-database helper where this process must not parse a
+/// browser's store itself (`ah_foreign_helper`).
+impl FirefoxCookieStore {
+    /// [`CookieReader::read_cookies`] in this process.
+    pub fn read_cookies_in_process(&self, domains: &[&str]) -> Result<Vec<Cookie>, CookieError> {
+        let conn = self.open_readonly()?;
+        let expanded = Self::expand_domains(domains);
+
+        if expanded.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let placeholders: Vec<&str> = expanded.iter().map(|_| "?").collect();
+        let sql = format!(
+            "SELECT host, name, value, path, expiry, \
+                    isSecure, isHttpOnly, sameSite, \
+                    creationTime, lastAccessed \
+             FROM moz_cookies WHERE host IN ({})",
+            placeholders.join(", ")
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> =
+            expanded.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let host: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let value: String = row.get(2)?;
+            let path: String = row.get(3)?;
+            let expiry: i64 = row.get(4)?;
+            let is_secure: bool = row.get(5)?;
+            let is_httponly: bool = row.get(6)?;
+            let same_site: i32 = row.get(7)?;
+            // Firefox stores creationTime and lastAccessed in microseconds since Unix epoch
+            let creation_time: i64 = row.get(8)?;
+            let last_accessed: i64 = row.get(9)?;
+
+            let expires = if expiry == 0 {
+                CookieExpiry::Session
+            } else {
+                // Firefox expiry is already in Unix seconds
+                CookieExpiry::AtUnixSeconds(expiry)
+            };
+
+            Ok(Cookie {
+                domain: host,
+                name,
+                path,
+                value: CookieValue::Plaintext(value),
+                expires,
+                secure: is_secure,
+                http_only: is_httponly,
+                same_site: SameSite::from_firefox(same_site),
+                // Convert Firefox microseconds to seconds
+                created: creation_time / 1_000_000,
+                last_accessed: last_accessed / 1_000_000,
+            })
+        })?;
+
+        let mut cookies = Vec::new();
+        for row in rows {
+            match row {
+                Ok(cookie) => cookies.push(cookie),
+                Err(e) => warn!("Failed to read Firefox cookie row: {e}"),
+            }
+        }
+
+        debug!(count = cookies.len(), "Read cookies from Firefox store");
+        Ok(cookies)
+    }
+}
 
 #[cfg(test)]
 mod tests {

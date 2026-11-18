@@ -283,7 +283,7 @@ test.describe('Inbox Prioritization M5', () => {
 
     // The inline question card is on the Activity tab (a coding session
     // opens on its native terminal).
-    await page.getByRole('tab', { name: 'Activity' }).click();
+    await page.getByRole('tab', { name: 'Rich Text' }).click();
 
     // Negative control: digits typed into the answer field change nothing,
     // and no priority change is sent.

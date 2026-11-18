@@ -13,6 +13,7 @@ use ah_local_db::chat_history::{
     DecryptedChatSession, EncryptedChatHistoryStore, SessionKindFilter, SweepReason,
     format_chat_timestamp, normalize_chat_timestamp, parse_chat_timestamp,
 };
+use ah_local_db::history::ChatSessionStore;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
@@ -1726,9 +1727,7 @@ async fn execute_list(args: ChatHistoryListArgs, mask: bool) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
 
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .context("Failed to open encrypted chat history store")?;
+    let store = open_session_store().await?;
 
     let sessions = store
         .list_sessions_filtered(
@@ -1770,6 +1769,19 @@ async fn execute_list(args: ChatHistoryListArgs, mask: bool) -> Result<()> {
     Ok(())
 }
 
+/// The chat-session store `ah chat-history list`, `search` and `show` read
+/// through: the seam both the SDS8 `daemon.sqlite` and the SDS3
+/// `history.sqlite` implement (`ah_local_db::history::ChatSessionStore`;
+/// `specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of the
+/// history database (SDS2, SDS3)", "The chat-session records"). Until the
+/// cutover it is `daemon.sqlite`'s store, opened as before.
+async fn open_session_store() -> Result<Box<dyn ChatSessionStore>> {
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
+        .await
+        .context("Failed to open encrypted chat history store")?;
+    Ok(Box::new(store))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchHitJson {
@@ -1797,9 +1809,7 @@ async fn execute_search(args: ChatHistorySearchArgs, mask: bool) -> Result<()> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(String::from);
 
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .context("Failed to open encrypted chat history store")?;
+    let store = open_session_store().await?;
 
     let query = ChatSearchQuery {
         query: args.query.clone(),
@@ -1866,9 +1876,7 @@ async fn execute_search(args: ChatHistorySearchArgs, mask: bool) -> Result<()> {
 
 #[allow(clippy::disallowed_methods)]
 async fn execute_show(args: ChatHistoryShowArgs, mask: bool) -> Result<()> {
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .context("Failed to open encrypted chat history store")?;
+    let store = open_session_store().await?;
 
     let mut session = store.get_session(&args.session_id).await?;
     if session.is_none() {
@@ -1975,7 +1983,7 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
         .await
         .context("Failed to open encrypted chat history store")?;
     let fts_snapshot = store.load_fts_snapshot("latest").await.ok().flatten();
-    let storage = store.storage_totals().await?;
+    let storage = ChatSessionStore::storage_totals(&store).await?;
     // Per (provider, account, context): what the store knows of every listed
     // conversation (`specs/Chat-History-Sync-State.md` §7).
     let sync_blocks = store.sync_status().await?;

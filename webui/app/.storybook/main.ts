@@ -31,6 +31,19 @@ const config: StorybookConfig = {
     getAbsolutePath('@storybook/addon-designs'),
   ],
   framework: getAbsolutePath('storybook-solidjs-vite'),
+  // Host names Storybook answers besides localhost, comma-separated
+  // (`AH_STORYBOOK_ALLOWED_HOSTS=arch.home.arpa`): for serving it to another
+  // machine through a forwarder, which keeps the browser's Host header.
+  ...(process.env['AH_STORYBOOK_ALLOWED_HOSTS']
+    ? {
+        core: {
+          allowedHosts: process.env['AH_STORYBOOK_ALLOWED_HOSTS']
+            .split(',')
+            .map(h => h.trim())
+            .filter(Boolean),
+        },
+      }
+    : {}),
   async viteFinal(config: UserConfig) {
     // Mirror the tsconfig "paths" aliases so Storybook's Vite build can resolve
     // imports like `~/services/clock` which map to `./src/*` in the project.

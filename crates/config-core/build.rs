@@ -41,6 +41,12 @@ mod manager;
 #[path = "../ah-config-types/src/milestones.rs"]
 mod milestones;
 
+// `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
+// one declaration: the file needs only `std`, `serde` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/starting_point_definitions.rs"]
+mod starting_point_definitions;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -929,6 +935,15 @@ mod schema {
         pub sandbox_profiles: Option<std::collections::BTreeMap<String, SandboxProfileBody>>,
         #[serde(rename = "execution-profiles")]
         pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
+        // Mirrors `SchemaRoot::starting_points`: the definition tables'
+        // shape; their field-by-field refusals are `ah-named-starting-points`'s.
+        #[serde(default, rename = "starting-points")]
+        pub starting_points: Option<
+            std::collections::BTreeMap<
+                String,
+                super::starting_point_definitions::StartingPointDefinitionBody,
+            >,
+        >,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,

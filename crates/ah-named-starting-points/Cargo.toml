@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-named-starting-points"
+description = "Named starting-point definitions: schema, workspace catalog, resolution to the workspace starting-point descriptor, staleness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ah-cache-algebra = { workspace = true }
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
+ah-project-materializer = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { version = "0.29", default-features = false }
+tempfile = { workspace = true }
