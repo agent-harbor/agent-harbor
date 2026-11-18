@@ -3099,6 +3099,24 @@ After electron-builder, the recipe compares the image's first bytes with the
 runtime for its architecture (`scripts/appimage-toolset.py verify-release`),
 and a mismatch fails the build.
 
+**Into the release.** electron-builder names the x64 AppImage
+`Agent Harbor-<version>.AppImage`, with no architecture, and the arm64 one
+`Agent Harbor-<version>-arm64.AppImage`; the `.deb` and `.rpm` carry
+`amd64`/`arm64` and `x86_64`/`aarch64`. GitHub publishes the AppImage as
+`Agent.Harbor-<version>[-arm64].AppImage`, replacing the space. Each Electron
+Linux release job copies its architecture's packages into its artifact with
+`just collect-electron-artifacts <arch>`
+(`scripts/collect-electron-artifacts.sh`), which takes the AppImage by the
+rule `verify-release` uses (`scripts/appimage-toolset.py release-images`), so
+the image collected is the image checked. It requires exactly one AppImage,
+one `.deb` and one `.rpm` of that architecture in `release/<version>/` and
+copies nothing otherwise, and the release's `verify-electron-linux` job
+requires the three in the x64 artifact before it verifies them. Until
+2026-11-18 the collector matched only AppImage names that carry an
+architecture, so no release up to v0.6.17 carried the x64 AppImage
+([issue](../issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org);
+`tests/collect_electron_artifacts_test.py`).
+
 **Verification.** The flake's `checks` build both runtimes and the toolset.
 For each runtime they check a static PIE with no `PT_INTERP`, no `DT_NEEDED`
 and no `RUNPATH`, the right ELF machine, the magic bytes, the `.appimage`
@@ -3156,6 +3174,7 @@ the post-build check stay, so the runtime keeps a known source.
 | `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
 | `upstream-patches/type2-runtime-*/`                           | The runtime's two fixes, prepared as upstream pull requests (`SERIES.md`)    |
 | `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
+| `scripts/collect-electron-artifacts.sh`                       | Copies one AppImage, `.deb` and `.rpm` of an architecture into the release   |
 | `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |

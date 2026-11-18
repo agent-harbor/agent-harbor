@@ -4775,6 +4775,12 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that collecting the Electron Linux packages takes exactly each
+# architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
+# carries no architecture), and that the release verify job requires them.
+test-collect-electron-artifacts:
+    @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
+
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
 test-release-linux-repo-packages:
