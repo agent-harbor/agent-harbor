@@ -90,6 +90,14 @@ impl PrivateDaemon {
         Self { home, watchdog }
     }
 
+    /// Where the namespace's daemon and commands keep their keys: the
+    /// chat-history master key and the daemon key are injected here
+    /// (`ah_local_db::TEST_INJECTED_KEYS_DIR_ENV`), so no process of the
+    /// namespace reads or creates the host's OS keychain entries.
+    pub fn injected_keys_dir(&self) -> PathBuf {
+        self.home.join("test-keys")
+    }
+
     /// The namespace's root (`AH_HOME`).
     pub fn home(&self) -> &Path {
         &self.home
@@ -118,11 +126,20 @@ impl PrivateDaemon {
         let _ = std::fs::create_dir_all(&sockets);
         let chosen =
             |name: &str| command.get_envs().any(|(key, value)| key == name && value.is_some());
-        let (pinned_database, pinned_bin, pinned_state) = (
+        let (pinned_database, pinned_bin, pinned_state, pinned_keys) = (
             chosen("AH_DAEMON_DB_PATH"),
             chosen("AH_BIN"),
             chosen("XDG_STATE_HOME"),
+            chosen(ah_local_db::TEST_INJECTED_KEYS_DIR_ENV),
         );
+        // Keys come from the namespace, never from the host's OS keychain
+        // (`specs/Encrypted-Chat-History-Database.md` § "Keys in tests").
+        if !pinned_keys {
+            command.env(
+                ah_local_db::TEST_INJECTED_KEYS_DIR_ENV,
+                self.injected_keys_dir(),
+            );
+        }
         if !pinned_database {
             command.env("AH_DAEMON_DB_PATH", self.home.join("daemon.sqlite"));
         }

@@ -1524,8 +1524,7 @@ fn print_dry_run(
         if !ms.deliverables.is_empty() {
             println!("\nDeliverables:");
             for d in &ms.deliverables {
-                let mark = if d.checked { "x" } else { " " };
-                println!("  [{mark}] {}", d.text);
+                println!("  {}", d.checkbox_line());
             }
         }
 
@@ -1730,8 +1729,7 @@ fn build_agent_prompt(ms: &Milestone) -> String {
     if !ms.deliverables.is_empty() {
         prompt.push_str("## Deliverables\n\n");
         for d in &ms.deliverables {
-            let mark = if d.checked { "x" } else { " " };
-            prompt.push_str(&format!("- [{mark}] {}\n", d.text));
+            prompt.push_str(&format!("- {}\n", d.checkbox_line()));
         }
         prompt.push('\n');
     }
@@ -1747,6 +1745,13 @@ fn build_agent_prompt(ms: &Milestone) -> String {
     prompt.push_str(
         "Please implement all deliverables listed above. \
          After implementation, verify that all verification criteria pass.\n",
+    );
+    // Milestones-Files.md "Deliverable Rows": an agent ticks rows it
+    // implemented, and never records that a row was addressed another way.
+    prompt.push_str(
+        "Never add or change an `addressed:` line under a deliverable: only a named \
+         human decides that a row is addressed without being implemented. Leave rows \
+         shown as `[x] (finding)` or `[x] (not-applicable)` as they are.\n",
     );
 
     prompt
@@ -2225,6 +2230,30 @@ mod tests {
         assert!(prompt.contains("Implement parser"));
         assert!(prompt.contains("Add tests"));
         assert!(prompt.contains("test_parser"));
+    }
+
+    /// Milestones-Files.md "Deliverable Rows": a row a named human decided
+    /// was addressed without being implemented reaches the implementing
+    /// agent as such, with the rule that only a human adds that line.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_prompt_marks_rows_addressed_without_being_implemented() {
+        let source = SAMPLE_ORG.replacen(
+            "- [ ] Add tests",
+            "- [x] Add tests\n      addressed: finding (decided 2026-11-17 by Zahary Karadjov) nothing to test",
+            1,
+        );
+        assert_ne!(source, SAMPLE_ORG, "the fixture names the row");
+        let milestones = parse_milestones(&source);
+        let ms = milestones.iter().find(|m| m.id == "M1").unwrap();
+        let prompt = build_agent_prompt(ms);
+        assert!(prompt.contains("- [x] (finding) Add tests\n"), "{prompt}");
+        assert!(!prompt.contains("addressed: finding"), "{prompt}");
+        assert!(prompt.contains("- [ ] Implement parser\n"), "{prompt}");
+        assert!(
+            prompt.contains("Never add or change an `addressed:` line"),
+            "{prompt}"
+        );
     }
 
     #[test]

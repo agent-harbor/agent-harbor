@@ -35,7 +35,7 @@ export interface HomeApi {
   settleConversation(id: string, note?: string): Promise<ConversationSummary>;
   /** `POST /api/v1/manager/conversations/{id}/reopen`. */
   reopenConversation(id: string): Promise<ConversationSummary>;
-  /** `GET /api/v1/initiatives?state=active` (provisional). */
+  /** `GET /api/v1/initiatives`; the server's default is the active ones (a running or planned campaign). */
   listInitiatives(): Promise<Initiative[]>;
   /** `GET /api/v1/sessions`, as tree nodes. */
   listSessions(): Promise<TreeSession[]>;
@@ -52,7 +52,8 @@ export interface HomeServices {
   api: HomeApi;
   /** The reads served by the fixture because the server lacks their route. */
   mocked: () => string[];
-  navigate: (path: string) => void;
+  /** Navigates; `state` rides in the history entry (the full-screen mode's way back). */
+  navigate: (path: string, state?: Record<string, unknown>) => void;
   /** How often the tree and the open conversation are re-read; 0 never. */
   pollMs: number;
   /** Models the Advanced Launch Task dialog offers. */

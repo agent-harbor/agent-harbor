@@ -73,7 +73,12 @@ export function InboxNavigation() {
       if (open() && root && !root.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      // Consumed only when it closed something, so a page-level Escape (the
+      // full-screen dashboard's exit) does not also act on the same press.
+      if (event.key === 'Escape' && open()) {
+        setOpen(false);
+        event.preventDefault();
+      }
     };
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey);

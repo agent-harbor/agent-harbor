@@ -1134,6 +1134,7 @@ impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
 pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<CredentialsConfig> {
     let mut credentials_config = CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         config::base_config_dir(&config.paths),
     )?;
 

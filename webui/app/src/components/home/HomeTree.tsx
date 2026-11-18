@@ -201,6 +201,15 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
         <span class="truncate font-semibold" title={props.node.title}>
           {props.node.title}
         </span>
+        <Show when={props.node.undeliveredAreqs > 0}>
+          <span
+            class="shrink-0 text-[9px] text-muted"
+            title="Approved AREQs of this initiative not shipped yet"
+            data-testid="initiative-undelivered"
+          >
+            {props.node.undeliveredAreqs} undelivered
+          </span>
+        </Show>
         <Badge count={props.node.inbox} label="Sessions waiting on you" />
       </div>
       <div class="space-y-1 pt-1 pr-2 pb-1.5 pl-7">

@@ -1520,6 +1520,25 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // The hosted person credential (APR-AREQ6): a passkey assertion
+            // with user verification confirms the person on a multi-tenant
+            // deployment (`crate::person_passkey`).
+            .route(
+                "/person-passkeys/registration/options",
+                post(crate::person_passkey::registration_options),
+            )
+            .route(
+                "/person-passkeys/registration",
+                post(crate::person_passkey::registration),
+            )
+            .route(
+                "/person-passkeys/assertion/options",
+                post(crate::person_passkey::assertion_options),
+            )
+            .route(
+                "/person-passkeys/assertion",
+                post(crate::person_passkey::assertion),
+            )
             // A prepared compute order (FBAL-AREQ9): an acquisition review's
             // recommendation as an approval request needing spend.approve.
             .route(

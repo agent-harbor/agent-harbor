@@ -84,7 +84,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
   });
   return (
     <aside
-      class="hidden w-80 shrink-0 flex-col border-l border-bdr bg-surface-page lg:flex"
+      class="hidden w-96 shrink-0 flex-col overflow-hidden border-l border-bdr bg-surface-page lg:flex"
       aria-label="Changes"
       data-testid="home-changes-sidebar"
     >
@@ -166,6 +166,18 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <span class="text-[10px] text-muted uppercase">
                 started by the Manager ({vm.conversation()!.origin})
               </span>
+            </Show>
+            <Show when={vm.conversation()?.currentSessionId}>
+              {fork => (
+                <a
+                  class="font-mono text-[10px] text-secondary hover:text-heading"
+                  href={`/tasks/${encodeURIComponent(fork())}`}
+                  title="The fork serving the current turn: its terminal and activity"
+                  data-testid="home-live-fork"
+                >
+                  live: {fork()}
+                </a>
+              )}
             </Show>
             <Show when={vm.conversation()}>
               <Show
