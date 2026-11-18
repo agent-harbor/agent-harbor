@@ -119,6 +119,7 @@ describe('OpenInIdeButton', () => {
     const icon = screen.getByTestId('open-ide-button');
     // No editor stored: the icon names none and nothing in the menu is checked.
     expect(icon.getAttribute('aria-label')).toBe('Open in IDE');
+    expect(icon.querySelector('[data-editor-mark="generic"]')).not.toBeNull();
     const toggle = screen.getByTestId('open-ide-editor-toggle');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     await fireEvent.click(toggle);
@@ -131,7 +132,9 @@ describe('OpenInIdeButton', () => {
     await waitFor(() =>
       expect(client.updateUserPreferences).toHaveBeenCalledWith({ open_ide_preference: 'cursor' }),
     );
-    expect(icon.getAttribute('aria-label')).toBe('Open in IDE (Cursor)');
+    expect(icon.getAttribute('aria-label')).toBe('Open in Cursor');
+    // The stored editor's own mark, not a generic glyph (operator, 2026-11-18).
+    expect(icon.querySelector('[data-editor-mark="cursor"]')).not.toBeNull();
     await fireEvent.click(icon);
     expect(new URL(openExternal.mock.calls[0]![0] as string).searchParams.get('ide')).toBe(
       'cursor',

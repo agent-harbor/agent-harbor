@@ -1,0 +1,76 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * What the left sidebar's ViewModel may reach (specs/WebUI-Testing-
+ * Architecture.md, WTA-AREQ3/4): the workspace tree's reads (conversations,
+ * initiatives, sessions), the history search, the plans the progress popup
+ * draws, and navigation. The home page and the task page give their sidebar
+ * the same services: production builds them in `live-services.ts`, Storybook
+ * and tests in `stand-in.ts`.
+ *
+ * Types only.
+ */
+
+import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+
+import type { HomeApi } from '../../pages/home/services';
+import type { CampaignNode, InitiativeNode, SessionNode } from '../../pages/home/home-tree';
+import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
+import type { SessionListStore } from '../../state/session-list-store';
+import type { ProgressPlan } from './workspace-tree';
+
+/** The tree's reads: `GET /api/v1/manager/conversations`, `/initiatives`, `/sessions`. */
+export type WorkspaceTreeApi = Pick<
+  HomeApi,
+  'listConversations' | 'listInitiatives' | 'listSessions'
+>;
+
+/** A row whose progress pie opens the progress popup. */
+export type ProgressTarget =
+  | { kind: 'session'; session: SessionNode }
+  | { kind: 'campaign'; campaign: CampaignNode }
+  | { kind: 'initiative'; initiative: InitiativeNode };
+
+/** The History group's search (specs/Encrypted-Chat-History-Database.md, the filter language). */
+export interface SidebarHistoryServices {
+  /**
+   * The app-wide history list (coding sessions and chats), read with the
+   * search box's query as `GET /api/v1/chat-history/sessions` parameters
+   * (TDP-AREQ12, TDP-AREQ14): a refused read keeps the last good list.
+   */
+  list: SessionListStore<ChatHistorySessionItemDto>;
+  /** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
+  facets(): Promise<HistoryFacets>;
+}
+
+export interface WorkspaceSidebarServices {
+  tree: WorkspaceTreeApi;
+  history: SidebarHistoryServices;
+  /**
+   * The plan a row's progress pie opens: a session's from
+   * `GET /api/v1/tasks/{id}/milestones`, a campaign's or an initiative's from its
+   * record in the tree.
+   */
+  milestones(target: ProgressTarget): Promise<ProgressPlan>;
+  navigate(path: string): void;
+  /** How often the tree is re-read while the page is on screen; 0 never. */
+  pollMs: number;
+  /** The tree's reads a fixture serves because the server lacks their route. */
+  mocked?: () => string[];
+  /**
+   * The search box's query mirrored in the page URL as `?q=`, so a filtered
+   * history survives a reload, can be bookmarked and follows back/forward
+   * (specs/Encrypted-Chat-History-Database.md, "Filter language and advanced
+   * search in the history sidebar"). Absent: the query lives in the sidebar alone.
+   */
+  urlQuery?: SidebarUrlQuery;
+}
+
+/** The page URL's `?q=`. */
+export interface SidebarUrlQuery {
+  /** The `q` parameter now (`''` when absent); reactive. */
+  read(): string;
+  /** Replaces `q` in the current history entry (`''` removes it). */
+  write(query: string): void;
+}

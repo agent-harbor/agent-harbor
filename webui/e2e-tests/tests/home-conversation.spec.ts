@@ -20,11 +20,11 @@ import { expect, test } from '@playwright/test';
 const HOME = '/home';
 
 test.describe('home: the conversation page', () => {
-  test('opens on a new conversation with the tree, the input and the changes sidebar', async ({
+  test('opens on a new conversation with the left sidebar, the input and the changes sidebar', async ({
     page,
   }) => {
     await page.goto(HOME);
-    const tree = page.getByTestId('home-tree');
+    const tree = page.getByTestId('left-sidebar');
     await expect(tree).toBeVisible();
     await expect(tree.locator('[data-group="conversations"]')).toBeVisible();
     await expect(tree.locator('[data-group="initiatives"]')).toBeVisible();
@@ -36,31 +36,24 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByTestId('home-mock-badge')).toContainText('conversations');
   });
 
-  test('the sidebar full-screen button shows the dashboard at /dashboard and Back returns', async ({
+  test('the sidebar full-width button widens the left sidebar, and Escape narrows it back', async ({
     page,
   }) => {
     await page.goto(HOME);
-    await page.getByTestId('home-sidebar-fullscreen').click();
-    await expect(page).toHaveURL(/\/dashboard$/);
-    await expect(page.getByTestId('home-tree')).toHaveCount(0);
-    await page.goBack();
-    await expect(page).toHaveURL(new RegExp(`${HOME}$`));
-    await expect(page.getByTestId('home-tree')).toBeVisible();
-  });
-
-  test('Escape or the exit button leaves the full-screen dashboard for the page it came from', async ({
-    page,
-  }) => {
-    await page.goto(HOME);
-    await page.getByTestId('home-sidebar-fullscreen').click();
-    await expect(page).toHaveURL(/\/dashboard$/);
+    const shell = page.getByTestId('home-page');
+    await page.getByTestId('left-sidebar-fullscreen').click();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await expect(page.getByTestId('left-sidebar-fullscreen')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
     await page.keyboard.press('Escape');
-    await expect(page).toHaveURL(new RegExp(`${HOME}$`));
-    await page.getByTestId('home-sidebar-fullscreen').click();
-    await page.getByTestId('fullscreen-exit').click();
-    await expect(page.getByTestId('home-tree')).toBeVisible();
-    await page.goto('/');
-    await expect(page.getByTestId('fullscreen-exit')).toHaveCount(0);
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await page.getByTestId('left-sidebar-fullscreen').click();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await page.getByTestId('left-sidebar-fullscreen').click();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await expect(page.getByTestId('left-sidebar')).toBeVisible();
   });
 
   test('the first message starts a Manager conversation and opens it', async ({ page }) => {
@@ -73,7 +66,7 @@ test.describe('home: the conversation page', () => {
     await expect(chat.locator('[data-role="manager"]')).toContainText('Fixture reply', {
       timeout: 10_000,
     });
-    const selected = page.locator('[data-node="conversation"][aria-current="page"]');
+    const selected = page.locator('[data-node="conversation"] [aria-current="page"]');
     await expect(selected).toContainText('Plan the home page demo');
   });
 

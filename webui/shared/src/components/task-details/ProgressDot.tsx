@@ -54,6 +54,32 @@ export interface ProgressDotProps {
   testId?: string;
 }
 
+/** The tone of a session or campaign status (the task page's crumb, the tree's rows). */
+export function progressDotTone(status: string | null | undefined): ProgressDotTone {
+  switch (status) {
+    case 'running':
+    case 'resuming':
+      return 'running';
+    case 'provisioning':
+    case 'starting':
+      return 'starting';
+    case 'paused':
+    case 'pausing':
+    case 'stopping':
+    case 'waiting':
+    case 'paused_by_budget':
+      return 'waiting';
+    case 'failed':
+    case 'stalled':
+      return 'failed';
+    case 'completed':
+    case 'finished':
+      return 'done';
+    default:
+      return 'idle';
+  }
+}
+
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
 /** The SVG path of a pie wedge of `fraction` of a circle of radius `r` centred on (r, r). */
