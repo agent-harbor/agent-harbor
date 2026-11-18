@@ -1129,6 +1129,15 @@ impl Fixture {
             // landed in the run's shared `XDG_CACHE_HOME`, which
             // `scripts/check-real-git-worktrees.sh` fails the run for.
             .env("AH_CACHE_HOME", self.root.path().join("ah-cache"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`), so
+            // a host whose file declares a server does not have this
+            // fixture's `ah` and daemon dial it
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist).
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
             // The daemon logs inside AH_HOME, never in a caller's log override.
             .env_remove("AH_LOG_FILE")
             .env_remove("AH_DETACH_AGENTS")
