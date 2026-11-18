@@ -8,7 +8,7 @@
   :last_updated: 2026-11-18
   :current_milestone: M1
   :manager: @supervision-mgr
-  :executive_summary: Product crate and ledger are ported; the REST first launch (workspace intent, capsule, runtime pin, live identity) is wired and proven, other launch surfaces are not; M1 in progress, M2-M11 planned, 129 of 130 M1 verification entries pass on the tree of 2026-11-15 and the remaining one is the pending proof that a real allocator finds the REST launch's obligation. Fleet execution is planned in the executor table.
+  :executive_summary: Product crate and ledger are ported; the REST first launch (workspace intent, capsule, runtime pin, live identity) is wired and proven, other launch surfaces are not; M1 in progress, M2 completed, M3-M11 planned, 129 of 130 M1 verification entries pass on the tree of 2026-11-15 and the remaining one is the pending proof that a real allocator finds the REST launch's obligation. Fleet execution is planned in the executor table.
   :END:
 
 * Introduction
@@ -1373,7 +1373,7 @@
 
 ** M2: Versioned Recovery Capability Registry and Agent Recipes
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :complexity: large
    :END:
