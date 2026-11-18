@@ -39,3 +39,37 @@ describe('TaskListItem handle line', () => {
     expect(screen.queryByTestId('task-list-item-handle-s2')).toBeNull();
   });
 });
+
+describe('TaskListItem progress', () => {
+  it('draws milestone progress as a pie in the status dot, not as a bar under the label', () => {
+    render(() => (
+      <TaskListItem
+        sessionId="s3"
+        prompt="Ship the plan"
+        status="running"
+        progressPercent={40}
+        progressLabel="2/5 milestones"
+      />
+    ));
+    const dot = screen.getByTestId('task-list-item-status-s3');
+    expect(dot.getAttribute('data-tone')).toBe('running');
+    expect(dot.getAttribute('data-fraction')).toBe('0.4');
+    expect(dot.getAttribute('title')).toBe('Running · 2/5 milestones');
+    // The state and the progress are readable without the colour.
+    expect(dot.getAttribute('role')).toBe('img');
+    expect(dot.getAttribute('aria-label')).toBe('Running · 2/5 milestones');
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
+    // One line: no bar and no label row under the prompt.
+    expect(screen.getByTestId('task-list-item-s3').querySelector('.h-1')).toBeNull();
+    expect(screen.getByTestId('task-list-item-s3').textContent).not.toContain('2/5');
+  });
+
+  it('keeps a plain dot without progress', () => {
+    render(() => <TaskListItem sessionId="s4" prompt="Plain" status="paused" />);
+    const dot = screen.getByTestId('task-list-item-status-s4');
+    expect(dot.getAttribute('data-tone')).toBe('waiting');
+    expect(dot.getAttribute('aria-label')).toBe('Paused');
+    expect(dot.hasAttribute('data-fraction')).toBe(false);
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).toBeNull();
+  });
+});

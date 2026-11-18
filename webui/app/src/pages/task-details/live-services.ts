@@ -14,6 +14,7 @@ import { usePlatform } from '../../contexts/PlatformContext';
 import { isSignInRequired } from '../../lib/chat-history-access';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
+import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import {
   emptyHistoryFacets,
@@ -138,7 +139,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   const params = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { capabilities } = usePlatform();
+  const { capabilities, webSession } = usePlatform();
   return {
     api: apiClient,
     events: subscribeToSession,
@@ -169,6 +170,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       searchParams: () => searchParams as Record<string, string | string[] | undefined>,
       setSearchParams: (next, options) => setSearchParams(next, options),
     },
-    platform: { capabilities },
+    platform: { capabilities, signedInToHub: () => webSession() !== null },
+    workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
   };
 }

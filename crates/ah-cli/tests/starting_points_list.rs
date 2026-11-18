@@ -61,6 +61,8 @@ async fn test_cli_starting_points_list_empty() {
 
     // --- text output ---
     let args = ListArgs {
+        workspace: None,
+        rest: Default::default(),
         repo: None,
         json: false,
     };
@@ -124,6 +126,8 @@ async fn test_cli_starting_points_list_json() {
 
     // Verify the command runs without error.
     let args = ListArgs {
+        workspace: None,
+        rest: Default::default(),
         repo: None,
         json: true,
     };
@@ -304,6 +308,8 @@ async fn test_cli_starting_points_list_filter_repo() {
 
     // ---- Filter by repo-a — should return 2 ----
     let args_a = ListArgs {
+        workspace: None,
+        rest: Default::default(),
         repo: Some(repo_a.to_string()),
         json: false,
     };
@@ -322,6 +328,8 @@ async fn test_cli_starting_points_list_filter_repo() {
 
     // ---- Filter by repo-b — should return 1 ----
     let args_b = ListArgs {
+        workspace: None,
+        rest: Default::default(),
         repo: Some(repo_b.to_string()),
         json: true,
     };
@@ -337,6 +345,8 @@ async fn test_cli_starting_points_list_filter_repo() {
 
     // ---- No filter — should return all 3 ----
     let args_all = ListArgs {
+        workspace: None,
+        rest: Default::default(),
         repo: None,
         json: false,
     };
@@ -444,12 +454,16 @@ async fn test_cli_starting_points_show() {
 
     // --- Verify run_with_db succeeds for both text and JSON modes ---
     let show_text = ShowArgs {
+        workspace: None,
+        rest: Default::default(),
         id: "sp-show-test".to_string(),
         json: false,
     };
     show_text.run_with_db(&db).await.unwrap();
 
     let show_json = ShowArgs {
+        workspace: None,
+        rest: Default::default(),
         id: "sp-show-test".to_string(),
         json: true,
     };
@@ -467,6 +481,8 @@ async fn test_cli_starting_points_show_not_found() {
     let db = Database::open_in_memory().await.unwrap();
 
     let args = ShowArgs {
+        workspace: None,
+        rest: Default::default(),
         id: "nonexistent-id".to_string(),
         json: false,
     };

@@ -202,9 +202,11 @@ name = "agent-browser-profiles-utils"
 version = "0.6.17"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
+ "serde",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -929,6 +931,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
@@ -1081,6 +1084,7 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
+ "cc",
  "libc",
  "serde",
  "serde_json",
@@ -1090,6 +1094,22 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -1242,6 +1262,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
@@ -1349,6 +1370,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
  "ah-process-output",
@@ -1387,6 +1409,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1422,6 +1445,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
@@ -1445,6 +1469,7 @@ dependencies = [
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-native-root",
  "ah-notification-routing",
  "ah-org-context",
@@ -1488,6 +1513,7 @@ dependencies = [
  "ah-static-inject",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -2532,6 +2558,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-foreign-helper"
+version = "0.6.17"
+dependencies = [
+ "ah-foreign-sqlite",
+ "ah-process-output",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
@@ -2647,6 +2686,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-execution-profiles",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
@@ -3315,6 +3355,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-named-starting-points"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-process-output",
+ "ah-project-materializer",
+ "hex",
+ "jsonschema 0.29.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-native-root"
 version = "0.6.17"
 dependencies = [
@@ -3976,6 +4032,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",
@@ -4001,6 +4058,7 @@ dependencies = [
  "ah-executor-control-proto",
  "ah-extensions",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -4015,6 +4073,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-migrate",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-org-context",
  "ah-otel",
@@ -4409,6 +4468,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
@@ -4785,6 +4845,7 @@ dependencies = [
  "ah-server",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
@@ -6933,6 +6994,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-process-output",
  "cbc",

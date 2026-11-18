@@ -85,8 +85,9 @@ pub struct ResumeContext {
     /// The session's agent type, resolved from its persisted agent software.
     pub agent_type: AgentType,
     /// The agent name (`AgentExecutor::name`) used to resolve the executor for
-    /// `import_session`. `None` when no matching executor is available (e.g. a
-    /// pure test double), in which case the `import_session` step is skipped.
+    /// `import_session`. `None` for an agent with no executor at all (e.g. a
+    /// pure test double), in which case the `import_session` step is skipped;
+    /// a name the executor factory does not resolve refuses the resume.
     pub agent_name: Option<String>,
     /// Absolute path to the session's workspace (the filesystem the fork
     /// snapshot is branched from).
@@ -769,8 +770,12 @@ pub struct ProductionResumeMachinery {
     )>,
     /// Factory that resolves an [`AgentExecutor`] by name for `import_session`.
     /// Defaults to [`ah_agents::agent_by_name`] in production; tests can inject
-    /// a factory (or a no-op to skip the archive round-trip).
+    /// a factory. A name it does not resolve refuses the resume.
     executor_for: ExecutorFactory,
+    /// Whether the `import_session` step runs. Always in production;
+    /// [`Self::without_import_session`] turns it off for tests that skip the
+    /// archive round-trip.
+    import_session: bool,
 }
 
 impl ProductionResumeMachinery {
@@ -788,6 +793,7 @@ impl ProductionResumeMachinery {
             zfs_store_override: None,
             extra_writers: Vec::new(),
             executor_for: Arc::new(ah_agents::agent_by_name),
+            import_session: true,
         }
     }
 
@@ -827,9 +833,18 @@ impl ProductionResumeMachinery {
     }
 
     /// Override the executor factory used for the `import_session` step. Tests
-    /// use this to inject a specific [`AgentExecutor`] (or a no-op factory).
+    /// use this to inject a specific [`AgentExecutor`]; a name the factory
+    /// does not resolve refuses the resume.
     pub fn with_executor_factory(mut self, factory: ExecutorFactory) -> Self {
         self.executor_for = factory;
+        self
+    }
+
+    /// Skip the `import_session` step (the archive round-trip of the
+    /// regenerated native session). For tests whose agent adapter would reach
+    /// outside the test's directories; production always imports.
+    pub fn without_import_session(mut self) -> Self {
+        self.import_session = false;
         self
     }
 
@@ -1093,13 +1108,24 @@ impl ProductionResumeMachinery {
         //    home, so the fresh process boots with the original's native
         //    session. This genuinely exercises the per-agent
         //    import_session path (archive round-trip; no agent binary required).
-        if let Some(name) = ctx.agent_name.as_deref() {
-            if let Some(executor) = (self.executor_for)(name) {
-                if let Err(error) = import_native_session(executor.as_ref(), &forked).await {
-                    return Err(RunningAgentError::Transport(format!(
-                        "{error}; durable workspace retained for exact retry"
-                    )));
-                }
+        //    A named agent with no adapter is refused, never skipped: the
+        //    process would boot without the session it is meant to continue
+        //    (M2 P9b). Only an agent with a session writer gets this far (the
+        //    fork above refuses any other), and each production writer's
+        //    agent resolves in `ah_agents::agent_by_name` under that crate's
+        //    default features, so a miss is a build without the agent's
+        //    feature or a name that drifted from that map.
+        if let Some(name) = ctx.agent_name.as_deref().filter(|_| self.import_session) {
+            let Some(executor) = (self.executor_for)(name) else {
+                return Err(RunningAgentError::Transport(format!(
+                    "no agent adapter is named {name:?}, so the regenerated native session \
+                     cannot be imported; durable workspace retained for exact retry"
+                )));
+            };
+            if let Err(error) = import_native_session(executor.as_ref(), &forked).await {
+                return Err(RunningAgentError::Transport(format!(
+                    "{error}; durable workspace retained for exact retry"
+                )));
             }
         }
 

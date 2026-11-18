@@ -32,6 +32,10 @@ chrono = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# Optional: only pulled in when the `test-support` feature is enabled, so the
+# reusable local-sshd fixture can create temp dirs at runtime.
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
 tracing = { workspace = true }
@@ -43,10 +47,6 @@ uuid = { workspace = true }
 # external `which(1)` made the answer depend on a binary Windows does not ship
 # and minimal Nix shells often omit; see `sshpass_available` in src/ssh.rs.
 which = { workspace = true }
-
-# Optional: only pulled in when the `test-support` feature is enabled, so the
-# reusable local-sshd fixture can create temp dirs at runtime.
-tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest = { workspace = true }

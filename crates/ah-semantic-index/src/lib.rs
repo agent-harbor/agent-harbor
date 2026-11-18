@@ -72,7 +72,7 @@ pub enum MatchType {
 }
 
 /// Options for querying the index.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryOptions {
     /// Filter by document types.
     pub doc_types: Option<Vec<DocType>>,
@@ -87,7 +87,7 @@ pub struct QueryOptions {
 }
 
 /// Search mode controlling which scoring mechanisms are used.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchMode {
     /// BM25 keyword search only.
     Keyword,
@@ -148,4 +148,71 @@ pub trait SemanticIndex: Send + Sync {
 /// Open or create a SQLite-backed semantic index at the given path.
 pub async fn open(db_path: &Path) -> Result<SqliteSemanticIndex> {
     SqliteSemanticIndex::open(db_path).await
+}
+
+/// The `ah foreign-helper` operation of [`query_index`].
+pub const SEMANTIC_INDEX_QUERY_OPERATION: &str = "semantic-index-query";
+
+/// A read of a workspace's semantic index: the query to run, if any, and the
+/// document count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexQueryRequest {
+    /// The index database (`<workspace>/.ah/semantic-index.db`).
+    pub db_path: std::path::PathBuf,
+    /// The text to search for; `None` only counts the documents.
+    pub query: Option<String>,
+    /// The query options.
+    pub options: QueryOptions,
+}
+
+/// What [`query_index`] answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexQueryAnswer {
+    /// The ranked hits (empty when the request had no query).
+    pub results: Vec<RankedResult>,
+    /// The number of indexed documents.
+    pub document_count: usize,
+}
+
+/// Read a workspace's semantic index.
+///
+/// The index lives in a workspace an agent can write, so its content is not
+/// Agent Harbor's: in a process that must not parse such a file (the daemon,
+/// SDS3) the read runs in the foreign-database helper
+/// ([`SEMANTIC_INDEX_QUERY_OPERATION`], `ah_foreign_helper`).
+///
+/// # Errors
+///
+/// The index cannot be opened or read, or the helper fails; as a message.
+pub async fn query_index(
+    request: IndexQueryRequest,
+) -> std::result::Result<IndexQueryAnswer, String> {
+    use ah_foreign_helper::{Route, route, run_in_helper};
+    match route(SEMANTIC_INDEX_QUERY_OPERATION).map_err(|e| e.to_string())? {
+        Route::Helper(helper) => tokio::task::spawn_blocking(move || {
+            run_in_helper::<_, IndexQueryAnswer>(helper, SEMANTIC_INDEX_QUERY_OPERATION, &request)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("the semantic index read did not complete: {e}"))?,
+        Route::InProcess => query_index_in_process(request).await.map_err(|e| e.to_string()),
+    }
+}
+
+/// [`query_index`] in this process: what the helper runs.
+///
+/// # Errors
+///
+/// The index cannot be opened or read.
+pub async fn query_index_in_process(request: IndexQueryRequest) -> Result<IndexQueryAnswer> {
+    let index = SqliteSemanticIndex::open(&request.db_path).await?;
+    let results = match &request.query {
+        Some(text) => index.query(text, &request.options).await?,
+        None => Vec::new(),
+    };
+    let document_count = index.document_count().await?;
+    Ok(IndexQueryAnswer {
+        results,
+        document_count,
+    })
 }

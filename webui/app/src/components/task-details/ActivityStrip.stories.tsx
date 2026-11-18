@@ -4,7 +4,8 @@
  *
  * Storybook stories for the activity strip (TDP-AREQ7): the thin bar along the
  * bottom edge of the task header. Hover it, or focus it and use the arrow keys,
- * to see the popup. The clock is pinned so the relative times do not drift.
+ * to see the popup; click a dot to jump to it, right-click the ringed dot (a
+ * branch point) for Create Branch. The clock is pinned so the relative times do not drift.
  */
 
 import { createSignal } from 'solid-js';
@@ -59,14 +60,14 @@ const base = {
 function Framed(props: ActivityStripProps) {
   const [last, setLast] = createSignal('Nothing followed yet.');
   return (
-    <div class="w-[56rem] bg-surface-page px-3 pb-2 pt-24">
-      <div class="border-b border-bdr text-xs text-muted">task header</div>
+    <div class="w-[56rem] bg-surface-page pb-48">
+      <div class="flex h-10 items-center bg-surface-card px-3 text-xs text-muted">task top bar</div>
       <ActivityStrip
         {...props}
         onLink={(link, e) => setLast(`Followed “${link.label}” of “${e.label}”`)}
         onCreateBranch={e => setLast(`Create Branch from “${e.label}”`)}
       />
-      <p class="mt-2 text-xs text-muted" data-testid="story-last-action">
+      <p class="mt-3 px-3 text-xs text-muted" data-testid="story-last-action">
         {last()}
       </p>
     </div>
@@ -79,6 +80,29 @@ export default {
 } satisfies Meta<typeof Framed>;
 
 type Story = StoryObj<typeof Framed>;
+
+/** A finished session with a few events and no idle time. */
+export const Default: Story = { args: base };
+
+/** Idle stretches between the active ones. */
+export const IdleSpans: Story = {
+  args: {
+    ...base,
+    idleSpans: [
+      span(20, 34, 'waiting for your answer'),
+      span(60, 68, 'waiting for your next prompt'),
+    ],
+  },
+};
+
+/** The operator is viewing the branch point (click-to-seek): the bright marker with a knob. */
+export const Viewing: Story = {
+  args: {
+    ...base,
+    idleSpans: [span(20, 34, 'waiting for your answer')],
+    viewingMs: START + 52 * MIN,
+  },
+};
 
 export const MostlyIdle: Story = {
   args: {
@@ -108,5 +132,6 @@ export const Running: Story = {
     events: events.slice(0, 5),
     idleSpans: [span(36, 55, 'waiting for your answer'), span(100, 130, 'waiting for your answer')],
     viewingMs: START + 52 * MIN,
+    live: true,
   },
 };

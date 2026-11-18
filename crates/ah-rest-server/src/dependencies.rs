@@ -119,12 +119,15 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
 /// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
+/// and given a new counter or disabled by the person-passkey routes; nothing
+/// deletes one (no DELETE, no sequence).
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
 /// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -158,6 +161,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
+    ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
@@ -5558,6 +5562,19 @@ impl DefaultServerDependencies {
                         as crate::payment_methods::SharedPaymentMethods,
                 )
             });
+        }
+        // The facts the credential status reads (operator decision R): the
+        // same vault, read through a cache, unless the configuration names a
+        // reader.
+        if config.service_credential_facts.is_none() {
+            config.service_credential_facts =
+                config.credential_registry.as_ref().and_then(|registry| {
+                    let dir = registry.storage_dir().ok()?;
+                    Some(Arc::new(
+                        crate::service_credential_status::VaultServiceCredentialFacts::from_environment(dir),
+                    )
+                        as crate::service_credential_status::SharedServiceCredentialFacts)
+                });
         }
         let state = AppState {
             db,

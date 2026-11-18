@@ -2058,7 +2058,7 @@ the built-in of the same name.
    adjusting journal entry, a CMS blog post, or a DocuSign MSA redline) render
    rich domain-specific diff cards showing the exact API parameters, the
    requesting agent session, the required authority badge (`spend.approve`,
-   `publication.approve`, `legal.approve`), the remaining role spend envelope,
+   `publication.approve`, `legal.approve`), the role spend envelope,
    and **Approve & Execute** / **Reject with Feedback** actions.
 
 ✓ Read-only parts of both, built in M6 (agent-proposed, pending human
@@ -2092,12 +2092,49 @@ notified level), escalations, the decision, and the execution state with its
 receipt. A server that answers `404` (a multi-tenant server) is reported as
 serving no proposals.
 
-Not built, because open operator decisions govern them: the vault credential
-health badge and the "remaining role spend envelope" (decision R: no endpoint
-reports credential status, and no ledger holds a remaining envelope), the
-**Configure Credentials** wizard (decisions H and F), and any way to decide a
-proposal from the WebUI, including the **Approve & Execute** / **Reject with
-Feedback** actions (decision Q).
+✓ The vault credential health badge and the role spend envelope, built in M6
+by operator decision R (approved 2026-11-15: options (a) and (x); this
+wording agent-proposed, pending human approval):
+
+- Each connector card asks `GET /api/v1/extensions/{name}/credential-status`
+  ([REST: Extensions](REST-Service/API.md#extensions)) and computes its badge
+  from the answer, first rule that applies:
+  1. the Extension declares no credentials: no badge (nothing to set up);
+  2. the vault is `locked` or `unreadable`, or the request fails: no badge,
+     and the card says the credential status is unavailable and why;
+  3. a declared credential is `missing` or `ambiguous` (several vault
+     entries share its name, which a launch refuses), or a connector's
+     sealed credential has no intersected host (the broker would release it
+     nowhere): **Needs Setup**;
+  4. a sealed OAuth credential's access token has `expired`: **Token
+     Expired**. A stored refresh token does not change this: until the
+     brokered launch path exists (M7c, M7d), a launch injects the sealed
+     access token as it is and nothing refreshes it
+     ([Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not));
+  5. otherwise **Connected**.
+
+  A server that answers `404` (multi-tenant, or one with no device vault) is
+  shown as not reporting credential status, with no badge. The card lists
+  each declared credential with its state, its OAuth expiry and its
+  intersected hosts; nothing on it is a secret, because the endpoint returns
+  none.
+
+- "The role spend envelope" (formerly "the remaining role spend envelope"):
+  [Organizational-Context.md](Organizational-Context.md) keeps the envelope a
+  per-request ceiling with no cumulative ledger, so there is no remaining
+  balance to show. A proposal card shows what the `Proposal` contract
+  carries about it: for a proposal with an amount, each route level's role
+  and whether that role's per-request `[spend]` envelope covers the amount
+  (`routing.levels[].role_covers`), beside the people who cover it
+  (`covering`); for a proposal with no amount, that no spend envelope
+  applies; for an `unrestricted` route (a workspace with no `[org]`), that no
+  envelopes are configured. The contract carries whether an envelope covers
+  the amount, not the envelope's figure, so no dollar ceiling is shown.
+
+Not built, because open operator decisions govern them: the **Configure
+Credentials** wizard (decisions H and F), and any way to decide a proposal from
+the WebUI, including the **Approve & Execute** / **Reject with Feedback**
+actions (decision Q).
 
 ## Cross-References
 
@@ -2132,6 +2169,7 @@ and M6, and the department presets; the triggers are later):
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
+- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 - Where a connector's server is found (decision S): `resolve_connector_server` in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs), called by the gateway (`load_connector`, `connector_server_program` in `gateway.rs`) with the origin `LayeredExtensionStore::resolve` reports ([`crates/ah-extensions/src/builtin.rs`](../crates/ah-extensions/src/builtin.rs)). Shipping it beside `ah`: the `ah` derivations and `ah-mcp-connector-portable` in [`nix/packages.nix`](../nix/packages.nix), [`nix/macos-app.nix`](../nix/macos-app.nix), the stagers and packagers under [`scripts/`](../scripts/), the nfpm and Homebrew manifests under [`packaging/`](../packaging/) and [`electron-app/electron-builder.yml`](../electron-app/electron-builder.yml); the production-build check in [`scripts/verify-package-completeness.sh`](../scripts/verify-package-completeness.sh)
 
@@ -2171,4 +2209,5 @@ and M6, and the department presets; the triggers are later):
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy and access mode, the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
-- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts and tiers, and renders held proposals read-only (parameters, authority, route, decision, receipt) with no decision control
+- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control

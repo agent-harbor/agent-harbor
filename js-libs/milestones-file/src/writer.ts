@@ -535,11 +535,16 @@ function formatMilestone(milestone: Milestone): string[] {
 }
 
 /**
- * Formats a deliverable as a checkbox item.
+ * Formats a deliverable as a checkbox item, with its `addressed:` line, when
+ * it has one, as a continuation line indented under the row
+ * (ah-lib/specs/Milestones-Files.md "Deliverable Rows").
  */
 function formatDeliverable(deliverable: Deliverable): string {
   const checkbox = deliverable.completed ? '[x]' : '[ ]';
-  return `    - ${checkbox} ${deliverable.description}`;
+  const row = `    - ${checkbox} ${deliverable.description}`;
+  return deliverable.addressed === undefined
+    ? row
+    : `${row}\n      addressed: ${deliverable.addressed}`;
 }
 
 /**

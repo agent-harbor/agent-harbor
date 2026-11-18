@@ -130,7 +130,14 @@ fn verify_capability_model_reports_gui_agent_facets() {
         "the GUI is driven through agentapi, not ACP"
     );
     assert!(!gui.has_session_watcher());
-    assert!(!gui.has_session_writer());
+    // No session writer: the recovery capability registry has no AHR import
+    // for it, and no production writer is registered for its agent type.
+    assert!(ah_recovery_capability::registry().seeded_resume(gui).is_err());
+    assert!(
+        !ah_agents::session_writer_registry::has_production_session_writer(
+            &ah_core::AgentType::for_software(gui)
+        )
+    );
 
     // Extras: MCP is hostable, skills are not — reported rather than silently
     // dropped, per the Extras honest-unsupported convention.

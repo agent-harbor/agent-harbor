@@ -500,13 +500,9 @@ pub enum BadgeIngestOutcome {
     /// The session belongs to no badge: it has no row or task, or (on a
     /// multi-tenant deployment) its task records no creator.
     NoOwner,
-    /// The session's organization opted out of badges: the ingest records
-    /// nothing of it (§2 "Ledger timing"; whether it should record it under
-    /// the opted-out organization, as it does for a hidden one, is pending
-    /// with the operator, badge milestone M3 Spec Changes).
-    OptedOutOrganization,
-    /// The observations were recorded in the owner's ledger and the owner's
-    /// materialized rollup dropped.
+    /// The observations were recorded in the owner's ledger, under the
+    /// session's organization whether or not it feeds the badge, and the
+    /// owner's materialized rollup dropped.
     Recorded {
         /// Commit observations recorded.
         commits: usize,
@@ -525,9 +521,10 @@ pub enum BadgeIngestOutcome {
 /// The session's owner is the creator of its task, or on a single-user
 /// installation the local owner for a task without one (§ "Who the user
 /// is"), exactly as [`user_badge_rollup`] finds the owner's sessions. A
-/// session of an organization that opted out of badges records nothing; one
-/// of an organization the owner hid is recorded under it, and the rollup
-/// leaves those rows out until the owner shows it again.
+/// session of an organization that does not feed the badge, because it
+/// opted out of badges or the owner hid it, is recorded under that
+/// organization, and the rollup leaves those rows out until the
+/// organization opts back in or the owner shows it again.
 ///
 /// Every write is idempotent (§2, Commit and Request ledger rules), so a
 /// retransmitted batch or the whole recording replayed at `/finalize`
@@ -563,15 +560,14 @@ pub async fn record_session_attribution(
     let user_id = owner.user_id.as_str();
     let config = TelemetryBadgeConfigStore::new(ingest.badge_pool).get(user_id).await?.config;
     let opted_out = BadgeOrgSettingsStore::new(ingest.badge_pool).opted_out_org_ids().await?;
-    if opted_out.contains(&ownership.org_id) {
-        return Ok(BadgeIngestOutcome::OptedOutOrganization);
-    }
-    // A session of an organization the owner hid is recorded under that
-    // organization: the rollup leaves its rows out while it stays hidden and
-    // counts them once the owner shows it again. Its uploaded frames are not
-    // in the stored session events the materialization replays, so skipping
-    // them here would lose them for good. The observer takes no row over
-    // from another organization (`BadgeObserver`).
+    // A session of an organization that opted out of badges, or that the
+    // owner hid, is recorded under that organization: the rollup leaves its
+    // rows out while the organization is excluded and counts them once it
+    // opts back in or is shown again (§ "Badge Scope Across Organizations").
+    // Its uploaded frames are not in the stored session events the
+    // materialization replays, so skipping them here would lose them for
+    // good. The observer takes no row over from another organization
+    // (`BadgeObserver`).
     let exclusions = org_exclusions(&opted_out, &config);
     let observer = BadgeObserver {
         user_id,

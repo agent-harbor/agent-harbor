@@ -113,6 +113,9 @@ fn probe_runnable_version(binary: &Path, timeout: std::time::Duration) -> Option
     use ah_proc_contain::bounded_output::{BoundedOutputError, output_within};
 
     let mut command = std::process::Command::new(binary);
+    // Run while a server builds its agent catalog, the probe is the server's
+    // child: it gets none of the server's secrets (`crate::server_secrets`).
+    crate::server_secrets::scrub_std(&mut command);
     command.arg("--version");
     match output_within(command, timeout) {
         Err(BoundedOutputError::TimedOut(limit)) => {
@@ -285,6 +288,40 @@ mod tests {
     fn write_script(path: &Path, body: &str) {
         std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write stand-in");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// The catalog's `--version` probe is a real child that reports its
+    /// environment: none of the server's secrets planted here reaches it, a
+    /// name that is not one does.
+    #[serial_test::serial(env)]
+    #[test]
+    fn a_version_probe_inherits_no_server_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("env.txt");
+        let binary = dir.path().join("claude");
+        write_script(
+            &binary,
+            &format!("env > '{}'\necho '2.1.0 (Claude Code)'\n", report.display()),
+        );
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let version = probe_runnable_version(&binary, Duration::from_secs(30));
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        assert!(version.is_some(), "vacuity: the probe ran");
+        let seen = std::fs::read_to_string(&report).expect("the probe reported");
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
     }
 
     /// A binary whose `--version` never answers is listed with an unknown

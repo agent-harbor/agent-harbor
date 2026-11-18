@@ -5,7 +5,6 @@ use crate::{
     BrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey, BrowserSurveyEntry,
     CookieStoreScheme, DetectError, ImportBlocker, ImportCapability, LinuxKeyringBackend,
 };
-use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use glob::glob;
 use rookie::config::{Browser as RookieBrowserConfig, get_browser_config};
 use std::borrow::Cow;
@@ -508,21 +507,10 @@ fn classify_chromium_store(
     // profile (a plain read-only open of a WAL-mode store would create its
     // missing `-wal`/`-shm` files and write the WAL index into an existing
     // `-shm`, <https://www.sqlite.org/wal.html#readonly>).
-    let conn = open_foreign_sqlite(
-        cookie_db_path,
-        ForeignOpenOptions::new().without_side_files(),
-    )?;
-    let mut stmt = conn.prepare(
-        "SELECT encrypted_value FROM cookies WHERE length(encrypted_value) > 0 LIMIT 32",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut saw_v11 = false;
-    while let Some(row) = rows.next()? {
-        let encrypted: Vec<u8> = row.get(0)?;
-        if encrypted.starts_with(b"v11") {
-            saw_v11 = true;
-        }
-    }
+    // In a process that must not parse a foreign file (the daemon, SDS3) the
+    // read runs in the foreign-database helper; the keyring probe below does
+    // not parse the store and stays here.
+    let saw_v11 = crate::chromium_store_uses_v11(cookie_db_path)?;
 
     if saw_v11 {
         match keyring_probe.probe(browser_id, crypt_name) {

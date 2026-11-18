@@ -172,6 +172,29 @@ pub fn layered_manager_acp_command(provenance: &Provenance) -> Result<Option<Str
         .map(|(_, ManagerAcpCommand(command))| command))
 }
 
+/// The agent UI style the Manager's sessions follow: `task.agent-ui-style`
+/// (alias `output-flavor`) as the layers resolved it, the key that picks ACP
+/// or the native TUI for every session (`specs/Configuration.md`;
+/// `specs/Manager-Agent.md` § Mechanism selection follows the session UI
+/// style). `native` when no layer sets it; a value that is not a style is an
+/// error naming the key.
+pub fn layered_agent_ui_style(
+    resolved: &serde_json::Value,
+) -> Result<ah_domain_types::AgentUiStyle> {
+    let value = ["/task/agent-ui-style", "/task/output-flavor"]
+        .iter()
+        .find_map(|pointer| resolved.pointer(pointer));
+    match value {
+        None => Ok(ah_domain_types::AgentUiStyle::Native),
+        Some(serde_json::Value::String(style)) => style
+            .parse()
+            .map_err(|error: String| anyhow::anyhow!("task.agent-ui-style: {error}")),
+        Some(other) => Err(anyhow::anyhow!(
+            "task.agent-ui-style: expected native or ah, found {other}"
+        )),
+    }
+}
+
 /// The two keys as the precedence chain resolved them, before the defaults.
 ///
 /// `flag_agent` and `flag_model` are `--manager-agent` and `--manager-model`
@@ -560,6 +583,33 @@ mod tests {
             let error = acp_command(dir, user, env).expect_err("refused");
             let message = format!("{error:#}");
             assert!(message.contains(layer), "{message}");
+        }
+    }
+
+    /// The UI style is read from `[task] agent-ui-style`, or its alias
+    /// `output-flavor`; unset it is native, and a value that is not a style
+    /// is refused naming the key.
+    ///
+    /// @spec specs/Manager-Agent.md#mechanism-selection-follows-the-session-ui-style
+    #[test]
+    fn test_the_agent_ui_style_is_read_from_the_task_section() {
+        use ah_domain_types::AgentUiStyle;
+        let style = |json: serde_json::Value| layered_agent_ui_style(&json);
+        assert_eq!(style(serde_json::json!({})).unwrap(), AgentUiStyle::Native);
+        assert_eq!(
+            style(serde_json::json!({"task": {"agent-ui-style": "ah"}})).unwrap(),
+            AgentUiStyle::Ah
+        );
+        assert_eq!(
+            style(serde_json::json!({"task": {"output-flavor": "agent-harbor"}})).unwrap(),
+            AgentUiStyle::Ah
+        );
+        for bad in [serde_json::json!("tui"), serde_json::json!(3)] {
+            let error = style(serde_json::json!({"task": {"agent-ui-style": bad}})).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("task.agent-ui-style"),
+                "{error:#}"
+            );
         }
     }
 

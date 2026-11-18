@@ -46,6 +46,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::rest_cli::{RestTargetArgs, print_json};
+use ah_rest_api_contract::{
+    NamedStartingPoint, NamedStartingPointList, NamedStartingPointResolution,
+};
 
 /// Resolve a local repository path into the canonical `repo_url` key used to
 /// store and look up starting points, and to identify the repository in
@@ -147,10 +150,15 @@ pub struct StartingPointsArgs {
 /// Available starting-point subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum StartingPointsCommands {
-    /// List cached starting points
+    /// List cached starting points, or with `--workspace` the named
+    /// starting-point definitions of an enrolled workspace
     List(ListArgs),
-    /// Show detailed information about a specific starting point
+    /// Show detailed information about a specific starting point, or with
+    /// `--workspace` a named starting-point definition
     Show(ShowArgs),
+    /// Resolve a named starting-point definition to its workspace
+    /// starting-point descriptor and cache key
+    Resolve(ResolveArgs),
     /// Create a new starting point from a local git repository
     Create(CreateArgs),
     /// Delete a starting point and reclaim disk space
@@ -167,8 +175,17 @@ pub enum StartingPointsCommands {
 #[derive(Debug, Clone, Args)]
 pub struct ListArgs {
     /// Filter by repository URL (exact match)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "workspace")]
     pub repo: Option<String>,
+
+    /// List the named starting-point definitions of this enrolled workspace
+    /// (`ws_<ULID>`) through the REST server, instead of cached starting
+    /// points
+    #[arg(long, value_name = "WS")]
+    pub workspace: Option<String>,
+
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
 
     /// Output in JSON format
     #[arg(long)]
@@ -178,12 +195,155 @@ pub struct ListArgs {
 /// Arguments for `ah starting-points show`.
 #[derive(Debug, Clone, Args)]
 pub struct ShowArgs {
-    /// Starting point ID to display
+    /// Starting point ID to display (with `--workspace`: the definition's
+    /// name)
     pub id: String,
+
+    /// Show the named starting-point definition `ID` of this enrolled
+    /// workspace (`ws_<ULID>`) through the REST server
+    #[arg(long, value_name = "WS")]
+    pub workspace: Option<String>,
+
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
 
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `ah starting-points resolve`.
+///
+/// Resolves a named starting-point definition of an enrolled workspace to
+/// its workspace starting-point descriptor and cache key, through the REST
+/// server (`specs/Named-Starting-Points.md` § "Definition" → "Command line and
+/// REST"). The server plans from the snapshot it recorded for the enrolled
+/// commit and never fetches.
+#[derive(Debug, Clone, Args)]
+pub struct ResolveArgs {
+    /// The definition's name
+    pub name: String,
+
+    /// The workspace (`ws_<ULID>`) whose definition it is
+    #[arg(long, value_name = "WS")]
+    pub workspace: String,
+
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The REST path of a workspace's named starting points.
+fn named_starting_points_path(workspace: &str) -> Result<String> {
+    // The identity is checked here so that it cannot add path segments.
+    if !ah_named_starting_points::definition::valid_workspace_id(workspace) {
+        anyhow::bail!("{workspace:?} is not a workspace identity (ws_<ULID>)");
+    }
+    Ok(format!("/api/v1/workspaces/{workspace}/starting-points"))
+}
+
+/// The REST path of one named starting point.
+fn named_starting_point_path(workspace: &str, name: &str) -> Result<String> {
+    if !ah_named_starting_points::definition::valid_id(name) {
+        anyhow::bail!("{name:?} is not a starting-point name");
+    }
+    Ok(format!("{}/{name}", named_starting_points_path(workspace)?))
+}
+
+fn print_named_starting_point_text(entry: &NamedStartingPoint) {
+    let state = if entry.valid { "valid" } else { "refused" };
+    println!("{} ({state}; from {})", entry.name, entry.origin_scope);
+    if let Some(source) = &entry.origin_source {
+        println!("  source: {source}");
+    }
+    for refusal in &entry.refusals {
+        println!(
+            "  refused: {}: {} ({})",
+            refusal.field, refusal.message, refusal.reason
+        );
+    }
+}
+
+async fn list_named(
+    workspace: &str,
+    rest: &RestTargetArgs,
+    json: bool,
+    config: &Config,
+) -> Result<()> {
+    let target = rest.client_or_observe_local_daemon(config).await?;
+    let list: NamedStartingPointList =
+        target.get_json(&named_starting_points_path(workspace)?).await?;
+    if json {
+        print_json(&list)?;
+    } else {
+        println!(
+            "Named starting points of {} ({}):",
+            list.workspace_id,
+            list.starting_points.len()
+        );
+        for entry in &list.starting_points {
+            print_named_starting_point_text(entry);
+        }
+        for diagnostic in &list.diagnostics {
+            println!("  note: {diagnostic}");
+        }
+    }
+    Ok(())
+}
+
+async fn show_named(
+    workspace: &str,
+    name: &str,
+    rest: &RestTargetArgs,
+    json: bool,
+    config: &Config,
+) -> Result<()> {
+    let target = rest.client_or_observe_local_daemon(config).await?;
+    let entry: NamedStartingPoint =
+        target.get_json(&named_starting_point_path(workspace, name)?).await?;
+    if json {
+        print_json(&entry)?;
+    } else {
+        print_named_starting_point_text(&entry);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entry.definition).context("render the definition")?
+        );
+    }
+    Ok(())
+}
+
+impl ResolveArgs {
+    /// Resolve the definition through the REST server.
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let target = self.rest.client_or_observe_local_daemon(config).await?;
+        let path = format!(
+            "{}/resolution",
+            named_starting_point_path(&self.workspace, &self.name)?
+        );
+        let resolution: NamedStartingPointResolution = target.get_json(&path).await?;
+        if self.json {
+            print_json(&resolution)?;
+        } else {
+            println!("Starting point: {}", resolution.name);
+            println!("Workspace:      {}", resolution.workspace_id);
+            println!("Cache key:      {}", resolution.cache_key);
+            println!("Cache mode:     {}", resolution.cache_mode);
+            println!("Selected:       {}", resolution.selected.join(", "));
+            if let Some(focus) = &resolution.focus {
+                println!("Focus:          {focus}");
+            }
+            println!(
+                "Descriptor:\n{}",
+                serde_json::to_string_pretty(&resolution.descriptor)
+                    .context("render the descriptor")?
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Arguments for `ah starting-points delete`.
@@ -329,8 +489,17 @@ impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
     pub async fn run(self, config: &Config) -> Result<()> {
         match self.command {
-            StartingPointsCommands::List(args) => args.run().await,
-            StartingPointsCommands::Show(args) => args.run().await,
+            StartingPointsCommands::List(args) => match &args.workspace {
+                Some(workspace) => list_named(workspace, &args.rest, args.json, config).await,
+                None => args.run().await,
+            },
+            StartingPointsCommands::Show(args) => match &args.workspace {
+                Some(workspace) => {
+                    show_named(workspace, &args.id, &args.rest, args.json, config).await
+                }
+                None => args.run().await,
+            },
+            StartingPointsCommands::Resolve(args) => args.run(config).await,
             StartingPointsCommands::Create(args) => args.run().await,
             StartingPointsCommands::Delete(args) => args.run().await,
             StartingPointsCommands::Capture(args) => args.run().await,

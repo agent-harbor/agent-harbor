@@ -331,6 +331,14 @@ pub enum AgentError {
     Other(#[from] anyhow::Error),
 }
 
+/// An agent operation the foreign-database helper could not run, or whose
+/// error arrived from the helper as a message (`ah_foreign_helper`).
+impl From<ah_foreign_helper::HelperError> for AgentError {
+    fn from(error: ah_foreign_helper::HelperError) -> Self {
+        AgentError::Other(anyhow::anyhow!("{error}"))
+    }
+}
+
 /// Core trait for agent execution and management
 #[async_trait]
 pub trait AgentExecutor: Send + Sync {

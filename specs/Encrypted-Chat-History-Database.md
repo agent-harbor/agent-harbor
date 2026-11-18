@@ -165,6 +165,47 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   the sensitive-data path set every sandbox profile hides
   ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)).
 
+##### Keys in tests
+
+Added by SDS3 (2026-11-17). No test reads or creates the real OS-store entry
+of the chat-history master key (`agent-harbor.chat-history` /
+`master-key-v1`) or of the daemon key (`agent-harbor.daemon-db` /
+`daemon-key-v1`). Every production loader is built by
+`ChatHistoryMasterKeyLoader::new` (the daemon's, the CLI's, the daemon-key
+loader, and those of servers a test starts in its own process), which applies
+the process's test custody (`TestKeyCustody`):
+
+- **Injected keys.** A test harness sets `AH_TEST_INJECTED_KEYS_DIR` to an
+  absolute directory. Each entry's key is then the file
+  `<service>.<account>.key` in that directory (any other character than ASCII
+  letters, digits, `.`, `-` and `_` replaced by `_`), read as a key file is
+  read, and created owner-only and atomically on first use like every key
+  file. No OS store and no other key file is consulted. A value that is not
+  an absolute path fails every load; it never falls back to the OS store.
+  The shared daemon harness (`tests/common/private_daemon.rs`) gives every
+  namespace one, and the variable reaches every process a test starts with
+  that environment, the daemon it auto-starts included.
+- **A test run without injected keys** (the process inherits cargo-nextest's
+  `NEXTEST_RUN_ID` or `scripts/run-test-suite.sh`'s `AH_TEST_SUITE_RUN_ID`)
+  treats the process-default OS store as absent: on Linux the loader uses
+  its key file, as on a host without a Secret Service; on macOS and Windows
+  the key is unavailable. A harness that gave the process a private store (a
+  login Keychain in the test's own `HOME`, a Secret Service on a private bus)
+  sets `AH_TEST_ISOLATED_OS_STORE=1` to use it. A loader given an explicit
+  store (`with_store`, the `keyring_core` mock in unit tests) uses that store.
+- **Only debug builds read these variables**, as the proxy CA's
+  `AH_TEST_PROXY_CA_KEY_IN_FILE`
+  ([Remote-LLM-Proxy-Trust.md](./Remote-LLM-Proxy-Trust.md)): they are read
+  under `debug_assertions` only, so no setting of a shipped (release) install
+  can move its keys out of the OS store, and outside a test run a debug build
+  (a developer's daemon) keeps the production policy.
+
+`crates/ah-local-db/tests/sds3_test_key_custody_guard.rs` is the guard: it
+points the process-default store at the `keyring_core` mock, runs the
+production constructors with injected keys and in a test run without them,
+checks that the mock never received either production entry, and then, as
+its control, declares the store private and sees the same loader use it.
+
 ##### Key storage configuration
 
 ```toml
@@ -1491,17 +1532,95 @@ encryption that hides its structure. That means encrypting the database pages.
      fields in `history.sqlite` or a design that keeps them in `daemon.sqlite`
      by session id. That is a design decision this section does not make.
   2. Keying `history.sqlite` declares the process the history-key holder
-     (the SDS2 isolation rule above), and the daemon process opens foreign
-     databases today: the OpenCode and Goose session writers and forker it
-     registers, and the resumed-session sources. Opening the store in the
-     daemon would make those fail with `KeyHolderProcess` after the first
-     history read, or the history read fail after the first foreign open.
-     Those foreign opens must move to a child process first, as this
-     section already requires.
+     (the SDS2 isolation rule above), so the daemon process must open no
+     foreign database: after the first history read a foreign open would
+     fail with `KeyHolderProcess`, or the history read would fail after the
+     first foreign open. Partly done (2026-11-17), see "Foreign opens leave
+     the daemon" below: the session writers moved to a helper process, and
+     the resumed-session sources were found to run in the agent's launch
+     process already. Other daemon paths still open foreign databases and
+     block keying `history.sqlite` in the daemon.
   3. The history key is loaded lazily, when history is first read, because
      on macOS loading it may show a Keychain dialog. The migration should
      therefore run on the first history open after an upgrade, not at
      daemon start (proposed; not built).
+- **Foreign opens leave the daemon (SDS3, 2026-11-17).** The daemon process
+  must not parse a database Agent Harbor did not create, as
+  `ah history read-apple-messages` already ensures for Apple Messages.
+  - **The goose and opencode session writers** (the daemon's branch
+    handler, resume machinery and queued delivery all build them with
+    `register_production_session_writers`) parse foreign SQLite in
+    `trim_session_file` (the agent's store) and `inject_message` (the
+    database handed in, which opencode also writes as a schema template).
+    The daemon installs a helper at startup
+    (`ah_agents::session_writer_helper::install_for_process`, this build's
+    `ah`: `AH_BIN`, else the running executable), and every production
+    writer set built in that process wraps those two writers so the two
+    operations run in `ah session-file writer-helper` (hidden). The request
+    is one JSON document on standard input (at most 512 MiB), the answer one
+    on standard output (at most 512 MiB): the written content (bytes in
+    base64, the MIME type, the checksum, the native session id) or the
+    writer's own error message, which the caller rebuilds as the same error.
+    The helper exits 0 for both; any other exit, a start failure, a timeout
+    (120 seconds per operation, as one Apple Messages page) or an answer
+    that does not parse fails the operation with the helper's first 4 KiB of
+    standard error, and nothing is parsed in the daemon instead.
+    `generate_session_file` stays in the daemon: it creates a fresh database
+    itself, which is not foreign. Other processes (the CLI, the helper)
+    install nothing and run the writers in-process.
+    `crates/ah-cli/tests/sds3_session_writer_helper.rs` drives both writers
+    through the daemon's writer set and the real helper, checks that the
+    process opened no foreign database, and compares the histories, session
+    ids and errors with the in-process writers.
+  - **The resumed-session sources** (`carry_goose_session`,
+    `opencode_import_document`) run in the agent launch process
+    (`ah agent start`, which the daemon starts through `ah agent record`),
+    not in the daemon, so they did not move.
+  - **Every other foreign parse** runs in a generic helper
+    (`ah_foreign_helper` (its own crate, so the platform workspace that resolves `ah-foreign-sqlite` is unaffected), 2026-11-18). A function that parses a
+    foreign database wraps that work in `run_or_inline` with an operation
+    name and a serializable request; in a process that installed a helper
+    it runs in `ah foreign-helper <operation>` (hidden), elsewhere in
+    process as before. The contract is the writer helper's: one JSON
+    document each way (request at most 64 MiB, answer at most 512 MiB), 120
+    seconds per operation, the child killed when the caller gives up, the
+    first 4 KiB of its standard error kept for the failure. In process the
+    operation's own error comes back unchanged; from the helper it arrives
+    as its message. The operations: Cursor's `cursorAuth` read and write
+    (`state.vscdb`); the Chromium and Firefox cookie stores' reads, metadata
+    reads and the Chromium write (`browser-credentials-migration`), which
+    the `/ask` login acquisition, the `/onboard` profile detection and cookie
+    migration, the vault bridge and the chat-history staleness check all go
+    through; the Chromium `v11` probe of `ah-browser-detect`; the profile
+    cookie check (`verify_profile_cookies`); the login importer's store
+    validation and its `rookie` read of a validated copy; and the workspace
+    semantic index (`.ah/semantic-index.db`, which lives in a workspace an
+    agent can write), read through `ah_semantic_index::query_index` by
+    `/semantic-search`, its status and the manager prompt.
+  - **The in-VM native-session watchers** (goose, opencode, agy) already
+    read through a child of `ah` when the session has a drop target; in a
+    process that requires isolation they read through that child even
+    without one, as the daemon's user.
+  - **Fail closed.** The daemon and the standalone `ah-rest-server` call
+    `ah_foreign_helper::require_isolation` (re-exported from `ah_foreign_sqlite::isolation`) before installing their
+    helpers (this build's `ah`: `AH_BIN`, else the running executable, or
+    for `ah-rest-server` the `ah` beside it). From then on a routed operation
+    with no helper fails instead of running in process, and the hardened
+    open itself (`open_foreign_sqlite`, `open_foreign_sqlite_read_write`,
+    `PrivateSnapshot::validated_copy`) refuses in that process before the
+    open counts as a foreign parse (`ForeignSqliteError::IsolatedProcess`).
+    A path the routing missed is therefore an error, never a parse beside
+    the history key.
+  - **Not moved, because they do not run in the daemon:** the docset
+    import of `ah-semantic-index` (`docset_ingester`, run by `ah search`) and the resumed-session
+    sources (`ah agent start`). Safari's binary cookie reader is not SQLite
+    and is outside the SDS2 condition.
+  - **Tests.** `crates/ah-cli/tests/sds3_foreign_helper.rs` stands in for
+    the daemon (isolation declared, this build's `ah` installed as the
+    helper), drives each routed operation on invented fixtures and checks
+    that the process opened no foreign database;
+    `crates/ah-foreign-helper/tests/helper_fail_closed.rs` checks both
+    refusals in an isolated process with no helper.
 
 #### SDS2 spike results (SQLCipher compatibility)
 
@@ -1928,11 +2047,11 @@ Open questions before it is switched on (2026-11-17):
    build is asked once per update ([Keystore prompts](#keystore-prompts-and-updates)).
    Whether the CLI and the recorder load the key themselves, or reach the
    database only through the daemon, is not decided.
-3. **Tests.** Test harnesses start real daemons with their own `AH_HOME`.
-   Under a production loader those daemons would read and create the real
-   user's `agent-harbor.daemon-db` entry. A harness needs a way to inject a
-   key (an explicit key file, as `AH_CHAT_HISTORY_KEY_FILE` does for the
-   chat-history key) before any production opener passes a key.
+3. **Tests.** Resolved (2026-11-17) by [Keys in tests](#keys-in-tests):
+   the daemon-key loader is built by `ChatHistoryMasterKeyLoader::new`, so a
+   harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
+   `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
+   a test run without injected keys never reaches the OS store.
 
 ### ☐ Key storage: remaining work (SDS3)
 
