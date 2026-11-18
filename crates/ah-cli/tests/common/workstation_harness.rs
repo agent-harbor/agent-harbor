@@ -99,6 +99,13 @@ impl PreparedWorkstation {
             // Hermetic: the daemon's user configuration and credentials
             // (its `ah login` session store) live under the test's root.
             EnvVarGuard::set("XDG_CONFIG_HOME", &root.join("xdg-config")),
+            // Nor may the host's managed file (`/etc/agent-harbor/users/…`)
+            // reach it: a file that does not exist
+            // (`ah_test_private_daemon::no_managed_config` says why).
+            EnvVarGuard::set(
+                ah_test_private_daemon::MANAGED_CONFIG_ENV,
+                &ah_test_private_daemon::absent_managed_config(&ah_home),
+            ),
         ];
         let credentials_dir = ah_cli::server_access::ServerAccessContext::discover()
             .credentials_dir
@@ -248,6 +255,11 @@ impl Workstation {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_API_BASE_URL");
+        // No managed layer from the host either.
+        ah_test_private_daemon::apply_env(
+            &mut command,
+            &[ah_test_private_daemon::no_managed_config(&home)],
+        );
         command
     }
 

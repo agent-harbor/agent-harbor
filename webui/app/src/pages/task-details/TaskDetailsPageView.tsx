@@ -59,6 +59,7 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { TaskListItem } from '../../components/task-details/TaskListItem';
+import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { HistorySearch } from '../../components/task-details/HistorySearch';
 import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
 import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
@@ -66,8 +67,6 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
-import { Markdown } from '../../components/markdown/Markdown';
-import { CitationChips } from '../../components/markdown/CitationChips';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
@@ -278,31 +277,15 @@ function ChatConversationHistoryView(props: {
       >
         <For each={props.detail.turns}>
           {turn => (
-            <div
-              class={`rounded-lg border p-3 ${
-                turn.role === 'user'
-                  ? 'border-brand/25 bg-brand/5'
-                  : 'border-bdr-subtle bg-surface-card'
-              }`}
-              data-testid="chat-conversation-turn"
-              data-turn-role={turn.role}
-            >
-              <div class="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted">
-                <span class="font-semibold uppercase tracking-wider text-secondary">
-                  {turn.role}
-                </span>
-                <div class="flex items-center gap-2">
-                  <Show when={turn.model}>
-                    <span class="font-mono">{turn.model}</span>
-                  </Show>
-                  <Show when={turn.timestamp}>
-                    <span>{turn.timestamp}</span>
-                  </Show>
-                </div>
-              </div>
-              <Markdown source={turn.content} testId="chat-conversation-turn-content" />
-              <CitationChips citations={turn.citations} />
-            </div>
+            <ConversationTurnCard
+              speaker={turn.role}
+              role={turn.role}
+              mine={turn.role === 'user'}
+              content={turn.content}
+              model={turn.model}
+              timestamp={turn.timestamp}
+              citations={turn.citations}
+            />
           )}
         </For>
         <Show when={props.detail.turns.length === 0}>
