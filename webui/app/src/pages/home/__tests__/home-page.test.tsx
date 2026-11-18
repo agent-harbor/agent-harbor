@@ -199,6 +199,25 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
   });
 
+  it('shows the tree loading until its reads settle, then says what is empty', async () => {
+    let settle!: () => void;
+    const gate = new Promise<void>(resolve => (settle = resolve));
+    setup({
+      api: {
+        listConversations: async () => {
+          await gate;
+          return [];
+        },
+        listInitiatives: async () => [],
+        listSessions: async () => [],
+      },
+    });
+    expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
+    settle();
+    await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
+    expect(screen.getByTestId('home-tree').textContent).toContain('No conversations yet.');
+  });
+
   it('says which data is a fixture', async () => {
     setup({ mocked: ['conversations'] });
     expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');

@@ -37,6 +37,8 @@ export interface HomeTreeProps {
   onOpenConversation: (id: string) => void;
   onOpenSession: (id: string) => void;
   onFullScreen: () => void;
+  /** The tree's first reads have not settled yet. */
+  loading?: boolean;
 }
 
 const STATUS_DOT: Record<string, string> = {
@@ -85,6 +87,17 @@ function Toggle(props: { open: boolean; onClick: () => void; label: string }) {
     >
       <span class={`text-[9px] transition-transform ${props.open ? 'rotate-90' : ''}`}>▶</span>
     </button>
+  );
+}
+
+/** Placeholder rows while the tree's reads are pending. */
+function LoadingRows() {
+  return (
+    <div class="space-y-2 px-3 py-1" data-testid="home-tree-loading" aria-label="Loading">
+      <div class="h-3 w-3/4 animate-pulse rounded bg-surface-hover" />
+      <div class="h-3 w-1/2 animate-pulse rounded bg-surface-hover" />
+      <div class="h-3 w-2/3 animate-pulse rounded bg-surface-hover" />
+    </div>
   );
 }
 
@@ -308,6 +321,17 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
           >
             <span class="font-bold">+</span> New conversation
           </button>
+          <Show when={props.loading}>
+            <LoadingRows />
+          </Show>
+          <Show
+            when={
+              !props.loading &&
+              props.tree.conversations.active.length + props.tree.conversations.settled.length === 0
+            }
+          >
+            <p class="px-3 pt-1 text-[11px] text-muted">No conversations yet.</p>
+          </Show>
           <div class="px-1">
             <For each={props.tree.conversations.active}>
               {c => (
@@ -334,7 +358,14 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
           <GroupHeading title="Initiatives" />
           <Show
             when={props.tree.initiatives.length > 0}
-            fallback={<p class="px-3 text-[11px] text-muted">No active initiatives.</p>}
+            fallback={
+              <Show
+                when={props.loading}
+                fallback={<p class="px-3 text-[11px] text-muted">No active initiatives.</p>}
+              >
+                <LoadingRows />
+              </Show>
+            }
           >
             <For
               each={

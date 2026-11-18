@@ -158,6 +158,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             onOpenConversation={vm.openConversation}
             onOpenSession={vm.openSession}
             onFullScreen={vm.openFullScreen}
+            loading={!vm.loaded()}
           />
         }
         center={
