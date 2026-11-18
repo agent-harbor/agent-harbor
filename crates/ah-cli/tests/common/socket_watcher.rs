@@ -38,6 +38,17 @@
 //! violation names the process (PID and, for the reader only, its name), the
 //! socket's endpoints, the remote one first, and when it was seen.
 //!
+//! # What outlives the command
+//!
+//! [`output_with_socket_watch`] also keeps the descendants of the command it
+//! runs apart from the extra roots, and once the command has exited it ends
+//! every one of them still running ([`terminate_outlived`]): by the PID and
+//! start time the watch recorded, `SIGTERM` first and `SIGKILL` after
+//! [`OUTLIVED_GRACE`]. A test then tears down what those processes used (its
+//! throwaway home) only after they are gone. The polling limits below apply:
+//! a process that left the tree before any sample saw it below the command is
+//! not ended here.
+//!
 //! # How it samples
 //!
 //! - macOS: the process table comes from libproc (`proc_listallpids`,
@@ -368,10 +379,31 @@ pub struct ProcInfo {
     pub start: u64,
     /// For reports only; never used to select a process.
     pub name: String,
+    /// Exited and not yet waited for by its parent: it runs nothing, so it
+    /// does not count as a process that outlived its command.
+    pub zombie: bool,
 }
 
 /// Every process on the host, by PID.
 pub type ProcessTable = HashMap<u32, ProcInfo>;
+
+/// A process of a watched tree, by the identity the watcher tracks it by:
+/// its PID and its start time, so a PID the kernel has since given to an
+/// unrelated process is never taken for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedProcess {
+    pub pid: u32,
+    /// As [`ProcInfo::start`].
+    pub start: u64,
+    /// For reports only.
+    pub name: String,
+}
+
+impl fmt::Display for TrackedProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pid {} ({})", self.pid, self.name)
+    }
+}
 
 /// The set of processes descended from the roots, tracked across samples.
 #[derive(Debug, Default)]
@@ -433,6 +465,36 @@ impl ProcessTree {
         live
     }
 
+    /// A tree of exactly `processes`, as a watch recorded them. Each one is
+    /// ours only while its PID still has the recorded start time.
+    pub fn of_processes(processes: &[TrackedProcess]) -> Self {
+        let mut tree = Self::default();
+        for process in processes {
+            tree.known.insert(process.pid, (process.start, process.name.clone()));
+            tree.ever.insert((process.pid, process.start));
+        }
+        tree
+    }
+
+    /// The processes of the tree that still run in `table`: known (call
+    /// [`Self::update`] with the same `table` first) and not zombies.
+    pub fn running(&self, table: &ProcessTable) -> Vec<TrackedProcess> {
+        let mut running: Vec<TrackedProcess> = self
+            .known
+            .iter()
+            .filter(|(pid, (start, _))| {
+                table.get(pid).is_some_and(|info| info.start == *start && !info.zombie)
+            })
+            .map(|(pid, (start, name))| TrackedProcess {
+                pid: *pid,
+                start: *start,
+                name: name.clone(),
+            })
+            .collect();
+        running.sort_unstable_by_key(|process| process.pid);
+        running
+    }
+
     /// The name recorded for a known PID.
     pub fn name(&self, pid: u32) -> Option<&str> {
         self.known.get(&pid).map(|(_, name)| name.as_str())
@@ -443,6 +505,10 @@ impl ProcessTree {
         self.ever.len()
     }
 }
+
+/// `SZOMB` of macOS `<sys/proc.h>`, the `pbi_status` of a zombie.
+#[cfg(target_os = "macos")]
+const MACOS_SZOMB: u32 = 5;
 
 #[cfg(target_os = "macos")]
 fn read_process_table() -> io::Result<ProcessTable> {
@@ -498,6 +564,7 @@ fn read_process_table() -> io::Result<ProcessTable> {
                 ppid: info.pbi_ppid,
                 start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                 name,
+                zombie: info.pbi_status == MACOS_SZOMB,
             },
         );
     }
@@ -517,6 +584,8 @@ pub fn parse_proc_stat(text: &str) -> Option<ProcInfo> {
         ppid: rest.get(1)?.parse().ok()?,
         start: rest.get(19)?.parse().ok()?,
         name,
+        // `Z` (zombie) or `X` (dead): exited, runs nothing (proc_pid_stat(5)).
+        zombie: matches!(*rest.first()?, "Z" | "X"),
     })
 }
 
@@ -729,6 +798,11 @@ pub struct SocketWatchReport {
     pub processes_seen: usize,
     /// Failed samples, with why.
     pub errors: Vec<String>,
+    /// The processes below the watched command that still ran at the final
+    /// sample, taken after the command itself had exited (filled by
+    /// [`output_with_socket_watch`] only). The caller must end them before
+    /// it removes what they use: [`terminate_outlived`].
+    pub outlived: Vec<TrackedProcess>,
 }
 
 impl SocketWatchReport {
@@ -773,13 +847,24 @@ impl SocketWatcher {
     /// Watch `roots` and their descendants every `interval`. The first sample
     /// is taken at once.
     pub fn start(roots: &[u32], interval: Duration) -> io::Result<Self> {
+        Self::start_with_command(None, roots, interval)
+    }
+
+    /// [`Self::start`], where `command` (one of `roots`, when given) is the
+    /// command the test waits for: the final sample also lists which of its
+    /// descendants outlived it ([`SocketWatchReport::outlived`]).
+    pub fn start_with_command(
+        command: Option<u32>,
+        roots: &[u32],
+        interval: Duration,
+    ) -> io::Result<Self> {
         let roots = roots.to_vec();
         let (stop, stopped) = mpsc::channel::<()>();
         let samples = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&samples);
         let thread = std::thread::Builder::new()
             .name("socket-watcher".into())
-            .spawn(move || watch(&roots, interval, &stopped, &counter))?;
+            .spawn(move || watch(command, &roots, interval, &stopped, &counter))?;
         Ok(Self {
             stop,
             samples,
@@ -804,6 +889,7 @@ impl SocketWatcher {
 }
 
 fn watch(
+    command: Option<u32>,
     roots: &[u32],
     interval: Duration,
     stopped: &mpsc::Receiver<()>,
@@ -814,6 +900,8 @@ fn watch(
         report: SocketWatchReport::default(),
         seen: HashSet::new(),
         tree: None,
+        command,
+        command_tree: None,
     };
     loop {
         state.sample(roots);
@@ -823,7 +911,11 @@ fn watch(
             // Stop requested (or the watcher dropped): one final sample, which
             // sees whatever outlived the root.
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                state.sample(roots);
+                if let Some(table) = state.sample(roots) {
+                    if let Some(command_tree) = state.command_tree.as_ref() {
+                        state.report.outlived = command_tree.running(&table);
+                    }
+                }
                 break;
             }
         }
@@ -840,11 +932,28 @@ struct WatchState {
     /// reported once, at its first sighting.
     seen: HashSet<(u32, InetSocket)>,
     tree: Option<ProcessTree>,
+    /// The command the test waits for, and its descendants alone (the other
+    /// roots run on after it by design).
+    command: Option<u32>,
+    command_tree: Option<ProcessTree>,
 }
 
 impl WatchState {
-    fn sample(&mut self, roots: &[u32]) {
-        match sample_once(roots, &mut self.tree) {
+    /// Take one sample; returns the process table it read, if it read one.
+    fn sample(&mut self, roots: &[u32]) -> Option<ProcessTable> {
+        let table = match read_process_table() {
+            Ok(table) => table,
+            Err(error) => {
+                self.report.errors.push(format!("+{:?}: {error}", self.started.elapsed()));
+                return None;
+            }
+        };
+        if let Some(command) = self.command {
+            self.command_tree
+                .get_or_insert_with(|| ProcessTree::new(&[command], &table))
+                .update(&table);
+        }
+        match sample_once(roots, &mut self.tree, &table) {
             Ok(sockets) => {
                 self.report.samples += 1;
                 for (pid, socket) in sockets {
@@ -872,18 +981,19 @@ impl WatchState {
                 self.report.errors.push(format!("+{:?}: {error}", self.started.elapsed()));
             }
         }
+        Some(table)
     }
 }
 
-/// One sample: refresh the tree (creating it from the roots on the first
-/// call) and list the sockets of its live processes.
+/// One sample: refresh the tree from `table` (creating it from the roots on
+/// the first call) and list the sockets of its live processes.
 fn sample_once(
     roots: &[u32],
     tree: &mut Option<ProcessTree>,
+    table: &ProcessTable,
 ) -> io::Result<Vec<(u32, InetSocket)>> {
-    let table = read_process_table()?;
-    let tree = tree.get_or_insert_with(|| ProcessTree::new(roots, &table));
-    let live = tree.update(&table);
+    let tree = tree.get_or_insert_with(|| ProcessTree::new(roots, table));
+    let live = tree.update(table);
     if live.is_empty() {
         return Ok(Vec::new());
     }
@@ -897,6 +1007,13 @@ fn sample_once(
 /// are not below `cmd`, such as a loopback sshd and a daemon its session
 /// detached. The caller decides what to do with the report, typically
 /// [`SocketWatchReport::assert_clean`] once its own clean-up is done.
+///
+/// Every process below `cmd` that still runs once `cmd` has exited is ended
+/// here ([`terminate_outlived`], [`OUTLIVED_GRACE`]) before this returns, so
+/// the caller can remove what they used (a throwaway home) without one of them
+/// acting on it afterwards; the report names them
+/// ([`SocketWatchReport::outlived`]). Ending them failing is an error. The
+/// processes of `also_watch` are the caller's to end.
 pub fn output_with_socket_watch(
     cmd: &mut Command,
     also_watch: &[u32],
@@ -907,7 +1024,11 @@ pub fn output_with_socket_watch(
     let child: Child = ah_process_output::spawn(cmd)?;
     let mut roots = vec![child.id()];
     roots.extend_from_slice(also_watch);
-    let watcher = match SocketWatcher::start(&roots, DEFAULT_SAMPLE_INTERVAL) {
+    let watcher = match SocketWatcher::start_with_command(
+        Some(child.id()),
+        &roots,
+        DEFAULT_SAMPLE_INTERVAL,
+    ) {
         Ok(watcher) => watcher,
         Err(error) => {
             // Nothing can watch it, so it must not run unwatched.
@@ -919,7 +1040,79 @@ pub fn output_with_socket_watch(
     };
     let output = child.reliable_wait_with_output();
     let report = watcher.stop();
+    terminate_outlived(&report.outlived, OUTLIVED_GRACE)?;
     Ok((output?, report))
+}
+
+/// How long a process that outlived the watched command is given to exit on
+/// `SIGTERM` before it is killed: past the graceful shutdown of an `ah`
+/// daemon (15 s, `daemon::shutdown::DEFAULT_SHUTDOWN_DEADLINE`), which a
+/// daemon the command started may be in.
+pub const OUTLIVED_GRACE: Duration = Duration::from_secs(20);
+
+/// How long [`terminate_outlived`] waits for a `SIGKILL`ed process to be
+/// gone from the process table before it reports it.
+const KILL_WAIT: Duration = Duration::from_secs(10);
+
+/// End the processes a watch found outliving its command
+/// ([`SocketWatchReport::outlived`]), and any process they start meanwhile:
+/// each gets `SIGTERM` when first seen and `SIGKILL` once `grace` has passed,
+/// and the call returns once none of them runs. A process is signalled only
+/// while its PID still has the start time the watch recorded, so a PID the
+/// kernel has given to another process is left alone; nothing is selected by
+/// name. Fails, naming them, when some still run `grace` + [`KILL_WAIT`]
+/// after the call began.
+///
+/// Why this exists: an `ah` client below a real-agent cell's command that
+/// outlived it went on running after the cell had removed its throwaway
+/// home, and started a daemon there again, which then outlived the test
+/// (`e2e_goose_consent_round_trip` on Linux, 2026-11-18). A cell ends what
+/// it started before it tears its home down.
+pub fn terminate_outlived(outlived: &[TrackedProcess], grace: Duration) -> io::Result<()> {
+    if outlived.is_empty() {
+        return Ok(());
+    }
+    let mut tree = ProcessTree::of_processes(outlived);
+    let mut terminated: HashSet<(u32, u64)> = HashSet::new();
+    let mut killed: HashSet<(u32, u64)> = HashSet::new();
+    let started = Instant::now();
+    loop {
+        let table = read_process_table()?;
+        tree.update(&table);
+        let running = tree.running(&table);
+        if running.is_empty() {
+            return Ok(());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= grace + KILL_WAIT {
+            return Err(io::Error::other(format!(
+                "{} process(es) still run {elapsed:?} after SIGTERM and SIGKILL: {}",
+                running.len(),
+                running.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let (signal, sent) = if elapsed >= grace {
+            (libc::SIGKILL, &mut killed)
+        } else {
+            (libc::SIGTERM, &mut terminated)
+        };
+        for process in &running {
+            if !sent.insert((process.pid, process.start)) {
+                continue;
+            }
+            let Ok(pid) = libc::pid_t::try_from(process.pid) else {
+                continue;
+            };
+            // SAFETY: kill(2) with a PID read from the process table just now
+            // and checked against the start time the watch recorded for it.
+            // A failure (ESRCH: it exited since) needs no handling: the next
+            // round sees it gone.
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]
@@ -1059,9 +1252,13 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
             Some(ProcInfo {
                 ppid: 4241,
                 start: 987654,
-                name: "a (weird) name".into()
+                name: "a (weird) name".into(),
+                zombie: false,
             })
         );
+        let zombie =
+            "4243 (gone) Z 4241 4243 4243 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987655 0 0";
+        assert!(parse_proc_stat(zombie).expect("a zombie's stat").zombie);
         assert_eq!(parse_proc_stat("garbage"), None);
     }
 
@@ -1070,6 +1267,7 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
             ppid,
             start,
             name: format!("p{start}"),
+            zombie: false,
         }
     }
 
@@ -1126,6 +1324,7 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
             samples: 3,
             processes_seen: 2,
             errors: Vec::new(),
+            outlived: Vec::new(),
         };
         let message = std::panic::catch_unwind(|| report.assert_clean("cell"))
             .expect_err("a violation fails")
@@ -1203,6 +1402,34 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 drop(socket);
+            }
+            // Start a grandchild that keeps running, let the watcher see it
+            // below this process, and exit without waiting for it: what an
+            // `ah` client that outlives its command looks like.
+            "orphan-parent" => {
+                // Deliberately never waited for: this process exits first,
+                // the grandchild is re-parented (and reaped by its new
+                // parent once the test ends it), and outliving this process
+                // is exactly what the test is about.
+                #[allow(clippy::zombie_processes)]
+                let _lingering =
+                    helper_command(&dir, "linger").spawn().expect("lingering grandchild");
+                wait_ready(&dir, "linger");
+                // Several samples' worth, with room for a loaded host to
+                // delay the watcher thread: the grandchild is found only
+                // while this process, its parent, still runs.
+                std::thread::sleep(DEFAULT_SAMPLE_INTERVAL * 10);
+            }
+            "linger" => {
+                std::fs::write(
+                    dir.join("linger.ready"),
+                    format!("ready {}", std::process::id()),
+                )
+                .expect("ready file");
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !release.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             other => panic!("unknown helper mode {other}"),
         }
@@ -1336,5 +1563,76 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
             std::panic::catch_unwind(|| report.assert_clean("tree")).is_err(),
             "a violation fails the cell"
         );
+    }
+
+    /// Whether `pid` still runs (exists and is not a zombie).
+    fn runs(pid: u32) -> bool {
+        read_process_table()
+            .expect("process table")
+            .get(&pid)
+            .is_some_and(|info| !info.zombie)
+    }
+
+    /// A process below the watched command that outlives it is listed and
+    /// ended before `output_with_socket_watch` returns; a process outside the
+    /// command's tree, an extra root included, is left running.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_descendant_that_outlives_the_command_is_ended_and_others_are_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir(&outside_dir).expect("outside dir");
+        let mut outsider = helper_command(&outside_dir, "linger").spawn().expect("outsider");
+        wait_ready(&outside_dir, "linger");
+
+        let tree_dir = tmp.path().join("tree");
+        std::fs::create_dir(&tree_dir).expect("tree dir");
+        let mut parent = helper_command(&tree_dir, "orphan-parent");
+        let (output, report) =
+            output_with_socket_watch(&mut parent, &[outsider.id()]).expect("watched command");
+        assert!(output.status.success(), "{output:?}");
+
+        let ready = std::fs::read_to_string(tree_dir.join("linger.ready")).expect("ready line");
+        let grandchild: u32 = ready
+            .strip_prefix("ready ")
+            .and_then(|pid| pid.trim().parse().ok())
+            .unwrap_or_else(|| panic!("grandchild ready line: {ready}"));
+        assert_eq!(
+            report.outlived.iter().map(|process| process.pid).collect::<Vec<_>>(),
+            vec![grandchild],
+            "the grandchild, and only it, outlived the command: {report:?}"
+        );
+        assert!(
+            !runs(grandchild),
+            "the grandchild was ended before the call returned"
+        );
+        assert!(
+            runs(outsider.id()),
+            "a process outside the command's tree is left alone"
+        );
+
+        std::fs::write(outside_dir.join("release"), "").expect("release");
+        outsider.wait().expect("wait outsider");
+    }
+
+    /// A recorded process whose PID now has another start time is not
+    /// signalled: the PID belongs to someone else.
+    #[test]
+    fn a_reused_pid_is_not_terminated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut bystander = helper_command(tmp.path(), "linger").spawn().expect("bystander");
+        wait_ready(tmp.path(), "linger");
+        let table = read_process_table().expect("process table");
+        let info = table.get(&bystander.id()).expect("bystander in the table");
+        let stale = TrackedProcess {
+            pid: bystander.id(),
+            start: info.start.wrapping_sub(1),
+            name: info.name.clone(),
+        };
+        terminate_outlived(&[stale], Duration::from_millis(100)).expect("nothing to end");
+        assert!(runs(bystander.id()), "the bystander was not signalled");
+
+        std::fs::write(tmp.path().join("release"), "").expect("release");
+        bystander.wait().expect("wait bystander");
     }
 }
