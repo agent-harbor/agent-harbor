@@ -1,0 +1,108 @@
+#+TITLE: Sites detect and block the Electron automation browser under Playwright
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b5e2eb4fc62 (origin/agents; the files cited are unchanged since 4af4d98a6a8)
+  :area: the Electron automation host (=electron-app/src/main/index.ts=, automation mode; =electron-app/src/main/browser-automation/playwright-manager.ts=), =ah browser=, =ah ask=; product work outside the Background Process Packaging milestones
+  :END:
+
+* Observed
+
+  Reported by the operator, Zahary Karadjov, on 2026-11-18, verbatim:
+  "Some web-sites are able to detect electron and block access to it when
+  managed by Playwright. We must make these modes less detectable."
+
+  The operator named no site and no signal, and no detection has been
+  measured for this issue. What the code removes today, in the automation
+  host's start-up (=electron-app/src/main/index.ts=, the automation-mode
+  block whose comment begins "Anti-bot evasion for automated logins to real
+  sites"):
+  - =navigator.webdriver=, through =--disable-blink-features=AutomationControlled=;
+  - the "Electron" and app-name tokens of the User-Agent, through
+    =app.userAgentFallback=, which presents
+    =Chrome/<major>.0.0.0= with the major of =process.versions.chrome=.
+
+  The app pins =electron= 33.4.11 (=electron-app/package.json=), whose
+  Chromium is 130, so the browser presents Chrome 130. Playwright, pinned at
+  1.59.1, drives it; its own Chromium was "Chrome for Testing 147" when
+  measured on m4 for VMP-M7 (=milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
+  "Launch posture (Q16)"). The in-page tell removal =STEALTH_INIT_SCRIPT=
+  (=electron-app/src/main/real-chromium.ts=) is applied by the Electron host
+  to =ah ask= and login pages (=preparePageForProviderChecks()= in
+  =electron-app/src/main/automation-rpc.ts=); =handleSessionOpen()=, which
+  opens an =ah browser= page, does not call it, and whether another path
+  applies it to those pages was not traced. Whether the old Chrome major, the
+  client-hint brands, a missing in-page removal or missing Chrome components
+  are what the sites see is not known.
+
+* Expected
+
+  The project's browser policy, decided on 2026-11-16 by Zahary Karadjov:
+  "Our policy is to make our browsers indistinguishable from a regular end
+  user browser, so the upstream providers have no basis on which to block our
+  functionality" (recorded in =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
+  VMP-M7 Implementation Details, "Launch posture (Q16)", and in
+  [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], "The browser is an ordinary end-user browser",
+  which says the app's Electron, as =ah ask= uses it, would satisfy that
+  policy too).
+
+  [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]] § "Why Electron (not standalone
+  Playwright/Chromium)" makes Electron the browser host because it "does not
+  trigger the automation-detection heuristics that flag standalone Playwright
+  browsers", and its "Field refinement (2026-09)" already records that "the
+  Electron host is sometimes flagged by vendor anti-bot".
+
+  The specs conflict on how far this goes, so part of the expectation needs
+  the operator's decision: [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]] BRW-AREQ3 says Agent
+  Harbor "does not spoof or rotate fingerprints beyond what Electron
+  provides", and its Non-Goals (v1) put "Sites that detect Electron-as-host on
+  top of the existing protections" out of scope. The VMP-M7 entry says an
+  amendment of BRW-AREQ3 "is drafted separately for the operator"; no such
+  draft is in agent-harbor on origin/agents (searched =milestones/=, =issues/=
+  and =specs/= for BRW-AREQ3). Not specified beyond the policy. Proposed: the
+  2026-11-16 policy governs the Electron automation browser too, and
+  BRW-AREQ3 and the Non-Goal are amended to say so.
+
+* Evidence
+
+  - The operator's report above (=~/.local/state/voice-mgr/bpp-18h-options.md=,
+    "The operator's answer (Zahary Karadjov, 2026-11-18)").
+  - The code facts are read from =electron-app/src/main/index.ts=,
+    =electron-app/src/main/real-chromium.ts= and =electron-app/package.json= on
+    origin/agents. No site was contacted for this issue.
+
+* Suggested direction
+
+  Measure before changing anything: a check of the Electron automation host,
+  as =ah browser= launches it, against public fingerprint-test pages and
+  against the sites the operator sees blocking it (the operator to name
+  them), with the same check on the installed Google Chrome as the control.
+
+  Most candidate fixes are application code, not an Electron source build:
+  move to a current Electron (PKG-AREQ5 in [[file:../specs/Packaging.md][Packaging.md]] already requires
+  Electron 35 or newer for the macOS app); present User-Agent client hints
+  (=Sec-CH-UA= brands, =navigator.userAgentData=) consistent with the
+  User-Agent; apply the in-page tell removal the real-Chromium launches use.
+  Only a tell inside the Electron or Chromium binaries would need a patched
+  Electron, which is a Chromium-scale source build. The release pipeline
+  builds no Electron today: electron-builder downloads the prebuilt Electron
+  33.4.11 (=executing @electron/rebuild ... buildFromSource=false=,
+  =downloaded label=electron=, release dry run 44049785248, job 133926127840,
+  2026-11-17T18:52:47Z-18:52:58Z). Trade-off: Google's refusal of OAuth sign-in
+  in embedded browsers is a policy, not a fingerprint
+  ([[file:../specs/Browser-Automation/README.md][README.md]] § "Rationale"), and stays out of reach of any of these.
+
+* Related
+
+  - =issues/2026-11-18-the-remote-browser-view-has-no-browser-chrome-for-the-person-who-steers-an-ah-browser-session.org=
+    (the operator's second Electron request, same day).
+  - =issues/2026-11-17-the-end-user-voice-browser-reports-a-linux-mesa-intel-webgl-renderer-on-macos.org=
+    (a tell of the voice backend's browser).
+  - =issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org=
+    and PKG-AREQ5 (the Electron upgrade).
+  - [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection".
+  - Not part of the Background Process Packaging milestones: the operator
+    raised it while deciding how the release builds the Electron Linux app
+    (BPP, 2026-11-18), and marked it as product work.
