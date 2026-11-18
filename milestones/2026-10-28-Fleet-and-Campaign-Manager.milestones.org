@@ -331,37 +331,37 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraphs)
       summary: Every package installs the bundled oq in the directory of ah (cli/ in app bundles and installers, bin/ elsewhere) and ah names it in AH_OQ_BIN, so ah never depends on an oq on PATH. The Nix packages also put it on PATH as bin/oq, and the agent-harbor and agent-harbor-cli nFPM packages (.deb, .rpm, .pkg.tar.zst, .apk) install /usr/bin/oq as the same stable launcher as /usr/bin/ah, which runs bin/oq of the activated payload, else of the newest versioned package source. This replaces the text of 93a7818fac5, under which no package added an oq launcher to /usr/bin (operator decisions 2026-11-15 and 2026-11-17).
-      commits: 93a7818fac5 pending
+      commits: 93a7818fac5 e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraph); Portable Tarballs; macOS App Bundle Structure; Nix-Built macOS App (Contents/Resources/cli/ row); Windows installer layout and activation store; Windows implementation files
       summary: How the bundled oq is built, as 93a7818fac5 wrote it and not covered by the operator decisions above: Nix builds it in nix/packages.nix (oq; oq-portable, static musl, for the native Linux packages, portable tarballs and the Electron Linux payload) and the cargo-built Electron payloads through scripts/build-oq-from-cargo-lock.py, which reads the pin from Cargo.lock and installs the oq binary of org-query-cli. The layouts list bin/oq, cli/oq and cli/oq.exe, and the Windows implementation table lists the build script.
-      commits: 93a7818fac5 pending
+      commits: 93a7818fac5 e3cd5fe392b
       approval: pending
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraph); Nix-Built macOS App (Contents/Resources/cli/ row); Windows implementation files
       summary: Names oq's Cargo packages as the operator decided: org-query, the library ah links, and org-query-cli, whose binary stays oq; every package builds oq from the revision Cargo.lock pins for org-query (before: oq-core).
-      commits: pending
+      commits: e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraphs)
       summary: Two statements the operator decisions of 2026-11-17 do not cover. The org-query library keeps the crate name oq_core, so Rust code still imports oq_core. /usr/bin/oq is also the path of an unrelated oq (Blacksmoke16's jq wrapper for YAML and XML), shipped on 2026-11-17 by Alpine community (v3.21 to edge), the AUR, Homebrew and nixpkgs, and by no Debian or Ubuntu package (file search) and no Fedora or official Arch package named oq (name lookup); where it is installed the package manager refuses to install agent-harbor or agent-harbor-cli (and a Nix profile holding both reports a bin/oq collision); the nFPM packages declare no conflicts: for it, as they declare none for any package, and ah is unaffected because it runs the oq beside it through AH_OQ_BIN.
-      commits: pending
+      commits: e3cd5fe392b
       approval: pending
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Declarative Org-Document Schema & oq (the oq repository; oq consumption; how TypeScript locates oq; oq in every packaged ah runtime)
       summary: Names oq's packages as the operator decided: Rust links the org-query crate, the oq CLI is the org-query-cli package, and the dev shell and every packaged runtime build oq from the revision Cargo.lock pins for org-query (before: oq-core).
-      commits: pending
+      commits: e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Declarative Org-Document Schema & oq (the oq repository; oq consumption)
       summary: The org-query library keeps the crate name oq_core, so Agent Harbor's Rust code imports it as oq_core (the operator decided the package names only).
-      commits: pending
+      commits: e3cd5fe392b
       approval: pending
     - spec: specs/Manager-Agent.md
       sections: The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart (Manager Journal validation)
       summary: Names oq's library crate org-query, as the operator decided (before: oq-core).
-      commits: pending
+      commits: e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Agent-Notification-Channel.md
       sections: Active Proxy delivery (`proxy-inject`) (the paragraphs "No event twice, between the note and the monitor" and "Logging")
