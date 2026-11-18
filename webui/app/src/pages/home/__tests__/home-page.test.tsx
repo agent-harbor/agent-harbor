@@ -102,7 +102,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
           title: `Plan ${n}`,
           repo: 'agent-harbor',
           planPath: `milestones/p${n}.milestones.org`,
-          branch: 'agents',
+          // Each on its own branch: plans on one branch share one row.
+          branch: `plan-${n}`,
           state: 'running',
           milestonesCompleted: n,
           milestonesTotal: 20,
@@ -116,11 +117,19 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
     // A lone plan is one row: its title once, its progress as the row's pie dot.
-    const first = tree.querySelector('[data-node="initiative"]')!;
+    const first = tree.querySelector(
+      '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
+    )!;
     expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
     expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
+    // Its branch is the second, muted line.
+    expect(first.querySelector('[data-testid="branch-name"]')!.textContent).toBe('plan-0');
+    expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
+      'Show all 24 active branches',
+    );
     fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
-    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+    // The 20 plans, and the fixture's plan-less branches (its sessions on `agents` among them) and directory.
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(24);
   });
 
   it("renders sessions as rows with the task page's TaskListItem spacing", async () => {
@@ -163,23 +172,52 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
 
-  it('widens the sidebar to the full width from its full-width button, and back (WHOME-AREQ3)', async () => {
-    setup();
+  it("maximizes the sidebar in place from its toggle's double click, and back, never navigating (WHOME-AREQ3)", async () => {
+    const { navigate } = setup();
     const shell = await screen.findByTestId('home-page');
+    const toggle = screen.getByTestId('task-details-left-sidebar-toggle');
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(toggle.hasAttribute('data-maximized')).toBe(true);
+    // At the full width the rows are the dashboard's cards.
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('left-sidebar').querySelector('[data-testid="task-card"]'),
+      ).toBeTruthy(),
+    );
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.dblClick(toggle);
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(navigate).not.toHaveBeenCalled();
   });
 
-  it('widens the changes sidebar from its header button', async () => {
+  it('widens the sidebar from a double-click on its edge, without navigating', async () => {
+    const { navigate } = setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.dblClick(screen.getByTestId('task-details-left-resize-handle'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("maximizes the changes sidebar from its toggle's double click, and a click hides it", async () => {
     setup();
     const shell = await screen.findByTestId('home-page');
-    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
+    expect(screen.queryByTestId('home-changes-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('right');
-    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    // A (keyboard) click, maximized, hides it and leaves the maximized state.
+    fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
   });
 
   it('has resize handles between the columns', async () => {
@@ -368,6 +406,11 @@ describe('robustness (review of increment 1)', () => {
     const tree = await screen.findByTestId('left-sidebar');
     const chat = screen.getByTestId('home-chat');
     await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(
+        tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]'),
+      ).toBeTruthy(),
+    );
     const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
     const turn = chat.querySelector('[data-turn="1"]');
     expect(row && turn).toBeTruthy();

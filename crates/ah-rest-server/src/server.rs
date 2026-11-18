@@ -110,6 +110,7 @@ mod task_names {
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
+    pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -358,6 +359,38 @@ impl Server {
             ensure_hosted_db_foundation(&config, &state).await?;
             None
         };
+        // LRC-AREQ1, "A binding outlasts a hub restart": the remote proxy's
+        // usage bindings this hub stored, bound again before it serves its
+        // first request, then the writer that keeps the rows in line with the
+        // bus. The usage route is the open server's alone, so a real-hosted
+        // server (whose serving role holds no privilege on the table) reloads
+        // and stores none. A failed reload does not stop the server: each
+        // session is then bound again by its next item, as before bindings
+        // were stored.
+        if !is_real_hosted(&config) {
+            match crate::proxy_usage::reload_stored_bindings(&state.proxy_usage, state.db.pool())
+                .await
+            {
+                Ok(reloaded) => tracing::info!(
+                    event = "llm_usage_bindings_reloaded",
+                    bound = reloaded.bound,
+                    skipped = reloaded.skipped,
+                    deleted = reloaded.deleted,
+                    "reloaded the remote proxy's stored usage bindings"
+                ),
+                Err(error) => tracing::warn!(
+                    event = "llm_usage_bindings_not_reloaded",
+                    error = %error,
+                    "could not reload the remote proxy's stored usage bindings; \
+                     each session is bound again by its next usage item"
+                ),
+            }
+            let writer = tokio::spawn(crate::proxy_usage::run_binding_writer(
+                std::sync::Arc::clone(&state.proxy_usage),
+                state.db.pool().clone(),
+            ));
+            dependency_tasks.push(task_names::USAGE_BINDING_WRITER, writer.abort_handle());
+        }
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
         // inject one now so outbound replies on the platform bot path
@@ -2869,6 +2902,15 @@ impl Server {
                     .layer(DefaultBodyLimit::max(
                         handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
                     )),
+            )
+            // The per-install hook URL the server registers for a GitLab
+            // install (`{install_id}` and its routing secret); every other
+            // network 404s here. Same body cap as the one-segment route.
+            .route(
+                "/chat/:network/webhook/:install_id/:secret",
+                post(handlers::chat_webhook::handle_install_webhook).layer(DefaultBodyLimit::max(
+                    handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -5697,6 +5739,8 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::AREQ_LEDGER_REFRESHER,
+                task_names::USAGE_BINDING_WRITER,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5858,6 +5902,8 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::AREQ_LEDGER_REFRESHER,
+                task_names::USAGE_BINDING_WRITER,
             ]),
             "injected local state must own exactly these dependency tasks"
         );

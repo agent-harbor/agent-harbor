@@ -3797,7 +3797,7 @@ impl<'a> RecordingsIndexStore<'a> {
 /// placeholders (session id, then organization). Every session read runs it,
 /// so it must be an index search, never a scan of the table and its launch
 /// prompts: `idx_task_launch_params_session` (migration
-/// `20261118000100_task_launch_params_session_index`) serves the `session_id` term,
+/// `20261118000200_task_launch_params_session_index`) serves the `session_id` term,
 /// since the `CAST` of `org_id` defeats the `(org_id, session_id)` index.
 /// Public so the query-plan test (`tests/session_lookup_plans.rs`) explains
 /// exactly this statement.

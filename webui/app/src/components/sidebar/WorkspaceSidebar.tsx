@@ -3,20 +3,31 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar (specs/WebUI-PRD.md, WHOME-AREQ2/3), the same on the home
- * page and the task page: a header with the full-width button, New
- * conversation and the history search, then Manager conversations,
- * initiatives with their campaigns, other sessions and History. Every row has
+ * page and the task page: New Conversation and the history search, then Manager
+ * conversations, Active branches (every live session under its workspace
+ * branch, with the branch's plans and their campaigns) and History. Every row has
  * the task list's spacing and size (`TaskListItem`: `px-3 py-2 rounded-lg`,
  * `text-xs`, session prompts in `font-mono`). A progress pie is a button that
  * opens the progress popup; a row with more than one active session under it
- * ends with a count pill that shows those sessions as an indented tree. At the
- * full width the groups reflow into cards (container queries). Renders only
- * from its ViewModel.
+ * ends with a count pill that shows those sessions as an indented tree.
+ *
+ * Widening it (dragging its handle, or maximizing it with a double click on the
+ * top bar's sidebar toggle, which widens it in place and never changes the URL) reflows it progressively, the operator's
+ * design of 2026-11-18: from about 640 px (600) the rows become the dashboard's
+ * own cards (`LiveSessionCard`, the dashboard `SessionCard`'s body, for
+ * sessions; the same card frame for conversations, branches and history
+ * entries) in two columns, three from about 960 px (900) and four from about
+ * 1280 px (1200): container queries on the sidebar, which is a CSS container.
+ * The breakpoints sit a little below the round widths so that a 640 px column
+ * (its border included) already shows two. Renders only from its ViewModel.
  */
 
-import { For, Match, Show, Switch, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
+import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
+import { SESSION_CARD_FRAME, SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 import { HistorySearch } from '../task-details/HistorySearch';
 import { ProgressDot, progressDotTone, type ProgressDotTone } from '../task-details/ProgressDot';
 import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
@@ -31,7 +42,7 @@ import type {
 } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
-import { activeSessions, forestHas, initiativeSessions } from './workspace-tree';
+import { activeSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
 
 /** The colour a campaign's or an initiative's state gives its pie. */
 const STATE_TONE: Record<string, ProgressDotTone> = {
@@ -50,11 +61,45 @@ const fraction = (completed: number, total: number) => (total > 0 ? completed / 
 /** One indentation step of a nested session. */
 const INDENT_PX = 14;
 
-/** A top-level block of a group: a card when the sidebar is at the full width. */
-const CARD = '@3xl:rounded-lg @3xl:border @3xl:border-bdr-subtle @3xl:bg-surface-card @3xl:p-1';
-/** A group's blocks: a list, or a grid of cards at the full width. */
+/**
+ * A group's blocks: a list of rows, then (as the sidebar widens) a grid of
+ * cards in two, three and four columns. The sidebar is the CSS container.
+ */
 const GRID =
-  'space-y-0.5 px-2 @3xl:grid @3xl:grid-cols-2 @3xl:gap-2 @3xl:space-y-0 @6xl:grid-cols-3';
+  'space-y-0.5 px-2 @min-[600px]:grid @min-[600px]:grid-cols-2 @min-[600px]:items-start @min-[600px]:gap-3 @min-[600px]:space-y-0 @min-[600px]:px-3 @min-[900px]:grid-cols-3 @min-[1200px]:grid-cols-4';
+
+/**
+ * A card that is not a session's (a conversation, an initiative, a history
+ * entry): the dashboard session card's frame around the sidebar's rows.
+ */
+function CardFrame(props: { kind: string; id: string; children: JSX.Element }): JSX.Element {
+  return (
+    <div
+      class={`${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!`}
+      data-testid="sidebar-card"
+      data-card={props.kind}
+      data-id={props.id}
+    >
+      {props.children}
+    </div>
+  );
+}
+
+/** A block: its card when the sidebar shows cards, else its rows. */
+function Block(props: {
+  vm: WorkspaceSidebarVM;
+  kind: string;
+  id: string;
+  children: JSX.Element;
+}): JSX.Element {
+  return (
+    <Show when={props.vm.cards()} fallback={props.children}>
+      <CardFrame kind={props.kind} id={props.id}>
+        {props.children}
+      </CardFrame>
+    </Show>
+  );
+}
 
 /**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
@@ -357,6 +402,66 @@ function SessionRow(props: {
   );
 }
 
+/**
+ * A top-level session as the dashboard's session card (the sidebar shows
+ * cards), with the sessions nested under it as rows below it.
+ */
+function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }): JSX.Element {
+  const vm = props.vm;
+  // The card's title is a link to the session (the dashboard's); here it opens
+  // the session as the sidebar does, keeping the history search. A modified
+  // click (a new tab) is the link's own.
+  const linkClick = (event: MouseEvent) => {
+    const link = (event.target as Element | null)?.closest?.('a[href]');
+    if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    vm.openSession(props.node.id);
+  };
+  const active = () => activeSessions(props.node.children);
+  return (
+    <div
+      class="min-w-0"
+      data-testid="sidebar-card"
+      data-card="session"
+      data-id={props.node.id}
+      ref={element => element.addEventListener('click', linkClick, true)}
+    >
+      <LiveSessionCard
+        session={vm.cardRecord(props.node)}
+        isSelected={props.node.id === vm.selectedSessionId()}
+        onSelect={() => vm.openSession(props.node.id)}
+        onStop={() => vm.stopSession(props.node.id)}
+        onCancel={() => vm.cancelSession(props.node.id)}
+        notify={(kind, text) => vm.notify(kind, text)}
+      />
+      <Show when={active().length > 1}>
+        <div class="mt-1 flex items-center gap-2 px-3 text-[10px] text-muted">
+          <ActiveCount
+            count={active().length}
+            open={vm.isExpanded(props.node.id)}
+            onToggle={() => vm.toggleExpanded(props.node.id)}
+          />
+          active sub-sessions
+        </div>
+      </Show>
+      <Nested expandKey={props.node.id} sessions={props.node.children} depth={1} vm={vm} />
+    </div>
+  );
+}
+
+/** A top-level session: its card when the sidebar shows cards, else its row. */
+function TopSession(props: { node: SessionNode; vm: WorkspaceSidebarVM }): JSX.Element {
+  return (
+    <Show
+      when={props.vm.cards()}
+      fallback={<SessionRow node={props.node} depth={0} vm={props.vm} />}
+    >
+      <SessionCardBlock node={props.node} vm={props.vm} />
+    </Show>
+  );
+}
+
 function ConversationRow(props: { node: ConversationNode; vm: WorkspaceSidebarVM }) {
   return (
     <Row
@@ -438,55 +543,140 @@ function CampaignRow(props: {
   );
 }
 
+/**
+ * One row of Active branches (`InitiativeNode`): a branch with its plans (the
+ * plans' title, the branch name as a muted second line, a pie per campaign),
+ * a branch with sessions and no plan (titled by its name, a pie only when a
+ * session reports progress), or the sessions of a working directory with no
+ * known branch. Its live sessions no campaign names nest under it, with the
+ * count pill, as a campaign's do.
+ */
 function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }) {
   const vm = props.vm;
+  const kind = () => props.node.kind ?? 'plan';
+  const sessions = () => props.node.sessions ?? [];
+  const sessionsKey = () => `${props.node.id}/sessions`;
+  // A lone session shows itself (with its own pill for its sub-sessions);
+  // several are counted by the row's pill.
+  const lone = () => (sessions().length === 1 ? sessions()[0] : undefined);
+  const active = () => (lone() ? [] : activeSessions(sessions()));
+  const hasPlan = () => props.node.campaigns.length > 0;
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
+  // A plan-less branch draws a pie only when a session under it reports progress.
+  const sessionProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
-  const holds = () => forestHas(initiativeSessions(props.node), vm.selectedSessionId());
+  const holds = () =>
+    forestHas(initiativeSessions(props.node), vm.selectedSessionId()) &&
+    (hasPlan() || (!lone() && holdsHidden(vm, sessionsKey(), sessions())));
+  const pie = (p: { completed: number; total: number }) => (
+    <ProgressPie
+      tone={stateTone(state())}
+      completed={p.completed}
+      total={p.total}
+      label={`${props.node.title} (${state()})`}
+      testId="initiative-progress-dot"
+      onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
+    />
+  );
   return (
-    <div class={CARD} data-block="initiative" data-id={props.node.id}>
-      <Row
-        node="initiative"
-        id={props.node.id}
-        title={props.node.title}
-        bold
-        holdsSelection={holds()}
-        attrs={{ 'data-state': props.node.state }}
-        leading={
-          <ProgressPie
-            tone={stateTone(state())}
-            completed={completed()}
-            total={total()}
-            label={`${props.node.title} (${state()})`}
-            testId="initiative-progress-dot"
-            onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
-          />
-        }
-        trailing={
-          <>
-            <Show when={props.node.undeliveredAreqs > 0}>
-              <span
-                class="flex-none text-[9px] text-muted"
-                title="Approved AREQs of this initiative not shipped yet"
-                data-testid="initiative-undelivered"
-              >
-                {props.node.undeliveredAreqs} undelivered
-              </span>
+    <>
+      <div
+        class={vm.cards() ? `${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!` : ''}
+        data-block="initiative"
+        data-kind={kind()}
+        data-id={props.node.id}
+        data-testid={vm.cards() ? 'sidebar-card' : undefined}
+        data-card={vm.cards() ? 'initiative' : undefined}
+      >
+        <Row
+          node="initiative"
+          id={props.node.id}
+          title={props.node.title}
+          bold={kind() !== 'workdir'}
+          mono={kind() === 'branch'}
+          class={kind() === 'workdir' ? '[&_[data-row-title]]:text-muted' : ''}
+          holdsSelection={holds()}
+          attrs={{ 'data-state': props.node.state, 'data-kind': kind() }}
+          leading={
+            <Show
+              when={hasPlan()}
+              fallback={
+                <Show
+                  when={sessionProgress()}
+                  fallback={
+                    <span
+                      class="h-2.5 w-2.5 flex-none rounded-full border border-bdr"
+                      aria-hidden="true"
+                    />
+                  }
+                >
+                  {p => pie(p())}
+                </Show>
+              }
+            >
+              {pie({ completed: completed(), total: total() })}
             </Show>
-            <span class="flex-none font-mono text-[10px] text-muted">
-              {completed()}/{total()}
-            </span>
-            <Badge count={props.node.inbox} label="Sessions waiting on you" />
-          </>
-        }
-        onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
-      />
-      <For each={props.node.campaigns}>
-        {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
-      </For>
-    </div>
+          }
+          trailing={
+            <>
+              <Show when={props.node.undeliveredAreqs > 0}>
+                <span
+                  class="flex-none text-[9px] text-muted"
+                  title="Approved AREQs of this branch's plans not shipped yet"
+                  data-testid="initiative-undelivered"
+                >
+                  {props.node.undeliveredAreqs} undelivered
+                </span>
+              </Show>
+              <Show when={hasPlan()}>
+                <span class="flex-none font-mono text-[10px] text-muted">
+                  {completed()}/{total()}
+                </span>
+              </Show>
+              <Badge count={props.node.inbox} label="Sessions waiting on you" />
+              <Show when={active().length > 1}>
+                <ActiveCount
+                  count={active().length}
+                  open={vm.isExpanded(sessionsKey())}
+                  onToggle={() => vm.toggleExpanded(sessionsKey())}
+                />
+              </Show>
+            </>
+          }
+          second={
+            <Show when={kind() === 'plan' && (props.node.branchLabel ?? props.node.branch)}>
+              {branch => (
+                <div
+                  class="truncate pl-[1.125rem] font-mono text-[10px] text-muted"
+                  title={`Branch ${branch()}`}
+                  data-testid="branch-name"
+                >
+                  {branch()}
+                </div>
+              )}
+            </Show>
+          }
+          onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
+        />
+        <For each={props.node.campaigns}>
+          {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
+        </For>
+        <Show when={!vm.cards()}>
+          <Show
+            when={lone()}
+            fallback={<Nested expandKey={sessionsKey()} sessions={sessions()} depth={1} vm={vm} />}
+          >
+            {node => <SessionRow node={node()} depth={1} vm={vm} />}
+          </Show>
+        </Show>
+      </div>
+      {/* Widened, the branch's sessions are the dashboard's cards beside it. */}
+      <Show when={vm.cards()}>
+        <For each={sessions()}>{node => <SessionCardBlock node={node} vm={vm} />}</For>
+      </Show>
+    </>
   );
 }
 
@@ -656,217 +846,214 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
     vm.allInitiatives()
       ? vm.tree().initiatives
       : vm.tree().initiatives.slice(0, vm.initiativesShown);
+  // The sidebar's width decides between rows and cards (the grid's columns
+  // follow its container queries).
+  let nav: HTMLElement | undefined;
+  onMount(() => {
+    if (!nav) return;
+    vm.setWidth(nav.clientWidth);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (nav) vm.setWidth(nav.clientWidth);
+    });
+    observer.observe(nav);
+    onCleanup(() => observer.disconnect());
+  });
   return (
-    <nav
-      aria-label="Conversations, initiatives and sessions"
-      class="flex h-full min-h-0 flex-col"
-      data-testid="left-sidebar"
-    >
-      <div class="flex items-center justify-between border-b border-bdr px-3 py-2">
-        <span class="text-xs font-bold text-heading">Agent Harbor</span>
-        <button
-          type="button"
-          class={`rounded p-1 hover:bg-surface-hover hover:text-heading ${
-            vm.fullWidth() ? 'text-brand' : 'text-secondary'
-          }`}
-          title={vm.fullWidth() ? 'Back to the sidebar width' : 'The sidebar at the full width'}
-          aria-label="Sidebar at the full width"
-          aria-pressed={vm.fullWidth()}
-          data-testid="left-sidebar-fullscreen"
-          onClick={() => vm.toggleFullWidth()}
-        >
-          <svg
-            class="h-3.5 w-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
+    <SessionCardServicesProvider services={vm.cardServices}>
+      <nav
+        ref={nav}
+        aria-label="Conversations, active branches and history"
+        class="flex h-full min-h-0 flex-col"
+        data-testid="left-sidebar"
+        data-cards={vm.cards() ? '' : undefined}
+      >
+        <div class="space-y-2 border-b border-bdr-subtle p-2">
+          <button
+            type="button"
+            onClick={() => vm.newConversation()}
+            aria-current={vm.newSelected() ? 'page' : undefined}
+            data-testid="sidebar-new-conversation"
+            class={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand ${
+              vm.newSelected()
+                ? 'border-brand/30 bg-brand/10 text-brand'
+                : 'border-brand/15 bg-transparent text-brand/60'
+            }`}
           >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-            />
-          </svg>
-        </button>
-      </div>
+            <svg
+              class="h-3.5 w-3.5"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M12 4v16m8-8H4"
+              />
+            </svg>
+            New Conversation
+          </button>
+          <HistorySearch
+            value={vm.query()}
+            onChange={value => vm.setQuery(value)}
+            facets={vm.facets()}
+            placeholder="Search history…"
+          />
+        </div>
 
-      <div class="space-y-2 border-b border-bdr-subtle p-2">
-        <button
-          type="button"
-          onClick={() => vm.newConversation()}
-          aria-current={vm.newSelected() ? 'page' : undefined}
-          data-testid="sidebar-new-conversation"
-          class={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand ${
-            vm.newSelected()
-              ? 'border-brand/30 bg-brand/10 text-brand'
-              : 'border-brand/15 bg-transparent text-brand/60'
-          }`}
-        >
-          <svg
-            class="h-3.5 w-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-          >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M12 4v16m8-8H4"
-            />
-          </svg>
-          New conversation
-        </button>
-        <HistorySearch
-          value={vm.query()}
-          onChange={value => vm.setQuery(value)}
-          facets={vm.facets()}
-          placeholder="Search history…"
-        />
-      </div>
-
-      <div class="flex-1 overflow-y-auto pb-4">
-        <Show when={vm.error()}>
-          <p
-            class="mx-2 mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-300"
-            role="alert"
-            data-testid="sidebar-error"
-          >
-            {vm.error()}
-          </p>
-        </Show>
-
-        <section data-group="conversations">
-          <GroupHeading title="Conversations" />
-          <Show when={!vm.loaded()}>
-            <LoadingRows />
-          </Show>
-          <Show when={vm.loaded() && conversationCount() === 0}>
-            <p class="px-4 text-[11px] text-muted">No conversations yet.</p>
-          </Show>
-          <div class={GRID}>
-            <For each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}>
-              {c => (
-                <div class={CARD}>
-                  <ConversationRow node={c} vm={vm} />
-                </div>
-              )}
-            </For>
-          </div>
-        </section>
-
-        <section data-group="initiatives">
-          <GroupHeading title="Initiatives" />
-          <Show
-            when={vm.tree().initiatives.length > 0}
-            fallback={
-              <Show
-                when={!vm.loaded()}
-                fallback={<p class="px-4 text-[11px] text-muted">No active initiatives.</p>}
+        <div class="flex-1 overflow-y-auto pb-4">
+          <Present when={vm.notice()}>
+            {notice => (
+              <div
+                class={`mx-2 mt-2 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
+                  notice().kind === 'error'
+                    ? 'border-red-500/30 bg-red-500/10 text-red-300'
+                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                }`}
+                role="status"
+                data-testid="sidebar-notice"
               >
-                <LoadingRows />
-              </Show>
-            }
-          >
-            <div class={GRID}>
-              <For each={shownInitiatives()}>{i => <InitiativeBlock node={i} vm={vm} />}</For>
-            </div>
-            <Show when={vm.tree().initiatives.length > vm.initiativesShown}>
-              <button
-                type="button"
-                class="mx-4 mt-1 text-[11px] text-brand hover:underline"
-                data-testid="home-tree-initiatives-all"
-                onClick={() => vm.toggleAllInitiatives()}
-              >
-                {vm.allInitiatives()
-                  ? 'Show fewer'
-                  : `Show all ${vm.tree().initiatives.length} initiatives`}
-              </button>
+                <span>{notice().message}</span>
+                <button
+                  type="button"
+                  class="rounded px-1 hover:bg-surface-hover"
+                  aria-label="Dismiss"
+                  onClick={() => vm.dismissNotice()}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </Present>
+          <Show when={vm.error()}>
+            <p
+              class="mx-2 mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-300"
+              role="alert"
+              data-testid="sidebar-error"
+            >
+              {vm.error()}
+            </p>
+          </Show>
+
+          <section data-group="conversations">
+            <GroupHeading title="Conversations" />
+            <Show when={!vm.loaded()}>
+              <LoadingRows />
             </Show>
-          </Show>
-        </section>
-
-        <Show when={vm.tree().otherSessions.length > 0}>
-          <section data-group="other-sessions">
-            <GroupHeading title="Other sessions" />
+            <Show when={vm.loaded() && conversationCount() === 0}>
+              <p class="px-4 text-[11px] text-muted">No conversations yet.</p>
+            </Show>
             <div class={GRID}>
-              <For each={vm.tree().otherSessions}>
-                {s => (
-                  <div class={CARD}>
-                    <SessionRow node={s} depth={0} vm={vm} />
-                  </div>
+              <For each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}>
+                {c => (
+                  <Block vm={vm} kind="conversation" id={c.id}>
+                    <ConversationRow node={c} vm={vm} />
+                  </Block>
                 )}
               </For>
             </div>
           </section>
-        </Show>
 
-        <section data-group="history">
-          <button
-            type="button"
-            class="flex w-full items-center gap-1 px-4 pt-4 pb-1 text-left"
-            aria-expanded={vm.historyOpen()}
-            data-testid="sidebar-history-toggle"
-            onClick={() => vm.toggleHistory()}
-          >
-            <span
-              class={`text-[9px] text-muted transition-transform ${vm.historyOpen() ? 'rotate-90' : ''}`}
-              aria-hidden="true"
+          <section data-group="initiatives">
+            <GroupHeading title="Active branches" />
+            <Show
+              when={vm.tree().initiatives.length > 0}
+              fallback={
+                <Show
+                  when={!vm.loaded()}
+                  fallback={<p class="px-4 text-[11px] text-muted">No active branches.</p>}
+                >
+                  <LoadingRows />
+                </Show>
+              }
             >
-              ▶
-            </span>
-            <span class="text-[10px] font-bold tracking-wider text-muted uppercase">
-              History ({vm.historyRows().length})
-            </span>
-          </button>
-          <Show when={vm.historyOpen()}>
-            <HistoryNotices vm={vm} />
-            <div class={GRID}>
-              <For each={vm.historyRows()}>
-                {row => (
-                  <div class={CARD}>
+              <div class={GRID}>
+                <For each={shownInitiatives()}>{i => <InitiativeBlock node={i} vm={vm} />}</For>
+              </div>
+              <Show when={vm.tree().initiatives.length > vm.initiativesShown}>
+                <button
+                  type="button"
+                  class="mx-4 mt-1 text-[11px] text-brand hover:underline"
+                  data-testid="home-tree-initiatives-all"
+                  onClick={() => vm.toggleAllInitiatives()}
+                >
+                  {vm.allInitiatives()
+                    ? 'Show fewer'
+                    : `Show all ${vm.tree().initiatives.length} active branches`}
+                </button>
+              </Show>
+            </Show>
+          </section>
+
+          <section data-group="history">
+            <button
+              type="button"
+              class="flex w-full items-center gap-1 px-4 pt-4 pb-1 text-left"
+              aria-expanded={vm.historyOpen()}
+              data-testid="sidebar-history-toggle"
+              onClick={() => vm.toggleHistory()}
+            >
+              <span
+                class={`text-[9px] text-muted transition-transform ${vm.historyOpen() ? 'rotate-90' : ''}`}
+                aria-hidden="true"
+              >
+                ▶
+              </span>
+              <span class="text-[10px] font-bold tracking-wider text-muted uppercase">
+                History ({vm.historyRows().length})
+              </span>
+            </button>
+            <Show when={vm.historyOpen()}>
+              <HistoryNotices vm={vm} />
+              <div class={GRID}>
+                <For each={vm.historyRows()}>
+                  {row => (
                     <Switch>
                       <Match when={row.kind === 'session' ? row.node : undefined}>
-                        {node => <SessionRow node={node()} depth={0} vm={vm} />}
+                        {node => <TopSession node={node()} vm={vm} />}
                       </Match>
                       <Match when={row.kind === 'entry' ? row.item : undefined}>
-                        {item => <HistoryEntryRow item={item()} vm={vm} />}
+                        {item => (
+                          <Block vm={vm} kind="history" id={item().id}>
+                            <HistoryEntryRow item={item()} vm={vm} />
+                          </Block>
+                        )}
                       </Match>
                     </Switch>
-                  </div>
-                )}
-              </For>
-            </div>
-            <Show when={vm.historyRows().length === 0}>
-              <p class="px-4 text-[11px] text-muted" data-testid="sidebar-history-empty">
-                {vm.query() ? 'No session matches the search.' : 'No finished sessions.'}
-              </p>
+                  )}
+                </For>
+              </div>
+              <Show when={vm.historyRows().length === 0}>
+                <p class="px-4 text-[11px] text-muted" data-testid="sidebar-history-empty">
+                  {vm.query() ? 'No session matches the search.' : 'No finished sessions.'}
+                </p>
+              </Show>
             </Show>
+          </section>
+
+          <Show when={vm.mocked().length > 0}>
+            <p class="px-4 pt-4 text-[10px] text-amber-300/80" data-testid="sidebar-mocked">
+              Fixture data (the server has no route yet): {vm.mocked().join(', ')}
+            </p>
           </Show>
-        </section>
+        </div>
 
-        <Show when={vm.mocked().length > 0}>
-          <p class="px-4 pt-4 text-[10px] text-amber-300/80" data-testid="sidebar-mocked">
-            Fixture data (the server has no route yet): {vm.mocked().join(', ')}
-          </p>
-        </Show>
-      </div>
-
-      <TaskProgressViewer
-        isOpen={vm.progress() !== null}
-        onClose={() => vm.closeProgress()}
-        taskName={vm.progress()?.title ?? ''}
-        milestones={vm.progress()?.plan?.milestones ?? []}
-        {...(vm.progress()?.plan?.currentMilestone
-          ? { currentMilestone: vm.progress()!.plan!.currentMilestone! }
-          : {})}
-        sessions={vm.progress()?.sessions ?? []}
-        currentSessionId={vm.selectedSessionId() ?? ''}
-        onNavigate={id => vm.openSession(id)}
-      />
-    </nav>
+        <TaskProgressViewer
+          isOpen={vm.progress() !== null}
+          onClose={() => vm.closeProgress()}
+          taskName={vm.progress()?.title ?? ''}
+          milestones={vm.progress()?.plan?.milestones ?? []}
+          {...(vm.progress()?.plan?.currentMilestone
+            ? { currentMilestone: vm.progress()!.plan!.currentMilestone! }
+            : {})}
+          sessions={vm.progress()?.sessions ?? []}
+          currentSessionId={vm.selectedSessionId() ?? ''}
+          onNavigate={id => vm.openSession(id)}
+        />
+      </nav>
+    </SessionCardServicesProvider>
   );
 }

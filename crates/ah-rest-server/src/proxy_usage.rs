@@ -52,14 +52,29 @@
 //! again, so it loses only what the backlog no longer holds. Readers count
 //! each request once by its request id (`ah_llm_cost::live_usage::UsageLedger`).
 //!
-//! The bus holds records in memory only. It is not the session's durable
-//! record: the device writes every record it receives to the session's
-//! recording, which its daemon uploads.
+//! **Restarts.** The bus holds records in memory only. They are not the
+//! session's durable record: the device writes every record it receives to
+//! the session's recording, which its daemon uploads. The bindings are
+//! stored in the hub's database too (`ah_local_db::ProxyUsageBindingStore`;
+//! LRC-AREQ1, "A binding outlasts a hub restart"), because the proxy
+//! announces a capture session only once: a restarted hub that forgot them
+//! refused every idle session's stream until its agent's next request. The
+//! bus marks a session's row pending when its binding is made, changes owner
+//! or capture session, is refreshed past [`BINDING_STORE_REFRESH`], or leaves
+//! the bus (expiry, its owner's quota, a takeover). One writer per bus
+//! ([`run_binding_writer`]) brings each pending row in line with the bus as it
+//! is when the row is written: it writes the current binding, or deletes the
+//! row of a session that is no longer bound. Writes are serial and always
+//! carry the bus's current state, so no write can overwrite a newer one, and
+//! the posting handler never waits for the database. [`reload_stored_bindings`]
+//! replays the rows of the past day into a new bus when the server starts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use ah_local_db::{ProxyUsageBinding, ProxyUsageBindingStore};
 
 use ah_rest_api_contract::{
     LLM_USAGE_RAW_USAGE_BYTES_MAX, LLM_USAGE_RECORD_BYTES_MAX, LLM_USAGE_SOURCE_GAP,
@@ -96,6 +111,11 @@ pub const TOTAL_BYTES_MAX: usize = 512 * 1024 * 1024;
 /// item. Only the owner's items refresh it: neither readers nor anyone
 /// else's posts do.
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often a binding's stored time of its owner's last item is refreshed
+/// while the owner keeps posting. A binding reloaded after a restart can
+/// therefore expire up to this much early. A new binding, a new owner and a
+/// new capture session are written at once.
+pub const BINDING_STORE_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// Each organization's live channel capacity. A subscriber that falls this
 /// far behind is sent a gap marker and the session's backlog again. The
 /// channel holds a copy of each of its last `LIVE_CAPACITY` records, which
@@ -291,8 +311,52 @@ struct Backlog {
     bytes: usize,
     /// How many records were dropped off the front (count or byte bound).
     cut: u64,
-    /// The owner's last item.
-    touched: Instant,
+    /// The owner's last item, in nanoseconds on the bus's clock
+    /// ([`ProxyUsageBus::now`]). A binding reloaded from the database can
+    /// predate the bus, so it may be negative.
+    touched: i64,
+    /// The owner's last item, in Unix milliseconds: what the database stores.
+    touched_wall_ms: i64,
+    /// What the database was last given for this binding, `None` until its
+    /// first write succeeded.
+    stored: Option<Stored>,
+}
+
+/// What a binding's row holds, as far as the bus knows.
+#[derive(Clone)]
+struct Stored {
+    /// The owner's last item as written, on the bus's clock.
+    touched: i64,
+    capture_session_id: String,
+}
+
+/// A binding whose row is due (new, of a new owner or capture session, or
+/// with a stored time [`BINDING_STORE_REFRESH`] old). The writer writes
+/// [`Self::binding`], then reports the write with
+/// [`ProxyUsageBus::binding_stored`].
+#[derive(Debug, Clone)]
+pub struct DueBinding {
+    binding: ProxyUsageBinding,
+    /// The owner's last item the row records, on the bus's clock.
+    touched: i64,
+}
+
+impl DueBinding {
+    /// The row to write.
+    pub fn binding(&self) -> &ProxyUsageBinding {
+        &self.binding
+    }
+}
+
+/// What a session's row should be, as the writer finds the bus.
+#[derive(Debug)]
+enum RowState {
+    /// The binding's row is due: write it.
+    Write(DueBinding),
+    /// The row holds the binding already.
+    Current,
+    /// The session is not bound: delete its row.
+    Unbound,
 }
 
 impl Backlog {
@@ -351,6 +415,9 @@ struct OrgUsage {
     /// removal notice, which holds no record).
     live_sizes: VecDeque<(String, usize)>,
     live_bytes: usize,
+    /// Sessions whose binding left the bus since the writer last looked: their
+    /// rows are to be deleted (or replaced, if they were bound again).
+    removed: Vec<String>,
 }
 
 impl OrgUsage {
@@ -363,6 +430,7 @@ impl OrgUsage {
             live,
             live_sizes: VecDeque::new(),
             live_bytes: 0,
+            removed: Vec::new(),
         }
     }
 
@@ -372,6 +440,7 @@ impl OrgUsage {
         let Some(backlog) = self.sessions.remove(id) else {
             return 0;
         };
+        self.removed.push(id.to_string());
         let freed = backlog.cost();
         let key = backlog.owner.key();
         if let Some(usage) = self.owners.get_mut(&key) {
@@ -448,18 +517,22 @@ impl OrgUsage {
 struct State {
     orgs: HashMap<String, OrgUsage>,
     bytes: usize,
+    /// The `(organization, session)` rows the writer is to bring in line with
+    /// the bus ([`run_binding_writer`]). Bounded by the bindings the bus holds
+    /// and those it dropped since the writer last ran.
+    pending: HashSet<(String, String)>,
 }
 
 impl State {
     /// Drop sessions whose owner posted nothing for [`SESSION_IDLE_TTL`], and
     /// organizations left with none and no subscriber.
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: i64) {
         let mut freed = 0;
         for org in self.orgs.values_mut() {
             let idle: Vec<String> = org
                 .sessions
                 .iter()
-                .filter(|(_, backlog)| now.duration_since(backlog.touched) >= SESSION_IDLE_TTL)
+                .filter(|(_, backlog)| now.saturating_sub(backlog.touched) >= ttl_ns())
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in idle {
@@ -467,10 +540,15 @@ impl State {
             }
         }
         let mut dropped = 0;
-        self.orgs.retain(|_, org| {
+        let pending = &mut self.pending;
+        self.orgs.retain(|org_id, org| {
             let keep = !org.sessions.is_empty() || org.live.receiver_count() > 0;
             if !keep {
                 dropped += org.bytes;
+                // Its expired sessions' rows are still to be deleted.
+                for session_id in org.removed.drain(..) {
+                    pending.insert((org_id.clone(), session_id));
+                }
             }
             keep
         });
@@ -478,13 +556,78 @@ impl State {
     }
 }
 
+/// [`SESSION_IDLE_TTL`] in milliseconds, for times in Unix milliseconds.
+fn ttl_ms() -> i64 {
+    SESSION_IDLE_TTL.as_millis() as i64
+}
+
+/// `duration` in nanoseconds, for times on the bus's clock.
+fn nanos(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// [`SESSION_IDLE_TTL`] on the bus's clock.
+fn ttl_ns() -> i64 {
+    nanos(SESSION_IDLE_TTL)
+}
+
+/// The time now in Unix milliseconds: what the database stores.
+fn wall_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Bind `session_id` in `org` to `backlog.owner`, making room within the
+/// owner's own quota from its own least recently used sessions; `false`, with
+/// nothing bound, when the organization or the bus (`total`) is at its byte
+/// bound. The caller has checked that the session is not bound.
+fn insert_binding(
+    org: &mut OrgUsage,
+    total: &mut usize,
+    session_id: &str,
+    backlog: Backlog,
+) -> bool {
+    let owner_key = backlog.owner.key();
+    while org.owner_usage(&owner_key).0 >= OWNER_SESSIONS_MAX {
+        let Some(freed) = org.evict_owners_lru(&owner_key, session_id) else {
+            break;
+        };
+        *total = total.saturating_sub(freed);
+    }
+    if org.bytes + SESSION_OVERHEAD_BYTES > ORG_BYTES_MAX
+        || *total + SESSION_OVERHEAD_BYTES > TOTAL_BYTES_MAX
+    {
+        return false;
+    }
+    org.sessions.insert(session_id.to_string(), backlog);
+    let usage = org.owners.entry(owner_key).or_default();
+    usage.sessions += 1;
+    usage.bytes += SESSION_OVERHEAD_BYTES;
+    org.bytes += SESSION_OVERHEAD_BYTES;
+    *total += SESSION_OVERHEAD_BYTES;
+    true
+}
+
 /// The per-organization session backlogs and live channels (see the module
 /// documentation).
-#[derive(Default)]
 pub struct ProxyUsageBus {
     state: Mutex<State>,
     /// Hashes the request ids each backlog indexes (randomly keyed per bus).
     hasher: RandomState,
+    /// The start of the bus's clock ([`Self::now`]).
+    origin: Instant,
+    /// Wakes the writer ([`run_binding_writer`]) when a row becomes pending.
+    wake: tokio::sync::Notify,
+}
+
+impl Default for ProxyUsageBus {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            origin: Instant::now(),
+            wake: tokio::sync::Notify::new(),
+            hasher: RandomState::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ProxyUsageBus {
@@ -508,6 +651,15 @@ impl ProxyUsageBus {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The bus's clock: nanoseconds since it was made (as fine as the
+    /// [`Instant`]s it replaces, so the least recently used of an owner's
+    /// sessions is still told apart). A signed count rather than an
+    /// [`Instant`], so a binding reloaded from the database can be dated
+    /// before the bus (and before the host booted).
+    fn now(&self) -> i64 {
+        nanos(self.origin.elapsed())
+    }
+
     /// Take one validated item the proxy of `org_id` posted for `owner` (the
     /// user and device of the token its capture session is bound to). The
     /// session is bound to `owner` on its first item, and the item's record
@@ -527,7 +679,27 @@ impl ProxyUsageBus {
         item: LlmProxyUsageItem,
         takeover: bool,
     ) -> Accepted {
-        let now = Instant::now();
+        let session_id = item.ah_session_id.clone();
+        let accepted = self.attach(org_id, owner, item, takeover);
+        // The binding's row may be due (it was made, changed owner or capture
+        // session, or its stored time is old), and any binding this item's
+        // quota evicted or took over is to be deleted.
+        if self.collect_pending(org_id, &session_id) {
+            self.wake.notify_one();
+        }
+        accepted
+    }
+
+    /// [`Self::accept_with`]'s work on the bus, without the row bookkeeping.
+    fn attach(
+        &self,
+        org_id: &str,
+        owner: &UsageOwner,
+        item: LlmProxyUsageItem,
+        takeover: bool,
+    ) -> Accepted {
+        let now = self.now();
+        let now_wall = wall_ms();
         let owner_key = owner.key();
         let session_id = item.ah_session_id;
         let capture_session_id = item.capture_session_id;
@@ -553,39 +725,27 @@ impl ProxyUsageBus {
         }
         if !org.sessions.contains_key(&session_id) {
             // A new binding: room for it within the owner's own quota, from
-            // the owner's own least recently used sessions only.
-            while org.owner_usage(&owner_key).0 >= OWNER_SESSIONS_MAX {
-                let Some(freed) = org.evict_owners_lru(&owner_key, &session_id) else {
-                    break;
-                };
-                state.bytes = state.bytes.saturating_sub(freed);
-            }
-            if org.bytes + SESSION_OVERHEAD_BYTES > ORG_BYTES_MAX
-                || state.bytes + SESSION_OVERHEAD_BYTES > TOTAL_BYTES_MAX
-            {
+            // the owner's own least recently used sessions only. Its row is
+            // due at once (`stored: None`).
+            let backlog = Backlog {
+                owner: owner.clone(),
+                capture_session_id: capture_session_id.clone(),
+                events: VecDeque::new(),
+                request_ids: HashMap::new(),
+                bytes: 0,
+                cut: 0,
+                touched: now,
+                touched_wall_ms: now_wall,
+                stored: None,
+            };
+            if !insert_binding(org, &mut state.bytes, &session_id, backlog) {
                 return Accepted::NoRoom;
             }
-            org.sessions.insert(
-                session_id.clone(),
-                Backlog {
-                    owner: owner.clone(),
-                    capture_session_id: capture_session_id.clone(),
-                    events: VecDeque::new(),
-                    request_ids: HashMap::new(),
-                    bytes: 0,
-                    cut: 0,
-                    touched: now,
-                },
-            );
-            let usage = org.owners.entry(owner_key.clone()).or_default();
-            usage.sessions += 1;
-            usage.bytes += SESSION_OVERHEAD_BYTES;
-            org.bytes += SESSION_OVERHEAD_BYTES;
-            state.bytes += SESSION_OVERHEAD_BYTES;
         }
         let Some(record) = record else {
             if let Some(backlog) = org.sessions.get_mut(&session_id) {
                 backlog.touched = now;
+                backlog.touched_wall_ms = now_wall;
                 backlog.capture_session_id = capture_session_id;
             }
             return Accepted::Attached;
@@ -596,6 +756,7 @@ impl ProxyUsageBus {
         if let Some(backlog) = org.sessions.get_mut(&session_id) {
             if backlog.holds(request_hash, &record.request_id) {
                 backlog.touched = now;
+                backlog.touched_wall_ms = now_wall;
                 backlog.capture_session_id = capture_session_id;
                 return Accepted::Duplicate;
             }
@@ -615,6 +776,7 @@ impl ProxyUsageBus {
             return Accepted::NoRoom;
         };
         backlog.touched = now;
+        backlog.touched_wall_ms = now_wall;
         backlog.capture_session_id = capture_session_id;
         let mut freed = 0;
         while !backlog.events.is_empty()
@@ -665,6 +827,160 @@ impl ProxyUsageBus {
     /// owner refuses the item.
     pub fn accept(&self, org_id: &str, owner: &UsageOwner, item: LlmProxyUsageItem) -> Accepted {
         self.accept_with(org_id, owner, item, false)
+    }
+
+    /// Whether `binding`'s row is due: never written, of another capture
+    /// session, or with a stored time [`BINDING_STORE_REFRESH`] old.
+    fn row_is_due(backlog: &Backlog) -> bool {
+        let refresh = nanos(BINDING_STORE_REFRESH);
+        match &backlog.stored {
+            None => true,
+            Some(stored) => {
+                stored.capture_session_id != backlog.capture_session_id
+                    || backlog.touched.saturating_sub(stored.touched) >= refresh
+            }
+        }
+    }
+
+    /// Mark pending the row of `session_id` in `org_id` when it is due, and
+    /// the rows of every binding the bus dropped since it last looked. Returns
+    /// whether anything became pending.
+    fn collect_pending(&self, org_id: &str, session_id: &str) -> bool {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let before = state.pending.len();
+        let mut due = false;
+        if let Some(org) = state.orgs.get_mut(org_id) {
+            due = org.sessions.get(session_id).is_some_and(Self::row_is_due);
+        }
+        for (id, org) in &mut state.orgs {
+            for removed in org.removed.drain(..) {
+                state.pending.insert((id.clone(), removed));
+            }
+        }
+        if due {
+            state.pending.insert((org_id.to_string(), session_id.to_string()));
+        }
+        state.pending.len() > before
+    }
+
+    /// Run the expiry sweep (which the bus otherwise runs only when an item
+    /// arrives) and mark the rows of the bindings it dropped pending.
+    fn expire_now(&self) {
+        let now = self.now();
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        state.expire(now);
+        for (id, org) in &mut state.orgs {
+            for removed in org.removed.drain(..) {
+                state.pending.insert((id.clone(), removed));
+            }
+        }
+    }
+
+    /// Take every pending row.
+    fn take_pending(&self) -> Vec<(String, String)> {
+        self.lock().pending.drain().collect()
+    }
+
+    /// Mark a row pending again after its write failed; the writer retries it
+    /// on its next round.
+    fn repend(&self, key: (String, String)) {
+        self.lock().pending.insert(key);
+    }
+
+    /// What `session_id`'s row in `org_id` should be now: the binding to
+    /// write when it is due, [`RowState::Current`] when it is stored already,
+    /// or [`RowState::Unbound`] when the session is not bound (its row is to
+    /// be deleted).
+    fn row_state(&self, org_id: &str, session_id: &str) -> RowState {
+        let state = self.lock();
+        let Some(backlog) = state.orgs.get(org_id).and_then(|org| org.sessions.get(session_id))
+        else {
+            return RowState::Unbound;
+        };
+        if !Self::row_is_due(backlog) {
+            return RowState::Current;
+        }
+        RowState::Write(DueBinding {
+            binding: ProxyUsageBinding {
+                org_id: org_id.to_string(),
+                ah_session_id: session_id.to_string(),
+                user_id: backlog.owner.user_id.clone(),
+                device_id: backlog.owner.device_id.clone(),
+                capture_session_id: backlog.capture_session_id.clone(),
+                last_item_at_ms: backlog.touched_wall_ms,
+            },
+            touched: backlog.touched,
+        })
+    }
+
+    /// Record that `due` was written. It counts only for the binding it was
+    /// taken from: when the session has since been bound to another owner,
+    /// that binding's own row is still due.
+    fn binding_stored(&self, due: &DueBinding) {
+        let mut state = self.lock();
+        let Some(backlog) = state
+            .orgs
+            .get_mut(&due.binding.org_id)
+            .and_then(|org| org.sessions.get_mut(&due.binding.ah_session_id))
+        else {
+            return;
+        };
+        let written = UsageOwner {
+            user_id: due.binding.user_id.clone(),
+            device_id: due.binding.device_id.clone(),
+        };
+        if !backlog.owner.same_owner(&written)
+            || backlog.stored.as_ref().is_some_and(|stored| stored.touched > due.touched)
+        {
+            return;
+        }
+        backlog.stored = Some(Stored {
+            touched: due.touched,
+            capture_session_id: due.binding.capture_session_id.clone(),
+        });
+    }
+
+    /// Bind a session again from its stored row, when the hub starts
+    /// ([`reload_stored_bindings`]): dated `binding.last_item_at_ms`, so it
+    /// expires a day after its owner's last stored item, and counted against
+    /// its owner's quota like any binding. Returns whether it was bound:
+    /// not when it is past its day (at `now_wall_ms`), when the session is
+    /// bound already, or when a bound has no room for it.
+    pub fn restore(&self, binding: ProxyUsageBinding, now_wall_ms: i64) -> bool {
+        let idle = now_wall_ms.saturating_sub(binding.last_item_at_ms).max(0);
+        if idle >= ttl_ms() {
+            return false;
+        }
+        let touched = self.now().saturating_sub(idle.saturating_mul(1_000_000));
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if !state.orgs.contains_key(&binding.org_id) && state.orgs.len() >= ORGS_MAX {
+            return false;
+        }
+        let org = state.orgs.entry(binding.org_id).or_insert_with(OrgUsage::new);
+        if org.sessions.contains_key(&binding.ah_session_id) {
+            return false;
+        }
+        let backlog = Backlog {
+            owner: UsageOwner {
+                user_id: binding.user_id,
+                device_id: binding.device_id,
+            },
+            capture_session_id: binding.capture_session_id.clone(),
+            events: VecDeque::new(),
+            request_ids: HashMap::new(),
+            bytes: 0,
+            cut: 0,
+            touched,
+            touched_wall_ms: binding.last_item_at_ms,
+            stored: Some(Stored {
+                touched,
+                capture_session_id: binding.capture_session_id,
+            }),
+        };
+        insert_binding(org, &mut state.bytes, &binding.ah_session_id, backlog)
     }
 
     /// The capture session a remote proxy of `org_id` last posted for
@@ -818,6 +1134,110 @@ impl ProxyUsageBus {
     /// The bytes the bus holds (for tests and metrics).
     pub fn bytes(&self) -> usize {
         self.lock().bytes
+    }
+}
+
+/// What [`reload_stored_bindings`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reloaded {
+    /// Rows bound again.
+    pub bound: usize,
+    /// Rows within their day that were not bound (no room, or the session
+    /// was bound already); the writer deletes their rows.
+    pub skipped: usize,
+    /// Rows past their day, deleted.
+    pub deleted: u64,
+}
+
+/// Bind every stored binding of the past day into `bus`, oldest first so an
+/// owner over its quota keeps its newest, and delete the rows past their day
+/// (LRC-AREQ1, "A binding outlasts a hub restart"). A row within its day that
+/// does not bind, and a reloaded binding a newer one evicted from its owner's
+/// quota, is left pending, so the writer deletes it: the stored rows follow
+/// the bus. The server calls it once, before it serves its first request and
+/// before it starts the writer.
+pub async fn reload_stored_bindings(
+    bus: &ProxyUsageBus,
+    pool: &sqlx::AnyPool,
+) -> ah_local_db::Result<Reloaded> {
+    let store = ProxyUsageBindingStore::new(pool);
+    let now_wall = wall_ms();
+    let cutoff = now_wall.saturating_sub(ttl_ms());
+    let deleted = store.delete_before(cutoff).await?;
+    let mut reloaded = Reloaded {
+        deleted,
+        ..Reloaded::default()
+    };
+    for binding in store.load_since(cutoff).await? {
+        let key = (binding.org_id.clone(), binding.ah_session_id.clone());
+        if bus.restore(binding, now_wall) {
+            reloaded.bound += 1;
+        } else {
+            reloaded.skipped += 1;
+            bus.repend(key);
+        }
+    }
+    // The bindings the quotas evicted while reloading.
+    bus.expire_now();
+    Ok(reloaded)
+}
+
+/// Bring each of `bus`'s pending rows in line with the bus, once
+/// ([`run_binding_writer`]'s round): write the current binding when its row
+/// is due, delete the row of a session that is no longer bound. A failed
+/// write or delete stays pending for the next round. Returns how many rows
+/// failed.
+pub async fn write_pending_bindings(bus: &ProxyUsageBus, pool: &sqlx::AnyPool) -> usize {
+    let store = ProxyUsageBindingStore::new(pool);
+    let mut failed = 0;
+    for key in bus.take_pending() {
+        let result = match bus.row_state(&key.0, &key.1) {
+            RowState::Current => continue,
+            RowState::Write(due) => store.upsert(due.binding()).await.map(|()| {
+                bus.binding_stored(&due);
+            }),
+            RowState::Unbound => store.delete(&key.0, &key.1).await,
+        };
+        if let Err(error) = result {
+            failed += 1;
+            tracing::warn!(
+                event = "llm_usage_binding_not_stored",
+                org_id = %key.0,
+                error = %error,
+                "could not store a remote-proxy usage binding; retrying on the \
+                 writer's next round"
+            );
+            bus.repend(key);
+        }
+    }
+    failed
+}
+
+/// How soon the writer retries rows whose write or delete failed.
+const BINDING_STORE_RETRY: Duration = Duration::from_secs(5);
+
+/// The writer of `bus`'s stored bindings (LRC-AREQ1, "A binding outlasts a
+/// hub restart"): runs [`write_pending_bindings`] at once (for the rows the
+/// reload left pending), then whenever a row becomes pending, and every
+/// [`BINDING_STORE_REFRESH`] runs the bus's expiry sweep first, so the rows of
+/// bindings that expired while no item arrived are deleted too. A round with
+/// failures is retried after [`BINDING_STORE_RETRY`]. Runs until aborted.
+///
+/// There must be one writer per bus (the server starts one per state it
+/// serves): a second could delete a row the first has just rewritten.
+pub async fn run_binding_writer(bus: std::sync::Arc<ProxyUsageBus>, pool: sqlx::AnyPool) {
+    let mut failed = write_pending_bindings(&bus, &pool).await;
+    loop {
+        let wait = if failed > 0 {
+            BINDING_STORE_RETRY
+        } else {
+            BINDING_STORE_REFRESH
+        };
+        let woken = tokio::time::timeout(wait, bus.wake.notified()).await;
+        if woken.is_err() && failed == 0 {
+            bus.expire_now();
+        }
+        failed = write_pending_bindings(&bus, &pool).await;
     }
 }
 
@@ -1245,7 +1665,9 @@ mod tests {
                         request_ids: HashMap::new(),
                         bytes: 0,
                         cut: 0,
-                        touched: Instant::now(),
+                        touched: 0,
+                        touched_wall_ms: 0,
+                        stored: None,
                     },
                 );
                 state.orgs.insert(format!("org{index}"), org);
@@ -1308,5 +1730,170 @@ mod tests {
             Accepted::NoRoom
         );
         assert!(bus.owner_of("org", "s1").is_some());
+    }
+    fn stored_binding(session: &str, user: &str, last_item_at_ms: i64) -> ProxyUsageBinding {
+        ProxyUsageBinding {
+            org_id: "org".into(),
+            ah_session_id: session.into(),
+            user_id: Some(user.into()),
+            device_id: format!("dev-{user}"),
+            capture_session_id: "cs-stored".into(),
+            last_item_at_ms,
+        }
+    }
+
+    /// LRC-AREQ1, "A binding outlasts a hub restart": a reloaded binding is
+    /// dated by its stored time. One 23 hours old is bound to its owner, and
+    /// survives the expiry sweep of the next item although it predates the
+    /// bus; one past its day is not bound.
+    #[test]
+    fn a_reloaded_binding_keeps_its_owner_and_its_age() {
+        let bus = ProxyUsageBus::default();
+        let now = wall_ms();
+        let hour = 60 * 60 * 1000;
+        assert!(bus.restore(stored_binding("s1", "alice", now - 23 * hour), now));
+        assert!(!bus.restore(stored_binding("s2", "alice", now - 25 * hour), now));
+        assert_eq!(bus.owner_of("org", "s1"), Some(owner("alice")));
+        assert_eq!(bus.owner_of("org", "s2"), None);
+        assert_eq!(
+            bus.capture_session_of("org", "s1").as_deref(),
+            Some("cs-stored")
+        );
+        // An item for another session runs the expiry sweep.
+        assert_eq!(
+            bus.accept("org", &owner("bob"), item("s3", None)),
+            Accepted::Attached
+        );
+        assert_eq!(
+            bus.owner_of("org", "s1"),
+            Some(owner("alice")),
+            "still within its day"
+        );
+        // Another owner's item is refused; the owner's own attaches.
+        assert_eq!(
+            bus.accept("org", &owner("bob"), item("s1", Some("r1"))),
+            Accepted::OtherOwner
+        );
+        assert_eq!(
+            bus.accept("org", &owner("alice"), item("s1", Some("r2"))),
+            Accepted::Attached
+        );
+        // A reloaded binding's row is current, so it is not written again
+        // until its owner posts; then its newer time is.
+        assert!(bus.restore(stored_binding("s4", "alice", now - hour), now));
+        assert!(matches!(bus.row_state("org", "s4"), RowState::Current));
+        let RowState::Write(due) = bus.row_state("org", "s1") else {
+            panic!("an hour-old stored time is due");
+        };
+        assert!(due.binding().last_item_at_ms >= now, "{:?}", due.binding());
+        assert!(pending(&bus).contains(&"s1".to_string()), "and pending");
+    }
+
+    /// The sessions whose rows are pending, sorted (the organization is "org"
+    /// throughout).
+    fn pending(bus: &ProxyUsageBus) -> Vec<String> {
+        let mut ids: Vec<String> = bus.lock().pending.iter().map(|(_, id)| id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The writer's view of one row, as `(user, capture session)` to write,
+    /// "current", or "unbound".
+    fn row(bus: &ProxyUsageBus, session: &str) -> String {
+        match bus.row_state("org", session) {
+            RowState::Write(due) => format!(
+                "write {}/{}",
+                due.binding().user_id.as_deref().unwrap_or("-"),
+                due.binding().capture_session_id
+            ),
+            RowState::Current => "current".into(),
+            RowState::Unbound => "unbound".into(),
+        }
+    }
+
+    /// A binding's row is pending when it is made, and again when its capture
+    /// session changes or another owner takes the session over, but not on
+    /// each item. A write of the old owner's binding reported after a takeover
+    /// does not count for the new one.
+    #[test]
+    fn a_bindings_row_is_due_when_made_or_changed_not_on_each_item() {
+        let bus = ProxyUsageBus::default();
+        assert_eq!(row(&bus, "s1"), "unbound", "no binding, no row");
+        bus.accept("org", &owner("alice"), item("s1", None));
+        assert_eq!(pending(&bus), ["s1"]);
+        let RowState::Write(due) = bus.row_state("org", "s1") else {
+            panic!("a new binding is due");
+        };
+        assert_eq!(row(&bus, "s1"), "write alice/cs-1");
+        bus.take_pending();
+        bus.binding_stored(&due);
+        bus.accept("org", &owner("alice"), item("s1", Some("r1")));
+        assert_eq!(row(&bus, "s1"), "current", "an item within the refresh");
+        assert!(pending(&bus).is_empty(), "nothing pending for it");
+        let mut moved = item("s1", Some("r2"));
+        moved.capture_session_id = "cs-2".into();
+        bus.accept("org", &owner("alice"), moved);
+        assert_eq!(pending(&bus), ["s1"], "a new capture session");
+        let RowState::Write(due) = bus.row_state("org", "s1") else {
+            panic!("a new capture session is due");
+        };
+        // The launcher takes the session over before alice's write is reported.
+        bus.accept_with("org", &owner("launcher"), item("s1", None), true);
+        bus.binding_stored(&due);
+        assert_eq!(
+            row(&bus, "s1"),
+            "write launcher/cs-1",
+            "the new owner's row is due"
+        );
+    }
+
+    /// The row of a binding that leaves the bus is pending, and the writer
+    /// finds it unbound (to delete): one its owner's quota evicted, and one
+    /// that expired, found by the writer's own sweep when no item arrives.
+    #[test]
+    fn a_binding_that_leaves_the_bus_has_its_row_deleted() {
+        let bus = ProxyUsageBus::default();
+        let now = wall_ms();
+        let hour = 60 * 60 * 1000;
+        // Expires in about three seconds.
+        let almost_a_day = ttl_ms() - 3_000;
+        assert!(bus.restore(stored_binding("old", "bob", now - almost_a_day), now));
+        for index in 0..OWNER_SESSIONS_MAX {
+            let at = now - hour + index as i64;
+            assert!(bus.restore(stored_binding(&format!("s{index}"), "alice", at), now));
+        }
+        bus.take_pending();
+        bus.accept("org", &owner("alice"), item("new", None));
+        assert_eq!(row(&bus, "s0"), "unbound", "evicted by alice's quota");
+        assert!(
+            pending(&bus).contains(&"s0".to_string()),
+            "{:?}",
+            pending(&bus)
+        );
+        assert!(pending(&bus).contains(&"new".to_string()));
+        bus.take_pending();
+        std::thread::sleep(Duration::from_millis(3_100));
+        bus.expire_now();
+        assert_eq!(pending(&bus), ["old"], "expired with no item arriving");
+        assert_eq!(row(&bus, "old"), "unbound");
+    }
+
+    /// Reloading counts each binding against its owner's quota like a new
+    /// one, oldest first: an owner with more stored bindings than its quota
+    /// keeps its newest.
+    #[test]
+    fn reloading_keeps_an_owners_newest_bindings_within_its_quota() {
+        let bus = ProxyUsageBus::default();
+        let now = wall_ms();
+        for index in 0..=OWNER_SESSIONS_MAX {
+            let at = now - 60_000 + index as i64;
+            assert!(bus.restore(stored_binding(&format!("s{index}"), "alice", at), now));
+        }
+        assert_eq!(bus.owner_of("org", "s0"), None, "the oldest made room");
+        assert_eq!(bus.owner_of("org", "s1"), Some(owner("alice")));
+        assert_eq!(
+            bus.owner_of("org", &format!("s{OWNER_SESSIONS_MAX}")),
+            Some(owner("alice"))
+        );
     }
 }

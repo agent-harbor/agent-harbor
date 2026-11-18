@@ -49,7 +49,8 @@ export type ActivityCardTypeLabel =
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
-  | 'llm-request';
+  | 'llm-request'
+  | 'started';
 
 /**
  * Props for the ActivityCard component.
@@ -112,6 +113,7 @@ function getCardIcon(type: ActivityCardTypeLabel): string {
     delegation: '📡',
     orchestration: '🎯',
     'llm-request': '🔮',
+    started: '⚑',
   };
   return icons[type] ?? '📝';
 }
@@ -140,6 +142,7 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     delegation: 'text-teal-400 border-teal-400/30',
     orchestration: 'text-amber-400 border-amber-400/30',
     'llm-request': 'text-sky-400 border-sky-400/30',
+    started: 'text-brand border-brand/30',
   };
   return colors[type] ?? 'text-secondary border-gray-400/30';
 }

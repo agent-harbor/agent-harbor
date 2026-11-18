@@ -1517,6 +1517,77 @@ encryption that hides its structure. That means encrypting the database pages.
   plaintext columns, without the `MAX_SCAN` cap of a listing, and decrypts
   and copies them `MAX_SCAN` at a time, so a store of any size migrates
   whole.
+- **The chat-session records (SDS3 cutover step 2, 2026-11-18).** What a
+  chat or coding session keeps beside its transcript (the origin and
+  surface, the profile, the account key and label, the source capture, the
+  summary) moves into `history.sqlite`, as Sensitive-Data-Sources.md
+  requires (account data on disk only sealed or as a keyed tag; page
+  encryption seals it). The readers and writers of `chat_sessions` reach
+  it through one interface, `ah_local_db::history::ChatSessionStore`
+  (`upsert_session`, `index_coding_session`, `get_session`,
+  `list_sessions`/`list_sessions_filtered`, `search`/`search_unified`,
+  `has_session_source`, `get_session_source`, `storage_totals`, `scope`),
+  which `EncryptedChatHistoryStore` (today's store, which every caller still
+  gets) and `Fts5HistoryStore` both implement with the same behaviour:
+  - `history.sqlite` gains a `chat_sessions` table with the columns of
+    `daemon.sqlite`'s, plus `index_source_seq`. The summary, payload and
+    source capture are the same `AHZ1` zstd frames without the AEAD seal, so
+    every reported size is the same; `aead_alg` is kept as written;
+    `content_hash` is the SHA-256 of the payload JSON (keyless, inside the
+    encrypted file; the SDS8 store's is a keyed HMAC, and the two are never
+    compared).
+  - **The sync state stays in `daemon.sqlite`.** Accounts, aliases, sync
+    rows and the other FSA12 tenant-scoped tables (`SYNC_STATE_TABLES`) are
+    not moved and not dropped by the migration. `Fts5HistoryStore` reads and
+    writes them through a `daemon.sqlite` pool attached with
+    `with_sync_state`; without one it refuses a session with an account and
+    resolves no alias. Its scope is tenant zero's one member; `for_scope`
+    refuses any other, as a SQLite SDS8 store does.
+  - Writes match the stored session by the SDS8 rule (one shared function,
+    `resolve_write_target_in`), keep an `AgentAsk` origin a backfill would
+    overwrite, refuse the same requests with the same errors
+    (`classify_upsert`), and keep the account row and the sync row of a
+    keyed session. A keyed write holds the `daemon.sqlite` write lock first
+    and commits `history.sqlite` first: two files cannot commit together, so
+    a crash between the two commits leaves the record without its new
+    account or sync row, which the next write of the session restores
+    (`update_sync_after_write` links or inserts it).
+  - **Search keeps the blind index's candidate rule.** The chat-history
+    search ranks its candidates over the candidate set (document counts and
+    lengths), so a different candidate set changes the scores. `history.sqlite`
+    therefore keeps the tokens the blind index keys, in the clear inside the
+    encrypted file (`chat_session_tokens`, from the same tokenizer and caps,
+    `for_each_session_token`), and ranks with the same function. The
+    conversation model's search (`HistoryStore::search`) keeps using the
+    FTS5 indexes.
+  - Each write also keeps the session's `llm-chat-history` or
+    `session-history` conversation (`transcript_of`, the SDS8 mapping) in
+    `conversations`, so the conversation-model reads of the two own sources
+    answer from `history.sqlite` as the SDS8 store answers from
+    `chat_sessions`.
+  - The migration copies every record (`MigrationReport::sessions_copied`,
+    idempotent skip-by-id), with the payload as written rather than as a
+    read returns it, so the metadata a read adds from the columns is added
+    again from the migrated columns.
+  - `tests/sds3_chat_session_seam.rs` writes the same sessions to both
+    stores and compares every read of the seam under every filter, the
+    refusals, the sync state, aliases, the own-source conversation reads, the
+    scope, and a migrated `history.sqlite` against its pre-migration backup.
+  - Moved onto the seam (still served by `daemon.sqlite`): `ah chat-history
+list`, `search` and `show`, the storage totals of `ah chat-history
+status`, `GET /api/v1/chat-history/sessions/:id` and the session counts
+    of `GET /api/v1/chat-history/status`. Not moved yet, because the seam
+    does not cover what they use: the structured listing, search and facets
+    behind `GET /api/v1/chat-history/sessions` and the WebUI sidebar
+    (`ChatHistoryFilter` predicates over the table's columns); the backfill
+    and its sync state machine (`apply_envelope_page`, `store_sync_read`,
+    the open-time duplicate merge and seeding, label rewrites), which
+    update `chat_sessions` rows in the same transaction as sync rows; the
+    coding-session index (`replace_session_index_in_batches`,
+    `session_index_*`, which also writes `chat_sessions` per tenant over
+    PostgreSQL); and the bundle export and import. No production writer
+    records `ah ask` consultations yet (`ChatOrigin::AgentAsk` is written
+    only by tests); the seam keeps their origin as the SDS8 store does.
 - **What the live cutover still needs (open, 2026-11-17).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
@@ -1526,11 +1597,13 @@ encryption that hides its structure. That means encrypting the database pages.
      not through `HistoryStore`, and `/api/v1/history/*` reads the two own
      sources from the same table. The migration drops that table, so running
      it before those readers and writers move to `history.sqlite` would empty
-     them. The conversation model has no columns for what that store keeps
-     beside the transcript (the origin and surface, the profile, the account
-     key, the source capture, the summary), so moving it needs either those
-     fields in `history.sqlite` or a design that keeps them in `daemon.sqlite`
-     by session id. That is a design decision this section does not make.
+     them. Decided 2026-11-17: the fields the conversation model has no
+     place for move into `history.sqlite`, and the readers move onto a
+     store seam step by step before the table is dropped. Step 2 (above,
+     "The chat-session records") built the seam and moved the record
+     readers; the structured listing and facets, the backfill's sync state
+     machine, the coding-session index and the bundles still use the table
+     directly.
   2. Keying `history.sqlite` declares the process the history-key holder
      (the SDS2 isolation rule above), so the daemon process must open no
      foreign database: after the first history read a foreign open would

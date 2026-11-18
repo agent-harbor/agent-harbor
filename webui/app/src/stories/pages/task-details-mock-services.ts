@@ -566,7 +566,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
         snapshot: snapshotRef(snapshotId),
       };
     },
-    // Create Branch: a new session from the moment, added to the task's sessions.
+    // Fork here: a new session from the moment, added to the task's sessions.
     branchSessionFromMoment: async (id: string, request: { momentId?: string; name?: string }) => {
       branchCount += 1;
       const snapshotId = momentSnapshot(request.momentId);

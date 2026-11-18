@@ -57,7 +57,7 @@ export interface HomeServices {
   sidebar: WorkspaceSidebarServices;
   /** The reads served by the fixture because the server lacks their route. */
   mocked: () => string[];
-  /** Navigates; `state` rides in the history entry (the full-screen mode's way back). */
+  /** Navigates; `state` rides in the history entry. */
   navigate: (path: string, state?: Record<string, unknown>) => void;
   /** How often the open conversation is re-read; 0 never (the sidebar polls on its own). */
   pollMs: number;

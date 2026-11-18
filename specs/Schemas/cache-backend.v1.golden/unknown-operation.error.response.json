@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "merge",
+  "error": {
+    "code": "unknown-operation",
+    "message": "\"merge\" is not an operation of cache backend protocol version 1"
+  }
+}

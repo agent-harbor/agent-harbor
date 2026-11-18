@@ -41,7 +41,7 @@ export function tsNsToIso(tsNs: number): string {
  * The FS correlation rides along as `SessionMoment.snapshotId` (a moment
  * carrying an `fsSnapshotId` is one a follower can browse/diff at). Markers are
  * NOT flagged `isBranchPoint`: the read-only viewer exposes no branch-creation
- * affordance, so the scrubber renders no "Create Branch" menu here.
+ * affordance, so the scrubber renders no "Fork here" menu here.
  *
  * `currentMomentId` selects the highlighted marker; it defaults to the last
  * (newest) moment, matching a viewer that opens at the tail of the recording.
