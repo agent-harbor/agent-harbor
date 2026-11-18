@@ -1909,9 +1909,11 @@ impl RegistryCredentialSource {
                 calibrated_capacity: (*self.five_hour_capacity).clone(),
                 // No `burn_hint` is read yet: the candidate is rung 4.
                 candidate: None,
-                // While an account's gate is unavailable the shipped cap of 2
-                // bounds the configured one (`OD-10`, the manager's decision
-                // of 2026-11-15): an account without admission is not widened.
+                // While an account's gate cannot read its binding window the
+                // shipped cap of 2 bounds the configured one (`OD-10`, the
+                // manager's decision of 2026-11-15): such an account is not
+                // widened. An account with no binding window takes the
+                // configured cap (the library decides, by the reason).
                 no_telemetry_cap: Some(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
                 ..ah_credentials::AdmissionInputs::new(request.launch_class)
             };
