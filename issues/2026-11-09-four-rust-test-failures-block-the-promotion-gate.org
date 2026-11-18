@@ -2433,3 +2433,41 @@
 
   This is the end of the repository's levers, by measurement rather than by
   assertion: the build is already as small as this workspace can make it.
+
+* The open questions of this campaign, and who can answer each
+
+  Everything below needs a decision or an action *outside* this repository.
+  Each has its evidence in this file; none of them is waiting on code I could
+  write. Recorded here because the working notes they came from live in a
+  session scratchpad, and the questions outlive the session.
+
+  | # | the question | who | status |
+  |---+--------------+-----+--------|
+  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | open |
+  | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
+  | (3) | the areq3 trade-off, which has a veto point | spec | open |
+  | (4) | whether commitlint should be enforced | operator | open |
+  | (5) | relax =dev='s protection once, as was done for #662 | operator | *blocking* |
+  | (6)/(13) | memory for the incus runners, or fewer concurrent heavy builds | operator | *blocking*, now measured: 8 GiB per compiler |
+  | (9) | the unbound =migration-promotion-gate= and its 17 statements | operator | open, characterised above |
+  | (10) | the 18 h timeout on a scarce gpu-server slot | operator | open |
+  | (11) | the platform sha1 control, which cannot land in this promotion | next promotion | patch kept above |
+  | (12) | the windows shard's verdict-less four-hour cancellations | operator | open |
+  | (14) | m3's disk, largely answered by (18) | operator | mostly answered |
+  | (15) | the incus pool guard's 16 GiB floor, now on two hosts | operator | open |
+  | (16) | the cold-store deploy shell (a flake-rate item) | operator | open |
+  | (17) | m3's stuck =spindump=, and =sample(1)= never returning | operator | open, needs sudo |
+  | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
+  | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
+
+  Two findings of this campaign are deliberately left for their own work,
+  with their evidence above: the ~70 sites that write per-test logs to
+  =std::env::temp_dir()= instead of =target/test-logs/= (the reason the first
+  darwin failures were undiagnosable), and the unbounded =.output()= and
+  =stop_daemon()= waits in the areq2 viewer tests, which turn a hang into
+  nextest's kill rather than a message.
+
+  *What blocks the merge is (5) or (6).* The other nine required contexts are
+  reachable -- every one of them has been green in some draw of this branch --
+  and =Build package | x86_64-linux= is not, having failed ten draws here
+  across three host classes and every draw on =dev= since 11 October.
