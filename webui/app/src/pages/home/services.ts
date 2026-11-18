@@ -52,7 +52,8 @@ export interface HomeServices {
   api: HomeApi;
   /** The reads served by the fixture because the server lacks their route. */
   mocked: () => string[];
-  navigate: (path: string) => void;
+  /** Navigates; `state` rides in the history entry (the full-screen mode's way back). */
+  navigate: (path: string, state?: Record<string, unknown>) => void;
   /** How often the tree and the open conversation are re-read; 0 never. */
   pollMs: number;
   /** Models the Advanced Launch Task dialog offers. */

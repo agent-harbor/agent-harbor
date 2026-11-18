@@ -8,6 +8,8 @@ import { Show } from 'solid-js';
 import { Navbar } from '../components/layout/Navbar';
 import { InboxNavigation } from '../components/common/InboxNavigation';
 import { AppFrame } from '../components/layout/AppFrame';
+import { FullScreenExit } from '../components/home/FullScreenExit';
+import { DASHBOARD_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
 import { apiClient } from '../lib/api';
@@ -54,6 +56,10 @@ export default function AppLayout(props: RouteSectionProps) {
           }
         >
           {props.children}
+          {/* WHOME-AREQ3: the dashboard is the home sidebar's full-screen mode. */}
+          <Show when={location.pathname === DASHBOARD_PATH}>
+            <FullScreenExit />
+          </Show>
         </AppFrame>
       </InboxProvider>
     </HostedAuthGate>

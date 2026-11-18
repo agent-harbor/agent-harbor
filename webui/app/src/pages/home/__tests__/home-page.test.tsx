@@ -90,7 +90,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
   it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
     const { navigate } = setup();
     fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard');
+    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {

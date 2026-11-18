@@ -51,7 +51,9 @@ function sharedServices(): Shared {
   return built;
 }
 
-export function createLiveHomeServices(navigate: (path: string) => void): HomeServices {
+export function createLiveHomeServices(
+  navigate: (path: string, state?: Record<string, unknown>) => void,
+): HomeServices {
   const { api, models } = sharedServices();
   return { api, mocked: api.mocked, navigate, pollMs: HOME_POLL_MS, models };
 }
