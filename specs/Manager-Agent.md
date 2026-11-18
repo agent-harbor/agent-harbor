@@ -693,7 +693,8 @@ each AREQ with its milestones, its sessions, its age in its stage and its stuck
 flag. It is a view of the ledger, not a list anyone maintains. The changes
 sidebar shows it under its AREQs category, the sidebar's full-screen dashboard
 shows it beside the initiatives
-([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)), and
+([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page); this placement
+is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)), and
 `ah agent areq list --undelivered` prints it.
 
 <!-- FM-AREQ45..FM-AREQ49: operator, 2026-11-18 (Manager Conversations). -->

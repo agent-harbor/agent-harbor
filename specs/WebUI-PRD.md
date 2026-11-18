@@ -165,7 +165,7 @@ task cards, the [Managers Strip](#managers-strip) and its plan progress) and its
 advanced filter controls ([Filter Bar](#filter-bar)); nothing is rebuilt for
 the mode. The dashboard also shows the undelivered inventory, as
 [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
-specifies.
+specifies (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)).
 The button again, or `Escape`, returns to the page the operator came from. The
 URL follows the mode (`/dashboard`), so the browser's Back works. The
 `toggle-sidebar-fullscreen` shortcut is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).

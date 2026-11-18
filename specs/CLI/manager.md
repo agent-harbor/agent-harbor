@@ -206,7 +206,8 @@ this section owns the commands' syntax. They run inside a session. A
 Manager-only command is refused with exit 2, naming the reason, unless
 `AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
 (the label every Manager session's task carries:
-[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler));
+this gate is ☐ Proposed (from the ux-ledger implementation, not the operator).
 Every command takes `--json`.
 
 ### ah agent conversation
@@ -242,8 +243,8 @@ ah agent conversation current
   for starting and settling.
 - Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
   subcommand except `list` and `show`.
-- `reply` and `start --why` are as implemented on the ux-ledger track
-  (nixos-ci-bare-002:ux-ledger, 2026-11-18).
+- `reply` and `start --why` are ☐ Proposed (from the ux-ledger implementation, not the operator), as built on the
+  ux-ledger track (nixos-ci-bare-002:ux-ledger, 2026-11-18).
 
 ### ah agent areq
 
