@@ -21,6 +21,7 @@ pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
+pub mod agent_manager_cmd;
 pub mod ask;
 pub mod ask_engine;
 pub mod attach_chrome;
@@ -75,6 +76,7 @@ pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
+pub mod foreign_helper_cmd;
 pub mod gc;
 pub mod grants;
 #[cfg(target_os = "linux")]
@@ -611,6 +613,10 @@ pub enum Commands {
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
     SessionFile(session_file_cmd::SessionFileArgs),
+    /// (Hidden) Run one operation on a foreign database for a process that
+    /// must not parse it itself (`ah_foreign_helper`).
+    #[command(name = "foreign-helper", hide = true)]
+    ForeignHelper(foreign_helper_cmd::ForeignHelperArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -722,6 +728,18 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
+    /// The Manager's AREQ tools: the ledger, proposals and tracking
+    /// (specs/CLI/manager.md § ah agent areq)
+    Areq {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::AreqCommands,
+    },
+    /// The Manager's conversation tools: start, reply, settle, history
+    /// (specs/CLI/manager.md § ah agent conversation)
+    Conversation {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::ConversationCommands,
+    },
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,
@@ -1071,6 +1089,7 @@ impl Cli {
             Some(Commands::Inbox { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
+            Some(Commands::ForeignHelper(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}

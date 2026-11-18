@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-17
   :recorded: 2026-11-12
   :observed_in: agent-harbor @ 6e7549636
   :area: specs/CLI/session.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/tests/cli_doc_flag_parity.rs
@@ -71,3 +72,12 @@
   - =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=
     (the earlier failure of the same test, a different cause).
   - =specs/Live-Upgrades.md= § Viewer Upgrades.
+
+* Resolution (2026-11-17, found by Public-Telemetry-Badges M5)
+
+  The first suggested direction: the =--check-viewer= / =--resume-viewer=
+  OPTIONS entry of the =ah session attach= block in =specs/CLI/session.md= is
+  now a DESCRIPTION paragraph that says both flags are internal, hidden from
+  =--help= and not part of the reference, with the same description as before.
+  The flags stay hidden in =session_cmd.rs=, as =--respawned-viewer= is. No
+  code or test change.

@@ -11,6 +11,9 @@
 
 import type { Component } from 'solid-js';
 
+import type { NavSection } from '../../lib/nav-registry';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+
 import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
 export interface StartConversationRequest {
@@ -60,4 +63,13 @@ export interface HomeServices {
   models?: () => string[];
   /** The changes sidebar (ux-changes); absent: an empty slot. */
   changesSidebar?: Component<{ scope: ChangesSidebarScope }>;
+  /**
+   * A note the deployment puts on the page, e.g. that its ledger is a demo's
+   * (`VITE_HOME_DEMO_NOTE`); absent: none.
+   */
+  notice?: string;
+  /** The app menu's sections, as the task page's top bar shows them; absent: no menu. */
+  menuSections?: () => NavSection[];
+  /** The workspace switcher, the top bar's first crumb; absent: the default workspace alone. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
 }

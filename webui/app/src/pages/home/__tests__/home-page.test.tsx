@@ -27,6 +27,7 @@ function setup(
     mocked?: string[];
     api?: Partial<HomeApi>;
     changesSidebar?: HomeServices['changesSidebar'];
+    notice?: string;
   } = {},
 ) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
@@ -39,6 +40,7 @@ function setup(
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -78,8 +80,80 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
     expect(groups.slice(0, 2)).toEqual(['conversations', 'initiatives']);
     await waitFor(() =>
-      expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
+      expect(
+        tree.querySelectorAll('[data-node="initiative"] [data-testid="initiative-progress-dot"]')
+          .length,
+      ).toBe(2),
     );
+  });
+
+  it('shows the first initiatives and the rest on request; a lone plan is not named twice', async () => {
+    const many = Array.from({ length: 20 }, (_, n) => ({
+      id: `agent-harbor:milestones/p${n}.milestones.org`,
+      title: `Plan ${n}`,
+      state: 'running' as const,
+      undeliveredAreqs: 0,
+      campaigns: [
+        {
+          id: `agent-harbor:milestones/p${n}.milestones.org`,
+          title: `Plan ${n}`,
+          repo: 'agent-harbor',
+          planPath: `milestones/p${n}.milestones.org`,
+          branch: 'agents',
+          state: 'running',
+          milestonesCompleted: n,
+          milestonesTotal: 20,
+          currentMilestone: null,
+          manager: null,
+          sessionIds: [],
+        },
+      ],
+    }));
+    setup({ api: { listInitiatives: async () => many } });
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
+    // A lone plan is one row: its title once, its progress as the row's pie dot.
+    const first = tree.querySelector('[data-node="initiative"]')!;
+    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+  });
+
+  it("renders sessions with the task page's TaskListItem", async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() =>
+      expect(tree.querySelector('[data-testid="task-list-item-sess-typeahead"]')).toBeTruthy(),
+    );
+  });
+
+  it('draws progress as a pie in the status dot, with no fill or bar', async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    const pct = (e: Element) => Math.round(Number(e.getAttribute('data-fraction')) * 100);
+    const dot = await waitFor(() => {
+      const d = tree.querySelector(
+        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
+      );
+      if (!d) throw new Error('no dot yet');
+      return d;
+    });
+    // Manager UX: 9/19 + 12/16 = 21/35 milestones.
+    expect(pct(dot)).toBe(60);
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
+    expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
+    expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
+    fireEvent.click(
+      tree.querySelector(
+        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="tree-toggle"]',
+      )!,
+    );
+    const campaignDots = [
+      ...tree.querySelectorAll('[data-node="campaign"] [data-testid="campaign-progress-dot"]'),
+    ];
+    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
   });
 
   it('expands an initiative down to its campaigns and sessions', async () => {
@@ -95,10 +169,29 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
   });
 
-  it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
-    const { navigate } = setup();
-    fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
+  it('widens the tree to the full width from its full-screen button, and back (WHOME-AREQ3)', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(screen.getByTestId('home-sidebar-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('widens the changes sidebar from its header button', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('has resize handles between the columns', async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-left-resize-handle')).toBeTruthy();
+    expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {
@@ -130,6 +223,66 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(chip.textContent).toContain('Manager conversation');
     fireEvent.click(screen.getByTestId('home-send-to-clear'));
     expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it("shows the deployment's note (a demo ledger), and none by default", async () => {
+    setup({ notice: 'Demo ledger: approvals write only local records.' });
+    expect((await screen.findByTestId('home-deployment-note')).textContent).toContain(
+      'Demo ledger',
+    );
+    cleanup();
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.queryByTestId('home-deployment-note')).toBeNull();
+  });
+
+  it("is laid out in the task page's shell, whose toggles hide the tree and the changes", async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-task-list-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+  });
+
+  it('shows the tree loading until its reads settle, then says what is empty', async () => {
+    let settle!: () => void;
+    const gate = new Promise<void>(resolve => (settle = resolve));
+    setup({
+      api: {
+        listConversations: async () => {
+          await gate;
+          return [];
+        },
+        listInitiatives: async () => [],
+        listSessions: async () => [],
+      },
+    });
+    expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
+    settle();
+    await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
+    expect(screen.getByTestId('home-tree').textContent).toContain('No conversations yet.');
+  });
+
+  it('stops showing the tree loading when the conversation list fails', async () => {
+    setup({ api: { listConversations: () => Promise.reject(new Error('GET …: 500')) } });
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+
+  it('keeps the tree visible at every width, unlike the task page list', async () => {
+    setup();
+    const panel = await screen.findByTestId('task-details-task-list-panel');
+    expect(panel.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
+  it('marks the changes column as a landmark', async () => {
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
   });
 
   it('says which data is a fixture', async () => {

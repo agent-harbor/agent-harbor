@@ -4082,6 +4082,46 @@ fn console_site() -> FixtureSite {
 
 /// [`console_site`] whose first GET of the sign-in page waits at `gate`.
 fn console_site_with(gate: Option<Arc<Gate>>) -> FixtureSite {
+    console_fixture(gate, false, None)
+}
+
+/// The path of [`console_site_behind_an_interstitial`]'s bot check: an
+/// account page whose path is no sign-in path.
+const INTERSTITIAL_PATH: &str = "/_check/pow";
+
+/// [`console_site`] whose sign-in page is behind a bot-check interstitial,
+/// as a provider's account host puts one in front of its sign-in: until the
+/// interstitial's own script has set its cookie, a GET of the sign-in page
+/// is redirected to [`INTERSTITIAL_PATH`]. A person who presses Done there
+/// has not signed in.
+fn console_site_behind_an_interstitial() -> FixtureSite {
+    console_fixture(None, true, None)
+}
+
+/// The host [`console_site_that_moves_host`]'s start page sends a signed-in
+/// person to: an account host of the same site.
+const ACCOUNT_HOST: &str = "account.console.localhost";
+
+/// [`console_site`] whose start page, once signed in, redirects to a page of
+/// another host ([`ACCOUNT_HOST`]'s `/home`), as a provider whose
+/// `start_url` names its marketing or account host rather than its console.
+fn console_site_that_moves_host() -> FixtureSite {
+    let port = Arc::new(std::sync::OnceLock::new());
+    let site = console_fixture(None, false, Some(port.clone()));
+    port.set(site.port).expect("the fixture's port is set once");
+    site
+}
+
+/// The console fixture: [`console_site_with`] `gate`, behind the
+/// interstitial of [`console_site_behind_an_interstitial`] when
+/// `interstitial`, its signed-in start page moving to [`ACCOUNT_HOST`] on
+/// the port `moves_host` holds when given
+/// ([`console_site_that_moves_host`]).
+fn console_fixture(
+    gate: Option<Arc<Gate>>,
+    interstitial: bool,
+    moves_host: Option<Arc<std::sync::OnceLock<u16>>>,
+) -> FixtureSite {
     FixtureSite::start(Arc::new(move |method, target, cookie, body| {
         if method == "POST" && target == "/login" {
             if !(body.contains(&format!("user={FIXTURE_USER}"))
@@ -4103,6 +4143,35 @@ fn console_site_with(gate: Option<Arc<Gate>>) -> FixtureSite {
         }
         if method != "GET" {
             return html("<h1>CHANGED</h1>");
+        }
+        if moves_host.is_some() && target == "/home" {
+            return html("<h1 id=\"state\">Your account</h1>");
+        }
+        let moved_to = moves_host.as_deref().and_then(|port| port.get());
+        if let (Some(port), "/console", true) = (moved_to, target, cookie.contains("console=ok")) {
+            return (
+                302,
+                vec![(
+                    "Location".into(),
+                    format!("http://{ACCOUNT_HOST}:{port}/home"),
+                )],
+                String::new(),
+            );
+        }
+        if interstitial && target.starts_with(INTERSTITIAL_PATH) {
+            return html(
+                "<title>Just a moment...</title>\
+                 <script>document.cookie = 'checked=ok; Path=/; Max-Age=3600';</script>\
+                 <h1 id=\"state\">Checking your browser</h1>\
+                 <a href=\"/login\">Continue</a>",
+            );
+        }
+        if interstitial && target.starts_with("/login") && !cookie.contains("checked=ok") {
+            return (
+                302,
+                vec![("Location".into(), INTERSTITIAL_PATH.into())],
+                String::new(),
+            );
         }
         if target.starts_with("/login") {
             if let Some(gate) = gate.as_deref() {
@@ -4151,8 +4220,23 @@ fn console_site_with(gate: Option<Arc<Gate>>) -> FixtureSite {
 /// `ah browser real-sites ARGS` in this world, with the suite file under
 /// `ah_home`.
 fn real_sites(world: &World, ah_home: &Path, label: &str, args: &[&str]) -> Output {
+    real_sites_with_env(world, ah_home, label, args, &[])
+}
+
+/// [`real_sites`] with extra environment variables.
+fn real_sites_with_env(
+    world: &World,
+    ah_home: &Path,
+    label: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Output {
     let mut command = world.command();
     command
+        .envs(envs.iter().copied())
+        // Only a daemon of this world's AH_HOME is found.
+        .env_remove("AH_DAEMON_PID_FILE")
+        .env_remove("AH_DAEMON_CONTROL_SOCK")
         .env("AH_HOME", ah_home)
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
@@ -4257,6 +4341,44 @@ fn write_console_suite(world: &World, site: &FixtureSite) -> PathBuf {
     ah_home
 }
 
+/// The person's turn at a console sign-in `request`: open its remote view,
+/// type the fixture credentials into the sign-in form and submit it, wait
+/// until the form's POST reached the console (whose requests are
+/// `site_requests`), then press Done.
+fn sign_in_through_the_view(
+    person: &Person,
+    request: &ah_notification_routing::Notification,
+    site_requests: &Mutex<Vec<SeenRequest>>,
+) {
+    let mut view = open_the_view(person, request);
+    view.click(USER_FIELD);
+    view.type_text(FIXTURE_USER);
+    view.click(PASS_FIELD);
+    view.type_text(FIXTURE_PASSWORD);
+    view.click(SUBMIT_BUTTON);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !site_requests.lock().unwrap().iter().any(|r| r.method == "POST") {
+        if Instant::now() > deadline {
+            person.fail("the person's sign-in never reached the console");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_millis(1500));
+    view.send(json!({ "type": "done" }));
+}
+
+/// Open `request`'s remote view as the person and wait for its first frame.
+fn open_the_view(person: &Person, request: &ah_notification_routing::Notification) -> ViewSocket {
+    let view_url = request.payload.extras["visual_handoff_url"]
+        .as_str()
+        .expect("visual_handoff_url")
+        .to_string();
+    fetch_control_page(person, &view_url);
+    let mut view = ViewSocket::open(&view_url);
+    view.wait_for_frame(person);
+    view
+}
+
 /// The hosting-console class of the real-site suite, end to end on a
 /// fixture console: before anyone signs in, the suite reports
 /// `sign_in_required` (it never signs in); `ah browser real-sites sign-in`
@@ -4338,27 +4460,7 @@ fn real_site_suite_console_class_after_person_login() {
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            let view_url = request.payload.extras["visual_handoff_url"]
-                .as_str()
-                .expect("visual_handoff_url")
-                .to_string();
-            fetch_control_page(&world, &view_url);
-            let mut view = ViewSocket::open(&view_url);
-            view.wait_for_frame(&world);
-            view.click(USER_FIELD);
-            view.type_text(FIXTURE_USER);
-            view.click(PASS_FIELD);
-            view.type_text(FIXTURE_PASSWORD);
-            view.click(SUBMIT_BUTTON);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !site_requests.lock().unwrap().iter().any(|r| r.method == "POST") {
-                if Instant::now() > deadline {
-                    world.fail("the person's sign-in never reached the console");
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            thread::sleep(Duration::from_millis(1500));
-            view.send(json!({ "type": "done" }));
+            sign_in_through_the_view(&world, &request, &site_requests);
             request
         })
     };
@@ -4916,5 +5018,529 @@ fn real_site_sign_in_that_never_hands_off_restores_the_mode() {
             "something posted to the console: {:?}",
             site.requests()
         ));
+    }
+}
+
+/// What the sign-in printed to its stderr once its request was raised
+/// (`browser_handoff::raised_announcement`): the request's id, how to list
+/// it and its remote view's loopback address, before the person answered.
+fn check_sign_in_announcement(
+    world: &World,
+    output: &Output,
+    request: &ah_notification_routing::Notification,
+) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let view_url = request.payload.extras["visual_handoff_url"].as_str().unwrap_or_default();
+    let announced = stderr.contains(&format!(
+        "ah browser: waiting for a person: inbox request {} (login_expired: ",
+        request.id
+    )) && stderr.contains("  list it:     ah inbox list --kind browser_handoff\n")
+        && view_url.starts_with("http://127.0.0.1:")
+        && stderr.contains(&format!("  remote view: {view_url}\n"));
+    if !announced {
+        world.fail(format!(
+            "the sign-in did not say where its request and view are: {stderr}"
+        ));
+    }
+}
+
+/// A person who presses Done on a page that is no sign-in page has not
+/// signed in. The fixture console's sign-in page is behind a bot-check
+/// interstitial at an account path ([`INTERSTITIAL_PATH`], no sign-in word
+/// in it), as a provider's account host puts one there; the person opens
+/// the remote view on the interstitial and presses Done without signing
+/// in. The sign-in then loads the console's start page, which still
+/// redirects to the sign-in page: it reports not signed in
+/// (`still_on_sign_in`) and exits nonzero. (It used to judge only where the
+/// page was left, and took the interstitial for a signed-in console.)
+#[test]
+fn real_site_sign_in_done_on_an_interstitial_is_not_signed_in() {
+    let world = World::new("real_site_sign_in_done_on_an_interstitial_is_not_signed_in");
+    require_automation_host(&world);
+    let site = console_site_behind_an_interstitial();
+    let ah_home = write_console_suite(&world, &site);
+    let person = {
+        let person = world.person();
+        let site_requests = site.requests.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&person, 1);
+            let on_interstitial = site_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "GET" && r.target.starts_with(INTERSTITIAL_PATH));
+            if !on_interstitial {
+                person.fail("the sign-in page was not behind the interstitial");
+            }
+            let mut view = open_the_view(&person, &request);
+            view.send(json!({ "type": "done" }));
+            request
+        })
+    };
+    let output = real_sites(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "120", "--json"],
+    );
+    let request = person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if output.status.success()
+        || answer["signed_in"] != false
+        || answer["reason"] != "still_on_sign_in"
+    {
+        world.fail(format!(
+            "Done on the interstitial should not sign the console in: {} {answer}",
+            output.status
+        ));
+    }
+    if !String::from_utf8_lossy(&output.stderr)
+        .contains("site console is not signed in: still_on_sign_in")
+    {
+        world.fail("the sign-in's error does not say why it is not signed in");
+    }
+    check_sign_in_announcement(&world, &output, &request);
+    // The check loaded the start page (a GET) and was sent to the sign-in
+    // page; nothing posted.
+    let requests = site.requests();
+    let after_done = requests
+        .iter()
+        .skip_while(|r| !r.target.starts_with(INTERSTITIAL_PATH))
+        .any(|r| r.method == "GET" && r.target == "/console");
+    if !after_done || requests.iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "expected the start page's GET after the person's turn, and only GETs: {requests:?}"
+        ));
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        world.fail(format!("the sign-in left the profile widened: {metadata}"));
+    }
+}
+
+/// The sign-in is strict about `start_url`'s own host: a console whose
+/// start page, once the person has signed in, opens on another host (an
+/// account host of the same site, [`ACCOUNT_HOST`]) is not reported signed
+/// in, since a page on any other host proves nothing about the console.
+/// The person really signs in through the remote view; the sign-in reports
+/// `left_the_start_page`, exits nonzero, and tells the operator (in its
+/// JSON `hint` and its error) to point `start_url` at a page of the
+/// console's own host, naming the host the start page opened on.
+#[test]
+fn real_site_sign_in_whose_start_page_moves_host_says_to_point_start_url_there() {
+    let world =
+        World::new("real_site_sign_in_whose_start_page_moves_host_says_to_point_start_url_there");
+    require_automation_host(&world);
+    let site = console_site_that_moves_host();
+    let ah_home = write_console_suite(&world, &site);
+    let person = {
+        let person = world.person();
+        let site_requests = site.requests.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&person, 1);
+            sign_in_through_the_view(&person, &request, &site_requests);
+            request
+        })
+    };
+    let output = real_sites(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "120", "--json"],
+    );
+    let request = person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let hint = answer["hint"].as_str().unwrap_or_default();
+    if output.status.success()
+        || answer["signed_in"] != false
+        || answer["reason"] != "left_the_start_page"
+        || !hint.contains(&format!("opened on {ACCOUNT_HOST}"))
+        || !hint.contains(
+            "set start_url in browser-real-sites.toml to a page of the console's own host",
+        )
+    {
+        world.fail(format!(
+            "a start page on another host should not count as signed in: {} {answer}",
+            output.status
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains(&format!(
+        "site console is not signed in: left_the_start_page: {hint}"
+    )) {
+        world.fail(format!(
+            "the sign-in's error does not say what to change: {stderr}"
+        ));
+    }
+    check_sign_in_announcement(&world, &output, &request);
+    if !site.saw("GET", "/home")
+        || site.requests().iter().filter(|r| r.method != "GET").count() != 1
+    {
+        world.fail(format!(
+            "expected the person's one sign-in POST and the start page's move: {:?}",
+            site.requests()
+        ));
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        world.fail(format!("the sign-in left the profile widened: {metadata}"));
+    }
+}
+
+/// The general per-script limit of the Electron host, lowered for a test
+/// (`SCRIPT_TIMEOUT_LIMIT_ENV` in `site-modes.ts`; it can only lower it).
+const LOWERED_SCRIPT_LIMIT: (&str, &str) = ("AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS", "20000");
+
+/// A person who arrives after the host's limit on an agent script has
+/// passed can still sign in. With that limit lowered to 20 s (the
+/// built-in one is five minutes), an agent's `ah browser run-script` asking
+/// for 60 s is refused by the host while one asking for 15 s runs; the
+/// sign-in, asking for 90 s, is not cut off: the person comes to it only
+/// once 25 s have passed, signs in through the remote view, and the run,
+/// longer than 20 s, reports the console signed in. Only the sign-in's own
+/// run gets the longer limit (its `personSignIn` option, which no agent
+/// script can set).
+#[test]
+fn real_site_sign_in_outlasts_the_hosts_script_limit() {
+    let world = World::new("real_site_sign_in_outlasts_the_hosts_script_limit");
+    require_automation_host(&world);
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    let script_with = |label: &str, timeout: &str| -> Value {
+        let output = world.run_with_env(
+            label,
+            &[
+                "browser",
+                "run-script",
+                "--profile",
+                PROFILE,
+                "--json",
+                "--timeout",
+                timeout,
+            ],
+            "return 'ran';",
+            &[LOWERED_SCRIPT_LIMIT],
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+    };
+    let long = script_with("agent-long", "60");
+    let refused = long["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("options.timeoutMs") && m.contains("20000"));
+    if !refused {
+        world.fail(format!(
+            "an agent script past the host's limit should be refused: {long}"
+        ));
+    }
+    let short = script_with("agent-short", "15");
+    if short["result"]["payload"] != "ran" {
+        world.fail(format!(
+            "an agent script within the host's limit should run: {short}"
+        ));
+    }
+
+    let started = Instant::now();
+    let person = {
+        let person = world.person();
+        let site_requests = site.requests.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&person, 1);
+            // The person comes to it late: past the agent scripts' limit.
+            let arrive = started + Duration::from_secs(25);
+            thread::sleep(arrive.saturating_duration_since(Instant::now()));
+            sign_in_through_the_view(&person, &request, &site_requests);
+            request
+        })
+    };
+    let output = real_sites_with_env(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "90", "--json"],
+        &[LOWERED_SCRIPT_LIMIT],
+    );
+    let took = started.elapsed();
+    let request = person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    world.log(format!("the sign-in took {took:?}"));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !output.status.success() || answer["signed_in"] != true || !answer["reason"].is_null() {
+        world.fail(format!(
+            "the late person's sign-in did not succeed: {} {answer}",
+            output.status
+        ));
+    }
+    if took <= Duration::from_secs(20) {
+        world.fail(format!(
+            "the sign-in ({took:?}) did not outlast the lowered limit"
+        ));
+    }
+    check_sign_in_announcement(&world, &output, &request);
+    if !site.saw("POST", "/login")
+        || site.requests().iter().filter(|r| r.method != "GET").count() != 1
+    {
+        world.fail(format!(
+            "expected the person's one sign-in POST: {:?}",
+            site.requests()
+        ));
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        world.fail(format!("the sign-in left the profile widened: {metadata}"));
+    }
+}
+
+/// The real local daemon of a world, as `ah daemon serve` with `AH_HOME` =
+/// `ah_home` (its PID file and control socket there) and the world's
+/// notification store, in a home of its own; killed when dropped.
+struct ServedDaemon {
+    child: std::process::Child,
+    base: String,
+    control_sock: PathBuf,
+}
+
+impl Drop for ServedDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl ServedDaemon {
+    /// `ah` in the daemon's own environment: the world's variables, home
+    /// and `AH_HOME`, and nothing of the runner's own daemon or session (its
+    /// socket, PID file and spawner variables), as in
+    /// `a_directly_launched_sandboxed_agent_browses_through_the_real_daemon`.
+    fn command(world: &World, ah_home: &Path) -> Command {
+        let home = world.tmp.path().join("daemon-home");
+        fs::create_dir_all(&home).unwrap();
+        let mut command = world.command();
+        for (name, _) in std::env::vars_os() {
+            let Some(name) = name.to_str() else { continue };
+            let ambient = ["AH_", "_AH_", "XDG_"].iter().any(|prefix| name.starts_with(prefix));
+            let kept = [
+                "AH_DEV_MODE",
+                "AH_SANDBOX_TOOLS_DIR",
+                "AH_ELECTRON_PATH",
+                "AH_AUTOMATION_SESSIONS_DIR",
+                "AH_DAEMON_DB_PATH",
+            ];
+            if ambient && !kept.contains(&name) {
+                command.env_remove(name);
+            }
+        }
+        command
+            .env("AH_AUTOMATION_SESSIONS_DIR", &world.runtime_dir)
+            .env("AH_DAEMON_DB_PATH", &world.database)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("AH_HOME", ah_home);
+        command
+    }
+
+    fn start(world: &World, ah_home: &Path) -> Self {
+        let log = world.log_path.with_extension("daemon.log");
+        let log_file = || OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        world.log(format!("daemon log {}", log.display()));
+        let child = Self::command(world, ah_home)
+            .args(["daemon", "serve", "--idle-timeout", "0"])
+            .stdin(Stdio::null())
+            .stdout(log_file())
+            .stderr(log_file())
+            .spawn()
+            .unwrap_or_else(|err| world.fail(format!("spawn ah daemon serve: {err}")));
+        let mut daemon = Self {
+            child,
+            base: String::new(),
+            control_sock: ah_home.join("daemon.sock"),
+        };
+        let pid_file = ah_home.join("server.pid");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let pid: Value = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
+            if let (Some(port), true) = (
+                pid["rest"]["port"].as_u64().filter(|port| *port != 0),
+                std::os::unix::net::UnixStream::connect(&daemon.control_sock).is_ok(),
+            ) {
+                daemon.base = format!("http://127.0.0.1:{port}");
+                break;
+            }
+            if Instant::now() > deadline {
+                world.fail(format!(
+                    "ah daemon serve never started (log: {})",
+                    log.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        daemon
+    }
+
+    /// A GUI token of the person, as the desktop app gets one: `ah webui
+    /// --gui-token`, which the daemon attests on its control socket.
+    fn gui_token(&self, world: &World, ah_home: &Path) -> String {
+        let output = ah_process_output::ReliableOutput::reliable_output(
+            Self::command(world, ah_home)
+                .args(["webui", "--gui-token"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap_or_else(|err| world.fail(format!("spawn ah webui: {err}")));
+        let line: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        line["token"].as_str().map(str::to_string).unwrap_or_else(|| {
+            world.fail(format!(
+                "ah webui --gui-token gave no token: {} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        })
+    }
+
+    /// `method` on `path` of the daemon's REST API with `headers`: the status
+    /// and the body.
+    fn call(&self, method: reqwest::Method, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+        runtime().block_on(async {
+            let mut request =
+                reqwest::Client::new().request(method, format!("{}{path}", self.base));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let response = request.send().await.expect("daemon request");
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap_or_default())
+        })
+    }
+}
+
+/// A terminal sign-in's view opens through the daemon, so the inbox's Open
+/// is not a dead link. With the real local daemon running, `ah browser
+/// real-sites sign-in` registers with it (the person's connection-bound
+/// UI credential) and attests its request as that registration's; the
+/// daemon's route to the view, `/api/v1/notifications/{id}/remote-view`,
+/// then serves the live page to the person's credential (and to nothing
+/// else), and the sign-in's stderr names that route. The registration route
+/// itself takes only the person's `AhUiToken`, never a page's request.
+#[test]
+fn real_site_sign_in_view_opens_through_the_daemon() {
+    let world = World::new("real_site_sign_in_view_opens_through_the_daemon");
+    require_automation_host(&world);
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    let daemon = ServedDaemon::start(&world, &ah_home);
+    let token = daemon.gui_token(&world, &ah_home);
+    let auth = format!("AhUiToken {token}");
+
+    // The registration route: no credential, a page's Origin, the cookie
+    // scheme or a made-up token are refused; the person's token registers.
+    let register = |headers: &[(&str, &str)]| {
+        daemon
+            .call(
+                reqwest::Method::POST,
+                "/api/v1/browser-handoff-hosts",
+                headers,
+            )
+            .0
+    };
+    let refused = [
+        register(&[]),
+        register(&[("Authorization", &auth), ("Origin", "http://127.0.0.1:1")]),
+        register(&[("Authorization", "AhUiToken not-a-token")]),
+        register(&[("Cookie", &format!("ah_ui_session={token}"))]),
+    ];
+    if refused.iter().any(|status| !(400..500).contains(status)) {
+        world.fail(format!(
+            "a registration without the person's token was taken: {refused:?}"
+        ));
+    }
+    let (status, body) = daemon.call(
+        reqwest::Method::POST,
+        "/api/v1/browser-handoff-hosts",
+        &[("Authorization", &auth)],
+    );
+    let registered: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if status != 200 || !registered["id"].is_string() {
+        world.fail(format!(
+            "the person's registration was refused: {status} {body}"
+        ));
+    }
+    let (status, _) = daemon.call(
+        reqwest::Method::DELETE,
+        &format!(
+            "/api/v1/browser-handoff-hosts/{}",
+            registered["id"].as_str().unwrap()
+        ),
+        &[("Authorization", &auth)],
+    );
+    if status != 204 {
+        world.fail(format!("the registration could not be removed: {status}"));
+    }
+
+    let person = {
+        let person = world.person();
+        let site_requests = site.requests.clone();
+        let base = daemon.base.clone();
+        let auth = auth.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&person, 1);
+            let extras = &request.payload.extras;
+            let page = |headers: &[(&str, &str)]| {
+                runtime().block_on(async {
+                    let mut call = reqwest::Client::new().get(format!(
+                        "{base}/api/v1/notifications/{}/remote-view",
+                        request.id
+                    ));
+                    for (name, value) in headers {
+                        call = call.header(*name, *value);
+                    }
+                    let response = call.send().await.expect("proxied page");
+                    (
+                        response.status().as_u16(),
+                        response.text().await.unwrap_or_default(),
+                    )
+                })
+            };
+            let (status, body) = page(&[("Authorization", &auth)]);
+            let (anonymous, _) = page(&[]);
+            person.log(format!(
+                "proxied page: {status}; without the credential: {anonymous}; extras: {extras}"
+            ));
+            let opened = status == 200 && body.contains("ah-view-ticket") && anonymous == 401;
+            let attested =
+                extras.get("raised_by_host").is_some() && extras.get("raised_by_session").is_none();
+            sign_in_through_the_view(&person, &request, &site_requests);
+            (request, opened, attested, status)
+        })
+    };
+    let output = real_sites(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "120", "--json"],
+    );
+    let (request, opened, attested, status) =
+        person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    if !attested || !opened {
+        world.fail(format!(
+            "the daemon did not serve the sign-in's view to the person (status {status}, attested {attested})"
+        ));
+    }
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !output.status.success() || answer["signed_in"] != true {
+        world.fail(format!(
+            "the sign-in did not succeed: {} {answer}",
+            output.status
+        ));
+    }
+    check_sign_in_announcement(&world, &output, &request);
+    let route = format!(
+        "  open it:     the inbox's Open (signed in), or {}/api/v1/notifications/{}/remote-view\n",
+        daemon.base, request.id
+    );
+    if !String::from_utf8_lossy(&output.stderr).contains(&route) {
+        world.fail("the sign-in did not name the daemon's route to its view");
     }
 }

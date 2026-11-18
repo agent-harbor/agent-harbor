@@ -129,6 +129,7 @@ import {
   parseSitePolicy,
   parsePersonSignInOption,
   personSignInSitePolicy,
+  maxScriptTimeoutMs,
   requestSitePolicy,
   profileRootOfManagedChromiumDir,
   siteModeRefusal,
@@ -306,7 +307,6 @@ const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
 const MAX_AUTOMATION_SESSION_TIMEOUT_MS = 300_000;
-const MAX_SCRIPT_TIMEOUT_MS = 300_000;
 // Browser operations use the caller's exact script deadline. Give their typed
 // timeout errors a short window to settle before the temporary window closes
 // or the generic script watchdog fires. The RPC client has a larger transport
@@ -3074,7 +3074,6 @@ export class AutomationRpcServer {
     if (options.timeoutMs !== undefined && typeof options.timeoutMs !== 'number') {
       throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeoutMs must be a number');
     }
-    validateFiniteIntegerRange(options.timeoutMs, 'options.timeoutMs', 1, MAX_SCRIPT_TIMEOUT_MS);
     if (options.includeBody !== undefined && typeof options.includeBody !== 'boolean') {
       throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.includeBody must be a boolean');
     }
@@ -3121,6 +3120,15 @@ export class AutomationRpcServer {
         `options.${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    // A sign-in run may last longer than any other script, so a person who
+    // arrives late can still sign in; every other run keeps the general
+    // limit (site-modes.ts, maxScriptTimeoutMs).
+    validateFiniteIntegerRange(
+      options.timeoutMs,
+      'options.timeoutMs',
+      1,
+      maxScriptTimeoutMs(personSignIn !== undefined),
+    );
 
     return {
       instance_id: instanceId,

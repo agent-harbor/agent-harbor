@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page's left tree (specs/WebUI-PRD.md, WHOME-AREQ2 and WHOME-AREQ3):
- * Manager conversations, initiatives with a progress bar per campaign, their
+ * Manager conversations, initiatives with a progress pie per campaign, their
  * sessions and sub-sessions, Other sessions and a collapsed History. The
  * header's full-screen button opens the dashboard. Renders only what it is
  * given; every click is a callback.
@@ -11,8 +11,10 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { ProgressDot, type ProgressDotTone } from '../task-details/ProgressDot';
+import { TaskListItem } from '../task-details/TaskListItem';
+import { taskListStatus } from '../../pages/home/home-tree';
 import type {
-  CampaignNode,
   ConversationNode,
   HomeTree as HomeTreeData,
   InitiativeNode,
@@ -26,27 +28,36 @@ export interface HomeTreeProps {
   onToggle: (id: string) => void;
   historyOpen: boolean;
   onToggleHistory: () => void;
+  /** How many initiatives show before "Show all". */
+  initiativesShown: number;
+  allInitiatives: boolean;
+  onToggleAllInitiatives: () => void;
   onNewConversation: () => void;
   onOpenConversation: (id: string) => void;
   onOpenSession: (id: string) => void;
   onFullScreen: () => void;
+  /** The tree's first reads have not settled yet. */
+  loading?: boolean;
 }
 
-const STATUS_DOT: Record<string, string> = {
-  running: 'bg-green-400',
-  provisioning: 'bg-green-400/60',
-  queued: 'bg-zinc-400',
-  paused: 'bg-yellow-400',
-  pausing: 'bg-yellow-400',
-  waiting: 'bg-yellow-400',
-  failed: 'bg-red-400',
-  stalled: 'bg-red-400',
-  completed: 'bg-sky-400',
-  finished: 'bg-sky-400',
-  planned: 'bg-zinc-500',
+/** The colour a campaign's or an initiative's state gives its dot. */
+const STATE_TONE: Record<string, ProgressDotTone> = {
+  running: 'running',
+  provisioning: 'starting',
+  queued: 'idle',
+  paused: 'waiting',
+  pausing: 'waiting',
+  waiting: 'waiting',
+  failed: 'failed',
+  stalled: 'failed',
+  completed: 'done',
+  finished: 'done',
+  planned: 'idle',
 };
 
-const dot = (status: string) => STATUS_DOT[status] ?? 'bg-zinc-500';
+const tone = (state: string): ProgressDotTone => STATE_TONE[state] ?? 'idle';
+
+const fraction = (completed: number, total: number) => (total > 0 ? completed / total : 0);
 
 function Badge(props: { count: number; label: string }) {
   return (
@@ -78,6 +89,17 @@ function Toggle(props: { open: boolean; onClick: () => void; label: string }) {
     >
       <span class={`text-[9px] transition-transform ${props.open ? 'rotate-90' : ''}`}>▶</span>
     </button>
+  );
+}
+
+/** Placeholder rows while the tree's reads are pending. */
+function LoadingRows() {
+  return (
+    <div class="space-y-2 px-3 py-1" data-testid="home-tree-loading" aria-label="Loading">
+      <div class="h-3 w-3/4 animate-pulse rounded bg-surface-hover" />
+      <div class="h-3 w-1/2 animate-pulse rounded bg-surface-hover" />
+      <div class="h-3 w-2/3 animate-pulse rounded bg-surface-hover" />
+    </div>
   );
 }
 
@@ -120,13 +142,17 @@ function ConversationRow(props: { node: ConversationNode; selected: boolean; onO
   );
 }
 
+/**
+ * A session in the tree: the task page's `TaskListItem`, indented by depth,
+ * with the tree's expand toggle and inbox badge around it.
+ */
 function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreeProps }): JSX.Element {
   const open = () => props.tree.isExpanded(props.node.id);
   return (
     <>
       <div
-        class="flex items-center gap-1.5 rounded-md py-1 pr-3 text-xs text-primary hover:bg-surface-hover"
-        style={{ 'padding-left': `${12 + props.depth * 14}px` }}
+        class={`flex items-center gap-1 pr-2 ${props.node.kind === 'observed' ? 'italic' : ''}`}
+        style={{ 'padding-left': `${4 + props.depth * 14}px` }}
         data-node="session"
         data-id={props.node.id}
         data-kind={props.node.kind ?? 'session'}
@@ -138,21 +164,23 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
             label={`Sub-sessions of ${props.node.title}`}
           />
         </Show>
-        <span
-          class={`h-1.5 w-1.5 shrink-0 rounded-full ${dot(props.node.status)}`}
-          title={props.node.status}
-        />
-        <button
-          type="button"
-          class={`min-w-0 flex-1 truncate text-left ${props.node.kind === 'observed' ? 'italic text-secondary' : ''}`}
-          title={props.node.title}
-          onClick={() => props.tree.onOpenSession(props.node.id)}
-        >
-          {props.node.title}
-        </button>
-        <Show when={props.node.agent}>
-          <span class="shrink-0 text-[9px] text-muted">{props.node.agent}</span>
-        </Show>
+        <div class="min-w-0 flex-1">
+          <TaskListItem
+            sessionId={props.node.id}
+            prompt={props.node.title}
+            status={taskListStatus(props.node.status)}
+            {...(props.node.agent ? { agentName: props.node.agent } : {})}
+            {...(props.node.progress && props.node.progress.total > 0
+              ? {
+                  progressPercent: Math.round(
+                    fraction(props.node.progress.completed, props.node.progress.total) * 100,
+                  ),
+                  progressLabel: `${props.node.progress.completed}/${props.node.progress.total} milestones`,
+                }
+              : {})}
+            onClick={id => props.tree.onOpenSession(id)}
+          />
+        </div>
         <Badge count={props.node.inbox} label="Waiting on you" />
       </div>
       <Show when={open()}>
@@ -164,43 +192,48 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
   );
 }
 
-function CampaignProgress(props: { campaign: CampaignNode }) {
-  const pct = () =>
-    props.campaign.total > 0
-      ? Math.round((props.campaign.completed / props.campaign.total) * 100)
-      : 0;
+/**
+ * A one-line tree row of an initiative or a campaign. Its progress is the
+ * leading dot's pie (`ProgressDot`), not a fill or a bar (operator,
+ * 2026-11-18).
+ */
+function ProgressRow(props: { title: string; class?: string; children: JSX.Element }): JSX.Element {
   return (
-    <div
-      class="flex items-center gap-2"
-      data-testid="campaign-progress"
-      title={`${props.campaign.title}: ${props.campaign.completed}/${props.campaign.total} milestones, ${props.campaign.state}${
-        props.campaign.currentMilestone ? ` — ${props.campaign.currentMilestone}` : ''
-      }`}
-    >
-      <span class="w-24 shrink-0 truncate text-[10px] text-secondary">{props.campaign.title}</span>
-      <div class="h-1 flex-1 overflow-hidden rounded-full bg-surface-hover">
-        <div class={`h-full ${dot(props.campaign.state)}`} style={{ width: `${pct()}%` }} />
-      </div>
-      <span class="w-9 shrink-0 text-right font-mono text-[9px] text-muted">
-        {props.campaign.completed}/{props.campaign.total}
-      </span>
+    <div class={`flex items-center gap-1.5 rounded-md ${props.class ?? ''}`} title={props.title}>
+      {props.children}
     </div>
   );
 }
 
 function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
   const open = () => props.tree.isExpanded(props.node.id);
+  const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
+  const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
+  // The initiative's dot: waiting while a session under it waits on the operator,
+  // else its own state.
+  const initiativeState = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
   return (
-    <div data-node="initiative" data-id={props.node.id} class="px-1">
-      <div class="flex items-center gap-1.5 rounded-md px-2 pt-1.5 text-xs text-heading">
+    <div
+      data-node="initiative"
+      data-id={props.node.id}
+      class="px-1 @3xl:rounded-lg @3xl:border @3xl:border-bdr-subtle @3xl:bg-surface-card @3xl:p-1.5"
+    >
+      <ProgressRow
+        title={`${props.node.title}: ${completed()}/${total()} milestones`}
+        class="px-2 py-1 text-xs text-heading"
+      >
         <Toggle
           open={open()}
           onClick={() => props.tree.onToggle(props.node.id)}
           label={`Campaigns of ${props.node.title}`}
         />
-        <span class="truncate font-semibold" title={props.node.title}>
-          {props.node.title}
-        </span>
+        <ProgressDot
+          tone={tone(initiativeState())}
+          fraction={fraction(completed(), total())}
+          title={`${initiativeState()} · ${completed()}/${total()} milestones`}
+          testId="initiative-progress-dot"
+        />
+        <span class="min-w-0 flex-1 truncate font-semibold">{props.node.title}</span>
         <Show when={props.node.undeliveredAreqs > 0}>
           <span
             class="shrink-0 text-[9px] text-muted"
@@ -210,18 +243,23 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
             {props.node.undeliveredAreqs} undelivered
           </span>
         </Show>
+        <span class="shrink-0 font-mono text-[9px] text-muted">
+          {completed()}/{total()}
+        </span>
         <Badge count={props.node.inbox} label="Sessions waiting on you" />
-      </div>
-      <div class="space-y-1 pt-1 pr-2 pb-1.5 pl-7">
-        <For each={props.node.campaigns}>{c => <CampaignProgress campaign={c} />}</For>
-      </div>
+      </ProgressRow>
       <Show when={open()}>
         <For each={props.node.campaigns}>
           {campaign => {
             const key = `${props.node.id}/${campaign.id}`;
             return (
-              <div data-node="campaign" data-id={campaign.id}>
-                <div class="flex items-center gap-1.5 py-1 pr-3 pl-6 text-xs text-secondary">
+              <div data-node="campaign" data-id={campaign.id} class="pl-5">
+                <ProgressRow
+                  title={`${campaign.title}: ${campaign.completed}/${campaign.total} milestones, ${campaign.state}${
+                    campaign.currentMilestone ? ` — ${campaign.currentMilestone}` : ''
+                  }`}
+                  class="py-1 pr-2 text-xs text-secondary"
+                >
                   <Show
                     when={campaign.sessions.length > 0}
                     fallback={<span class="w-4 shrink-0" />}
@@ -232,18 +270,20 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
                       label={`Sessions of ${campaign.title}`}
                     />
                   </Show>
-                  <span
-                    class={`h-1.5 w-1.5 shrink-0 rounded-full ${dot(campaign.state)}`}
-                    title={campaign.state}
+                  <ProgressDot
+                    tone={tone(campaign.state)}
+                    fraction={fraction(campaign.completed, campaign.total)}
+                    title={`${campaign.state} · ${campaign.completed}/${campaign.total} milestones`}
+                    testId="campaign-progress-dot"
                   />
-                  <span class="truncate" title={campaign.planPath}>
-                    {campaign.title}
+                  <span class="min-w-0 flex-1 truncate">{campaign.title}</span>
+                  <span class="shrink-0 font-mono text-[9px] text-muted">
+                    {campaign.completed}/{campaign.total}
                   </span>
-                  <span class="ml-auto shrink-0 text-[9px] text-muted">{campaign.state}</span>
-                </div>
+                </ProgressRow>
                 <Show when={props.tree.isExpanded(key)}>
                   <For each={campaign.sessions}>
-                    {s => <SessionRow node={s} depth={2} tree={props.tree} />}
+                    {s => <SessionRow node={s} depth={1} tree={props.tree} />}
                   </For>
                 </Show>
               </div>
@@ -302,7 +342,18 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
           >
             <span class="font-bold">+</span> New conversation
           </button>
-          <div class="px-1">
+          <Show when={props.loading}>
+            <LoadingRows />
+          </Show>
+          <Show
+            when={
+              !props.loading &&
+              props.tree.conversations.active.length + props.tree.conversations.settled.length === 0
+            }
+          >
+            <p class="px-3 pt-1 text-[11px] text-muted">No conversations yet.</p>
+          </Show>
+          <div class="px-1 @3xl:grid @3xl:grid-cols-2 @3xl:gap-1 @3xl:px-3 @6xl:grid-cols-3">
             <For each={props.tree.conversations.active}>
               {c => (
                 <ConversationRow
@@ -328,9 +379,38 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
           <GroupHeading title="Initiatives" />
           <Show
             when={props.tree.initiatives.length > 0}
-            fallback={<p class="px-3 text-[11px] text-muted">No active initiatives.</p>}
+            fallback={
+              <Show
+                when={props.loading}
+                fallback={<p class="px-3 text-[11px] text-muted">No active initiatives.</p>}
+              >
+                <LoadingRows />
+              </Show>
+            }
           >
-            <For each={props.tree.initiatives}>{i => <InitiativeRow node={i} tree={props} />}</For>
+            <div class="@3xl:grid @3xl:grid-cols-2 @3xl:gap-2 @3xl:px-3 @6xl:grid-cols-3">
+              <For
+                each={
+                  props.allInitiatives
+                    ? props.tree.initiatives
+                    : props.tree.initiatives.slice(0, props.initiativesShown)
+                }
+              >
+                {i => <InitiativeRow node={i} tree={props} />}
+              </For>
+            </div>
+            <Show when={props.tree.initiatives.length > props.initiativesShown}>
+              <button
+                type="button"
+                class="mx-3 mt-1 text-[11px] text-brand hover:underline"
+                data-testid="home-tree-initiatives-all"
+                onClick={() => props.onToggleAllInitiatives()}
+              >
+                {props.allInitiatives
+                  ? 'Show fewer'
+                  : `Show all ${props.tree.initiatives.length} initiatives`}
+              </button>
+            </Show>
           </Show>
         </section>
 

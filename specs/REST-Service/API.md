@@ -5112,11 +5112,15 @@ Response `200 OK`:
 
 ☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
 [Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
-(`FM-AREQ39`..`FM-AREQ44`) and
+(`FM-AREQ39`..`FM-AREQ44`),
 [Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
-(`FM-AREQ45`..`FM-AREQ49`). The `ah agent areq` and `ah agent conversation`
-commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with `--json`.
-Field names are camelCase, timestamps RFC 3339 UTC, errors Problem+JSON.
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
+The links to those sections resolve once the `manager-ux-spec` branch, which
+adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
+`--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
+Problem+JSON.
 
 ##### AREQ Ledger
 
@@ -5203,6 +5207,8 @@ Query (all optional, combinable):
 - `stuck=true`;
 - `global=true` (only what the sidebar shows from every session);
 - `q=<text>` substring over id, title and text.
+- `refresh=true` recomputes before answering (the CLI uses it after a write; the
+  UI should not: it would recompute on every poll).
 
 `200`:
 
@@ -5224,17 +5230,35 @@ Query (all optional, combinable):
 ###### `PATCH /api/v1/areqs/{key}` (reword)
 
 Body: `{ "title"?: string, "text"?: string }` (at least one).
-`200 AreqEntry`. Allowed while `stage = proposed`. For a proposal it rewrites the
-proposal record; the Manager's next fork reads it. `409` (problem type
-`areq-not-proposed`) for any other stage in v1 (rewording a committed,
-approved heading is a later increment).
+`200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
+stage (its `detail` names the stage). For a proposal it rewrites the proposal
+record, which the Manager's next fork reads. For a committed heading tagged
+`[status:proposed]` the reworded text is a spec edit and lands the way approval's
+does, through the landing queue or a pull request to `latest`
+([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
+☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
+is, the server answers it with `409`.
 
 ###### `POST /api/v1/areqs/{key}/approve`
 
 Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
 in one click. `200 AreqEntry` with `stage: "approved"` and `approval.landing`.
-`409 areq-not-proposed` when it is not proposed. The Manager may not call it
+`409 Conflict` when it is not proposed, or when the workspace could not be read
+completely (no number can be assigned safely; `detail` names what failed). The Manager may not call it
 (`403`): approval is the operator's.
+
+**Who may decide, and the session listener** (agent-upgrades P3, 2026-11-18;
+☐ sign-off by the SDS5 owner pending, `specs/Sensitive-Data-Sources.md` § Daemon
+authentication as implemented). Approve, reject and reword are the operator's: they
+need an organization `owner` or `operator`, and a request carrying an agent session's
+credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
+deployment grants. The conversation routes and the AREQ and initiative reads
+are allowlisted on the daemon's token-only session listener for a live session's
+capability token, so a sandboxed Manager can use them. A conversation turn's author,
+and whether a caller may start or post as the Manager, derive from that token (its
+session's `ah.manager.role` label), never from the request body: a request without an
+agent credential is the operator's and may not claim `author: manager` or a non-operator
+`origin` (`403`), and a session that is not the Manager's is refused (`403`).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -5261,8 +5285,9 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "unread": true,                       // a Manager/system turn after the operator's last read
   "turnCount": 4,
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
-  "waiting": { "proposedAreqs": 2 },   // badge source (feedback requests: later)
-  "summary": null                       // written on expiry (FM-AREQ48), Markdown
+  "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
+  "summary": null,                      // written on expiry (FM-AREQ48), Markdown
+  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
 }
 ```
 
@@ -5309,17 +5334,26 @@ live conversation.
 
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
-Body: `{ "text": string }`. The operator's message (from the Manager's session
-it is a `manager` turn). `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). The server hands an operator turn to the
-Manager (a fresh fork from the latest journal with the conversation kick-off,
-FM-AREQ47); its reply arrives as a later `manager` turn, so poll `turns?afterSeq=`.
+Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
+The WebUI sends only `text` (an operator turn). The Manager's
+`ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
+makes it `active` again (FM-AREQ46). Where an operator turn goes
+(FM-AREQ27, FM-AREQ47): while the conversation is live, within
+`conversation-stickiness-secs`, to the conversation's own session (stickiness,
+independent of the event-fork knobs); once it has gone quiet, to a fresh fork
+from the latest journal whose kick-off prompt names the conversation and its
+history. Implemented: the fresh-fork path, for every operator turn (the
+kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
+(ux-ledger): the sticky path. When the server runs no Manager, or the fork
+fails, a `system` turn says so. In every case the answer arrives as a later turn,
+so poll `turns?afterSeq=`.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
-Body: `{ "note"?: string }`. `200 ConversationSummary`. `409` problem type
-`conversation-has-waiting` with `"proposedAreqs": ["proposal:...", ...]` while a
-proposed AREQ belongs to it.
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
+conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
+forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
 
 ###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
 
@@ -5331,6 +5365,59 @@ Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
 ###### `PATCH /api/v1/manager/conversations/{id}`
 
 Body: `{ "title": string }`. `200 ConversationSummary`.
+
+##### Initiatives
+
+No spec declares where an initiative lives yet (open question). Until it does: a
+**campaign** is a `.milestones.org` plan of any workspace repository, read at its
+unstable branch (or mainline); an **initiative** is the plans whose `* Document`
+carries the same `:initiative:`, or one plan alone. State is computed from the
+milestones (most plans keep no document `:status:`).
+
+###### `GET /api/v1/initiatives?state=active|all`
+
+Default `active`: initiatives with a running or planned campaign. `200`:
+
+```text
+{
+  "computedAt": "...",
+  "items": [
+    {
+      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
+      "title": "Manager UX",
+      "state": "planned" | "running" | "completed",   // running first, then planned, then completed
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "campaigns": [
+        {
+          "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "title": "Fleet and Campaign Manager Architecture, ...",
+          "repo": "agent-harbor",
+          "planPath": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "branch": "agents",
+          "state": "running",
+          "milestonesCompleted": 7,
+          "milestonesTotal": 19,
+          "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
+          "manager": "@fm-mgr",                 // the plan's :manager:, or null
+          "sessionIds": []                      // sessions the AREQ records name for its milestones
+        }
+      ]
+    }
+  ]
+}
+```
+
+Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
+ux-home planned. Sessions in no initiative go under **Other sessions**.
+
+##### Changes (owned by ux-changes)
+
+`GET /api/v1/manager/changes` and `GET /api/v1/sessions/{id}/changes`, the changes
+sidebar's data in the Manager-conversation and branch-session scopes, are owned by
+ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
+Their shapes are specified with the sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
+not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 
@@ -6474,6 +6561,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
@@ -6943,9 +7031,90 @@ by an admin removal), surfaced here from the merged configuration.
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
   any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is not part of it.
+  connector's credentials are sealed, expired or missing is the
+  credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
+
+- `GET /api/v1/extensions/{name}/credential-status` → the state of each
+  credential the Extension's manifest declares (`[[credentials]]`) in the
+  daemon's device vault, for the vault credential health badges of the WebUI
+  **Department Connectors** tab. (M6, operator decision R, approved
+  2026-11-15; this wording agent-proposed, pending human approval.) Any
+  authenticated caller, as for the catalog. Response `200 OK`,
+  `ExtensionCredentialStatusResponse`:
+
+  ```json
+  {
+    "name": "google-workspace-docs",
+    "vault": "readable",
+    "credentials": [
+      {
+        "name": "google-workspace-oauth",
+        "kind": "oauth_subscription",
+        "state": "sealed",
+        "service": "google-workspace",
+        "oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true },
+        "intersectedHosts": ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com"]
+      }
+    ]
+  }
+  ```
+
+  - **It never returns a secret.** No access token, refresh token, API key,
+    bearer token or OAuth client secret is part of the response, nor anything
+    derived from one; only the facts listed here are. The vault is read with
+    the passphrase or OS keystore the daemon's other vault stores use
+    (`AH_VAULT_PASSPHRASE`, `AH_VAULT_PASSPHRASE_FILE`, else the OS keystore)
+    and locked again before the answer is built.
+  - **Which Extension.** `{name}` resolves in the same layered store as the
+    catalog and `--with` (an installed Extension shadows a built-in of its
+    name). A name that is not an Extension name (empty, longer than 128
+    bytes, or holding anything but ASCII letters, digits, `.`, `_` and `-`,
+    or starting with `.`) is `400`; a name no Extension has is `404`; an
+    installed Extension whose manifest cannot be read is `422`, with the
+    reason.
+  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
+    a `service`, a declared credential is matched as a launch matches it
+    (`ah-extra-credential:<name>`): the vault's service credentials whose
+    sealed `name` equals the declared `name`, whatever their service.
+    `state` is `sealed` for exactly one match, `missing` for none and
+    `ambiguous` for several (a launch refuses both); it is `unknown` when
+    `vault` is not `readable`. `service` is the matched entry's vault
+    service, present only when `sealed`.
+  - **`oauth`** is present when the matched entry is an OAuth bundle (the
+    sealed `oauth` object, [Department-SaaS-Connectors.md → Vault Sealing &
+    OAuth2 Flows](../Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials)):
+    `expiresAt` is the access token's expiry in Unix seconds (absent when the
+    bundle records none), `expired` is true when `expiresAt` is at or before
+    the server's clock, and `refreshTokenStored` says whether a refresh token
+    is sealed beside it (whether, not which).
+  - **`intersectedHosts`** is present for a sealed credential of a
+    `saas-connector`: the hosts the egress broker would release it to,
+    computed by the broker's own rule — the hosts both the sealed list (the
+    bundle's `oauth.allowed_egress_hosts`, or a static credential's
+    `allowed_egress_hosts`) and the manifest's `[connector_policy]
+allowed_egress_hosts` name, in the sealed list's order; a static
+    credential sealed with no list takes the manifest's. An empty list means
+    the broker would bind the credential to no host.
+  - **`vault`** is `readable`; `absent` when no vault is enrolled on the
+    daemon's device (every credential is then `missing`); `locked` when the
+    daemon cannot unlock it; `unreadable` when a sealed service credential
+    does not open or parse (a launch fails on the same vault). For `locked`
+    and `unreadable`, `vaultProblem` says why, never with a secret. The
+    vault is not read for an Extension that declares no credentials
+    (`credentials` is empty and `vault` is `readable`).
+  - **Freshness.** Unlocking is a deliberately slow key derivation, and the
+    WebUI asks once per connector, so the server keeps the secret-free facts
+    of one vault read for up to 15 seconds and every request in that window
+    is answered from them; a credential sealed or removed meanwhile shows on
+    the next read.
+  - **Scope.** The vault is the daemon operator's own, as are the credentials
+    a single-user launch injects. A multi-tenant server answers `404`, as
+    does a server that keeps no device vault (no credential registry).
+  - The endpoint reads; it changes nothing in the vault or the configuration.
+    Which badge a client shows is the client's: see
+    [Department-SaaS-Connectors.md → WebUI Surface](../Department-SaaS-Connectors.md#webui-surface).
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required

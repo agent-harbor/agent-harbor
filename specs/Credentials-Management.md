@@ -1385,6 +1385,57 @@ It complements
 [CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
 (one holder per rotating lineage).
 
+#### VAR-AREQ3: An account's pool of credentials decides which accounts are admissible
+
+_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ✓ Approved 2026-11-16 by Zahary Karadjov, on the terms of the decisions Q120-Q126 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)). Not yet implemented._
+
+An account can hold several non-reusable credentials at once, each a rotation
+family of its own, on its own holder. Today an account whose tried credential
+is exhausted or limited is not admissible for new work, even when another of
+its credentials could serve. The pool makes that account admissible again when
+a currently unused, usable member exists. It changes which accounts reach the
+existing selection order; it does not change how that order dispatches
+([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+
+- _Non-negotiable constraint:_ interchangeable tokens, but rotation families are
+  not shared. A member's refresh token never becomes another member's copy, and
+  no two members share a family. A token moves only by a handover (VAR-AREQ1,
+  Q92), and a member is added only by a sign-in (Q85), as
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) states.
+- _Non-negotiable constraint:_ a credential keeps exactly one holder at a time
+  (CRED-AREQ6, Q84).
+- _Non-negotiable constraint:_ limits stay per account (Q86).
+- _Non-negotiable constraint:_ central assignment. A single authority assigns
+  pool members, through the reserve-to-consume claim path of
+  [MAS-INV24](#mas-reset-invariants) and gap G1, so one credential is never
+  assigned to two computers that use it at the same time. A device never assigns
+  a member on its own. Members are interchangeable and selection is account-level
+  only: which usable member a host gets does not matter, so no member ordering is
+  configured.
+- _Non-negotiable constraint:_ no transparent fallback to a reusable credential.
+  A reusable credential (an API key or a setup token) is used only when a
+  capability or scope it uniquely provides is explicitly requested. With an empty
+  rotatable pool and no such scope, the account defers or is unavailable until a
+  new member is minted.
+- _Non-negotiable constraint:_ in a redundant hub or proxy configuration, the
+  central account state is synchronized through the persistent HA database, in
+  the team-sharded active-active lease layer of
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md), so a
+  failover of the owning replica keeps every assignment.
+- _Rationale:_ today a device that finds its tried credential exhausted cannot
+  use another of the account's credentials, so admissible capacity is lost even
+  when it exists. Admission is the one place where that capacity is counted, so
+  the pool belongs there.
+- _Observed (target):_ an account whose tried credential is exhausted becomes
+  admissible while an unused member exists on another holder. Two computers that
+  request at once receive different members, or one waits; neither receives the
+  same member. In an HA configuration, failover of the owning replica keeps the
+  assignment.
+
+It refines VAR-AREQ2, which named one credential in use at a time, and keeps
+CRED-AREQ6. The decisions Q120-Q124 and the open questions are in
+[Vault-Account-Credentials.md § Pooled credentials, admission and central assignment (VAR-AREQ3)](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3).
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)

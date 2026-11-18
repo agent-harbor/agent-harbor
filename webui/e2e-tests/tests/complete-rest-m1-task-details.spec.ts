@@ -186,7 +186,6 @@ test.describe('Complete REST M1 Task Details', () => {
       await expect(page.getByTestId('task-details-loading')).toBeHidden({ timeout: 10_000 });
       await expect(page.getByTestId('task-details')).toBeVisible();
       await expect(page.getByTestId(`breadcrumb-dropdown-${leafSessionId}`)).toHaveText(prompt);
-      await expect(page.getByTestId('task-details-agent-badge')).toContainText('Codex');
       await expect(page.getByTestId(`task-list-item-agent-${leafSessionId}`)).toHaveText('Codex');
     } finally {
       releaseSessionResponse?.();
@@ -605,7 +604,6 @@ test.describe('Complete REST M1 Task Details', () => {
         'task-details-header',
         'session-breadcrumbs',
         'task-details-header-controls',
-        'task-details-starting-point-summary',
         'task-details-shell',
         'task-details-activity-panel',
         'activity-timeline',

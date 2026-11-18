@@ -27,7 +27,8 @@ real server), the `migration_*`, `add_inline_key_*`,
 `a_read_only_catalog_read_never_migrates` unit tests of `server_catalog.rs`,
 and `an_entry_resolves_to_its_catalog_key_and_attribution` in
 `crates/ah-cli/src/daemon/server_pool.rs` (the daemon leaves the file as it
-is).
+is). The `servers_proxy_cli` tests (4 of 4) and the 27 `server_catalog` unit
+tests pass on Linux as well (`nixos-ci-bare-001`, 2026-11-18, `a997a163b39`).
 
 `ah servers add <name> <url> --api-key <key>` always writes the key to its own
 file, `keys/<name>.apikey` (mode `0600`, directory `0700`) in the key store

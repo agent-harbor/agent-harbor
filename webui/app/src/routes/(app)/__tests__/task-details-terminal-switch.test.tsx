@@ -79,6 +79,7 @@ vi.mock('../../../contexts/BreadcrumbContext', () => ({
 
 vi.mock('../../../contexts/PlatformContext', () => ({
   usePlatform: () => ({
+    webSession: () => null,
     capabilities: () => ({
       mode: 'local',
       auth: false,
@@ -188,8 +189,11 @@ vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
 }));
 
 vi.mock('../../../components/task-details/SessionBreadcrumbs', () => ({
-  SessionBreadcrumbs: (props: { currentSessionId: string }) => (
-    <div data-testid="session-breadcrumbs">current:{props.currentSessionId}</div>
+  SessionBreadcrumbs: (props: { currentSessionId: string; trailing?: unknown }) => (
+    <div data-testid="session-breadcrumbs">
+      current:{props.currentSessionId}
+      {props.trailing as never}
+    </div>
   ),
 }));
 
@@ -397,23 +401,30 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     expect(fakeSockets[0]!.closed).toBe(false);
   });
 
-  // TDP-AREQ2, TDP-AREQ5, TDP-AREQ8 and TDP-AREQ9: one row of controls, the
-  // secondary chips in a separate row under it, the priority as a light before
-  // the task name and no priority row.
-  it('tdp_areq2_header_is_one_control_row_plus_a_separate_info_row', async () => {
+  // TDP-AREQ2, TDP-AREQ5, TDP-AREQ8 and TDP-AREQ9 (redesign of 2026-11-18): one row
+  // of controls in the top bar, the priority as a light before the breadcrumb, the
+  // search / share / IDE icons before the files toggle, and the informational chips
+  // in the page status bar at the bottom, never in the top bar.
+  it('tdp_areq2_header_is_one_control_row_and_the_info_lives_in_the_status_bar', async () => {
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
 
     const header = screen.getByTestId('task-details-header');
     const main = within(header).getByTestId('task-details-header-main');
-    const info = within(header).getByTestId('task-details-header-info');
+    const controls = within(header).getByTestId('task-details-header-controls');
 
-    // The main row, in order: sidebar toggle, menu, priority light, the one breadcrumb.
+    // The row, in order: sidebar toggle, menu, the workspace switcher, the one
+    // breadcrumb ending in the IDE icon and the priority light, the search, the
+    // files toggle.
     const order = [
       within(main).getByTestId('task-details-left-sidebar-toggle'),
       within(main).getByRole('button', { name: 'Menu' }),
-      within(main).getByTestId('priority-light'),
+      within(main).getByTestId('workspace-switcher'),
       within(main).getByTestId('session-breadcrumbs'),
+      within(main).getByTestId('open-ide-desktop-actions'),
+      within(main).getByTestId('priority-light'),
+      within(controls).getByTestId('semantic-search-toggle'),
+      within(main).getByTestId('task-details-right-sidebar-toggle'),
     ];
     for (let i = 0; i < order.length - 1; i++) {
       expect(
@@ -421,18 +432,40 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
         `element ${i} precedes element ${i + 1}`,
       ).toBeTruthy();
     }
-    // The right sidebar toggle ends the main row.
-    expect(within(main).getByTestId('task-details-right-sidebar-toggle')).toBeTruthy();
 
-    // One breadcrumb on the page, and no workspace crumb in it.
+    // One breadcrumb on the page; no second info row in the header.
     expect(screen.getAllByTestId('session-breadcrumbs')).toHaveLength(1);
-    expect(screen.queryByTestId('workspace-link')).toBeNull();
-    // The secondary chips live in their own row, never inside the main row.
-    expect(main.contains(info)).toBe(false);
-    expect(info.contains(screen.getByTestId('session-breadcrumbs'))).toBe(false);
-    // The old priority row is gone.
-    expect(screen.queryByTestId('priority-control')).toBeNull();
+    expect(screen.queryByTestId('task-details-header-info')).toBeNull();
+    // The informational chips are in the status bar, below the page, not in the header.
+    const status = screen.getByTestId('task-details-status-bar');
+    expect(header.contains(status)).toBe(false);
+    // No agent chip: the chat's avatars say who runs it.
+    expect(screen.queryByTestId('task-details-agent-badge')).toBeNull();
+    // The downloads are on the view switch's line, not in the header.
+    const bar = screen.getByTestId('center-view-bar');
+    expect(within(bar).getByTestId('conversation-export-actions')).toBeTruthy();
+    expect(within(header).queryByTestId('conversation-export-actions')).toBeNull();
+    // The priority is the breadcrumb's light alone: no select in the status bar.
+    expect(within(status).queryByTestId('priority-control')).toBeNull();
     expect(screen.queryByTestId('priority-chip')).toBeNull();
+  });
+
+  // The view switch's third option and the downloads that follow the view
+  // (operator, 2026-11-18): Markdown / HTML in Activity, the terminal's text in Terminal.
+  it('the_view_switch_offers_llm_traffic_and_the_downloads_follow_the_view', async () => {
+    window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    const bar = screen.getByTestId('center-view-bar');
+    expect(within(bar).getByTestId('llm-traffic-link')).toBeTruthy();
+    expect(within(bar).getByTestId('export-markdown-button')).toBeTruthy();
+    expect(within(bar).getByTestId('export-html-button')).toBeTruthy();
+    expect(within(bar).queryByTestId('export-txt-button')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(within(bar).queryByTestId('export-txt-button')).not.toBeNull());
+    expect(within(bar).queryByTestId('export-markdown-button')).toBeNull();
+    expect(within(bar).queryByTestId('export-html-button')).toBeNull();
   });
 
   it('tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header', async () => {

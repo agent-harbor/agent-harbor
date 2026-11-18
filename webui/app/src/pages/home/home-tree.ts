@@ -12,6 +12,8 @@
 
 import type { Session } from '@agent-harbor/rest-client';
 
+import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
+
 import type {
   CampaignState,
   ConversationState,
@@ -73,7 +75,7 @@ const FINISHED = new Set([
   'cancelled',
   'finished',
   'stopped',
-  'released',
+  'reclaimed',
 ]);
 
 export const isFinished = (status: string) => FINISHED.has(status);
@@ -192,4 +194,28 @@ export function sessionToTreeSession(s: Session): TreeSession {
     ...(parent ? { parentId: parent } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
   };
+}
+
+const TASK_LIST_STATUS: Record<string, TaskListItemProps['status']> = {
+  running: 'running',
+  provisioning: 'provisioning',
+  queued: 'queued',
+  paused: 'paused',
+  pausing: 'paused',
+  resuming: 'running',
+  stopping: 'stopping',
+  // Dormant and resumable, so shown as paused rather than cancelled.
+  stopped: 'paused',
+  interrupted: 'paused',
+  paused_by_budget: 'paused',
+  cancelled: 'cancelled',
+  completed: 'completed',
+  finished: 'completed',
+  reclaimed: 'completed',
+  failed: 'failed',
+};
+
+/** A session's status as the task page's list item shows it. */
+export function taskListStatus(status: string): TaskListItemProps['status'] {
+  return TASK_LIST_STATUS[status] ?? 'queued';
 }

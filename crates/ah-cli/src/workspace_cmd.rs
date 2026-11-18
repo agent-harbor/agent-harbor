@@ -1456,6 +1456,7 @@ pub fn run_workspace_init(
     let store = crate::extras_resolve::resolution_store(config);
     let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         crate::config::base_config_dir(&config.paths),
     )
     .ok()

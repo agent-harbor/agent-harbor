@@ -576,7 +576,7 @@ drop guard from unlinking a newer daemon's replacement socket after a stale
 PID/socket recovery.
 
 A daemon with a state root of its own (a non-empty `AH_HOME` or
-`AH_SOCKET_DIR`) unlinks an existing socket path before binding it only when nothing
+`AH_SOCKET_DIR`, or a dev-mode worktree of a `dev` build) unlinks an existing socket path before binding it only when nothing
 serves it: the path is missing or not a socket, or the connection is refused.
 A path another process accepts a connection on, or keeps one pending on for
 2 s, is not stale: the daemon refuses to start, naming the path and the
@@ -586,11 +586,15 @@ the same socket. The user's own daemon still reclaims its default paths from
 whatever serves them (a stray daemon an older build left there), and a
 hot-upgrade successor rebinds the sockets its drained predecessor hands over.
 The check runs before the startup work that precedes binding; a daemon that
-binds the path in between is not detected. A daemon
-of a dev-mode worktree with no such root still binds the per-user
-task-manager socket on Unix and is not refused
-([Local-State-Channels.md](Local-State-Channels.md) § State roots places its
-socket under `ah-dev/<checkout>/`, which is not implemented yet).
+binds the path in between is not detected. A dev-mode worktree's
+task-manager socket is its own, under `ah-dev/<checkout>/`
+([Local-State-Channels.md](Local-State-Channels.md) § State roots), unless
+`AH_SOCKET_DIR` or `AH_HOME` places it; outside a git checkout dev mode has
+no `<checkout>` and uses the per-user path. A hot-upgrade successor keeps
+the task-manager socket its predecessor names, so a dev daemon of an older
+build keeps a per-user socket it holds until it is restarted. A `release`
+build ignores `AH_DEV_MODE`, so a release daemon started from a dev shell is
+the user's own daemon and still reclaims its default paths.
 
 ## Daemon lifecycle
 
