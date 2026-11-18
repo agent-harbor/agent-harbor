@@ -13,11 +13,13 @@
 //! command returns. `ah agent conversation` goes through the daemon's REST
 //! API, which keeps the conversation registry.
 //!
-//! The mutating commands run only in a session of the workspace's Manager:
-//! `AH_SESSION_ID` names a session whose task carries the
-//! `ah.manager.role` label. Anywhere else they are refused with exit status 2
-//! ([`ManagerOnlyRefused`]). `list`, `show` and `history` are read-only and
-//! allowed anywhere.
+//! The mutating commands run only inside an agent session, and talk to the
+//! daemon through its token-only session listener with the session's
+//! capability token; the daemon derives from the token whether the session is
+//! the workspace's Manager, refusing any other session, and takes a turn's
+//! author from it, never from the request (agent-upgrades P3). Outside a
+//! session they are refused with exit status 2 ([`ManagerOnlyRefused`]).
+//! `list`, `show` and `history` are read-only and allowed anywhere.
 
 use std::path::{Path, PathBuf};
 
@@ -31,14 +33,13 @@ use ah_rest_api_contract::areq_ledger::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
+use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_TOKEN_SCHEME, SESSION_URL_ENV};
+
 use crate::config::Config;
 use crate::rest_cli::{RestTarget, RestTargetArgs, print_json, write_stdout_line};
 
 /// The environment variable naming the session a command runs in.
 const SESSION_ID_ENV: &str = "AH_SESSION_ID";
-/// The task label that marks a Manager session (`ah-rest-server`'s
-/// `manager_session::MANAGER_ROLE_LABEL`).
-const MANAGER_ROLE_LABEL: &str = "ah.manager.role";
 /// `AH_AREQ_LEDGER_WORKSPACE_ROOT`, as the server reads it.
 const WORKSPACE_ROOT_ENV: &str = "AH_AREQ_LEDGER_WORKSPACE_ROOT";
 /// The file that marks a `repro` workspace root.
@@ -214,12 +215,12 @@ fn ledger_at(root: &Path) -> AreqListResponse {
     )
 }
 
-/// Refuse a mutating command outside a Manager session.
-async fn require_manager_session(
-    command: &str,
-    rest: &RestTargetArgs,
-    config: &Config,
-) -> Result<String> {
+/// Refuse a mutating command outside an agent session. Inside one the
+/// session holds its capability token ([`SESSION_TOKEN_ENV`]); the daemon
+/// derives from it whether the session is the workspace's Manager and
+/// refuses any other (agent-upgrades P3). Outside a session the caller is the
+/// operator, who has the WebUI for this. Returns the session id.
+fn require_manager_session(command: &str) -> Result<String> {
     let refuse = |reason: String| -> anyhow::Error {
         ManagerOnlyRefused {
             command: command.to_string(),
@@ -235,22 +236,123 @@ async fn require_manager_session(
                 "{SESSION_ID_ENV} is not set, so this is not a session"
             ))
         })?;
-    let target = rest.client_or_observe_local_daemon(config).await.map_err(|e| {
-        refuse(format!(
-            "could not reach the daemon to check the session: {e:#}"
-        ))
-    })?;
-    let session = target
-        .rest_client()
-        .get_session(&session_id)
-        .await
-        .map_err(|e| refuse(format!("could not read session {session_id}: {e}")))?;
-    if !session.task.labels.contains_key(MANAGER_ROLE_LABEL) {
+    if std::env::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty()) {
         return Err(refuse(format!(
-            "session {session_id} is not a Manager session"
+            "{SESSION_TOKEN_ENV} is not set, so the daemon cannot tell which session this is"
         )));
     }
     Ok(session_id)
+}
+
+/// How this command reaches the daemon: inside a session, its token-only
+/// session listener with the session's capability token (the only daemon port
+/// a sandbox reaches, and how the daemon knows the caller); outside one, the
+/// ordinary REST target.
+enum Daemon {
+    // Boxed: a REST target is far larger than the session listener's parts.
+    Rest(Box<RestTarget>),
+    Session {
+        http: reqwest::Client,
+        api_base: String,
+        token: String,
+    },
+}
+
+impl Daemon {
+    async fn connect(rest: &RestTargetArgs, config: &Config) -> Result<Self> {
+        let token = std::env::var(SESSION_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty());
+        let Some(token) = token else {
+            return Ok(Daemon::Rest(Box::new(
+                rest.client_or_observe_local_daemon(config).await?,
+            )));
+        };
+        let url = std::env::var(SESSION_URL_ENV).map_err(|_| {
+            anyhow!(
+                "this session holds a capability token ({SESSION_TOKEN_ENV}) but no daemon session \
+                 listener ({SESSION_URL_ENV})"
+            )
+        })?;
+        let parsed =
+            url::Url::parse(&url).with_context(|| format!("{SESSION_URL_ENV} is not a URL"))?;
+        if parsed.scheme() != "http" {
+            bail!("{SESSION_URL_ENV} must be a plain http:// URL of the daemon's session listener");
+        }
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .context("build the HTTP client")?;
+        Ok(Daemon::Session {
+            http,
+            api_base: url.trim_end_matches('/').to_string(),
+            token,
+        })
+    }
+
+    /// `path` is `/api/v1/...`; the session listener's URL already ends in `/api/v1`.
+    fn session_url(api_base: &str, path: &str) -> String {
+        format!("{api_base}{}", path.strip_prefix("/api/v1").unwrap_or(path))
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        match self {
+            Daemon::Rest(target) => Ok(target.rest_client().get_json(path).await?),
+            Daemon::Session {
+                http,
+                api_base,
+                token,
+            } => {
+                let response = http
+                    .get(Self::session_url(api_base, path))
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("{SESSION_TOKEN_SCHEME} {token}"),
+                    )
+                    .send()
+                    .await
+                    .with_context(|| format!("GET {path}"))?;
+                Self::decode(path, response).await
+            }
+        }
+    }
+
+    async fn post_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        match self {
+            Daemon::Rest(target) => Ok(target.rest_client().post_json(path, body).await?),
+            Daemon::Session {
+                http,
+                api_base,
+                token,
+            } => {
+                let response = http
+                    .post(Self::session_url(api_base, path))
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("{SESSION_TOKEN_SCHEME} {token}"),
+                    )
+                    .json(body)
+                    .send()
+                    .await
+                    .with_context(|| format!("POST {path}"))?;
+                Self::decode(path, response).await
+            }
+        }
+    }
+
+    async fn decode<T: serde::de::DeserializeOwned>(
+        path: &str,
+        response: reqwest::Response,
+    ) -> Result<T> {
+        let status = response.status();
+        let body = response.text().await.with_context(|| format!("read the answer to {path}"))?;
+        if !status.is_success() {
+            bail!("{path}: {status}: {}", body.trim());
+        }
+        serde_json::from_str(&body).with_context(|| format!("decode the answer to {path}"))
+    }
 }
 
 /// Ask the daemon to recompute, so a write is in the ledger when the command
@@ -258,12 +360,10 @@ async fn require_manager_session(
 /// next periodic recomputation, so this only warns.
 async fn refresh_daemon(rest: &RestTargetArgs, config: &Config) {
     let refreshed = async {
-        let target = rest.client_or_observe_local_daemon(config).await?;
-        target
-            .rest_client()
+        Daemon::connect(rest, config)
+            .await?
             .get_json::<AreqListResponse>("/api/v1/areqs?refresh=true&stage=proposed")
             .await
-            .map_err(anyhow::Error::from)
     };
     if let Err(error) = refreshed.await {
         tracing::warn!(error = %format!("{error:#}"), "the daemon will see the record at its next recomputation");
@@ -345,7 +445,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             write_stdout_line(&entry.text)
         }
         AreqCommands::Propose(args) => {
-            let session = require_manager_session("areq propose", &args.rest, config).await?;
+            let session = require_manager_session("areq propose")?;
             let root = args.root.resolve()?;
             let text = match (&args.text, &args.text_file) {
                 (Some(text), _) => text.clone(),
@@ -372,7 +472,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             show_record_result(json, &record.key.ledger_key(), "proposed")
         }
         AreqCommands::Track(args) => {
-            require_manager_session("areq track", &args.rest, config).await?;
+            require_manager_session("areq track")?;
             let root = args.root.resolve()?;
             let key = record_key(&args.key)?;
             ops::track(
@@ -389,7 +489,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             show_record_result(json, &args.key, "tracked")
         }
         AreqCommands::Withdraw(args) => {
-            require_manager_session("areq withdraw", &args.rest, config).await?;
+            require_manager_session("areq withdraw")?;
             let root = args.root.resolve()?;
             let key = record_key(&args.key)?;
             ops::withdraw(&root, &key, args.reason.as_deref(), chrono::Utc::now())?;
@@ -531,10 +631,6 @@ fn turn_line(turn: &ConversationTurn) -> String {
     )
 }
 
-async fn target(rest: &RestTargetArgs, config: &Config) -> Result<RestTarget> {
-    rest.client_or_observe_local_daemon(config).await
-}
-
 pub async fn run_conversation(
     command: ConversationCommands,
     config: &Config,
@@ -551,7 +647,7 @@ pub async fn run_conversation(
             message,
             message_file,
         } => {
-            require_manager_session("conversation start", &rest, config).await?;
+            require_manager_session("conversation start")?;
             let origin = match reason {
                 StartReason::Event => ConversationOrigin::Event,
                 StartReason::Schedule => ConversationOrigin::Schedule,
@@ -565,7 +661,7 @@ pub async fn run_conversation(
                 origin_reason: why,
             };
             let created: Conversation =
-                target(&rest, config).await?.rest_client().post_json(BASE, &request).await?;
+                Daemon::connect(&rest, config).await?.post_json(BASE, &request).await?;
             if json {
                 print_json(&created)
             } else {
@@ -578,15 +674,14 @@ pub async fn run_conversation(
             message,
             message_file,
         } => {
-            let session = require_manager_session("conversation reply", &rest, config).await?;
+            let session = require_manager_session("conversation reply")?;
             let request = PostTurnRequest {
                 text: message_text(message, message_file)?,
                 author: Some(TurnAuthor::Manager),
                 fork_session_id: Some(session),
             };
-            let turn: ConversationTurn = target(&rest, config)
+            let turn: ConversationTurn = Daemon::connect(&rest, config)
                 .await?
-                .rest_client()
                 .post_json(&format!("{BASE}/{conversation}/turns"), &request)
                 .await?;
             if json {
@@ -600,10 +695,9 @@ pub async fn run_conversation(
             conversation,
             note,
         } => {
-            require_manager_session("conversation settle", &rest, config).await?;
-            let summary: ConversationSummary = target(&rest, config)
+            require_manager_session("conversation settle")?;
+            let summary: ConversationSummary = Daemon::connect(&rest, config)
                 .await?
-                .rest_client()
                 .post_json(
                     &format!("{BASE}/{conversation}/settle"),
                     &SettleConversationRequest { note },
@@ -616,10 +710,9 @@ pub async fn run_conversation(
             }
         }
         ConversationCommands::Reopen { rest, conversation } => {
-            require_manager_session("conversation reopen", &rest, config).await?;
-            let summary: ConversationSummary = target(&rest, config)
+            require_manager_session("conversation reopen")?;
+            let summary: ConversationSummary = Daemon::connect(&rest, config)
                 .await?
-                .rest_client()
                 .post_json(
                     &format!("{BASE}/{conversation}/reopen"),
                     &serde_json::json!({}),
@@ -639,9 +732,8 @@ pub async fn run_conversation(
                 Some(StateFilter::Hidden) => "?state=hidden".into(),
                 Some(StateFilter::All) => "?state=all".into(),
             };
-            let list: ConversationListResponse = target(&rest, config)
+            let list: ConversationListResponse = Daemon::connect(&rest, config)
                 .await?
-                .rest_client()
                 .get_json(&format!("{BASE}{query}"))
                 .await?;
             if json {
@@ -674,7 +766,7 @@ pub async fn run_conversation(
                 format!("{BASE}/{conversation}/turns?{}", query.join("&"))
             };
             let response: ConversationTurnsResponse =
-                target(&rest, config).await?.rest_client().get_json(&path).await?;
+                Daemon::connect(&rest, config).await?.get_json(&path).await?;
             if json {
                 return print_json(&response);
             }
