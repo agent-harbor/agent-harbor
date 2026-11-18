@@ -98,8 +98,23 @@ DESCRIPTION
   the person's form on that page may post to the site, and only while the
   page waits on them: the run's own browser widens the site in memory, and
   the profile's modes on disk stay as configured, so every other
-  `ah browser` command on the profile is held to them throughout. Exit 0
-  when the page left the sign-in page.
+  `ah browser` command on the profile is held to them throughout. The
+  person has the run's --timeout less 30 s (default 1800 s, at most 3600 s,
+  so they may come to it later); as soon as the request is raised, stderr
+  says where it is: the inbox request's id and until when it is open, `ah
+  inbox list --kind browser_handoff`, the daemon's route to the view (the
+  inbox's Open: with a running daemon the sign-in registers with it, under
+  the person's connection-bound UI credential, so the daemon serves the
+  view), and the remote view's loopback address (on this machine; from
+  another, forward its port). After the person's
+  turn the sign-in loads the site's `start_url` (a GET) and judges it by
+  the suite's own rules: exit 0 only when it opens on its own host, without
+  a redirect to a sign-in page or a challenge page. Otherwise it prints
+  "not signed in" with a reason (`still_on_sign_in`, `interstitial`,
+  `left_the_start_page`, `start_page_failed`, `declined`, `timeout`) and
+  exits 1; where the person pressed Done does not count. For
+  `left_the_start_page` the error names the host the start page opened on
+  and says to set start_url to a page of the console's own host.
 
   The site list is read from browser-real-sites.toml in the user's
   configuration only: $AH_HOME/ when AH_HOME is set, else the directory of
@@ -116,11 +131,15 @@ OPTIONS
                        .../browser-real-sites/captures/<time>/); refused inside
                        a git work tree or inside the report directory
   --json               Print the report as JSON instead of the summary
+                       (sign-in: `{"site", "signed_in", "reason", "hint"}`)
+  --timeout <SECS>     sign-in only: how long its run may take, 60-3600
+                       (default 1800); the person has this less 30 s
 
 EXIT STATUS
   0  every site was classified (a challenge or a block is a valid outcome)
   3  a site's outcome is error (the report is still written)
-  1  refused (CI, agent session, no suite file, an invalid file)
+  1  refused (CI, agent session, no suite file, an invalid file); sign-in:
+     the site is not signed in
 ```
 
 The file format, the flow, the classification rules and the report are

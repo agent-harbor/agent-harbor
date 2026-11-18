@@ -768,7 +768,9 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
-(`payload.extras.visual_handoff_url` of the request), and nowhere else: the
+(`payload.extras.visual_handoff_url` of the request), and, for `ah browser
+real-sites sign-in` only, to the person's own terminal
+([Consoles](#the-real-site-suite)), and nowhere else: the
 script never sees it, the daemon's notification reads (`GET
 /api/v1/notifications[/{id}]`) replace it with a placeholder for every caller
 without the person's credential, every sink other than the WebUI inbox (a
@@ -1134,8 +1136,62 @@ on the profile, the next suite run or the next sign-in finds a record whose
 process is gone and restores the recorded modes (all read-only when the
 record is unreadable) before anything drives the profile.
 
-It succeeds when the page has left the sign-in page; the person
-has `--timeout` (60-300 s, the host's limit on a script) less 30 s. The session
+**The person's time.** The person has the run's `--timeout` less 30 s:
+by default 1800 s, at most 3600 s, so a person who works asynchronously
+can come to the request well after it is raised. Every other script run is
+held to the host's five minutes; only a run that carries `personSignIn`
+may ask the host for up to an hour (`maxScriptTimeoutMs` in
+`electron-app/src/main/browser-automation/site-modes.ts`), and that option
+reaches only the Electron host the sign-in starts for itself, with its own
+fixed script, so no agent script can get the longer limit. The sign-in's
+page is opened with `keepOpen` (its session timeout stays within the
+host's limit) and goes with the run. **Where the person opens it.** When the local daemon runs, the sign-in
+registers with it as the host of its handoff's view: it asks the daemon's
+control socket for a connection-bound `AhUiToken` (minted only for an
+attested, unsandboxed Agent Harbor process) and presents it to
+`POST /api/v1/browser-handoff-hosts`, which answers a registration id and
+key (`crates/ah-rest-server/src/handoff_hosts.rs`, "A person's terminal
+command"). The request it raises carries `raised_by_host` = `{ id, mac }`,
+the HMAC of that key over the organization, the empty string in place of
+a session (it names no `raised_by_session`) and the view URL, as a
+daemon helper's request does. The daemon's proxy of the view
+(`/api/v1/notifications/{id}/remote-view`, the inbox's Open) then serves
+it under every check it applies to a helper's (an allowed `Host`, no
+foreign `Origin`, the person's UI credential, loopback upstream only), and
+only while the token the registration was made with is live: the token is
+revoked when the sign-in's control connection closes, however the sign-in
+ends, and the sign-in also removes the registration
+(`DELETE /api/v1/browser-handoff-hosts/{id}`). The route takes only the
+person's `AhUiToken`, never the WebUI cookie or a request with an
+`Origin`, and holds at most 16 live registrations; a registration attests
+only a request that names no session, and a helper's key never attests
+one that does not name its session. Without a running daemon there is no
+inbox to open it from either. As soon as the request is in the store, the
+sign-in prints to its stderr the inbox request's id and until when it is
+open, how to list it (`ah inbox list --kind browser_handoff`), the
+daemon's route to its view (or that no daemon serves it, and, when the
+registration was refused, why) and the remote view's loopback address,
+which works on the machine itself (from another, through a forwarded
+port). The address carries the view's token: it goes to the terminal of
+the person's own command only (the sign-in refuses to run inside an agent
+session, and an unsandboxed process of the same user could read it from
+the store anyway) and is never logged.
+
+**Whether it signed in.** Where the person left the page proves nothing:
+they may press Done on a bot-check interstitial or any account page that
+is no sign-in page. After the person's turn the sign-in loads the site's
+`start_url` (a GET, read-only again) with the suite's own flow in its
+sign-in check mode (`signInCheck` in
+`crates/ah-cli/src/browser_real_sites_flow.js`), so it is judged by the
+suite's own sign-in and challenge rules. It is signed in only when the
+start page opens on its own host, is not redirected to a sign-in page and
+is not a challenge page. Otherwise the result is not signed in, with a
+reason: `still_on_sign_in`, `interstitial` (a challenge page),
+`left_the_start_page` (it opened on another host, an account host of the
+same site after an OAuth redirect, say; `start_url` should be a page of the
+console's own host, and the command's error and its `--json` `hint` say so,
+naming the host the start page opened on), `start_page_failed`, or the
+handoff's own `declined` or `timeout`; the command then exits 1. The session
 cookie must outlive the browser (a persistent cookie, as consoles' "stay
 signed in" sets), since each suite attempt starts a fresh instance of the
 profile. The suite then reads the signed-in console pages with GETs only,
@@ -1149,7 +1205,23 @@ script on the profile meanwhile: its post is refused;
 sign-in in that window and shows that an agent script on the profile then
 cannot post; `an_agent_handoff_cannot_ask_for_the_sign_in_widening` shows
 that a script's own handoff, whatever options it passes, does not let the
-person's form post. No real console is signed in by a test.
+person's form post;
+`real_site_sign_in_done_on_an_interstitial_is_not_signed_in` has the person
+press Done on a bot-check interstitial in front of the sign-in page (an
+account path with no sign-in word) and the sign-in report
+`still_on_sign_in`;
+`real_site_sign_in_whose_start_page_moves_host_says_to_point_start_url_there`
+has the console's start page, once signed in, open on an account host and
+the sign-in report `left_the_start_page` with that hint;
+`real_site_sign_in_outlasts_the_hosts_script_limit`
+lowers the host's general limit to 20 s (`AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS`,
+which can only lower it): an agent script asking for longer is refused, and
+a person who comes to the sign-in after 25 s still signs in;
+`real_site_sign_in_view_opens_through_the_daemon` runs the real `ah daemon
+serve`: the sign-in's request is attested, the daemon's route serves its
+live page to the person's token and refuses it without one, and the
+registration route refuses anything but the person's token. No real
+console is signed in by a test.
 
 **Captures.** Each listing is captured as `listing-<index>.png` (a viewport
 screenshot) and `listing-<index>.json` (its title, URL, price text,

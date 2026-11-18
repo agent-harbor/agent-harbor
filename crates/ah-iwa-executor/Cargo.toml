@@ -28,12 +28,12 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "zeroize",
 ] }
 
+serde = { workspace = true, features = ["derive"] }
+
 # SHA-256 for the measurement and the CID, SHA-512 for the integrity block's
 # data-to-be-signed. Both arbitrated against published vectors in `digest.rs`
 # rather than against this crate's own output.
 sha2 = { workspace = true }
-
-serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 
 [features]

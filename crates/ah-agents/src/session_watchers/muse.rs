@@ -955,6 +955,13 @@ mod tests {
             ci_skip_tracker::skip_void!(live::NO_MUSE);
         };
         let scratch = tempfile::TempDir::new().expect("temp dir");
+        // On macOS Muse keeps a store under the password-database home that
+        // the synthetic HOME does not move; the wrapper denies it.
+        let muse =
+            match crate::test_support::muse_seatbelt::confine_real_muse(&muse, scratch.path()) {
+                Ok(muse) => muse,
+                Err(reason) => ci_skip_tracker::skip_void!(reason.as_str()),
+            };
         let written = live::echo_session(&muse, scratch.path(), "Invented live echo prompt");
         assert_eq!(infer_agent_type_from_path(&written), AgentType::Muse);
         let live_events = read_log(written).await;
@@ -1360,7 +1367,8 @@ mod tests {
 
     /// The real `muse`, run offline with its echo provider in a throwaway
     /// HOME (file credential backend, telemetry off, every proxy variable on
-    /// a dead loopback port).
+    /// a dead loopback port), behind the Seatbelt wrapper on macOS
+    /// (`crate::test_support::muse_seatbelt`).
     mod live {
         use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};

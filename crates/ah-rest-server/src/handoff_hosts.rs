@@ -20,6 +20,21 @@
 //!   `POST /api/v1/notifications`, a row written around the library) names no
 //!   such helper's key, so the person is never shown its page through the
 //!   daemon. The registration ends when the helper does.
+//! - **A person's terminal command.** `ah browser real-sites sign-in` runs
+//!   its browser itself, at the person's terminal, not through a helper. It
+//!   registers its run here ([`HandoffHosts::register_terminal_host`]) with
+//!   the person's UI credential, a connection-bound `AhUiToken` the daemon
+//!   minted on its control socket for that attested, unsandboxed process
+//!   (`POST /api/v1/browser-handoff-hosts`, `crate::handoff_view_proxy`).
+//!   It gets an id and a key as a helper does and attests its request the
+//!   same way, over the organization, no session (the empty string; a
+//!   session id is never empty) and the view URL. Such a registration
+//!   attests only a request that names no session, and only while the
+//!   credential it was made with is live: the token is revoked when the
+//!   command's control connection closes, however the command ends, and the
+//!   command also removes it (`DELETE`). A registration needs the person's
+//!   credential, which an agent in a sandbox cannot hold, so this lets no
+//!   process the person did not start put a page in front of them.
 //! - **The person's view tickets.** The page is served under CSP `sandbox`
 //!   (an opaque origin), so its WebSocket presents `Origin: null` and the
 //!   person's WebUI cookie is not sent with it. The page request, which does
@@ -45,6 +60,12 @@ use ah_notification_routing::session_handoff::{
 pub const HELPER_ID_ENV: &str = "AH_BROWSER_HANDOFF_HOST_ID";
 /// The variable carrying a helper's key (64 hex characters) to it.
 pub const HELPER_KEY_ENV: &str = "AH_BROWSER_HANDOFF_HOST_KEY";
+/// What a terminal command's attestation is computed over in place of a
+/// session (module docs).
+pub const TERMINAL_HOST_SESSION: &str = "";
+/// The most terminal registrations at once (ones whose credential is no
+/// longer live are dropped first).
+const MAX_TERMINAL_HOSTS: usize = 16;
 /// How long a view ticket can be redeemed.
 pub const VIEW_TICKET_TTL: Duration = Duration::from_secs(60);
 /// The most outstanding view tickets (expired ones are dropped first).
@@ -54,7 +75,19 @@ const MAX_VIEW_TICKETS: usize = 1024;
 struct Helper {
     key: Zeroizing<[u8; 32]>,
     org: String,
-    session: String,
+    /// The session a daemon-started helper serves; `None` for a person's
+    /// terminal command.
+    session: Option<String>,
+    /// The person's credential a terminal command registered with; it
+    /// attests only while that credential is live.
+    credential: Option<crate::data_auth::UiCredentialId>,
+}
+
+/// Why a terminal registration was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalHostError {
+    /// [`MAX_TERMINAL_HOSTS`] live registrations already.
+    TooMany,
 }
 
 #[derive(Debug)]
@@ -133,7 +166,8 @@ impl HandoffHosts {
             Helper {
                 key,
                 org: org.to_string(),
-                session: session.to_string(),
+                session: Some(session.to_string()),
+                credential: None,
             },
         );
         HelperRegistration {
@@ -146,23 +180,92 @@ impl HandoffHosts {
         }
     }
 
+    /// Register a person's terminal command of `org` that presented the
+    /// person's `credential` (module docs): its id and key (hex). Its
+    /// registration lasts until [`Self::unregister_terminal_host`] or until
+    /// `credential` is no longer live (`live`).
+    pub fn register_terminal_host(
+        &self,
+        org: &str,
+        credential: crate::data_auth::UiCredentialId,
+        live: &dyn Fn(&crate::data_auth::UiCredentialId) -> bool,
+    ) -> Result<(String, Zeroizing<String>), TerminalHostError> {
+        let mut helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
+        helpers.retain(|_, helper| helper.credential.as_ref().is_none_or(live));
+        if helpers.values().filter(|helper| helper.credential.is_some()).count()
+            >= MAX_TERMINAL_HOSTS
+        {
+            return Err(TerminalHostError::TooMany);
+        }
+        let id = hex::encode(&random_bytes()[..16]);
+        let key = Zeroizing::new(random_bytes());
+        let key_hex = Zeroizing::new(hex::encode(*key));
+        helpers.insert(
+            id.clone(),
+            Helper {
+                key,
+                org: org.to_string(),
+                session: None,
+                credential: Some(credential),
+            },
+        );
+        Ok((id, key_hex))
+    }
+
+    /// Remove terminal registration `id`, when `credential` made it.
+    /// Returns whether it was removed.
+    pub fn unregister_terminal_host(
+        &self,
+        id: &str,
+        credential: &crate::data_auth::UiCredentialId,
+    ) -> bool {
+        let mut helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
+        let made_it = helpers
+            .get(id)
+            .and_then(|helper| helper.credential.as_ref())
+            .is_some_and(|made| made.ct_eq(credential));
+        if made_it {
+            helpers.remove(id);
+        }
+        made_it
+    }
+
     /// Whether the request of `org` whose extras are `extras` and whose view
     /// is `view_url` was raised by a helper this daemon is running now, for
-    /// the session the request names (module docs).
-    pub fn attests(&self, org: &str, extras: &Value, view_url: &str) -> bool {
+    /// the session the request names, or, naming none, by a person's
+    /// terminal command registered with a credential that is still live
+    /// (`live`; module docs).
+    pub fn attests(
+        &self,
+        org: &str,
+        extras: &Value,
+        view_url: &str,
+        live: &dyn Fn(&crate::data_auth::UiCredentialId) -> bool,
+    ) -> bool {
         let attestation = &extras[RAISED_BY_HOST_EXTRAS_KEY];
-        let (Some(id), Some(mac), Some(session)) = (
-            attestation["id"].as_str(),
-            attestation["mac"].as_str(),
-            extras[RAISED_BY_SESSION_EXTRAS_KEY].as_str(),
-        ) else {
+        let (Some(id), Some(mac)) = (attestation["id"].as_str(), attestation["mac"].as_str())
+        else {
             return false;
+        };
+        let session = match extras.get(RAISED_BY_SESSION_EXTRAS_KEY) {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(session) if session != TERMINAL_HOST_SESSION => Some(session),
+                _ => return false,
+            },
         };
         let helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
         helpers.get(id).is_some_and(|helper| {
             helper.org == org
-                && helper.session == session
-                && host_attestation_matches(&*helper.key, org, session, view_url, mac)
+                && helper.session.as_deref() == session
+                && helper.credential.as_ref().is_none_or(live)
+                && host_attestation_matches(
+                    &*helper.key,
+                    org,
+                    session.unwrap_or(TERMINAL_HOST_SESSION),
+                    view_url,
+                    mac,
+                )
         })
     }
 
@@ -230,23 +333,82 @@ mod tests {
         let helper = hosts.register_helper("org", "s");
         let key = hex::decode(helper.key_hex.as_str()).unwrap();
         let mac = host_attestation(&key, "org", "s", VIEW);
-        assert!(hosts.attests("org", &extras(&helper.id, &mac, "s"), VIEW));
+        assert!(hosts.attests("org", &extras(&helper.id, &mac, "s"), VIEW, &|_| true));
         // Another view, session, organization, or a forged MAC: refused.
         assert!(!hosts.attests(
             "org",
             &extras(&helper.id, &mac, "s"),
-            "http://127.0.0.1:4001/handoff/abc"
+            "http://127.0.0.1:4001/handoff/abc",
+            &|_| true
         ));
-        assert!(!hosts.attests("org", &extras(&helper.id, &mac, "t"), VIEW));
-        assert!(!hosts.attests("other", &extras(&helper.id, &mac, "s"), VIEW));
+        assert!(!hosts.attests("org", &extras(&helper.id, &mac, "t"), VIEW, &|_| true));
+        assert!(!hosts.attests("other", &extras(&helper.id, &mac, "s"), VIEW, &|_| true));
         let forged = host_attestation(&[0u8; 32], "org", "s", VIEW);
-        assert!(!hosts.attests("org", &extras(&helper.id, &forged, "s"), VIEW));
+        assert!(!hosts.attests("org", &extras(&helper.id, &forged, "s"), VIEW, &|_| true));
         // No attestation at all (an insert through the loopback REST port).
-        assert!(!hosts.attests("org", &json!({ RAISED_BY_SESSION_EXTRAS_KEY: "s" }), VIEW));
+        assert!(!hosts.attests(
+            "org",
+            &json!({ RAISED_BY_SESSION_EXTRAS_KEY: "s" }),
+            VIEW,
+            &|_| true
+        ));
         // A helper that has ended attests nothing.
         let id = helper.id.clone();
         drop(helper);
-        assert!(!hosts.attests("org", &extras(&id, &mac, "s"), VIEW));
+        assert!(!hosts.attests("org", &extras(&id, &mac, "s"), VIEW, &|_| true));
+    }
+
+    /// A person's terminal command attests only a request that names no
+    /// session, its own view, while its credential is live and until it is
+    /// removed; a session helper's key never attests a sessionless request,
+    /// nor a terminal key a session's.
+    #[test]
+    fn a_terminal_host_attests_its_own_sessionless_view_while_its_credential_lives() {
+        use crate::data_auth::UiCredentialId;
+        let hosts = Arc::new(HandoffHosts::default());
+        let person = UiCredentialId::from_digest([1; 32]);
+        let other = UiCredentialId::from_digest([2; 32]);
+        let live_person = |id: &UiCredentialId| id.ct_eq(&person);
+        let (id, key_hex) = hosts.register_terminal_host("org", person, &live_person).unwrap();
+        let key = hex::decode(key_hex.as_str()).unwrap();
+        let mac = host_attestation(&key, "org", TERMINAL_HOST_SESSION, VIEW);
+        let terminal = json!({ RAISED_BY_HOST_EXTRAS_KEY: { "id": id, "mac": mac } });
+        assert!(hosts.attests("org", &terminal, VIEW, &live_person));
+        // Another view or organization, or a session named: refused.
+        assert!(!hosts.attests(
+            "org",
+            &terminal,
+            "http://127.0.0.1:4001/handoff/abc",
+            &live_person
+        ));
+        assert!(!hosts.attests("other", &terminal, VIEW, &live_person));
+        assert!(!hosts.attests("org", &extras(&id, &mac, "s"), VIEW, &live_person));
+        let mut empty = terminal.clone();
+        empty[RAISED_BY_SESSION_EXTRAS_KEY] = json!("");
+        assert!(!hosts.attests("org", &empty, VIEW, &live_person));
+        // Its credential revoked (the command's control connection closed).
+        assert!(!hosts.attests("org", &terminal, VIEW, &|_| false));
+        // A session helper's attestation of a sessionless request: refused.
+        let helper = hosts.register_helper("org", "s");
+        let helper_key = hex::decode(helper.key_hex.as_str()).unwrap();
+        let helper_mac = host_attestation(&helper_key, "org", TERMINAL_HOST_SESSION, VIEW);
+        let sessionless =
+            json!({ RAISED_BY_HOST_EXTRAS_KEY: { "id": helper.id, "mac": helper_mac } });
+        assert!(!hosts.attests("org", &sessionless, VIEW, &|_| true));
+        // Only the credential that registered it removes it.
+        assert!(!hosts.unregister_terminal_host(&id, &other));
+        assert!(hosts.attests("org", &terminal, VIEW, &live_person));
+        assert!(hosts.unregister_terminal_host(&id, &person));
+        assert!(!hosts.attests("org", &terminal, VIEW, &live_person));
+        // Bounded: dead registrations are dropped to make room, live ones count.
+        for _ in 0..MAX_TERMINAL_HOSTS {
+            hosts.register_terminal_host("org", person, &live_person).unwrap();
+        }
+        assert!(matches!(
+            hosts.register_terminal_host("org", person, &live_person),
+            Err(TerminalHostError::TooMany)
+        ));
+        assert!(hosts.register_terminal_host("org", other, &|id| id.ct_eq(&other)).is_ok());
     }
 
     #[test]
