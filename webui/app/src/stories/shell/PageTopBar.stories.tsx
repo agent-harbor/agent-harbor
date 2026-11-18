@@ -39,6 +39,8 @@ import { getAppMenuSections } from '../../lib/nav-registry';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 
@@ -299,24 +301,29 @@ function ConversationBar(): JSX.Element {
 function StatusBar(): JSX.Element {
   return (
     <StorybookProviders>
-      <div class="flex h-40 flex-col justify-end bg-surface-page">
-        <PageStatusBar
-          start={
-            <>
-              <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
-            </>
-          }
-          end={
-            <>
-              <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-              <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
-              <StatusBarDivider />
-              <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
-              <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
-            </>
-          }
-        />
-      </div>
+      <FakeInboxProvider>
+        <div class="flex h-[30rem] flex-col justify-end bg-surface-page">
+          <PageStatusBar
+            start={
+              <>
+                <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
+              </>
+            }
+            end={
+              <>
+                <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
+                <StatusBarDivider />
+                <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
+              </>
+            }
+            // The inbox's ‹ Prev, bell and Next › at the right end, over the
+            // stand-in inbox: the bell's list opens upward.
+            trailing={<StatusBarInbox />}
+          />
+        </div>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }

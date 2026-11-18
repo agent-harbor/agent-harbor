@@ -18,7 +18,8 @@ import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptio
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
@@ -200,9 +201,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         actions={
           <>
-            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
-                nothing without the app's InboxProvider (Storybook, tests). */}
-            <InboxNavigation />
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
@@ -366,6 +364,10 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         files={<ChangesSidebar vm={vm} />}
       />
+      {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
+          Next › at its right end (operator, 2026-11-18); the inbox draws
+          nothing without the app's InboxProvider (tests). */}
+      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal

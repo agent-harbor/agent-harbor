@@ -42,7 +42,7 @@ import { LlmTrafficTab } from './LlmTrafficTab';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
@@ -801,7 +801,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              <InboxNavigation />
               {/* The "Search specs, tasks, sessions…" entry of the April design
                   (⌘K / Ctrl+K); it opens the semantic search panel. */}
               <TopBarSearch
@@ -1252,10 +1251,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             feedback, cost and context. The agent is the chat's avatars, the
             priority the breadcrumb's light and the editor the Open in IDE
             icon's own choice; the starting point is not shown ("technical
-            information that's not that relevant"). */}
-        <Show when={task()}>
+            information that's not that relevant"). Last, at the right end, the
+            inbox's ‹ Prev, bell and Next › (operator, 2026-11-18), there while
+            the task loads too. */}
+        <Show
+          when={task()}
+          fallback={
+            <PageStatusBar
+              testId="task-details-status-bar"
+              label="Session status"
+              trailing={<StatusBarInbox />}
+            />
+          }
+        >
           <PageStatusBar
             testId="task-details-status-bar"
+            trailing={<StatusBarInbox />}
             label="Session status"
             start={
               <>
