@@ -9,6 +9,8 @@
  * `@agent-harbor/rest-client` once the server has them on `agents`.
  */
 
+import type { Session } from '@agent-harbor/rest-client';
+
 export type ConversationOrigin = 'operator' | 'event' | 'schedule' | 'split';
 export type ConversationState = 'active' | 'settled' | 'hidden';
 export type TurnAuthor = 'operator' | 'manager' | 'system';
@@ -113,8 +115,16 @@ export interface TreeSession {
   parentId?: string;
   /** `observed` for sub-agents a third-party agent started for itself (FM-AREQ20). */
   kind?: 'session' | 'fork' | 'observed';
+  /** The handle the server sent, as sent (WSID-AREQ1); absent: none is shown. */
+  handle?: { text: string; superseded: boolean };
   /** Milestones done of the session's plan, when it works through one: its dot draws a pie. */
   progress?: { completed: number; total: number };
+  /**
+   * The session's REST record, which the dashboard's session card draws when
+   * the sidebar is wide enough for cards (WHOME-AREQ3). Absent (a fixture
+   * session): the card is drawn from the fields above.
+   */
+  record?: Session;
 }
 
 /** Where a message from the input box goes (WHOME-AREQ4). */

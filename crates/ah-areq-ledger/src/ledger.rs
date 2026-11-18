@@ -256,7 +256,13 @@ pub fn compute(
                 origin: meta.and_then(|r| r.origin.clone()),
                 proposed_by: proposal.and_then(|p| p.proposed_by.clone()),
                 proposed_at: proposal.and_then(|p| p.proposed_at),
-                approval: proposal.and_then(approval_of),
+                // The card is on a branch the ledger reads: the edit has landed.
+                approval: proposal.and_then(approval_of).map(|mut approval| {
+                    if let Some(landing) = approval.landing.as_mut() {
+                        landing.state = AreqLandingState::Landed;
+                    }
+                    approval
+                }),
                 rejection: (stage == AreqStage::Rejected).then_some(AreqRejection {
                     at: None,
                     reason: None,

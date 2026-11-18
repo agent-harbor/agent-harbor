@@ -74,6 +74,13 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use url::Url;
 
+/// A change a test makes to the server's configuration before the server is
+/// built ([`RestTaskHarnessBuilder::server_config`]).
+pub type ServerConfigHook = Arc<dyn Fn(&mut ServerConfig) + Send + Sync>;
+
+/// The largest file [`RestTaskHarnessBuilder::preserve_ah_home`] copies.
+const PRESERVED_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+
 /// Agent spawn mode for RestTaskHarness.
 ///
 /// This enum controls how the harness spawns agents for testing:
@@ -408,6 +415,10 @@ pub struct RestTaskHarness {
     /// The server's injectable cache-warmth clock
     /// (`ah_rest_server::cache_warmth`), installed before the server starts.
     warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
+    /// See [`RestTaskHarnessBuilder::server_config`].
+    server_config_hook: Option<ServerConfigHook>,
+    /// See [`RestTaskHarnessBuilder::preserve_ah_home`].
+    preserve_ah_home: bool,
 
     /// The session's provisioned workspace mount path, captured from
     /// `get_session` after task creation (the resolver's org.toml root).
@@ -661,6 +672,47 @@ impl RestTaskHarness {
         Ok(None)
     }
 
+    /// Copy the isolated `AH_HOME` into `<log_dir>/ah-home`
+    /// ([`RestTaskHarnessBuilder::preserve_ah_home`]): regular files only,
+    /// each at most [`PRESERVED_FILE_LIMIT`] bytes, so a socket, a link or a
+    /// large binary is never copied.
+    fn persist_ah_home(&self) -> Result<Option<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir)) =
+            (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
+        else {
+            return Ok(None);
+        };
+        let root = isolated_env.ah_home.clone();
+        let destination_root = log_dir.join("ah-home");
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file()
+                    && entry.metadata().is_ok_and(|meta| meta.len() <= PRESERVED_FILE_LIMIT)
+                {
+                    let relative = path.strip_prefix(&root).unwrap_or(&path);
+                    let target = destination_root.join(relative);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .with_context(|| format!("create {}", parent.display()))?;
+                    }
+                    // A file removed while copying is skipped, not fatal.
+                    let _ = std::fs::copy(&path, &target);
+                }
+            }
+        }
+        Ok(Some(destination_root))
+    }
+
     fn persist_antigravity_log(&self) -> Result<Option<PathBuf>> {
         let (Some(isolated_env), Some(log_dir)) =
             (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
@@ -891,6 +943,8 @@ impl RestTaskHarness {
             task_controller_override: None,
             model_override: None,
             warmth_clock: None,
+            server_config_hook: None,
+            preserve_ah_home: false,
             mount_path: None,
         }
     }
@@ -943,6 +997,8 @@ impl RestTaskHarness {
             task_controller_override: None,
             model_override: None,
             warmth_clock: None,
+            server_config_hook: None,
+            preserve_ah_home: false,
             mount_path: None,
         }
     }
@@ -1109,6 +1165,9 @@ impl RestTaskHarness {
         //
         // The workspace_path and working_copy_mode come from the CreateTaskRequest,
         // and the TaskExecutor uses them to provision the workspace before spawning the agent.
+        if let Some(hook) = &self.server_config_hook {
+            hook(&mut config);
+        }
         let deps = DefaultServerDependencies::new(config.clone())
             .await
             .context("Failed to create server dependencies")?;
@@ -1135,7 +1194,11 @@ impl RestTaskHarness {
         // A second connection the test opens for itself could be to a
         // different database than the server ended up on, which is exactly the
         // fact such a test is trying to establish.
-        if self.jwt_secret.is_some() || self.warmth_clock.is_some() || self.database_url.is_some() {
+        if self.jwt_secret.is_some()
+            || self.warmth_clock.is_some()
+            || self.database_url.is_some()
+            || self.server_config_hook.is_some()
+        {
             self.app_state = Some(state.clone());
         }
 
@@ -1928,6 +1991,14 @@ impl RestTaskHarness {
             }
         }
 
+        if self.preserve_ah_home {
+            match self.persist_ah_home() {
+                Ok(Some(path)) => info!(path = %path.display(), "Preserved the isolated AH_HOME"),
+                Ok(None) => debug!("No isolated AH_HOME or log directory to preserve"),
+                Err(error) => warn!(error = %error, "Failed to preserve the isolated AH_HOME"),
+            }
+        }
+
         self.task_manager = None;
         self.rest_client = None;
         self.session_id = None;
@@ -2291,6 +2362,10 @@ pub struct RestTaskHarnessBuilder {
 
     /// See [`RestTaskHarnessBuilder::warmth_clock`].
     warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
+    /// See [`RestTaskHarnessBuilder::server_config`].
+    server_config_hook: Option<ServerConfigHook>,
+    /// See [`RestTaskHarnessBuilder::preserve_ah_home`].
+    preserve_ah_home: bool,
 }
 
 impl RestTaskHarnessBuilder {
@@ -2318,6 +2393,8 @@ impl RestTaskHarnessBuilder {
             task_controller_override: None,
             model_override: None,
             warmth_clock: None,
+            server_config_hook: None,
+            preserve_ah_home: false,
         }
     }
 
@@ -2361,6 +2438,8 @@ impl RestTaskHarnessBuilder {
             task_controller_override: None,
             model_override: None,
             warmth_clock: None,
+            server_config_hook: None,
+            preserve_ah_home: false,
         }
     }
 
@@ -2386,6 +2465,8 @@ impl RestTaskHarnessBuilder {
             task_controller_override: None,
             model_override: None,
             warmth_clock: None,
+            server_config_hook: None,
+            preserve_ah_home: false,
         }
     }
 
@@ -2541,6 +2622,29 @@ impl RestTaskHarnessBuilder {
 
     /// Install `clock` as the server's cache-warmth clock, so a test moves
     /// time past a cache deadline instead of waiting it out.
+    /// Copy the isolated Agent Harbor home (`AH_HOME`: the recorder's state,
+    /// the AHR recordings, each agent's managed home and native session
+    /// files) into the log directory when the runtime shuts down. It is
+    /// deleted with the harness, and a test that drives real agents through
+    /// several recorders cannot otherwise be diagnosed without a rerun.
+    pub fn preserve_ah_home(mut self) -> Self {
+        self.preserve_ah_home = true;
+        self
+    }
+
+    /// Adjust the server's configuration before the server is built: a test
+    /// that needs a server feature the builder has no method for (the
+    /// Manager: `manager_agent`, `manager_spawn`) sets it here. The server's
+    /// `AppState` is then kept ([`RestTaskHarness::app_state`]), as the
+    /// test configured the server in order to observe it.
+    pub fn server_config(
+        mut self,
+        hook: impl Fn(&mut ServerConfig) + Send + Sync + 'static,
+    ) -> Self {
+        self.server_config_hook = Some(Arc::new(hook));
+        self
+    }
+
     pub fn warmth_clock(
         mut self,
         clock: Arc<dyn ah_rest_server::cache_warmth::WarmthClock>,
@@ -2788,6 +2892,8 @@ impl RestTaskHarnessBuilder {
                     task_controller_override: self.task_controller_override,
                     model_override: self.model_override.clone(),
                     warmth_clock: self.warmth_clock.clone(),
+                    server_config_hook: self.server_config_hook.clone(),
+                    preserve_ah_home: self.preserve_ah_home,
                     mount_path: None,
                 })
             }
@@ -2838,6 +2944,8 @@ impl RestTaskHarnessBuilder {
                     task_controller_override: self.task_controller_override,
                     model_override: self.model_override.clone(),
                     warmth_clock: self.warmth_clock.clone(),
+                    server_config_hook: self.server_config_hook.clone(),
+                    preserve_ah_home: self.preserve_ah_home,
                     mount_path: None,
                 })
             }

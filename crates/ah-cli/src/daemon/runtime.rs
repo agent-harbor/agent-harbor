@@ -1159,11 +1159,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
     // creates daemon-held surface ends) rather than done for every daemon: no
     // core dump when it crashes, no debugger or profiler attach without root,
-    // and the same-user `/proc` introspection of the daemon falls to its
-    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
-    // count, `ah_server::current_build::runs_this_package`,
-    // `daemon::upgrade::predecessor_path_env`,
-    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // and the same-user `/proc` introspection of the daemon is refused while
+    // it runs. The PID file publishes the executable identity, runtime root,
+    // activation store and `PATH` that
+    // `ah_server::current_build::runs_this_package`,
+    // `daemon::activate::daemon_runs_installed_version` and
+    // `daemon::upgrade::predecessor_path_env` read instead; `ah daemon
+    // footprint` measures a daemon it starts itself and reports an fd count
+    // it is refused as an error. `debugging_pipe` makes any
     // process that creates the ends non-dumpable regardless, so a daemon
     // started without the setting still never holds one dumpable.
     #[cfg(target_os = "linux")]
@@ -1871,14 +1874,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),
-                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
                 },
             ),
             manager_conversations: std::sync::Arc::new(
                 ah_rest_server::manager_conversations::ConversationStore::open(
-                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                    crate::areq_ledger_settings::configured_conversations(
                         manager_conversations_dir,
-                    )),
+                    ),
                 ),
             ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
@@ -1948,11 +1951,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
+        let mut per_host_database_path: Option<String> = None;
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The machine's own SQLite file keeps the per-host state: the
+            // notification inbox and the agent-notification queue
+            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
+            // mode"). The routing store is in PostgreSQL.
+            per_host_database_path = Some(lease_db_path.clone());
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -1966,11 +1975,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-            server_config.clone(),
-            cloud_vm_image_backend.clone(),
-        )
-        .await
+        let deps = match per_host_database_path {
+            Some(per_host_database_path) => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                    per_host_database_path,
+                )
+                .await
+            }
+            None => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                )
+                .await
+            }
+        }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -3601,6 +3622,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // § 4.2): the build's commit when it embeds one, and the log file.
         commit: crate::daemon::own_build_commit(),
         log_file: crate::daemon::own_log_file(),
+        // The executable and runtime root a client compares to tell whether
+        // this daemon runs its own package. It reads them from
+        // `/proc/<pid>/{exe,environ}`, which the kernel refuses for a
+        // non-dumpable daemon (APR-AREQ6), and reads these instead
+        // (`ah_server::current_build::runs_this_package`).
+        executable: ah_server::pidfile::ExecutableIdentity::of_current_process(),
+        runtime_root: ah_server::current_build::own_runtime_root(),
+        // The activation store and `PATH`, read from the same refused
+        // `/proc/<pid>/environ` by the activation keep rule
+        // (`daemon::activate`) and a hand-over successor
+        // (`daemon::upgrade::predecessor_path_env`).
+        activation_store: ah_server::current_build::own_activation_store(),
+        path_env: std::env::var("PATH").ok(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4908,13 +4942,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

@@ -9,7 +9,6 @@
  */
 
 import type { StepUpRequirement } from '../../lib/data-access';
-import { sortByLastActivity } from '../../lib/chat-history-time';
 import {
   createSignal,
   createMemo,
@@ -22,15 +21,6 @@ import {
   type Accessor,
   type Setter,
 } from 'solid-js';
-import {
-  historyQueryToRestParams,
-  parseHistoryQuery,
-} from '@agent-harbor/webui-shared/lib/history-query';
-import {
-  emptyHistoryFacets,
-  type HistoryFacets,
-} from '@agent-harbor/webui-shared/lib/history-completion';
-import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared/lib/history-query-edit';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
@@ -43,6 +33,10 @@ import {
   type LinkTarget,
 } from '@agent-harbor/webui-shared/lib/hit-test';
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
+import type {
+  BranchMaintenanceStatusResponse,
+  StartingPointImageGcStatusResponse,
+} from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
 import { terminalLinkLookups } from '../../lib/terminal-link-rest';
@@ -66,7 +60,6 @@ import {
   type HealthChipNavIntent,
   type PreventedHaltSourceEvent,
 } from '../../viewmodel/task-health-chips-vm';
-import { type TaskListItemProps } from '../../components/task-details/TaskListItem';
 import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
@@ -113,6 +106,10 @@ import {
   resolveSelectedLeafSessionId,
 } from '../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
+import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
+import { buildStartingPointEvent } from '../../viewmodel/task-details-starting-point-event-vm';
 import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
 import {
   isTaskDetailsRouteResolving,
@@ -132,8 +129,6 @@ type SessionFileDiffState = {
 type RouteTaskSession = TaskSessionsResponse['sessions'][number] & {
   agent?: string | null;
 };
-
-type TaskHistoryStatus = TaskListItemProps['status'];
 
 function taskSessionRoleTitle(role: string | null | undefined, index: number): string {
   switch (role) {
@@ -156,35 +151,6 @@ function taskSessionDisplayTitle(
   const fallback = taskSessionRoleTitle(session.role, index);
   const title = promptDisplayTitle(session.prompt, fallback, maxLength);
   return title.trim().toLowerCase() === 'unknown task' ? fallback : title;
-}
-
-function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
-  switch (status) {
-    case 'running':
-    case 'completed':
-    case 'failed':
-    case 'queued':
-    case 'paused':
-    case 'stopping':
-    case 'cancelled':
-    case 'provisioning':
-      return status;
-    case 'stopped':
-    case 'interrupted':
-    case 'pausing':
-    case 'resuming':
-    case 'paused_by_budget':
-      // A budget pause is a pause (Spend Circuit-Breakers M5).
-      return 'paused';
-    // The work ended. `completed` is the nearest history status that is not a
-    // claim about HOW it ended; `queued` would put an ended run back at the
-    // start of the list.
-    case 'finished':
-    case 'reclaimed':
-      return 'completed';
-    default:
-      return 'queued';
-  }
 }
 
 function toSessionStatus(status: string | undefined): SessionStatus | undefined {
@@ -244,24 +210,6 @@ function formatSessionAgentLabel(agent: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * The provider name of a session's agent, lower-cased as the history filter
- * language spells it (`claude`, `codex`), from either an agent string or an
- * agent object (`{ type }` or `{ agent: { software } }`).
- */
-function sessionAgentProvider(agent: unknown): string | undefined {
-  if (typeof agent === 'string') return agent.trim().toLowerCase() || undefined;
-  if (!agent || typeof agent !== 'object') return undefined;
-  const candidate = agent as { type?: unknown; agent?: { software?: unknown } };
-  const raw =
-    typeof candidate.type === 'string'
-      ? candidate.type
-      : typeof candidate.agent?.software === 'string'
-        ? candidate.agent.software
-        : undefined;
-  return raw?.trim().toLowerCase() || undefined;
-}
-
 function taskSessionAgent(session: TaskSessionsResponse['sessions'][number]): string | undefined {
   const agent = (session as RouteTaskSession).agent;
   return typeof agent === 'string' ? agent : undefined;
@@ -311,9 +259,6 @@ const clientOnlyResourceOptions = {};
  * Spec: `specs/WebUI-PRD.md` expects a loading state while the task
  * resolves, not a blank page.
  */
-/** How long the sidebar waits after the last keystroke before it queries. */
-const SIDEBAR_QUERY_DEBOUNCE_MS = 200;
-
 /** Decode a percent-encoded route segment once; a malformed encoding is returned unchanged. */
 function decodeRouteSegment(segment: string): string {
   try {
@@ -326,9 +271,10 @@ import { getAppMenuSections } from '../../lib/nav-registry';
 import { scrollToAnchor } from '../../lib/scroll-to-anchor';
 import { buildActivityStripInput, momentMs } from '../../lib/activity-strip-input';
 import type { ActivityEvent, ActivityLink } from '../../viewmodel/activity-strip-vm';
-import { HistoryReadRefused } from './history-types';
-import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+import type { ChatHistorySessionDetailDto } from './history-types';
+import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import type { TaskDetailsServices } from './services';
+import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
 
 /**
  * What the viewer chose, which holds for every task page (TDP-AREQ1: a warm page must
@@ -359,9 +305,6 @@ export function createTaskDetailsViewerState(
   };
 }
 
-/** How long a read of the sidebar's session list is reused when a page is shown again. */
-const SIDEBAR_LIST_MAX_AGE_MS = 60_000;
-
 /**
  * How often the focused session is read again while it shows `reconnecting`:
  * the daemon restarted and the session's recorder is expected back within
@@ -377,8 +320,10 @@ export interface TaskDetailsPageOptions {
   filesVisible?: boolean;
   /** The sidebar shown at the full width when the page opens (a story's wide Files view). */
   expanded?: 'left' | 'right' | null;
-  /** Whether the Files view's file list opens pinned beside the diff. */
+  /** Whether the Code category's file list opens pinned beside the diff. */
   filesListPinned?: boolean;
+  /** The right sidebar's category to open on instead of what needs the operator (a story's). */
+  reviewTab?: SidebarTabId;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -440,14 +385,23 @@ export function createTaskDetailsPageVM(
   // only the answer for a session the store has never seen.
   const sidebars: SidebarStateStore = options.viewer?.sidebars ?? createSidebarStateStore();
   const sidebarSessionKey = (): string => focusedSessionId() ?? browserTaskId() ?? '';
+  // Before the page knows its session (the id resolves after mount) a toggle is
+  // still the viewer's: it is kept here and carried over once there is a key.
+  const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
   const isFilesVisible = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
-    return stored ? stored.filesVisible : (options.filesVisible ?? true);
+    return stored ? stored.filesVisible : (unkeyedFilesVisible() ?? options.filesVisible ?? true);
   };
   const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
     const key = sidebarSessionKey();
     const value = typeof next === 'function' ? next(isFilesVisible()) : next;
-    sidebars.update(key, { filesVisible: value });
+    if (key) sidebars.update(key, { filesVisible: value });
+    else setUnkeyedFilesVisible(value);
+  };
+  /** The task list (the left sidebar) at the full width, where it reflows into cards. */
+  const toggleTaskListFullWidth = () => {
+    if (expandedSidebar() !== 'left') setTaskListVisible(true);
+    setExpandedSidebar(side => (side === 'left' ? null : 'left'));
   };
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
@@ -1142,34 +1096,10 @@ export function createTaskDetailsPageVM(
     clientOnlyResourceOptions,
   );
 
-  const taskListProgress = createMemo(() => {
-    const files = milestoneProgress().files;
-    const summaries = files
-      .map(file => file.summary)
-      .filter(summary => summary.totalMilestones > 0);
-    const total = summaries.reduce((sum, summary) => sum + summary.totalMilestones, 0);
-    if (total === 0) return null;
-    const completed = summaries.reduce((sum, summary) => sum + summary.completedMilestones, 0);
-    return {
-      percent: Math.round((completed / total) * 100),
-      label: `${completed}/${total}`,
-    };
-  });
-
-  // The sidebar's history query (filter language of
-  // specs/Encrypted-Chat-History-Database.md, "Filter language and advanced
-  // search in the history sidebar"). It is mirrored in the URL as `?q=`, so a
-  // filtered view survives a reload and can be bookmarked; the default (no
-  // query) lists every session, coding and chat.
-  // The URL's query parameters, read on demand so the sidebar query follows the address bar.
-  const searchParams = new Proxy({} as Record<string, string | string[] | undefined>, {
-    get: (_target, key) => services.router.searchParams()[key as string],
-  });
-  const setSearchParams = services.router.setSearchParams;
   // `?at=<ms>`: the LLM traffic page's "Show in session timeline" moment,
   // which the activity timeline focuses (specs/LLM-Traffic-Visualizer.md).
   const timelineFocusMoment = () => {
-    const at = searchParams['at'];
+    const at = services.router.searchParams()['at'];
     const moment = typeof at === 'string' ? Number(at) : NaN;
     return Number.isFinite(moment) && moment > 0 ? moment : undefined;
   };
@@ -1185,114 +1115,22 @@ export function createTaskDetailsPageVM(
       : undefined;
     return moment ? momentMs(moment) : timelineFocusMoment();
   });
-  const urlHistoryQuery = () => {
-    const q = searchParams['q'];
-    return typeof q === 'string' ? q : '';
-  };
-  const [sidebarSearchQuery, setSidebarSearchQuery] = createSignal(urlHistoryQuery());
-  // What the list and the URL follow: the query once typing pauses.
-  const [settledSidebarQuery, setSettledSidebarQuery] = createSignal(sidebarSearchQuery());
-  createEffect(() => {
-    const query = sidebarSearchQuery();
-    const timer = setTimeout(() => setSettledSidebarQuery(query), SIDEBAR_QUERY_DEBOUNCE_MS);
-    onCleanup(() => clearTimeout(timer));
-  });
-  createEffect(() => {
-    const query = settledSidebarQuery();
-    if (!clientMounted() || query === urlHistoryQuery()) return;
-    setSearchParams({ q: query === '' ? undefined : query }, { replace: true });
-  });
-  // Back/forward or an edited address changes `?q=` from outside. Our own
-  // write is reported back with the settled value itself, so it is ignored.
-  createEffect(
-    on(urlHistoryQuery, query => {
-      if (query === settledSidebarQuery()) return;
-      setSidebarSearchQuery(query);
-      setSettledSidebarQuery(query);
-    }),
-  );
-  const parsedSidebarQuery = createMemo(() => parseHistoryQuery(settledSidebarQuery()));
-  /** A sidebar route that keeps the current history query. */
-  const withSidebarQuery = (path: string) => {
-    const query = settledSidebarQuery();
-    return query === '' ? path : `${path}?${new URLSearchParams({ q: query }).toString()}`;
-  };
-
-  const [historyFacets, setHistoryFacets] = createSignal<HistoryFacets>(emptyHistoryFacets());
-  // The sidebar's list lives in the app-wide store (TDP-AREQ12, TDP-AREQ14): a
-  // refused or failed read leaves the last good list in place.
-  const unifiedSidebarSessions = () => services.sessionList.state().items;
-  const sidebarListStale = createMemo(() => {
-    const status = services.sessionList.state().status;
-    return status.kind === 'stale' ? status : null;
-  });
-  // SDS5: the daemon refused the history because this WebUI has not signed in.
-  const historySignInRequired = () => {
-    const error = sidebarListStale()?.error;
-    return error instanceof HistoryReadRefused && error.signInRequired;
-  };
-  // SDS6: the daemon asked for a step-up before serving more history. After a
-  // granted step-up the generation moves on, so the history reads again.
+  // A chat the route names (its transcript, in place of the task's views). A
+  // step-up the daemon asks before serving it is shown; once granted the
+  // generation moves on and the transcript is read again (SDS6).
   const [historyStepUp, setHistoryStepUp] = createSignal<StepUpRequirement | null>(null);
   const [historyReadGeneration, setHistoryReadGeneration] = createSignal(0);
-  const [selectedChatSessionId, setSelectedChatSessionId] = createSignal<string | null>(null);
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
 
-  // Facets feed completion and the advanced-search panel; they carry no
-  // content. Refreshed whenever the listed sessions change, so a newly
-  // synced account becomes completable without a reload.
-  createEffect(
-    on(unifiedSidebarSessions, () => {
-      if (!clientMounted()) return;
-      let cancelled = false;
-      void services.history.facets().then(facets => {
-        if (!cancelled) setHistoryFacets(facets);
-      });
-      onCleanup(() => {
-        cancelled = true;
-      });
-    }),
-  );
-
-  // Fetch unified coding + chat sessions for the left sidebar when the settled query changes.
-  // Invalid terms are not sent (the parser excludes them), so a typo narrows nothing.
-  // The store is app-wide and keeps one query, so only the page on screen reads it: a warm page
-  // has no search of its own and would otherwise overwrite the shown page's (TDP-AREQ12).
-  let lastHistoryGeneration = historyReadGeneration();
-  createEffect(() => {
-    if (!clientMounted() || !active()) return;
-    const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
-    // A retry (the generation moved) always reads; showing a page again reuses a list read
-    // a minute ago with the same query, so Next costs no history read.
-    const generation = historyReadGeneration();
-    const forced = generation !== lastHistoryGeneration;
-    lastHistoryGeneration = generation;
-    let cancelled = false;
-    void services.sessionList
-      .refresh(params, forced ? {} : { maxAgeMs: SIDEBAR_LIST_MAX_AGE_MS })
-      .then(() => {
-        if (cancelled) return;
-        const error = sidebarListStale()?.error;
-        if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
-      });
-    onCleanup(() => {
-      cancelled = true;
-    });
-  });
-
-  // Fetch decrypted chat session details when a chat session is selected in the sidebar
-  // or when the route id resolves to a chat session.
+  // Fetch the decrypted chat session when the route id resolves to a chat session.
   createEffect(() => {
     if (!clientMounted()) return;
-    const explicitChatId = selectedChatSessionId();
     // The router hands us the path segment still percent-encoded, so a chat id
     // such as `gemini%3Aalice%40example.com%3A…` (the form deep links produce)
     // must be decoded once before it is re-encoded for the API call.
-    const routeId =
-      !explicitChatId && task() == null && !taskDetailsResolving() ? browserTaskId() : undefined;
-    const fallbackRouteId = routeId === undefined ? undefined : decodeRouteSegment(routeId);
-    const targetId = explicitChatId ?? fallbackRouteId;
+    const routeId = task() == null && !taskDetailsResolving() ? browserTaskId() : undefined;
+    const targetId = routeId === undefined ? undefined : decodeRouteSegment(routeId);
     if (!targetId) {
       setActiveChatSession(null);
       return;
@@ -1302,137 +1140,12 @@ export function createTaskDetailsPageVM(
     void services.history.detail(targetId).then(({ detail, stepUp }) => {
       if (!cancelled) {
         if (stepUp) setHistoryStepUp(stepUp);
-        if (detail && (detail.sessionKind === 'chat' || explicitChatId != null)) {
-          setActiveChatSession(detail);
-        } else {
-          setActiveChatSession(null);
-        }
+        setActiveChatSession(detail && detail.sessionKind === 'chat' ? detail : null);
       }
     });
     onCleanup(() => {
       cancelled = true;
     });
-  });
-
-  const taskHistoryItems = createMemo((): TaskListItemProps[] => {
-    const progress = taskListProgress();
-    const focused = focusedSessionId();
-    const sessions = sessionOptions();
-    const chatActive = selectedChatSessionId() != null;
-
-    if (sessions.length > 0) {
-      return sessions.map((session, index) => {
-        const item: TaskListItemProps = {
-          sessionId: session.id,
-          prompt: taskSessionDisplayTitle(session, index),
-          status: toTaskHistoryStatus(session.status),
-          isSelected: !chatActive && session.id === focused,
-          onClick: id => {
-            setSelectedChatSessionId(null);
-            setSelectedSessionId(id || null);
-          },
-        };
-        const agentName = formatAgentLabel(taskSessionAgent(session));
-        if (agentName) {
-          item.agentName = agentName;
-        }
-        // WSID-AREQ1: the row's own record when it carries one, else (for the focused
-        // row) the focused session's record.
-        const handle =
-          sessionHandleDisplay(session) ??
-          (session.id === focused ? focusedSessionHandle() : undefined);
-        if (handle) {
-          item.handle = handle;
-        }
-        if (session.id === focused && progress) {
-          item.progressPercent = progress.percent;
-          item.progressLabel = progress.label;
-        }
-        return item;
-      });
-    }
-
-    const currentTask = task();
-    const currentTaskId = taskId();
-    if (!currentTask || !currentTaskId) return [];
-    const item: TaskListItemProps = {
-      sessionId: currentTaskId,
-      prompt: promptDisplayTitle(currentTask.prompt, `Task ${currentTaskId}`),
-      status: toTaskHistoryStatus(currentTask.status),
-      isSelected: !chatActive,
-      onClick: id => {
-        setSelectedChatSessionId(null);
-        setSelectedSessionId(id || null);
-      },
-    };
-    const agentName = formatSessionAgentLabel(currentTask.agent);
-    if (agentName) {
-      item.agentName = agentName;
-    }
-    if (progress) {
-      item.progressPercent = progress.percent;
-      item.progressLabel = progress.label;
-    }
-    return [item];
-  });
-
-  // The provider (coding agent) of each of the current task's own sessions,
-  // for matching `provider:` filters against sessions the sidebar lists
-  // without the server.
-  const localSessionProviders = createMemo(() => {
-    const providers = new Map<string, string>();
-    sessionOptions().forEach(session => {
-      const agent = sessionAgentProvider(taskSessionAgent(session));
-      if (agent) providers.set(session.id, agent);
-    });
-    const currentTaskId = taskId();
-    const agent = sessionAgentProvider(task()?.agent);
-    if (currentTaskId && agent && !providers.has(currentTaskId)) {
-      providers.set(currentTaskId, agent);
-    }
-    return providers;
-  });
-
-  const filteredCodingTaskHistoryItems = createMemo((): TaskListItemProps[] => {
-    const query = parsedSidebarQuery();
-    const providers = localSessionProviders();
-    const baseItems = taskHistoryItems();
-    const filteredBase = baseItems.filter(item =>
-      historyQueryAdmitsLocalCodingSession(query, {
-        provider: providers.get(item.sessionId),
-        searchTexts: [item.prompt, item.sessionId, item.agentName ?? ''],
-      }),
-    );
-
-    // A session the server matched but the local check could not (it has no
-    // timestamps locally, say) still shows, from the server's result.
-    const existingIds = new Set(filteredBase.map(item => item.sessionId));
-    const indexedCoding = unifiedSidebarSessions()
-      .filter(item => item.sessionKind === 'coding' && !existingIds.has(item.id))
-      .map(
-        (item): TaskListItemProps => ({
-          sessionId: item.id,
-          prompt: item.title || item.id,
-          status: 'completed',
-          isSelected:
-            selectedChatSessionId() == null &&
-            (focusedSessionId() === item.id || taskId() === item.id),
-          ...(item.provider ? { agentName: item.provider } : {}),
-          onClick: id => {
-            setSelectedChatSessionId(null);
-            navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
-          },
-        }),
-      );
-
-    return [...filteredBase, ...indexedCoding];
-  });
-
-  const sidebarChatHistoryItems = createMemo((): ChatHistorySessionItemDto[] => {
-    const chats = unifiedSidebarSessions().filter(item => item.sessionKind === 'chat');
-    // Browse newest conversation first by its real last activity; a keyword
-    // search keeps the server's relevance order (filters alone do not rank).
-    return parsedSidebarQuery().freeText.trim().length > 0 ? chats : sortByLastActivity(chats);
   });
 
   const diffTarget = createMemo(() => {
@@ -1527,6 +1240,55 @@ export function createTaskDetailsPageVM(
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
     buildTaskDetailsContextReconstructionHint(task()),
+  );
+
+  // The starting point is the first event of the activity timeline (the
+  // operator, 2026-11-18: "The starting point is a timeline event"). Its
+  // build (`GET /api/v1/starting-points/branch-maintenance/status`) and image
+  // cleanup (`GET /api/v1/starting-points/gc/status`) are read once per
+  // session that started from a starting point, never polled; a refused read
+  // only leaves its part out.
+  const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
+  const startingPointReadKey = createMemo(() =>
+    startingPointSummary() ? browserTaskId() : undefined,
+  );
+  // Signals, not resources: the timeline must not wait (suspend) on them.
+  const [branchMaintenanceStatusData, setBranchMaintenanceStatusData] =
+    createSignal<BranchMaintenanceStatusResponse | null>(null);
+  const [startingPointImageGcStatusData, setStartingPointImageGcStatusData] =
+    createSignal<StartingPointImageGcStatusResponse | null>(null);
+  createEffect(
+    on(startingPointReadKey, key => {
+      setBranchMaintenanceStatusData(null);
+      setStartingPointImageGcStatusData(null);
+      if (!key) return;
+      let current = true;
+      onCleanup(() => (current = false));
+      services.api.getStartingPointBranchMaintenanceStatus().then(
+        value => current && setBranchMaintenanceStatusData(value),
+        () => undefined,
+      );
+      services.api.getStartingPointImageGcStatus().then(
+        value => current && setStartingPointImageGcStatusData(value),
+        () => undefined,
+      );
+    }),
+  );
+  const startingPointEvent = createMemo(
+    () =>
+      buildStartingPointEvent({
+        summary: startingPointSummary(),
+        maintenance: buildTaskDetailsStartingPointMaintenanceStatus({
+          session: task(),
+          status: branchMaintenanceStatusData(),
+        }),
+        imageGc: buildTaskDetailsStartingPointImageGcStatus(startingPointImageGcStatusData()),
+        createdAt: task()?.createdAt,
+      }),
+    undefined,
+    // A refresh of the session record that changes nothing keeps the same
+    // event, so the card (and whether its details are open) stays.
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
 
   // Fetch semantic index status when workspace path is available
@@ -2370,8 +2132,7 @@ export function createTaskDetailsPageVM(
   // A session followed from the terminal switches the page by a client-side
   // route change (TLINK-AREQ3, TDP-AREQ14). Warming it on hover is the
   // TDP-AREQ1 warm-item cache's job once it exists.
-  const handleOpenTerminalSession = (id: string) =>
-    navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
+  const handleOpenTerminalSession = (id: string) => navigate(`/tasks/${encodeURIComponent(id)}`);
 
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
@@ -2408,8 +2169,23 @@ export function createTaskDetailsPageVM(
     answer: Parameters<typeof services.api.answerQuestion>[2],
   ) => services.api.answerQuestion(session, request, answer);
 
+  // The left sidebar, the home page's own: it highlights the session on screen
+  // (and the initiative and campaign that hold it), and reads only while this
+  // page is the one shown (a warm page does not).
+  const sidebar = createWorkspaceSidebarVM(services.sidebar, {
+    selection: () => {
+      const id = focusedSessionId() ?? taskId();
+      return id ? { kind: 'session', id } : null;
+    },
+    fullWidth: () => expandedSidebar() === 'left',
+    toggleFullWidth: toggleTaskListFullWidth,
+    active: () => active() && clientMounted(),
+  });
+
   return {
     answerQuestion,
+    /** The left sidebar, the same as the home page's. */
+    sidebar,
     menuSections,
     /** The breadcrumb's workspace switcher (its list and template picker). */
     workspaceSwitcher: services.workspaceSwitcher,
@@ -2423,12 +2199,13 @@ export function createTaskDetailsPageVM(
     contextFilesGrouped,
     contextFilesTotalCount,
     contextReconstructionHint,
+    /** The starting point as the activity timeline's first event; null when none. */
+    startingPointEvent,
     displayedDiffSummary,
     domainApprovals,
     exportError,
     exportingFormat,
     filePreviews,
-    filteredCodingTaskHistoryItems,
     filteredModifiedFiles,
     focusedAgentLabel,
     focusedSessionId,
@@ -2460,8 +2237,6 @@ export function createTaskDetailsPageVM(
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
-    historyFacets,
-    historySignInRequired,
     historyStepUp,
     initialActivityEvents,
     initialActivityEventsOwnerSessionId,
@@ -2485,7 +2260,6 @@ export function createTaskDetailsPageVM(
     scrubberTimeline,
     searchQuery,
     selectedBranchId,
-    selectedChatSessionId,
     semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
@@ -2499,6 +2273,12 @@ export function createTaskDetailsPageVM(
     expandedSidebar,
     setExpandedSidebar,
     toggleFilesFullWidth,
+    toggleTaskListFullWidth,
+    /** The right sidebar's service (the changes sidebar, branch scope). */
+    changesApi: services.changes,
+    /** A file a milestone names (Key Source Files, a test): its diff, else read-only. */
+    openReviewFile: (path: string) => handleOpenFileLink({ path }),
+    reviewTab: options.reviewTab,
     filesListPinned: options.filesListPinned ?? false,
     setFootprintOverride,
     setHistoryReadGeneration,
@@ -2506,11 +2286,9 @@ export function createTaskDetailsPageVM(
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
     setSearchQuery,
-    setSelectedChatSessionId,
     setShowFeedbackPanel,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
-    setSidebarSearchQuery,
     setStatusFilter,
     setStreamTerminalSessionId,
     setTaskListVisible,
@@ -2520,9 +2298,6 @@ export function createTaskDetailsPageVM(
     showFeedbackPanel,
     showSemanticSearch,
     showSnapshotBrowser,
-    sidebarChatHistoryItems,
-    sidebarListStale,
-    sidebarSearchQuery,
     statusChips,
     contextBreakdown,
     statusFilter,

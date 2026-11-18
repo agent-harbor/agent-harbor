@@ -20,6 +20,7 @@
 
 pub mod card;
 pub mod initiatives;
+pub mod landing;
 pub mod ledger;
 pub mod milestones;
 pub mod ops;

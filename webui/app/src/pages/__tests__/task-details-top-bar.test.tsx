@@ -75,7 +75,7 @@ function renderPage(
       </MemoryRouter>
     </StorybookProviders>
   ));
-  return { navigated, vm: () => vm! };
+  return { navigated, history, vm: () => vm! };
 }
 
 describe('the task details top bar', () => {
@@ -108,13 +108,51 @@ describe('the task details top bar', () => {
     fireEvent.click(within(header).getByTestId('copy-branch-button'));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('feature/oauth2'));
 
-    // "2/5" opens the milestones and sessions.
+    // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.textContent).toContain('2/5');
+    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    expect(
+      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
+    ).toBe('0.4');
+    expect(progress.textContent).not.toContain('2/5');
+    const crumbName = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    expect(
+      progress.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('puts the live agents after the crumb icons, outside the crumbs', async () => {
+    const base = defaultTaskDetailsFixture();
+    const session = (id: string, role: string) => ({
+      id,
+      role,
+      status: 'running',
+      started_at: '2026-01-26T10:22:00Z',
+      prompt: base.session.prompt,
+    });
+    renderPage({
+      ...base,
+      sessions: {
+        task_id: base.taskId,
+        total: 3,
+        sessions: [
+          session('mgr-1', 'manager'),
+          session(base.session.id, 'implementation'),
+          session('rev-sec', 'reviewer'),
+        ],
+      } as TaskDetailsFixture['sessions'],
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const pill = await within(header).findByTestId('active-agents-row');
+    expect(within(header).getByTestId('session-breadcrumbs').contains(pill)).toBe(false);
+    const light = await within(header).findByTestId('priority-light');
+    expect(light.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('ends the crumbs with share, IDE and priority after the copy icon; the search stays on the right', async () => {
@@ -141,6 +179,16 @@ describe('the task details top bar', () => {
       ).toBeTruthy();
     }
     for (const control of order) expect(control.className).toContain('h-6');
+    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    for (const cls of [
+      'rounded',
+      'text-muted',
+      'hover:bg-surface-hover',
+      'focus-visible:ring-brand/60',
+    ]) {
+      expect(light.className.split(/\s+/)).toContain(cls);
+      expect(copy.className.split(/\s+/)).toContain(cls);
+    }
     // The editor stays reachable from the IDE icon's own caret.
     fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
     expect(within(actions).getByTestId('open-ide-editor-menu')).toBeTruthy();
@@ -175,6 +223,134 @@ describe('the task details top bar', () => {
   });
 });
 
+describe("the task page's left sidebar at the full width", () => {
+  it('widens in place from its full-width button and narrows back: no navigation, the URL stays', async () => {
+    const { navigated, history } = renderPage();
+    const button = await screen.findByTestId('left-sidebar-fullscreen');
+    const shell = screen.getByTestId('task-details-shell');
+    const before = history.get();
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    // Widened, the sidebar shows the dashboard's cards.
+    expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(navigated).toEqual([]);
+    expect(history.get()).toBe(before);
+  });
+});
+
+/** The fake API, counting calls of the named methods before they answer. */
+function countReads(
+  api: TaskDetailsServices['api'],
+  counters: Record<string, () => void>,
+): TaskDetailsServices['api'] {
+  return new Proxy(api, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      const count = typeof property === 'string' ? counters[property] : undefined;
+      if (!count || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        count();
+        return (value as (...a: unknown[]) => unknown)(...args);
+      };
+    },
+  });
+}
+
+describe('the starting point (the operator, 2026-11-18: "The starting point is a timeline event")', () => {
+  it('is the first event of the activity timeline, with its build and image, read once', async () => {
+    let maintenanceReads = 0;
+    let imageGcReads = 0;
+    renderPage(defaultTaskDetailsFixture(), services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => maintenanceReads++,
+        getStartingPointImageGcStatus: () => imageGcReads++,
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    const feed = screen.getByTestId('activity-timeline-scroll-container');
+    // At the top: before every session event.
+    expect(
+      feed.querySelector('[data-testid="activity-card"]')?.getAttribute('data-card-type'),
+    ).toBe('started');
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    await waitFor(() =>
+      expect(within(event).getByTestId('starting-point-headline').textContent).toContain(
+        'build oauth2-build built',
+      ),
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).toContain('image');
+    // The fixture's cleanup has an unfinished intent: raised as pending.
+    expect(
+      within(event).getByTestId('starting-point-alert-image-cleanup').getAttribute('data-tone'),
+    ).toBe('pending');
+    // The build is healthy: not raised.
+    expect(within(event).queryByTestId('starting-point-alert-build')).toBeNull();
+    // The details the old chips' tooltips carried, behind the expand control.
+    fireEvent.click(within(event).getByTestId('card-expand-button'));
+    expect(within(event).getByTestId('starting-point-details').textContent).toContain(
+      'sha256:oauth2-layer4-selected',
+    );
+    // Read once for the session, not polled.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(maintenanceReads).toBe(1);
+    expect(imageGcReads).toBe(1);
+  });
+
+  it('does not wait on its build and image reads: the timeline and the event show while they are unanswered', async () => {
+    renderPage(defaultTaskDetailsFixture(), services => {
+      const never = () => new Promise<never>(() => undefined);
+      services.api = new Proxy(services.api, {
+        get(target, property, receiver) {
+          if (
+            property === 'getStartingPointBranchMaintenanceStatus' ||
+            property === 'getStartingPointImageGcStatus'
+          )
+            return never;
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    expect(screen.getByTestId('activity-timeline-scroll-container')).toBeTruthy();
+    expect(screen.queryByTestId('loading')).toBeNull();
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).not.toContain(
+      'build oauth2-build',
+    );
+  });
+
+  it('is absent, and nothing is read, for a session that did not start from one', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    const {
+      baseSnapshot: _base,
+      startingPointSelection: _selection,
+      startingPointFallbackReason: _fallback,
+      ...plain
+    } = fixture.session;
+    let reads = 0;
+    renderPage({ ...fixture, session: plain as typeof fixture.session }, services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => reads++,
+        getStartingPointImageGcStatus: () => reads++,
+      });
+    });
+    await screen.findByTestId('activity-timeline-scroll-container');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('starting-point-event')).toBeNull();
+    expect(reads).toBe(0);
+  });
+});
+
 describe('the task details status bar', () => {
   it('is one line without the agent, priority, starting-point and editor chips; health only when counted', async () => {
     renderPage();
@@ -182,7 +358,7 @@ describe('the task details status bar', () => {
     const header = screen.getByTestId('task-details-header');
     await within(status).findByTestId('inbox-item-strip');
     // The agent is the chat's avatars, the priority the breadcrumb's light, the
-    // editor the IDE icon's caret; the starting point is not shown at all.
+    // editor the IDE icon's caret; the starting point is the timeline's first event.
     for (const id of [
       'task-details-agent-badge',
       'priority-control',

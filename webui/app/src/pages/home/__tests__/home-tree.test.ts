@@ -242,7 +242,25 @@ describe('sessionToTreeSession', () => {
       agent: 'claude',
       parentId: 'p',
       kind: 'session',
+      // The record the dashboard's session card draws (WHOME-AREQ3).
+      record: expect.objectContaining({ id: 'x', prompt: 'Fix the tree\nand more' }),
     });
+  });
+
+  it('carries the handle the server sent, as sent (WSID-AREQ1)', () => {
+    const node = sessionToTreeSession({
+      id: 'x',
+      status: 'running',
+      prompt: 'p',
+      handle: {
+        scope: 'host',
+        qualifier: 'ci-1',
+        name: 'oauth',
+        display: 'ci-1:oauth',
+        superseded: true,
+      },
+    } as never);
+    expect(node.handle).toEqual({ text: 'ci-1:oauth', superseded: true });
   });
 });
 

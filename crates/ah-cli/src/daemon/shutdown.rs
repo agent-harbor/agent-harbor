@@ -421,14 +421,7 @@ mod tests {
             version: "test".into(),
             started_at: "now".into(),
             control_sock: path.with_extension("sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

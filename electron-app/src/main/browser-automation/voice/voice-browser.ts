@@ -48,6 +48,28 @@
  * scale). The output is timed where the page renders it, before the output
  * device's own latency, as the conductor's "first audible" is timed where its
  * playback receives the audio.
+ *
+ * With a thinking assistant's note (`brainNote`; the latency bench's
+ * `brain_bench.py --browser`, VMP-M11), the page plays the conductor's role
+ * for the note (PoC/voice-mode/conductor, `NoteScheduler`): the note is typed
+ * into the same voice conversation through the side channel
+ * (side-channel.ts) once it has arrived, the page's reply to the speech has
+ * started, and the page's output has been quiet for the grace period (the
+ * conductor's `--note-grace`, 0.6 s), so it never lands on top of the reply
+ * (specs/Voice-Channel.md, "Manager Thinking Assistant Contract": the
+ * finding follows a holding reply, and nothing is cut off). Its stages:
+ *
+ * - `note_injected`: the delivery decision, when the note is handed to the
+ *   side channel (the conductor's `note_injected`, when it hands the note to
+ *   its talker); the side channel then finds the composer and types (its
+ *   `typing_started_at`), so `note_sent` − `note_injected` is the cost of
+ *   delivering the note through the page;
+ * - `note_sent`: the typed message sent (Enter);
+ * - `note_first_audible`: the first audible window the page played at or
+ *   after `note_sent` (the conductor's `note_audible`);
+ * - `note_last_audible`: the end of the last audible window.
+ *
+ * The reply's own stages then end before `note_injected`.
  */
 
 import { chromium } from 'playwright';
@@ -595,11 +617,77 @@ export interface VoiceTurnOptions {
    */
   sideChannelText?: string;
   /**
+   * A thinking assistant's note to type into the same voice conversation
+   * (module documentation). Exclusive with `sideChannelText`.
+   */
+  brainNote?: BrainNoteOptions;
+  /**
+   * Called as things happen, before the report exists: the latency bench
+   * asks the brain at the true end of speech, which is known once the
+   * speech's onset reached the page.
+   */
+  onEvent?: (event: VoiceTurnLiveEvent) => void;
+  /**
    * Called with the page after the turn, before the browser closes (a test
    * reads the local page's own record here). Its failure is a problem in the
    * report, not an exception.
    */
   beforeClose?: (page: Page) => Promise<void>;
+}
+
+/** A thinking assistant's note for {@link runVoiceTurn} (module documentation). */
+export interface BrainNoteOptions {
+  /**
+   * Resolves with the text to type, or with null when there is none (the
+   * assistant had nothing to add, or its turn failed). A rejection counts as
+   * null, with the reason in the record.
+   */
+  note: Promise<string | null>;
+  /** The page's output quiet this long before the note is typed (ms, default 600). */
+  graceMs?: number;
+  /** Stop waiting for the note this long after the reply started (ms, default 120000). */
+  waitMs?: number;
+  /** Watch the page this long after sending the note (ms, default 30000). */
+  replyWaitMs?: number;
+}
+
+/** A live event of {@link runVoiceTurn} (`onEvent`). Times are epoch seconds. */
+export interface VoiceTurnLiveEvent {
+  event: 'true_speech_end';
+  /** When the last of the speech reaches the page: `input_onset` + the speech's length. */
+  at: number;
+  input_onset: number;
+}
+
+/** What became of a thinking assistant's note (the report's `brain_note`). Times are epoch seconds. */
+export interface BrainNoteRecord {
+  /** The text typed, or null when nothing was typed. */
+  text: string | null;
+  grace_ms: number;
+  /** When the note reached the driver (null: none, or not within the wait). */
+  ready_at: number | null;
+  /** The first audible output at or after the true end of speech: the reply the note waits behind. */
+  reply_started_at: number | null;
+  /** The end of the last audible output before the note was typed. */
+  quiet_since: number | null;
+  /** The delivery decision: the note handed to the side channel. */
+  injected_at: number | null;
+  /** The message sent (Enter). */
+  sent_at: number | null;
+  /** The first audible window at or after `sent_at`: the page answering the note. */
+  first_audible: number | null;
+  /** The end of the last audible window after `sent_at`. */
+  last_audible: number | null;
+  /**
+   * The page played audible audio between `injected_at` and `sent_at`: its
+   * reply had resumed, so the note's answer cannot be told from it (null:
+   * nothing typed).
+   */
+  audible_while_typing: boolean | null;
+  /** Why nothing was typed, when nothing was (no note, none in time, no reply). */
+  not_typed: string | null;
+  /** The side channel's own record of the typing (null: nothing typed). */
+  side_channel: SideChannelResult | null;
 }
 
 /** Seconds, rounded to the millisecond. */
@@ -640,6 +728,11 @@ export interface VoiceTurnReport {
     input_last_audible: number | null;
     reply_first_audible: number | null;
     reply_last_audible: number | null;
+    /** The note's stages (module documentation); null without a note. */
+    note_injected: number | null;
+    note_sent: number | null;
+    note_first_audible: number | null;
+    note_last_audible: number | null;
   };
   reply: {
     captured_wav: string | null;
@@ -652,6 +745,8 @@ export interface VoiceTurnReport {
   transcript: { user: string | null; assistant: string | null };
   /** The side-channel check's result (null: not asked for). */
   side_channel: SideChannelResult | null;
+  /** The thinking assistant's note (null: no `brainNote`). */
+  brain_note: BrainNoteRecord | null;
   /** The provider login check's result (null: no check, the local page). */
   login: VoiceLoginStatus | null;
   evidence: {
@@ -676,6 +771,104 @@ export interface VoiceTurnReport {
   tap_errors: string[];
 }
 
+/** Wall-clock ms of the end of the last audible window of `track`, or null. */
+function lastAudibleEnd(track: TapSnapshot['output'], audibleRms: number): number | null {
+  const i = lastAudibleWindow(track, audibleRms);
+  return i < 0 ? null : windowTime(track, i) + AUDIBLE_WINDOW_S * 1000;
+}
+
+/**
+ * Deliver a thinking assistant's note (module documentation): wait for the
+ * page's reply to start after the true end of speech (until `replyDeadline`),
+ * then for the note and for `graceMs` of quiet output, and type it through
+ * the side channel. Times are wall-clock ms in, epoch seconds in the record.
+ */
+async function deliverBrainNote(
+  frame: Frame,
+  controls: VoiceModeControls,
+  options: BrainNoteOptions,
+  trueEnd: number,
+  replyDeadline: number,
+  audibleRms: number,
+): Promise<BrainNoteRecord> {
+  const graceMs = options.graceMs ?? 600;
+  const rec: BrainNoteRecord = {
+    text: null,
+    grace_ms: graceMs,
+    ready_at: null,
+    reply_started_at: null,
+    quiet_since: null,
+    injected_at: null,
+    sent_at: null,
+    first_audible: null,
+    last_audible: null,
+    audible_while_typing: null,
+    not_typed: null,
+    side_channel: null,
+  };
+  // `note` undefined: not arrived yet; null: there is none (an object, so
+  // the callbacks' assignments are seen by the loops below).
+  const got: { note?: string | null; failed?: string } = {};
+  options.note.then(
+    text => {
+      got.note = text && text.trim() ? text : null;
+      rec.ready_at = Date.now() / 1000;
+    },
+    err => {
+      got.note = null;
+      got.failed = String((err as Error)?.message ?? err);
+      rec.ready_at = Date.now() / 1000;
+    },
+  );
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+  // The reply to the speech: audible output at or after its true end.
+  while (rec.reply_started_at === null) {
+    const snap = await readAudioTap(frame);
+    const i = firstAudibleWindow(snap.output, audibleRms, trueEnd);
+    if (i >= 0) {
+      rec.reply_started_at = windowTime(snap.output, i) / 1000;
+    } else if (Date.now() > replyDeadline) {
+      rec.not_typed = `no audible reply after the end of speech within ${replyDeadline - trueEnd} ms`;
+      return rec;
+    } else {
+      await sleep(50);
+    }
+  }
+  // The note, once the reply has been quiet for the grace period.
+  const waitMs = options.waitMs ?? 120_000;
+  const noteDeadline = Date.now() + waitMs;
+  let note: string;
+  for (;;) {
+    if (got.note === null) {
+      rec.not_typed = got.failed ? `the note failed: ${got.failed}` : 'no note';
+      return rec;
+    }
+    const snap = await readAudioTap(frame);
+    const quiet = lastAudibleEnd(snap.output, audibleRms);
+    if (got.note !== undefined && quiet !== null && Date.now() - quiet >= graceMs) {
+      rec.quiet_since = quiet / 1000;
+      note = got.note;
+      break;
+    }
+    if (Date.now() > noteDeadline) {
+      rec.not_typed =
+        got.note === undefined
+          ? `no note within ${waitMs} ms of the reply's start`
+          : `the page's output was not quiet for ${graceMs} ms within the wait`;
+      return rec;
+    }
+    await sleep(20);
+  }
+  rec.text = note;
+  rec.injected_at = Date.now() / 1000;
+  rec.side_channel = await typeDuringVoice(frame, controls, note, {
+    waitMs: options.replyWaitMs ?? 30_000,
+    audibleRms,
+  });
+  rec.sent_at = rec.side_channel.sent_at;
+  return rec;
+}
+
 /**
  * Talk to a voice-mode page once: start a voice browser fed with the
  * utterance (padded with silence), open the page, start voice mode, wait for
@@ -695,6 +888,9 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   mkdirSync(outDir, { recursive: true });
   const url = options.url ?? options.controls.url;
   const problems: string[] = [];
+  if (options.brainNote && options.sideChannelText) {
+    throw new Error('a brain note and the side-channel check are exclusive');
+  }
 
   const source = readWav(options.wavPath);
   const bounds = speechBounds(source, audibleRms);
@@ -714,6 +910,8 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   let clicked: number | null = null;
   let login: VoiceTurnReport['login'] = null;
   let sideChannel: SideChannelResult | null = null;
+  let brainNote: BrainNoteRecord | null = null;
+  let trueEndLive: number | null = null;
   // For the side channel: the page's text boxes while the reply plays (a
   // composer may be shown only then, or only after it).
   let textBoxesDuringReply: TextBox[] | null = null;
@@ -744,6 +942,20 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
         if (ev.type === 'user_speech_started' && onsetAt === null) {
           onsetAt = ev.at;
           deadline = onsetAt + speechMs + replyTimeoutMs;
+          trueEndLive = onsetAt + speechMs;
+          try {
+            options.onEvent?.({
+              event: 'true_speech_end',
+              at: trueEndLive / 1000,
+              input_onset: onsetAt / 1000,
+            });
+          } catch (err) {
+            problems.push(`onEvent: ${String((err as Error).message ?? err)}`);
+          }
+          // With a note, the reply and the note are followed from the tap
+          // (deliverBrainNote), so that a page sound during the speech is not
+          // taken for the reply the note waits behind.
+          if (options.brainNote) break;
         }
         if (ev.type === 'degraded') problems.push(ev.reason);
         if (ev.type === 'assistant_audio_started' && options.sideChannelText) {
@@ -762,6 +974,17 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
           ? 'the page never received audible microphone audio'
           : `no complete reply within ${replyTimeoutMs} ms of the end of speech`,
       );
+    }
+    if (options.brainNote && trueEndLive !== null && !timeout.signal.aborted) {
+      brainNote = await deliverBrainNote(
+        browser.page.mainFrame(),
+        options.controls,
+        options.brainNote,
+        trueEndLive,
+        trueEndLive + replyTimeoutMs,
+        audibleRms,
+      );
+      if (brainNote.not_typed?.startsWith('no audible reply')) problems.push(brainNote.not_typed);
     }
     transcript = await session.transcripts();
     snap = await session.snapshot(true);
@@ -810,7 +1033,20 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   const replyIdx =
     output && inputOnset !== null ? firstAudibleWindow(output, audibleRms, inputOnset) : -1;
   const replyFirst = output && replyIdx >= 0 ? windowTime(output, replyIdx) : null;
-  const replyEndIdx = output ? lastAudibleWindow(output, audibleRms) : -1;
+  // With a note typed, the reply ends before it (module documentation).
+  const injectedMs = brainNote?.injected_at != null ? brainNote.injected_at * 1000 : undefined;
+  const replyEndIdx = output ? lastAudibleWindow(output, audibleRms, injectedMs) : -1;
+  if (brainNote && output && brainNote.injected_at !== null && brainNote.sent_at !== null) {
+    const sentMs = brainNote.sent_at * 1000;
+    const whileIdx = firstAudibleWindow(output, audibleRms, injectedMs);
+    brainNote.audible_while_typing = whileIdx >= 0 && windowTime(output, whileIdx) < sentMs;
+    const noteIdx = firstAudibleWindow(output, audibleRms, sentMs);
+    const noteEndIdx = lastAudibleWindow(output, audibleRms);
+    if (noteIdx >= 0) {
+      brainNote.first_audible = secs(windowTime(output, noteIdx));
+      brainNote.last_audible = secs(windowTime(output, noteEndIdx) + AUDIBLE_WINDOW_S * 1000);
+    }
+  }
   const replyLast =
     output && replyIdx >= 0 && replyEndIdx >= replyIdx
       ? windowTime(output, replyEndIdx) + AUDIBLE_WINDOW_S * 1000
@@ -848,6 +1084,7 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   }
 
   const rel = (t: number | null) => (t === null || trueEnd === null ? null : secs(t - trueEnd));
+  const relS = (t: number | null | undefined) => rel(t == null ? null : t * 1000);
   return {
     schema: VOICE_TURN_SCHEMA,
     service: options.controls.serviceId,
@@ -880,6 +1117,10 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
       input_last_audible: rel(inputLast),
       reply_first_audible: rel(replyFirst),
       reply_last_audible: rel(replyLast),
+      note_injected: relS(brainNote?.injected_at),
+      note_sent: relS(brainNote?.sent_at),
+      note_first_audible: relS(brainNote?.first_audible),
+      note_last_audible: relS(brainNote?.last_audible),
     },
     reply: {
       captured_wav: capturedWav,
@@ -890,6 +1131,7 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
     },
     transcript,
     side_channel: sideChannel,
+    brain_note: brainNote,
     login,
     evidence: {
       browser: browser.executablePath,
