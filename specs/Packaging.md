@@ -83,10 +83,14 @@ present.
 
 ### PKG-AREQ5: The shipped macOS app runs on Electron 35 or newer, so it can run the workflows itself `[status:approved]`
 
-☐ Not yet implemented: the app still pins Electron 33 (Node.js 20.18) in
-`electron-app/package.json` and [`nix/macos-app.nix`](../nix/macos-app.nix).
-Operator decision of 2026-11-17, settling the choice in
-[the issue on Electron 33 and the ESM-only SDK](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+✓ Implemented 2026-11-18: the app pins Electron 41.10.7 (Node.js 24.18) in
+`electron-app/package.json`, which both the electron-builder DMG and
+[`nix/macos-app.nix`](../nix/macos-app.nix) take (Evidence below; `ah review` on
+a Mac with only this app is not yet observed, and the full Nix app build is not
+verified). It reaches users with the next release.
+Operator decision of 2026-11-17, settling the choice in issue
+`2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node`
+(resolved by this pin, and removed).
 
 The macOS app that Agent Harbor ships (the electron-builder DMG and the Nix-built
 `agent-harbor-macos-app` alike) is upgraded to Electron 35 or newer, whose Node.js
@@ -106,6 +110,47 @@ change. _Observed by:_ `ELECTRON_RUN_AS_NODE=1` with the installed app's executa
 printing a Node.js version of 22.14 or newer and `process.features.require_module`
 true; the automatic choice selecting the app on a Mac with no `node` on `PATH`; and
 `ah review` and an `ah exec` workflow completing there.
+
+_Evidence (2026-11-18, macOS 26 on Apple Silicon):_ the bundle was assembled by
+`scripts/assemble-macos-app.py` (the Nix derivation's assembly step) from the pinned
+upstream archive and the `yarn build:dev` output, without the CLI payload. Its
+executable, run with `ELECTRON_RUN_AS_NODE=1` and the probe script, prints
+`v24.18.0 true`, where the installed app (Electron 33.4.11) prints `v20.18.3 false`. With that
+installed app hidden from the process by a Seatbelt profile, no `node` on `PATH` and
+the bundle in `~/Applications`, `ah exec --no-daemon` chose the bundle and ran a
+script that `require()`s `ah-lib/dist/loops/review-fan-out.js`, and through it
+`@agent-harbor/sdk`, on Electron 41.10.7; with the installed app visible the same
+command refuses with "cannot require() an ES module", because the lookup stops at the
+first location that holds the app. The `launched_sub_session_notifications` cells
+pass (6 of 6) with the dev shell's Node.js. The probe and `select_adequate_runtime`
+are unchanged, and their unit tests pass.
+_Nix (2026-11-18, on `agents` at 66ae650c5d5 plus this change):_
+`.#webui-csr-deps` builds under the repinned fixed-output hash, and `.#webui-csr`
+builds offline from it. Of `.#agent-harbor-macos-app`'s inputs, the Electron
+archive (`electron-v41.10.7-darwin-arm64.zip`) is fetched under its pinned hash, and
+`agent-harbor-electron-app-dist` builds offline from the same cache.
+☐ Not verified: the full `.#agent-harbor-macos-app` build. It was stopped while
+compiling the bundled `ah` CLI (that host's free disk fell below its 35 GB floor), so
+the assembled, ad-hoc-signed Nix app at this pin has not been built. This change
+touches the CLI only in comments.
+☐ Not yet observed: `ah review` completing with the app's runtime as the only
+Node.js. A daemon-backed review cannot run under the Seatbelt profile that hides the
+installed app (the CLI refuses a daemon that runs under one), so this needs a Mac
+whose only app is one built at this pin.
+
+_Why 41.10.7:_ it is the final release of the 41 line, and the Agent Harbor nixpkgs fork
+carries it with the same archive hash (the flake's pinned nixpkgs carries an older
+41, 41.3.0; `nix/macos-app.nix` fetches the upstream archive either way). It
+includes the fix (41.10.4) by which a popup opened from a sandboxed frame inherits
+the frame's sandbox flags. 42 was not taken because of two of its changes. macOS
+notifications moved to `UNNotification`, which needs a code-signed app: the release
+DMG is Developer ID signed and keeps them, but the Nix-built app and development
+runs are ad-hoc signed, and whether an ad-hoc signature is enough was not checked.
+And the `electron` package stopped downloading its binary at install time, which
+the dev shell and the Playwright tests rely on. Electron supports only its three
+newest majors, 43 to 45 as of this date, so 41 (and 42) no longer receive upstream
+security fixes, and every supported major needs 42's work first. Moving on is
+tracked in [the open issue](../issues/2026-11-18-the-app-pins-electron-41-which-upstream-no-longer-supports.org).
 
 ### PKG-AREQ6: Every release publishes the metadata a fleet needs to roll it out `[status:proposed]`
 
@@ -1227,13 +1272,13 @@ driver compiles to CommonJS and `require()`s the ESM-only
 (`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
 therefore runs each runtime it finds, Electron first and then `node` on
 `PATH`, with a probe that reads Node.js's `process.features.require_module`,
-and takes the first that reports it. The Electron 33 the app pins embeds
-Node.js 20.18, which does not, so today the installed app is skipped and a
-system Node.js is required: see
-[the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
-[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-decides the fix: the app moves to Electron 35 or newer, and the probe stays as it
-is (pending).
+and takes the first that reports it. The app pins Electron 41.10.7, which
+embeds Node.js 24.18 and reports it, so the app's own runtime runs the
+workflows and no system Node.js is needed
+([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)).
+An app built before that pin (Electron 33.4.11, Node.js 20.18, as in release
+0.6.17) fails the probe and is skipped; `node` on `PATH` is then used. The lookup takes the first install location that holds the app, so an old
+app in `/Applications` is skipped even when a newer one is in `~/Applications`.
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -1403,16 +1448,15 @@ sandbox:
 
 The alternatives were rejected for these reasons:
 
-- **nixpkgs' `electron`.** The pinned nixpkgs ships Electron 35 to 41, while the
-  app pins and is tested against 33. Building the app against a different
-  Chromium/Node major than the DMG means the Nix-installed app and the
-  released app would behave differently. The pin to 33 is superseded by
-  [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-  (Electron 35 or newer, for both the DMG and this derivation); the upgrade is
-  pending. Both builds still move together, from the one `electron` version in
-  `electron-app/package.json`. Fetching the upstream archive is
-  exactly what nixpkgs' own `electron-bin` does on Darwin, at the version the
-  app requires.
+- **nixpkgs' `electron`.** The app pins Electron 41.10.7
+  ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)),
+  while the pinned nixpkgs' `electron_41` is 41.3.0. Building the app against
+  a different Electron release than the DMG means the Nix-installed app and
+  the released app would behave differently, so both builds move together,
+  from the one `electron` version in `electron-app/package.json`. Fetching the
+  upstream archive is exactly what nixpkgs' own `electron-bin` does on Darwin,
+  at the version the app requires; the Agent Harbor nixpkgs fork carries
+  41.10.7 with the same hash.
 - **electron-builder inside the sandbox.** It downloads Electron and its
   helper binaries at build time, and it signs through Apple's `codesign` and
   Keychain. Neither works in a sandboxed build.
