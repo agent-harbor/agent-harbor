@@ -825,9 +825,36 @@ mod tests {
     }
 
     /// A loopback port with nothing listening on it (yet).
+    /// Ports this process has already handed out, so two tests running at the
+    /// same time cannot be given the same one.
+    ///
+    /// CAREFUL: `bind(0)` promises only that the port is free *now*. The
+    /// listener below is dropped before the caller's mock server binds it, so
+    /// two concurrent callers can be handed the identical number -- and these
+    /// tests run concurrently (`serial_test::parallel`). That is not a
+    /// hypothetical: in run 44300242055, job 134807678854, the
+    /// "connects after the 503s" test failed with `HTTP error: 403
+    /// Forbidden`, a status only the *refusal* test's mock serves, and the
+    /// refusal test in the same shard saw its server answer twice. One port,
+    /// two tests, two failures that look like unrelated flakes.
+    ///
+    /// A process-local record of what has been handed out closes it, and
+    /// keeps every test's semantics -- including the ones that need a
+    /// connection *refused* until their server starts, which reserving the
+    /// port by holding the listener open would have quietly broken.
+    static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+
     async fn unused_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        listener.local_addr().expect("local addr").port()
+        for _ in 0..64 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            if HANDED_OUT.lock().expect("the port record").insert(port) {
+                return port;
+            }
+        }
+        panic!("no unused port after 64 tries");
     }
 
     /// Read one HTTP request head off `stream`.
