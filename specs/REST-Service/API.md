@@ -2530,7 +2530,9 @@ and `project_id` query filters.
     before it kept one; absent once `done` reaches `total`, and on a server
     that keeps none.
   - `unknown: 232`: the sessions whose wait is not known yet (no state, or a
-    state started by a live event that the backfill has not completed). They
+    `partial` one the backfill has not rebuilt yet: started by a live event,
+    or left for rebuilding because a delivery or a failed mirror put its
+    events out of order). They
     may be waiting without being listed. Absent when zero. The WebUI's inbox
     line shows it ("232 sessions not yet indexed"), as `ah health` shows the
     backfill.
