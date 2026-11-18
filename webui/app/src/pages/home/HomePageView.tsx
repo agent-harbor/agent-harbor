@@ -145,6 +145,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           onToggle={vm.toggle}
           historyOpen={vm.historyOpen()}
           onToggleHistory={vm.toggleHistory}
+          initiativesShown={vm.initiativesShown}
+          allInitiatives={vm.allInitiatives()}
+          onToggleAllInitiatives={vm.toggleAllInitiatives}
           onNewConversation={vm.newConversation}
           onOpenConversation={vm.openConversation}
           onOpenSession={vm.openSession}

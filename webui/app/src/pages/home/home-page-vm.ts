@@ -13,7 +13,13 @@ import { createStore, reconcile } from 'solid-js/store';
 
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
+import {
+  DASHBOARD_PATH,
+  DEFAULT_SEND_TO,
+  HOME_PATH,
+  INITIATIVES_SHOWN,
+  conversationPath,
+} from './config';
 import { buildHomeTree, type HomeTree } from './home-tree';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError } from './types';
@@ -71,6 +77,7 @@ export function createHomePageVM(
 
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
   const [historyOpen, setHistoryOpen] = createSignal(false);
+  const [allInitiatives, setAllInitiatives] = createSignal(false);
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
   const [sendTo, setSendTo] = createSignal<SendTo>();
@@ -302,6 +309,9 @@ export function createHomePageVM(
       }),
     historyOpen,
     toggleHistory: () => setHistoryOpen(v => !v),
+    initiativesShown: INITIATIVES_SHOWN,
+    allInitiatives,
+    toggleAllInitiatives: () => setAllInitiatives(v => !v),
 
     sendTo,
     sendToModel,

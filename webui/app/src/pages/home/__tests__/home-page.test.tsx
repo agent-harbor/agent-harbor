@@ -82,6 +82,38 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
   });
 
+  it('shows the first initiatives and the rest on request; a lone plan is not named twice', async () => {
+    const many = Array.from({ length: 20 }, (_, n) => ({
+      id: `agent-harbor:milestones/p${n}.milestones.org`,
+      title: `Plan ${n}`,
+      state: 'running' as const,
+      undeliveredAreqs: 0,
+      campaigns: [
+        {
+          id: `agent-harbor:milestones/p${n}.milestones.org`,
+          title: `Plan ${n}`,
+          repo: 'agent-harbor',
+          planPath: `milestones/p${n}.milestones.org`,
+          branch: 'agents',
+          state: 'running',
+          milestonesCompleted: n,
+          milestonesTotal: 20,
+          currentMilestone: null,
+          manager: null,
+          sessionIds: [],
+        },
+      ],
+    }));
+    setup({ api: { listInitiatives: async () => many } });
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
+    expect(tree.querySelector('[data-testid="campaign-progress"]')?.textContent).not.toContain(
+      'Plan 0',
+    );
+    fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+  });
+
   it('expands an initiative down to its campaigns and sessions', async () => {
     setup();
     const tree = await screen.findByTestId('home-tree');
