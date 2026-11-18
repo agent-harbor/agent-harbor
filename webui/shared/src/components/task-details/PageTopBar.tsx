@@ -5,10 +5,14 @@
  * The page top bar shared by the task details page and the home / Manager
  * conversation pages (specs/WebUI-Task-Details-Page.md, TDP-AREQ2): ONE row of
  * controls, every control the same height, and an optional thin strip (the
- * session's activity strip) as the bar's bottom edge.
+ * session's activity strip) as an edge of the bar: by default its top edge,
+ * flush with the top of the viewport (the operator, 2026-11-18: "Let's try the
+ * timeline flushed to the top edge of the viewport"); `edgePlacement="bottom"`
+ * puts it back under the row.
  *
+ *   [edge — full width, a few pixels tall                       ]  (top)
  *   [left] [crumbs ............................] [actions] [right]
- *   [edge — full width, a few pixels tall                       ]
+ *   [edge                                                       ]  (bottom)
  *
  * Slots, all optional:
  *  - `left`    the leading controls: the left sidebar toggle and the menu.
@@ -17,7 +21,7 @@
  *              and truncates; nothing paints over it.
  *  - `actions` the trailing icon actions: inbox, search, share, open in IDE.
  *  - `right`   the far-right control: the right sidebar toggle.
- *  - `edge`    a thin full-width strip drawn as the bar's bottom border.
+ *  - `edge`    a thin full-width strip drawn as the bar's top (or bottom) edge.
  *
  * Use `TopBarIconButton` and `TopBarSearch` for the actions so they share the
  * bar's one control height (28 px). Pages that do not
@@ -38,8 +42,14 @@ export interface PageTopBarProps {
   crumbs?: JSX.Element;
   actions?: JSX.Element;
   right?: JSX.Element;
-  /** A thin strip drawn as the bottom edge of the bar (the activity strip). */
+  /** A thin strip drawn as an edge of the bar (the activity strip). */
   edge?: JSX.Element;
+  /**
+   * Which edge the strip is: `top` (the default), flush with the top of the
+   * page above the row, or `bottom`, under the row. A strip at the top opens
+   * its popups downward (ActivityStrip's `placement="below"`).
+   */
+  edgePlacement?: 'top' | 'bottom';
   /**
    * The root's test id; the row is `<testId>-main` and the actions are
    * `<testId>-controls`. Defaults to `page-top-bar`.
@@ -50,11 +60,18 @@ export interface PageTopBarProps {
 
 export function PageTopBar(props: PageTopBarProps): JSX.Element {
   const testId = () => props.testId ?? 'page-top-bar';
+  const edgeAt = () => props.edgePlacement ?? 'top';
+  const edge = () => (
+    <div class="relative" data-testid={`${testId()}-edge`} data-placement={edgeAt()}>
+      {props.edge}
+    </div>
+  );
   return (
     <header
       class={`relative z-30 flex-none border-b border-bdr bg-surface-card ${props.class ?? ''}`}
       data-testid={testId()}
     >
+      <Show when={props.edge && edgeAt() === 'top'}>{edge()}</Show>
       <div
         class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
         data-testid={`${testId()}-main`}
@@ -76,11 +93,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           </div>
         </Show>
       </div>
-      <Show when={props.edge}>
-        <div class="relative" data-testid={`${testId()}-edge`}>
-          {props.edge}
-        </div>
-      </Show>
+      <Show when={props.edge && edgeAt() === 'bottom'}>{edge()}</Show>
     </header>
   );
 }

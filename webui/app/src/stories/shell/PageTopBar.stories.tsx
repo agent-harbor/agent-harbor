@@ -153,7 +153,7 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
  * The task details page: the workspace switcher › task, then copy branch, share,
  * IDE and priority as small icons, the progress; search on the right; the strip.
  */
-function TaskPageBar(): JSX.Element {
+function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom' }): JSX.Element {
   const sidebars = createSidebars({ left: true, right: true });
   const [priority, setPriority] = createSignal<SessionPriority>('high');
   const [last, setLast] = createSignal('');
@@ -164,6 +164,7 @@ function TaskPageBar(): JSX.Element {
     >
       <PageTopBar
         testId="story-top-bar"
+        {...(props.edgePlacement ? { edgePlacement: props.edgePlacement } : {})}
         left={<Sides sidebars={sidebars} />}
         crumbs={
           <>
@@ -226,6 +227,7 @@ function TaskPageBar(): JSX.Element {
               events={events}
               nowMs={NOW}
               live
+              placement="below"
               onLink={(link, event) => setLast(`${link.label}: ${event.label}`)}
               onCreateBranch={event => setLast(`Create Branch from ${event.label}`)}
             />
@@ -298,8 +300,16 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The task details page's configuration. */
+/**
+ * The task details page's configuration: the activity strip flush with the top
+ * edge (the default), its popup opening downward over the bar.
+ */
 export const TaskPage: Story = { render: () => <TaskPageBar /> };
+
+/** The strip back under the row (`edgePlacement="bottom"`), the earlier layout. */
+export const TaskPageStripBelow: Story = {
+  render: () => <TaskPageBar edgePlacement="bottom" />,
+};
 
 /** A minimal configuration: a Manager conversation on the home page. */
 export const Conversation: Story = { render: () => <ConversationBar /> };

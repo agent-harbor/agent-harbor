@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Storybook stories for the activity strip (TDP-AREQ7): the thin bar along the
- * bottom edge of the task header. Hover it, or focus it and use the arrow keys,
+ * top edge of the task header. Hover it, or focus it and use the arrow keys,
  * to see the popup; click a dot to jump to it, right-click the ringed dot (a
  * branch point) for Create Branch. The clock is pinned so the relative times do not drift.
  */

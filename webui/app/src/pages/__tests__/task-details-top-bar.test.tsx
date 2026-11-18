@@ -8,7 +8,7 @@
  *  - the breadcrumb has its workspace crumb, the copy-branch button and the
  *    milestone progress that opens the progress viewer again (the April design,
  *    `c09a6c019:webui/app/src/stories/Pages.stories.tsx`);
- *  - the session's activity strip is the bar's bottom edge;
+ *  - the session's activity strip is the bar's top edge, above the row;
  *  - the informational chips are in the status bar, the health chips only when
  *    they have something to count;
  *  - the Terminal view downloads the terminal's text, built in the browser.
@@ -195,6 +195,14 @@ describe('the task details top bar', () => {
     // The fixture's timeline draws the strip, with a marker per event.
     const strip = await within(header).findByTestId('task-details-activity-strip');
     await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+    // Flush with the top of the page: the bar's first child, above the row.
+    const edge = within(header).getByTestId('task-details-header-edge');
+    expect(edge.getAttribute('data-placement')).toBe('top');
+    expect(header.firstElementChild).toBe(edge);
+    expect(
+      edge.compareDocumentPosition(within(header).getByTestId('task-details-header-main')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("offers Sign out in the menu only while signed in to a hub, as the app's Navbar", async () => {

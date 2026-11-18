@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
- * discreet activity strip, the bottom edge of the task header. One hairline
+ * discreet activity strip, the top edge of the task header (flush with the
+ * top of the viewport). One hairline
  * track over the session's span: active time in a faint brand tint, idle time
  * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
  * At rest the strip stays in the background ("the timeline can be more
@@ -59,9 +60,9 @@ export interface ActivityStripProps {
   /** The session still runs: the strip's right end pulses softly. */
   live?: boolean;
   /**
-   * Where the popup opens. The page's strip is the header's bottom edge, so
-   * the default is below it, over the content; `above` suits a strip at the
-   * bottom of a surface.
+   * Where the popup opens. The page's strip is the header's top edge, at the
+   * top of the viewport, so the default is below it, over the bar and the
+   * content; `above` suits a strip at the bottom of a surface.
    */
   placement?: 'above' | 'below';
   /** The operator followed a link of an event (a click on its dot follows its first link). */

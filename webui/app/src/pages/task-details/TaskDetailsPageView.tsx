@@ -606,7 +606,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             menu; the priority light and the single breadcrumb (workspace › task,
             copy branch, milestone progress, live agents); the inbox, the search,
             share and open-in-IDE icons; the files toggle — and the session's
-            activity strip as its bottom edge. What is only informational lives in
+            activity strip as its top edge, flush with the top of the viewport. What is only informational lives in
             the status bar at the bottom of the page (operator, 2026-11-18). The
             bar is the shared `PageTopBar`, which the home page uses too. */}
         <PageTopBar
@@ -832,7 +832,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             </>
           }
           edge={
-            /* TDP-AREQ7: the session timeline, the bottom edge of the top bar. */
+            /* TDP-AREQ7: the session timeline, the top edge of the top bar (flush
+               with the viewport's top); its popups open downward. */
             <Present when={activityStrip()}>
               {strip => (
                 <div class="hidden px-3 sm:block" data-testid="task-details-activity-strip">
@@ -843,6 +844,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     events={strip().events}
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
+                    placement="below"
                     {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
