@@ -507,6 +507,10 @@ lettre = { workspace = true }
 # Account Limits AL17: the executor-report test records its observations
 # with the proxy's real limit recorder (already linked through ah-cli).
 llm-api-proxy = { workspace = true }
+# M2c (status-row campaign): `tests/usage_post_statements.rs` turns on the
+# hub pool's statement log (`ConnectOptions::log_statements` takes a
+# `log::LevelFilter`) to count the statements a usage post runs.
+log = { workspace = true }
 # Email-Channel M1: low-level mail parser used by the cfdkim signer
 # API surface in tests.
 mailparse = "0.14"
