@@ -14,6 +14,18 @@ import { ChangesSidebar } from '../ChangesSidebar';
 
 const PROPOSED_A = 'proposal:operator-notified-on-stuck-plans';
 
+/** Selects `text` inside `el`, as a drag of the mouse would. */
+function selectText(el: HTMLElement, text: string): void {
+  const node = el.firstChild as Text;
+  const start = node.data.indexOf(text);
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, start + text.length);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 function renderManager(api = createMockChangesApi()) {
   render(() => <ChangesSidebar api={api} scope={{ kind: 'manager' }} pollMs={0} />);
   return api;
@@ -33,14 +45,14 @@ describe('ChangesSidebar', () => {
   it('lists every proposed AREQ under Needs your approval, from any scope', async () => {
     renderManager();
     const block = await screen.findByTestId('areqs-needs-approval');
-    expect(within(block).getAllByTestId(/^areq-card-/)).toHaveLength(2);
+    expect(within(block).getAllByTestId(/^areq-card-/)).toHaveLength(3);
     cleanup();
     const api = createMockChangesApi();
     render(() => (
       <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-home' }} pollMs={0} />
     ));
     const block2 = await screen.findByTestId('areqs-needs-approval');
-    expect(within(block2).getAllByTestId(/^areq-card-/)).toHaveLength(2);
+    expect(within(block2).getAllByTestId(/^areq-card-/)).toHaveLength(3);
   });
 
   it('approves with one click: the card leaves the approval block and joins the undelivered inventory', async () => {
@@ -55,13 +67,17 @@ describe('ChangesSidebar', () => {
     expect(within(inv).getByText(/operator notified|waiting on an approval/i)).toBeTruthy();
   });
 
-  it('rewords in place and saves on confirm', async () => {
+  it('has no Reword button: the text is edited in place and Enter saves it (PATCH)', async () => {
     const api = renderManager();
     await screen.findByTestId('areq-card-' + PROPOSED_A);
-    fireEvent.click(screen.getByTestId('areq-reword-' + PROPOSED_A));
+    expect(screen.queryByTestId('areq-reword-' + PROPOSED_A)).toBeNull();
+    expect(screen.queryByText('Reword')).toBeNull();
+    // compact first: a click on the excerpt expands it, a click on the text edits it
+    fireEvent.click(screen.getByTestId('areq-excerpt-' + PROPOSED_A));
+    fireEvent.click(screen.getByTestId('areq-text-' + PROPOSED_A));
     const editor = screen.getByTestId('areq-editor-' + PROPOSED_A) as HTMLTextAreaElement;
-    fireEvent.input(editor, { target: { value: 'Reworded text.' } });
-    fireEvent.click(screen.getByTestId('areq-save-' + PROPOSED_A));
+    editor.value = 'Reworded text.';
+    fireEvent.keyDown(editor, { key: 'Enter' });
     await waitFor(() =>
       expect(api.state.areqs.find(a => a.key === PROPOSED_A)?.text).toBe('Reworded text.'),
     );
@@ -69,17 +85,68 @@ describe('ChangesSidebar', () => {
     expect(screen.getByTestId('areq-card-' + PROPOSED_A).textContent).toContain('Reworded text.');
   });
 
-  it('rejects with an optional reason', async () => {
+  it('edits the title in place; leaving the field saves, Escape cancels', async () => {
+    const api = renderManager();
+    await screen.findByTestId('areq-card-' + PROPOSED_A);
+    const original = api.state.areqs.find(a => a.key === PROPOSED_A)?.title;
+    fireEvent.click(screen.getByTestId('areq-title-' + PROPOSED_A));
+    let input = screen.getByTestId('areq-title-editor-' + PROPOSED_A) as HTMLInputElement;
+    input.value = 'Discarded';
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByTestId('areq-title-editor-' + PROPOSED_A)).toBeNull();
+    expect(api.state.areqs.find(a => a.key === PROPOSED_A)?.title).toBe(original);
+
+    fireEvent.click(screen.getByTestId('areq-title-' + PROPOSED_A));
+    input = screen.getByTestId('areq-title-editor-' + PROPOSED_A) as HTMLInputElement;
+    input.value = 'A plan stuck on an approval is raised';
+    fireEvent.blur(input);
+    await waitFor(() =>
+      expect(api.state.areqs.find(a => a.key === PROPOSED_A)?.title).toBe(
+        'A plan stuck on an approval is raised',
+      ),
+    );
+  });
+
+  it('does not edit an AREQ that is no longer proposed', async () => {
+    renderManager();
+    await screen.findByTestId('areqs-needs-approval');
+    fireEvent.click(screen.getByTestId('areqs-undelivered-toggle'));
+    fireEvent.click(screen.getByTestId('areq-title-agent-harbor:FM-AREQ41'));
+    expect(screen.queryByTestId('areq-title-editor-agent-harbor:FM-AREQ41')).toBeNull();
+    expect(screen.queryByTestId('areq-approve-agent-harbor:FM-AREQ41')).toBeNull();
+  });
+
+  it("shows a compact card: the text reflowed, not the spec file's hard line breaks", async () => {
+    renderManager();
+    const excerpt = await screen.findByTestId('areq-excerpt-' + PROPOSED_A);
+    expect(excerpt.className).toContain('line-clamp-3');
+    expect(excerpt.textContent).not.toContain('\n');
+    expect(excerpt.textContent).toContain('more than three days is raised');
+  });
+
+  it('rejects with one click', async () => {
     const api = renderManager();
     await screen.findByTestId('areq-card-' + PROPOSED_A);
     fireEvent.click(screen.getByTestId('areq-reject-' + PROPOSED_A));
-    fireEvent.input(screen.getByTestId('areq-reject-reason-' + PROPOSED_A), {
-      target: { value: 'duplicate' },
-    });
-    fireEvent.click(screen.getByTestId('areq-reject-confirm-' + PROPOSED_A));
     await waitFor(() => expect(screen.queryByTestId('areq-card-' + PROPOSED_A)).toBeNull());
-    const rejected = api.state.areqs.find(a => a.key === PROPOSED_A);
-    expect([rejected?.stage, rejected?.rejection?.reason]).toEqual(['rejected', 'duplicate']);
+    expect(api.state.areqs.find(a => a.key === PROPOSED_A)?.stage).toBe('rejected');
+  });
+
+  it('sends a comment on a selected range to the conversation the AREQ came from', async () => {
+    const api = renderManager();
+    const excerpt = await screen.findByTestId('areq-excerpt-' + PROPOSED_A);
+    selectText(excerpt, 'more than three');
+    fireEvent.mouseUp(excerpt);
+    fireEvent.click(await screen.findByTestId('selection-comment-button'));
+    const input = screen.getByTestId('selection-comment-input') as HTMLTextAreaElement;
+    fireEvent.input(input, { target: { value: 'One working day is enough.' } });
+    fireEvent.click(screen.getByTestId('selection-comment-send'));
+    await waitFor(() => expect(api.state.sentToManager).toHaveLength(1));
+    const sent = api.state.sentToManager![0]!;
+    expect(sent.conversationId).toBe('conv-ledger');
+    expect(sent.text).toContain(PROPOSED_A);
+    expect(sent.text).toContain('> more than three');
+    expect(sent.text).toContain('One working day is enough.');
   });
 
   it('undelivered inventory shows stage, initiative, milestones, sessions, age and stuck', async () => {
@@ -134,24 +201,27 @@ describe('ChangesSidebar', () => {
     expect(strip.textContent).toContain('Where should the AREQ record store live?');
   });
 
-  it('the Code tab shows the patch of a changed file', async () => {
+  it("the Code tab renders each file with the task page's FileDiff and diff summary", async () => {
     const api = createMockChangesApi();
     render(() => (
       <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
     ));
     await screen.findByTestId('areqs-needs-approval');
     fireEvent.click(screen.getByRole('tab', { name: /^Code/ }));
-    expect(screen.getByText(/return \['areqs'/)).toBeTruthy();
+    const group = screen.getByTestId('scope-group-FM16');
+    expect(within(group).getByTestId('task-diff-summary').textContent).toContain('4 files changed');
+    expect(within(group).getAllByTestId('file-diff-path')).toHaveLength(4);
+    await waitFor(() => expect(group.textContent).toContain("return ['areqs'"));
   });
 
-  it('keeps an open Reword editor and its draft across a poll', async () => {
+  it('keeps an open inline editor and its draft across a poll', async () => {
     const api = createMockChangesApi();
     render(() => <ChangesSidebar api={api} scope={{ kind: 'manager' }} pollMs={25} />);
     await screen.findByTestId('areq-card-' + PROPOSED_A);
-    fireEvent.click(screen.getByTestId('areq-reword-' + PROPOSED_A));
-    fireEvent.input(screen.getByTestId('areq-editor-' + PROPOSED_A), {
-      target: { value: 'half-typed' },
-    });
+    fireEvent.click(screen.getByTestId('areq-excerpt-' + PROPOSED_A));
+    fireEvent.click(screen.getByTestId('areq-text-' + PROPOSED_A));
+    const before = screen.getByTestId('areq-editor-' + PROPOSED_A) as HTMLTextAreaElement;
+    before.value = 'half-typed';
     await new Promise(resolve => setTimeout(resolve, 200)); // several polls
     const editor = screen.getByTestId('areq-editor-' + PROPOSED_A) as HTMLTextAreaElement;
     expect(editor.value).toBe('half-typed');

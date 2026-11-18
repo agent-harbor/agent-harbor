@@ -117,14 +117,15 @@ describe('TaskDetailsPageView over fake services', () => {
       },
     });
     const header = await screen.findByTestId('task-details-header');
+    const status = await screen.findByTestId('task-details-status-bar');
     await waitFor(() =>
-      expect(within(header).getByTestId('task-details-handle').textContent).toBe(
+      expect(within(status).getByTestId('task-details-handle').textContent).toBe(
         'nixos-ci-bare-001:webui-taskpage',
       ),
     );
-    // The chip sits in the info row, beside the agent label, not in the title row.
+    // The chip sits in the status bar, beside the agent label, not in the top bar.
     expect(
-      within(screen.getByTestId('task-details-header-info')).getByTestId('task-details-handle'),
+      within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
     // The focused session's row in the sidebar shows it as its second line.
     await waitFor(() =>
@@ -142,11 +143,11 @@ describe('TaskDetailsPageView over fake services', () => {
 
   it('wsid_areq1_a_session_without_a_handle_shows_no_chip_and_not_its_id', async () => {
     renderPage();
-    const header = await screen.findByTestId('task-details-header');
+    const status = await screen.findByTestId('task-details-status-bar');
     await waitFor(() =>
-      expect(within(header).getByTestId('task-details-agent-badge')).toBeTruthy(),
+      expect(within(status).getByTestId('task-details-agent-badge')).toBeTruthy(),
     );
-    expect(within(header).queryByTestId('task-details-handle')).toBeNull();
+    expect(within(status).queryByTestId('task-details-handle')).toBeNull();
   });
 
   it('wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made', async () => {
@@ -169,7 +170,7 @@ describe('TaskDetailsPageView over fake services', () => {
   });
 
   // Live Upgrades § Display: the session page shows the upgrade state the
-  // session list shows, as a badge in its header.
+  // session list shows, as a badge in its status bar.
   it('the_header_shows_a_running_sessions_upgrade_state', async () => {
     const fixture = defaultTaskDetailsFixture();
     renderPage({
@@ -184,13 +185,13 @@ describe('TaskDetailsPageView over fake services', () => {
     });
     await screen.findByTestId('task-details');
 
-    const header = screen.getByTestId('task-details-header');
+    const status = screen.getByTestId('task-details-status-bar');
     await waitFor(() =>
-      expect(within(header).getByTestId('session-upgrade-state').textContent).toBe(
+      expect(within(status).getByTestId('session-upgrade-state').textContent).toBe(
         'pending agent 2.1.312→?',
       ),
     );
-    expect(within(header).getByTestId('session-reconnecting')).toBeTruthy();
+    expect(within(status).getByTestId('session-reconnecting')).toBeTruthy();
   });
 
   // On a task's route, and on a session's own route (a session with no task,
@@ -217,12 +218,12 @@ describe('TaskDetailsPageView over fake services', () => {
     fixture.session = { ...fixture.session, status: 'running', reconnecting: true };
     renderPage(fixture);
     await screen.findByTestId('task-details');
-    const header = screen.getByTestId('task-details-header');
-    await waitFor(() => expect(within(header).getByTestId('session-reconnecting')).toBeTruthy());
+    const status = screen.getByTestId('task-details-status-bar');
+    await waitFor(() => expect(within(status).getByTestId('session-reconnecting')).toBeTruthy());
 
     // The recorder reconnected: the next read of the session says so.
     fixture.session = { ...fixture.session, reconnecting: false };
-    await waitFor(() => expect(within(header).queryByTestId('session-reconnecting')).toBeNull(), {
+    await waitFor(() => expect(within(status).queryByTestId('session-reconnecting')).toBeNull(), {
       timeout: 10_000,
     });
   }
@@ -236,7 +237,7 @@ describe('TaskDetailsPageView over fake services', () => {
     await screen.findByTestId('task-details');
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('task-details-header')).getByTestId('session-upgrade-state')
+        within(screen.getByTestId('task-details-status-bar')).getByTestId('session-upgrade-state')
           .textContent,
       ).toBe('runner behind'),
     );
@@ -259,7 +260,9 @@ describe('TaskDetailsPageView over fake services', () => {
     await screen.findByTestId('task-details');
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('task-details-header')).queryByTestId('session-upgrade-state'),
+        within(screen.getByTestId('task-details-status-bar')).queryByTestId(
+          'session-upgrade-state',
+        ),
       ).toBeNull(),
     );
   });

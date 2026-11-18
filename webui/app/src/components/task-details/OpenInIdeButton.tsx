@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { apiClient, type Session, type UserPreferences } from '../../lib/api';
 import {
@@ -34,7 +34,17 @@ export interface OpenInIdeButtonProps {
   openExternal?: (url: string) => void;
   copyText?: (text: string) => Promise<void> | void;
   controlId?: string;
+  /**
+   * `full` (the default): the editor select and the Open IDE button. `icon`:
+   * the button alone, as a 28 px icon of the page top bar. `editor`: the
+   * select alone, compact, for the page status bar. Instances on one page keep
+   * the chosen editor in step.
+   */
+  variant?: 'full' | 'icon' | 'editor';
 }
+
+/** Tells the other instances on the page that the editor changed. */
+const PREFERENCE_EVENT = 'ah:open-ide-preference';
 
 function openExternalUrl(url: string): void {
   if (typeof window === 'undefined') return;
@@ -58,6 +68,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
   const [copyFeedback, setCopyFeedback] = createSignal<string | null>(null);
   const controlId = createMemo(() => props.controlId ?? 'open-ide-preference');
+  const variant = () => props.variant ?? 'full';
 
   const sessionId = createMemo(() => props.session?.id ?? undefined);
   const workspace = createMemo(() => props.session?.workspace ?? null);
@@ -90,6 +101,20 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       });
   });
 
+  // Another instance (the status bar's select) picked an editor: follow it.
+  onMount(() => {
+    if (typeof window === 'undefined') return;
+    const onPicked = (event: Event) => {
+      const preference = (event as CustomEvent<string>).detail;
+      if (!isOpenIdePreference(preference)) return;
+      pickedHere = true;
+      setSelectedIde(preference);
+      setIdeChosen(true);
+    };
+    window.addEventListener(PREFERENCE_EVENT, onPicked);
+    onCleanup(() => window.removeEventListener(PREFERENCE_EVENT, onPicked));
+  });
+
   let pickedHere = false;
   const persistIdePreference = (value: string) => {
     // The "not set" entry is not a choice.
@@ -100,6 +125,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
     setSelectedIde(preference);
     setIdeChosen(true);
     setErrorMessage(null);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(PREFERENCE_EVENT, { detail: preference }));
+    }
     void preferencesClient()
       .updateUserPreferences({ open_ide_preference: preference })
       .then(preferences => {
@@ -138,50 +166,98 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
 
   return (
     <div class="relative flex items-center gap-1" data-testid="open-ide-control">
-      <label class="sr-only" for={controlId()}>
-        Preferred IDE
-      </label>
-      <select
-        id={controlId()}
-        class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-        value={ideChosen() ? selectedIde() : ''}
-        onInput={event => persistIdePreference(event.currentTarget.value)}
-        onChange={event => persistIdePreference(event.currentTarget.value)}
-        data-testid="open-ide-preference"
-      >
-        {/* Until an editor is stored the link says ide=ask and the app asks once (AUL-AREQ3). */}
-        <Show when={!ideChosen()}>
-          <option value="" disabled>
-            Editor: ask
-          </option>
-        </Show>
-        <For each={OPEN_IDE_OPTIONS}>
-          {option => <option value={option.id}>{option.label}</option>}
-        </For>
-      </select>
+      <Show when={variant() !== 'icon'}>
+        <label class="sr-only" for={controlId()}>
+          Preferred IDE
+        </label>
+        <select
+          id={controlId()}
+          class={
+            variant() === 'editor'
+              ? 'h-5 rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none'
+              : 'rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none'
+          }
+          title="The editor Open IDE opens"
+          value={ideChosen() ? selectedIde() : ''}
+          onInput={event => persistIdePreference(event.currentTarget.value)}
+          onChange={event => persistIdePreference(event.currentTarget.value)}
+          data-testid="open-ide-preference"
+        >
+          {/* Until an editor is stored the link says ide=ask and the app asks once (AUL-AREQ3). */}
+          <Show when={!ideChosen()}>
+            <option value="" disabled>
+              Editor: ask
+            </option>
+          </Show>
+          <For each={OPEN_IDE_OPTIONS}>
+            {option => <option value={option.id}>{option.label}</option>}
+          </For>
+        </select>
+      </Show>
 
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-        onClick={handleOpenClick}
-        data-testid="open-ide-button"
-        aria-haspopup={isLocalConnectionMode(props.platformMode) ? undefined : 'dialog'}
-        aria-expanded={
-          isLocalConnectionMode(props.platformMode) ? undefined : remoteInstructionsOpen()
-        }
-      >
-        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M4 5a2 2 0 012-2h8l6 6v10a2 2 0 01-2 2H6a2 2 0 01-2-2V5z"
-          />
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 3v6h6" />
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 15l2 2 4-4" />
-        </svg>
-        <span>Open IDE</span>
-      </button>
+      <Show when={variant() !== 'editor'}>
+        <button
+          type="button"
+          class={
+            variant() === 'icon'
+              ? 'inline-flex h-7 w-7 flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60'
+              : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
+          }
+          title={variant() === 'icon' ? 'Open in IDE' : undefined}
+          aria-label={variant() === 'icon' ? 'Open in IDE' : undefined}
+          onClick={handleOpenClick}
+          data-testid="open-ide-button"
+          aria-haspopup={isLocalConnectionMode(props.platformMode) ? undefined : 'dialog'}
+          aria-expanded={
+            isLocalConnectionMode(props.platformMode) ? undefined : remoteInstructionsOpen()
+          }
+        >
+          <Show
+            when={variant() === 'icon'}
+            fallback={
+              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M4 5a2 2 0 012-2h8l6 6v10a2 2 0 01-2 2H6a2 2 0 01-2-2V5z"
+                />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M14 3v6h6"
+                />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M9 15l2 2 4-4"
+                />
+              </svg>
+            }
+          >
+            {/* Code brackets: "open the code". */}
+            <svg
+              class="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
+              />
+            </svg>
+          </Show>
+          <Show when={variant() !== 'icon'}>
+            <span>Open IDE</span>
+          </Show>
+        </button>
+      </Show>
 
       <Show when={remoteInstructionsOpen()}>
         <div

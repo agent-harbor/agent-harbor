@@ -23,8 +23,10 @@
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  MilestoneProgressResponse,
   Session,
   SessionEvent,
+  SessionTimelineResponse,
   SessionUsageSummary,
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
@@ -78,9 +80,140 @@ export interface TaskDetailsFixture {
   contextBreakdown?: ContextBreakdown;
   /** The stored `show_real_cost` preference; unset reads as on. */
   showRealCost?: boolean;
+  /** The recorded timeline (the activity strip under the top bar); none draws no strip. */
+  timeline?: SessionTimelineResponse;
+  /** The task's milestone plan (the breadcrumb's "2/5" progress); none hides it. */
+  milestones?: MilestoneProgressResponse;
+  /** The terminal's text as the recording replays it (the Terminal view's .txt download). */
+  terminalLines?: string[];
 }
 
-const LOCAL_CAPABILITIES: PlatformCapabilities = {
+const MIN_MS = 60_000;
+
+/**
+ * A recorded timeline over the last 95 minutes: a start, a commit, a question
+ * the operator answered after a wait, a snapshot moment (a branch point), a
+ * compaction, a sub-agent and a turn end. Relative to now so the running
+ * session's strip reaches the present.
+ */
+export function recentTimeline(
+  sessionId: string,
+  nowMs: number = Date.now(),
+): SessionTimelineResponse {
+  const at = (minutesAgo: number) => nowMs - minutesAgo * MIN_MS;
+  const moment = (
+    id: string,
+    minutesAgo: number,
+    label: string,
+    extra: Partial<SessionTimelineResponse['moments'][number]> = {},
+  ): SessionTimelineResponse['moments'][number] => ({
+    id,
+    ts: at(minutesAgo),
+    label,
+    kind: 'event',
+    type: 'event',
+    ...extra,
+  });
+  return {
+    sessionId,
+    durationSec: 95 * 60,
+    currentTime: 95 * 60,
+    moments: [
+      moment('m-start', 95, 'Session started', { fsSnapshotId: 'snap-start' }),
+      moment('m-commit-1', 78, 'Orchestration commit', {
+        description: 'Commit 3f9a2c1: OAuth2 client scaffolding',
+      }),
+      moment('m-question', 64, 'Orchestration agent_question', {
+        description: 'Which token store should refresh tokens use?',
+      }),
+      moment('m-resumed', 52, 'Orchestration session_resumed'),
+      moment('m-before-refresh', 41, 'Before the refresh-token rewrite', {
+        fsSnapshotId: 'snap-41',
+      }),
+      moment('m-compaction', 30, 'Orchestration compaction'),
+      moment('m-sub-agent', 22, 'Orchestration sub_agent_started', {
+        description: 'security reviewer',
+      }),
+      moment('m-commit-2', 12, 'Orchestration commit', {
+        description: 'Commit 9b07d4e: refresh tokens with rotation',
+      }),
+      moment('m-tests', 5, 'Tests pass', { fsSnapshotId: 'snap-5' }),
+    ],
+    fsSnapshots: [],
+  };
+}
+
+/** The OAuth2 task's plan: two of five milestones done, the third under way. */
+export const oauth2Milestones: MilestoneProgressResponse = {
+  taskId: 'task-oauth2',
+  pendingFeedback: [],
+  files: [
+    {
+      path: 'specs/OAuth2.milestones.org',
+      title: 'OAuth2 authentication',
+      status: 'in_progress',
+      currentMilestone: 'M2',
+      milestones: [
+        {
+          id: 'M0',
+          title: 'Environment setup',
+          status: 'completed',
+          deliverables: { done: 3, total: 3 },
+          verifications: { passing: 2, failing: 0, pending: 0 },
+        },
+        {
+          id: 'M1',
+          title: 'OAuth2 client and token exchange',
+          status: 'completed',
+          deliverables: { done: 4, total: 4 },
+          verifications: { passing: 5, failing: 0, pending: 0 },
+        },
+        {
+          id: 'M2',
+          title: 'Refresh tokens with rotation',
+          status: 'in_progress',
+          deliverables: { done: 2, total: 5 },
+          verifications: { passing: 3, failing: 1, pending: 2 },
+        },
+        {
+          id: 'M3',
+          title: 'Session revocation',
+          status: 'planned',
+          deliverables: { done: 0, total: 3 },
+          verifications: { passing: 0, failing: 0, pending: 3 },
+        },
+        {
+          id: 'M4',
+          title: 'Security review',
+          status: 'planned',
+          deliverables: { done: 0, total: 2 },
+          verifications: { passing: 0, failing: 0, pending: 1 },
+        },
+      ],
+      summary: {
+        totalMilestones: 5,
+        completedMilestones: 2,
+        progressPercent: 40,
+        currentMilestoneTitle: 'Refresh tokens with rotation',
+      },
+    },
+  ],
+};
+
+const terminalTranscript = [
+  '$ claude --continue',
+  '╭─ Claude Code ─────────────────────────────────╮',
+  '│ Implement OAuth2 authentication               │',
+  '╰───────────────────────────────────────────────╯',
+  '> Running the auth tests',
+  '$ npx vitest run tests/auth.test.ts',
+  ' ✓ tests/auth.test.ts (12 tests) 412ms',
+  '',
+  ' Test Files  1 passed (1)',
+  '      Tests  12 passed (12)',
+];
+
+export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   mode: 'local',
   auth: false,
   billing: false,
@@ -134,6 +267,9 @@ export function defaultTaskDetailsFixture(
       ),
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
+    timeline: recentTimeline(sessionId),
+    milestones: oauth2Milestones,
+    terminalLines: terminalTranscript,
     ...overrides,
   };
 }
@@ -164,12 +300,26 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
       sources: [],
     }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
-    getSessionTimeline: async () => ({ sessionId, moments: [], durationSec: 0 }),
+    getSessionTimeline: async () =>
+      fixture.timeline ?? {
+        sessionId,
+        moments: [],
+        durationSec: 0,
+        currentTime: 0,
+        fsSnapshots: [],
+      },
+    // The Terminal view's .txt download replays the recording to now.
+    getTerminalAt: async () => ({
+      anchorByte: 0,
+      cols: 80,
+      rows: 24,
+      grid: fixture.terminalLines ?? [],
+    }),
     listSessionFsSnapshots: async () => ({
       snapshots: [],
       footprint: { snapshotCount: 0, totalNominalBytes: 0 },
     }),
-    getTaskMilestones: async () => ({ files: [] }),
+    getTaskMilestones: async () => fixture.milestones ?? { files: [] },
     listFeedback: async () => ({ items: [] }),
     listSessionFiles: async () => ({ items: [] }),
     diffSessionFile: async (_id: string, path: string) => ({

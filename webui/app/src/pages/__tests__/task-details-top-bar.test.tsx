@@ -1,0 +1,186 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The task details page's top bar, view switch and status bar after the
+ * redesign of 2026-11-18 (operator: "the header has gone overcrowded"), over
+ * the fake services, as the Storybook page story renders it:
+ *  - the breadcrumb has its workspace crumb, the copy-branch button and the
+ *    milestone progress that opens the progress viewer again (the April design,
+ *    `c09a6c019:webui/app/src/stories/Pages.stories.tsx`);
+ *  - the session's activity strip is the bar's bottom edge;
+ *  - the informational chips are in the status bar, the health chips only when
+ *    they have something to count;
+ *  - the Terminal view downloads the terminal's text, built in the browser.
+ */
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { Suspense } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { StorybookProviders } from '../../stories/MockProviders';
+import {
+  createMockTaskDetailsServices,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stories/pages/task-details-mock-services';
+import {
+  createTaskDetailsPageVM,
+  terminalTranscriptText,
+  type TaskDetailsPageVM,
+} from '../task-details/task-details-page-vm';
+import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`the page reached the network: ${String(input)}`);
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function renderPage(fixture: TaskDetailsFixture = defaultTaskDetailsFixture()) {
+  const navigated: string[] = [];
+  const services = createMockTaskDetailsServices(fixture, navigated);
+  const history = createMemoryHistory();
+  history.set({ value: `/tasks/${fixture.taskId}` });
+  let vm: TaskDetailsPageVM | undefined;
+  render(() => (
+    <StorybookProviders>
+      <MemoryRouter history={history}>
+        <Route
+          path="/tasks/:id"
+          component={() => {
+            vm = createTaskDetailsPageVM(services);
+            return (
+              <Suspense fallback={<p data-testid="loading">loading</p>}>
+                <TaskDetailsPageView vm={vm} />
+              </Suspense>
+            );
+          }}
+        />
+      </MemoryRouter>
+    </StorybookProviders>
+  ));
+  return { navigated, vm: () => vm! };
+}
+
+describe('the task details top bar', () => {
+  it('restores the workspace crumb, the copy-branch button and the milestone progress', async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const { navigated } = renderPage();
+    const header = await screen.findByTestId('task-details-header');
+
+    // The workspace crumb is the repository's name and leads home.
+    const workspace = await within(header).findByTestId('workspace-link');
+    expect(workspace.textContent).toContain('core');
+    fireEvent.click(workspace);
+    expect(navigated).toContain('/');
+
+    // The branch is copied.
+    fireEvent.click(within(header).getByTestId('copy-branch-button'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('feature/oauth2'));
+
+    // "2/5" opens the milestones and sessions.
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    expect(progress.textContent).toContain('2/5');
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('has the search, share and IDE icons and the activity strip as its bottom edge', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const controls = within(header).getByTestId('task-details-header-controls');
+    expect(within(controls).getByTestId('semantic-search-toggle')).toBeTruthy();
+    await waitFor(() => expect(within(controls).getByTestId('share-button')).toBeTruthy());
+    expect(within(controls).getByTestId('open-ide-button').getAttribute('aria-label')).toBe(
+      'Open in IDE',
+    );
+    // The fixture's timeline draws the strip, with a marker per event.
+    const strip = await within(header).findByTestId('task-details-activity-strip');
+    await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+  });
+
+  it('without a plan or a branch, the breadcrumb has no progress and no copy button', async () => {
+    const base = defaultTaskDetailsFixture();
+    const { milestones: _plan, ...withoutPlan } = base;
+    renderPage({ ...withoutPlan, session: { ...base.session, vcs: {} } });
+    const header = await screen.findByTestId('task-details-header');
+    await within(header).findByTestId('session-breadcrumbs');
+    expect(within(header).queryByTestId('breadcrumb-progress')).toBeNull();
+    expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+  });
+});
+
+describe('the task details status bar', () => {
+  it('holds the informational chips and shows the health chips only when they count something', async () => {
+    renderPage();
+    const status = await screen.findByTestId('task-details-status-bar');
+    const header = screen.getByTestId('task-details-header');
+    await waitFor(() =>
+      expect(within(status).getByTestId('task-details-starting-point-summary')).toBeTruthy(),
+    );
+    expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
+    expect(within(status).getByTestId('priority-control')).toBeTruthy();
+    expect(within(status).getByTestId('open-ide-preference')).toBeTruthy();
+    // No halts and no snapshots in the fixture: neither chip.
+    expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
+    expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();
+  });
+});
+
+describe('the Terminal view download', () => {
+  it('downloads the terminal text built from the recording', async () => {
+    const blobs: Blob[] = [];
+    // jsdom has no object URLs; record the blob instead.
+    Object.assign(URL, {
+      createObjectURL: (blob: Blob) => {
+        blobs.push(blob);
+        return 'blob:mock';
+      },
+      revokeObjectURL: () => undefined,
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const { vm } = renderPage();
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBeNull();
+    expect(click).toHaveBeenCalled();
+    expect(blobs).toHaveLength(1);
+    // jsdom's Blob has no text(); read it the way a browser page could.
+    const text = await new Promise<string>(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(blobs[0]!);
+    });
+    expect(text).toContain('$ npx vitest run tests/auth.test.ts');
+    expect(text.endsWith('Tests  12 passed (12)\n')).toBe(true);
+  });
+
+  it('says so when the terminal recorded no text', async () => {
+    const { vm } = renderPage({ ...defaultTaskDetailsFixture(), terminalLines: [] });
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBe('The terminal recorded no text');
+  });
+
+  it('terminalTranscriptText trims trailing blanks and ends with one newline', () => {
+    expect(terminalTranscriptText(['a  ', 'b', '', '   '])).toBe('a\nb\n');
+    expect(terminalTranscriptText([])).toBe('\n');
+  });
+});

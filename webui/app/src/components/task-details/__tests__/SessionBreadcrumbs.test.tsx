@@ -98,7 +98,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const nav = screen.getByTestId('session-breadcrumbs');
       expect(nav.className).toContain('overflow-hidden');
       expect(dropdown.className).toContain('min-w-0');
-      expect(dropdown.className).toContain('max-w-[150px]');
+      expect(dropdown.className).toContain('sm:max-w-[22rem]');
       const label = dropdown.querySelector('span');
       expect(label?.className).toContain('flex-1');
       expect(label?.className).toContain('truncate');

@@ -86,6 +86,7 @@ import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
+import type { Milestone } from '../../viewmodel/milestone-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
@@ -445,8 +446,7 @@ export function createTaskDetailsPageVM(
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
-  const [exportingFormat, setExportingFormat] =
-    createSignal<ConversationExportDownloadFormat | null>(null);
+  const [exportingFormat, setExportingFormat] = createSignal<PageExportFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
@@ -1080,6 +1080,39 @@ export function createTaskDetailsPageVM(
 
   const milestoneProgress = createMemo(() => new MilestoneProgressVM(milestoneData.latest ?? null));
 
+  /**
+   * The breadcrumb's progress button ("2/5", the April design): the primary
+   * milestone file's completed and total milestones; null without a plan.
+   */
+  const breadcrumbProgress = createMemo(() => {
+    const file = milestoneProgress().files[0];
+    if (!file || file.summary.totalMilestones <= 0) return null;
+    return {
+      completed: file.summary.completedMilestones,
+      total: file.summary.totalMilestones,
+      percent: file.summary.progressPercent,
+      current: milestoneProgress().currentMilestoneLabel,
+    };
+  });
+
+  /** The plan as the progress viewer draws it (the API sends deliverable counts only). */
+  const progressMilestones = createMemo((): Milestone[] => {
+    const file = milestoneProgress().files[0];
+    if (!file) return [];
+    return file.milestones.map(milestone => ({
+      id: milestone.id,
+      title: milestone.title,
+      status: (['planned', 'in_progress', 'completed', 'blocked'].includes(milestone.status)
+        ? milestone.status
+        : 'planned') as Milestone['status'],
+      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => ({
+        text: `Deliverable ${index + 1} of ${milestone.deliverables.total}`,
+        done: index < milestone.deliverables.done,
+      })),
+    }));
+  });
+  const [showTaskProgress, setShowTaskProgress] = createSignal(false);
+
   // Fetch pending feedback from the REST API
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
     taskScopedId,
@@ -1125,6 +1158,18 @@ export function createTaskDetailsPageVM(
     const moment = typeof at === 'string' ? Number(at) : NaN;
     return Number.isFinite(moment) && moment > 0 ? moment : undefined;
   };
+
+  /**
+   * The strip's current-position marker: the moment the files show (a seek),
+   * else the `?at=` moment the activity timeline focuses.
+   */
+  const stripViewingMs = createMemo((): number | undefined => {
+    const seek = timelineSeek();
+    const moment = seek
+      ? sessionTimelineData.latest?.moments.find(candidate => candidate.id === seek.momentId)
+      : undefined;
+    return moment ? momentMs(moment) : timelineFocusMoment();
+  });
   const urlHistoryQuery = () => {
     const q = searchParams['q'];
     return typeof q === 'string' ? q : '';
@@ -1449,6 +1494,20 @@ export function createTaskDetailsPageVM(
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
+  /** The session's branch, for the breadcrumb's copy button (the April design). */
+  const branchName = createMemo(() => task()?.vcs?.branch ?? null);
+  const [branchCopied, setBranchCopied] = createSignal(false);
+  const copyBranchName = async () => {
+    const branch = branchName();
+    if (!branch || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(branch);
+      setBranchCopied(true);
+      setTimeout(() => setBranchCopied(false), 1500);
+    } catch {
+      // The clipboard refused (no permission): nothing to undo.
+    }
+  };
   const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
@@ -2003,6 +2062,32 @@ export function createTaskDetailsPageVM(
     window.setTimeout(() => URL.revokeObjectURL(url), 100);
   };
 
+  /**
+   * The Terminal view's download: the terminal's text as plain text, built in
+   * the browser from the recording replayed to now (`getTerminalAt`, whose grid
+   * is the scrollback then the screen). There is no server-side text export.
+   */
+  const handleTerminalTextExport = async () => {
+    const sessionId = focusedSessionId();
+    if (!sessionId || exportingFormat() != null) return;
+    setExportingFormat('txt');
+    setExportError(null);
+    try {
+      const moment = await services.api.getTerminalAt(sessionId, Date.now());
+      const lines = moment.grid ?? [];
+      if (lines.length === 0) throw new Error('The terminal recorded no text');
+      const text = terminalTranscriptText(lines);
+      triggerConversationDownload(
+        new Blob([text], { type: 'text/plain; charset=utf-8' }),
+        `session-${sessionId.replace(/[^A-Za-z0-9._-]+/g, '_')}-terminal.txt`,
+      );
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Export failed');
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
   const handleConversationExport = async (format: ConversationExportDownloadFormat) => {
     const sessionId = focusedSessionId();
     if (!sessionId || exportingFormat() != null) return;
@@ -2475,7 +2560,26 @@ export function createTaskDetailsPageVM(
     upgradeState,
     workspaceName,
     workspacePath,
+    branchName,
+    branchCopied,
+    copyBranchName,
+    breadcrumbProgress,
+    progressMilestones,
+    showTaskProgress,
+    setShowTaskProgress,
+    handleTerminalTextExport,
+    stripViewingMs,
   };
+}
+
+/** What the page downloads: a conversation export, or the terminal's text. */
+export type PageExportFormat = ConversationExportDownloadFormat | 'txt';
+
+/** The terminal's lines as a text file: trailing blanks trimmed, one newline at the end. */
+export function terminalTranscriptText(lines: readonly string[]): string {
+  const trimmed = lines.map(line => line.replace(/\s+$/, ''));
+  while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop();
+  return `${trimmed.join('\n')}\n`;
 }
 
 export type TaskDetailsPageVM = ReturnType<typeof createTaskDetailsPageVM>;
