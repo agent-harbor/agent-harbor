@@ -83,6 +83,7 @@ export function createHomePageVM(
   // the changes sidebar its files column.
   const [treeVisible, setTreeVisible] = createSignal(true);
   const [changesVisible, setChangesVisible] = createSignal(true);
+  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
   const layout = () =>
     new TaskDetailsLayoutVM({
       initialTaskListVisible: treeVisible(),
@@ -347,8 +348,17 @@ export function createHomePageVM(
       setSendToModel(options.sendToModel ?? '');
     },
 
-    /** The dashboard, told where to return to (WHOME-AREQ3). */
-    openFullScreen: () => {
+    /**
+     * The sidebar shown at the full width (WHOME-AREQ3, the operator's design
+     * of 2026-11-18): widening a sidebar reflows it into cards.
+     */
+    fullWidth,
+    setFullWidth,
+    /** The tree's full-screen button: widen the tree, or narrow it back. */
+    openFullScreen: () => setFullWidth(e => (e === 'left' ? null : 'left')),
+    toggleChangesFullScreen: () => setFullWidth(e => (e === 'right' ? null : 'right')),
+    /** The existing dashboard page (`/dashboard`), told where to return to. */
+    openDashboard: () => {
       const id = params.conversationId();
       services.navigate(DASHBOARD_PATH, { fullScreenFrom: id ? conversationPath(id) : HOME_PATH });
     },

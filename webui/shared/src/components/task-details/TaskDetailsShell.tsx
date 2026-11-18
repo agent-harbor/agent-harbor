@@ -10,7 +10,7 @@
  * sources for the task list, activity timeline, and file diff panels.
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
 
@@ -27,6 +27,18 @@ export interface TaskDetailsShellProps {
    * page's tree) keeps it on narrow windows too.
    */
   taskListAlwaysVisible?: boolean;
+  /**
+   * Resizable sidebars (the operator's design, 2026-11-18): drag handles
+   * between the columns, and either sidebar can be widened to the full
+   * width, with a fast animation; each sidebar is a CSS container, so its
+   * content reflows into columns of cards as it grows. Absent: the fixed
+   * widths above.
+   */
+  resizable?: boolean;
+  /** The sidebar shown at the full width, when one is (`resizable` only). */
+  expanded?: 'left' | 'right' | null;
+  /** Called when a handle's double-click or Escape changes `expanded`. */
+  onExpandedChange?: (side: 'left' | 'right' | null) => void;
 }
 
 export interface TaskDetailsSidebarToggleButtonProps {
@@ -68,6 +80,155 @@ export function TaskDetailsSidebarToggleButton(
 }
 
 export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
+  return (
+    <Show when={props.resizable} fallback={<FixedShell {...props} />}>
+      <ResizableShell {...props} />
+    </Show>
+  );
+}
+
+const MIN_SIDEBAR = 220;
+const MIN_CENTER = 360;
+
+/** A drag handle between two columns; double-click widens its sidebar to the full width. */
+function ResizeHandle(props: {
+  side: 'left' | 'right';
+  onDrag: (dx: number) => void;
+  onDragEnd: () => void;
+  onToggleFull: () => void;
+}): JSX.Element {
+  const start = (e: PointerEvent) => {
+    e.preventDefault();
+    let last = e.clientX;
+    const move = (ev: PointerEvent) => {
+      props.onDrag(ev.clientX - last);
+      last = ev.clientX;
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      props.onDragEnd();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={props.side === 'left' ? 'Resize the left sidebar' : 'Resize the right sidebar'}
+      title="Drag to resize; double-click for full width"
+      class="group relative w-1 flex-none cursor-col-resize bg-bdr-subtle/40 transition-colors hover:bg-brand/50"
+      data-testid={`task-details-${props.side}-resize-handle`}
+      onPointerDown={start}
+      onDblClick={() => props.onToggleFull()}
+    />
+  );
+}
+
+function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
+  let root: HTMLDivElement | undefined;
+  const [left, setLeft] = createSignal(288);
+  const [right, setRight] = createSignal(384);
+  const [dragging, setDragging] = createSignal(false);
+  const width = () => root?.clientWidth ?? 1440;
+  const clamp = (w: number, other: number) =>
+    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
+  const otherWidth = (side: 'left' | 'right') =>
+    side === 'left'
+      ? props.layout.isFilesVisible
+        ? right()
+        : 0
+      : props.layout.isTaskListVisible
+        ? left()
+        : 0;
+  const toggleFull = (side: 'left' | 'right') =>
+    props.onExpandedChange?.(props.expanded === side ? null : side);
+  // Dragging a sidebar past the centre's minimum widens it to the full width.
+  const drag = (side: 'left' | 'right', dx: number) => {
+    setDragging(true);
+    if (props.expanded) return;
+    const raw = side === 'left' ? left() + dx : right() - dx;
+    if (raw > width() - otherWidth(side) - MIN_CENTER + 80) {
+      props.onExpandedChange?.(side);
+      return;
+    }
+    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+  };
+  onMount(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && props.expanded && !e.defaultPrevented) {
+        e.preventDefault();
+        props.onExpandedChange?.(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+  const sideStyle = (side: 'left' | 'right') => {
+    const full = props.expanded === side;
+    const hidden = props.expanded !== null && props.expanded !== undefined && !full;
+    return {
+      width: full ? '100%' : hidden ? '0px' : `${side === 'left' ? left() : right()}px`,
+      transition: dragging() ? 'none' : 'width 160ms ease-out',
+    };
+  };
+  const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
+  return (
+    <div
+      ref={root}
+      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      data-testid={props.testId ?? 'task-details-shell'}
+      data-expanded={props.expanded ?? undefined}
+    >
+      <Show when={props.layout.isTaskListVisible}>
+        <aside
+          class="@container flex flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay"
+          style={sideStyle('left')}
+          data-testid="task-details-task-list-panel"
+        >
+          {props.taskList}
+        </aside>
+        <Show when={!props.expanded}>
+          <ResizeHandle
+            side="left"
+            onDrag={dx => drag('left', dx)}
+            onDragEnd={() => setDragging(false)}
+            onToggleFull={() => toggleFull('left')}
+          />
+        </Show>
+      </Show>
+
+      <section
+        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay"
+        classList={{ hidden: centerHidden() }}
+        data-testid="task-details-activity-panel"
+      >
+        {props.center}
+      </section>
+
+      <Show when={props.layout.isFilesVisible}>
+        <Show when={!props.expanded}>
+          <ResizeHandle
+            side="right"
+            onDrag={dx => drag('right', dx)}
+            onDragEnd={() => setDragging(false)}
+            onToggleFull={() => toggleFull('right')}
+          />
+        </Show>
+        <aside
+          class="@container flex min-w-0 flex-none flex-col overflow-hidden bg-surface-page"
+          style={sideStyle('right')}
+          data-testid="task-details-files-panel"
+        >
+          {props.files}
+        </aside>
+      </Show>
+    </div>
+  );
+}
+
+function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}

@@ -144,6 +144,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         layout={vm.layout()}
         testId="home-page"
         taskListAlwaysVisible
+        resizable
+        expanded={vm.fullWidth()}
+        onExpandedChange={vm.setFullWidth}
         taskList={
           <HomeTree
             tree={vm.tree()}
@@ -225,6 +228,30 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 active={vm.layout().isFilesVisible}
                 onClick={() => vm.toggleChanges()}
               />
+              <button
+                type="button"
+                class="rounded p-1.5 text-muted transition-colors hover:text-primary"
+                title="Changes at the full width"
+                aria-label="Changes at the full width"
+                aria-pressed={vm.fullWidth() === 'right'}
+                data-testid="home-changes-fullscreen"
+                onClick={() => vm.toggleChangesFullScreen()}
+              >
+                <svg
+                  class="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
+                  />
+                </svg>
+              </button>
             </header>
 
             <Show when={vm.deploymentNote}>

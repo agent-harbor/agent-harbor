@@ -164,10 +164,29 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
   });
 
-  it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
-    const { navigate } = setup();
-    fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
+  it('widens the tree to the full width from its full-screen button, and back (WHOME-AREQ3)', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(screen.getByTestId('home-sidebar-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('widens the changes sidebar from its header button', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('has resize handles between the columns', async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-left-resize-handle')).toBeTruthy();
+    expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {

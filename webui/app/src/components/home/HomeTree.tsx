@@ -211,7 +211,11 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   return (
-    <div data-node="initiative" data-id={props.node.id} class="px-1">
+    <div
+      data-node="initiative"
+      data-id={props.node.id}
+      class="px-1 @3xl:rounded-lg @3xl:border @3xl:border-bdr-subtle @3xl:bg-surface-card @3xl:p-1.5"
+    >
       <ProgressRow
         percent={percent(completed(), total())}
         title={`${props.node.title}: ${completed()}/${total()} milestones`}
@@ -341,7 +345,7 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
           >
             <p class="px-3 pt-1 text-[11px] text-muted">No conversations yet.</p>
           </Show>
-          <div class="px-1">
+          <div class="px-1 @3xl:grid @3xl:grid-cols-2 @3xl:gap-1 @3xl:px-3 @6xl:grid-cols-3">
             <For each={props.tree.conversations.active}>
               {c => (
                 <ConversationRow
@@ -376,15 +380,17 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
               </Show>
             }
           >
-            <For
-              each={
-                props.allInitiatives
-                  ? props.tree.initiatives
-                  : props.tree.initiatives.slice(0, props.initiativesShown)
-              }
-            >
-              {i => <InitiativeRow node={i} tree={props} />}
-            </For>
+            <div class="@3xl:grid @3xl:grid-cols-2 @3xl:gap-2 @3xl:px-3 @6xl:grid-cols-3">
+              <For
+                each={
+                  props.allInitiatives
+                    ? props.tree.initiatives
+                    : props.tree.initiatives.slice(0, props.initiativesShown)
+                }
+              >
+                {i => <InitiativeRow node={i} tree={props} />}
+              </For>
+            </div>
             <Show when={props.tree.initiatives.length > props.initiativesShown}>
               <button
                 type="button"
