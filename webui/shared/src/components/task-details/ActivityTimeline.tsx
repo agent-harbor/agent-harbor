@@ -144,6 +144,8 @@ export interface ActivityTimelineProps {
   virtualScrollThreshold?: number;
   /** Focus the first card at or after this moment (Unix ms); see the view's prop. */
   focusTimestampMs?: number;
+  /** An event that leads the timeline (the view's `leading`). */
+  leading?: JSX.Element;
 }
 
 /**
@@ -202,6 +204,13 @@ export interface ActivityTimelineViewProps {
   focusTimestampMs?: number;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
+  /**
+   * An event that leads the timeline, before the session's own events: the
+   * task page's starting point (STARTED), which no session event carries.
+   * Read once, when the timeline is created: the element keeps itself up to
+   * date, and a re-read on every hero tick would rebuild it (and close it).
+   */
+  leading?: JSX.Element;
 }
 
 // =============================================================================
@@ -604,6 +613,8 @@ function renderCardContent(
  * https://www.w3.org/WAI/ARIA/apg/patterns/feed/
  */
 export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Element {
+  // Read once (see the prop): component bodies are untracked.
+  const leading = props.leading;
   const [answerVersion, setAnswerVersion] = createSignal(0);
   const handleAnswerQuestion = async (request: string, answer: AgentQuestionAnswer) => {
     const timeline = props.timeline;
@@ -927,6 +938,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         onKeyDown={handleKeyDown}
         data-testid="activity-timeline-scroll-container"
       >
+        {leading}
         {/* Empty state */}
         <Show when={isTimelineEmpty() && !props.isLoading}>
           <div
@@ -1478,6 +1490,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
           sessionId={props.sessionId}
+          leading={props.leading}
           timeline={timeline()}
           // A stopped or interrupted (dormant) session's question stays
           // answerable: answering resumes it (Agent-Question-Automation,

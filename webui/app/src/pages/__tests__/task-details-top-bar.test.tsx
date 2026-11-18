@@ -244,6 +244,88 @@ describe("the task page's left sidebar at the full width", () => {
   });
 });
 
+/** The fake API, counting calls of the named methods before they answer. */
+function countReads(
+  api: TaskDetailsServices['api'],
+  counters: Record<string, () => void>,
+): TaskDetailsServices['api'] {
+  return new Proxy(api, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      const count = typeof property === 'string' ? counters[property] : undefined;
+      if (!count || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        count();
+        return (value as (...a: unknown[]) => unknown)(...args);
+      };
+    },
+  });
+}
+
+describe('the starting point (the operator, 2026-11-18: "The starting point is a timeline event")', () => {
+  it('is the first event of the activity timeline, with its build and image, read once', async () => {
+    let maintenanceReads = 0;
+    let imageGcReads = 0;
+    renderPage(defaultTaskDetailsFixture(), services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => maintenanceReads++,
+        getStartingPointImageGcStatus: () => imageGcReads++,
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    const feed = screen.getByTestId('activity-timeline-scroll-container');
+    // At the top: before every session event.
+    expect(
+      feed.querySelector('[data-testid="activity-card"]')?.getAttribute('data-card-type'),
+    ).toBe('started');
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    await waitFor(() =>
+      expect(within(event).getByTestId('starting-point-headline').textContent).toContain(
+        'build oauth2-build built',
+      ),
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).toContain('image');
+    // The fixture's cleanup has an unfinished intent: raised as pending.
+    expect(
+      within(event).getByTestId('starting-point-alert-image-cleanup').getAttribute('data-tone'),
+    ).toBe('pending');
+    // The build is healthy: not raised.
+    expect(within(event).queryByTestId('starting-point-alert-build')).toBeNull();
+    // The details the old chips' tooltips carried, behind the expand control.
+    fireEvent.click(within(event).getByTestId('card-expand-button'));
+    expect(within(event).getByTestId('starting-point-details').textContent).toContain(
+      'sha256:oauth2-layer4-selected',
+    );
+    // Read once for the session, not polled.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(maintenanceReads).toBe(1);
+    expect(imageGcReads).toBe(1);
+  });
+
+  it('is absent, and nothing is read, for a session that did not start from one', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    const {
+      baseSnapshot: _base,
+      startingPointSelection: _selection,
+      startingPointFallbackReason: _fallback,
+      ...plain
+    } = fixture.session;
+    let reads = 0;
+    renderPage({ ...fixture, session: plain as typeof fixture.session }, services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => reads++,
+        getStartingPointImageGcStatus: () => reads++,
+      });
+    });
+    await screen.findByTestId('activity-timeline-scroll-container');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('starting-point-event')).toBeNull();
+    expect(reads).toBe(0);
+  });
+});
+
 describe('the task details status bar', () => {
   it('is one line without the agent, priority, starting-point and editor chips; health only when counted', async () => {
     renderPage();
@@ -251,7 +333,7 @@ describe('the task details status bar', () => {
     const header = screen.getByTestId('task-details-header');
     await within(status).findByTestId('inbox-item-strip');
     // The agent is the chat's avatars, the priority the breadcrumb's light, the
-    // editor the IDE icon's caret; the starting point is not shown at all.
+    // editor the IDE icon's caret; the starting point is the timeline's first event.
     for (const id of [
       'task-details-agent-badge',
       'priority-control',

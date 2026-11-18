@@ -21,6 +21,7 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
@@ -331,6 +332,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesGrouped,
     contextFilesTotalCount,
     contextReconstructionHint,
+    startingPointEvent,
     domainApprovals,
     exportError,
     exportingFormat,
@@ -1097,6 +1099,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           sessionStatus={focusedSessionStatus()!}
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                          leading={
+                            <Present when={startingPointEvent()}>
+                              {event => <StartingPointCard event={event()} />}
+                            </Present>
+                          }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
