@@ -125,12 +125,12 @@ describe('the workspace tree reads', () => {
 });
 
 describe('the left sidebar', () => {
-  it('has New conversation, the history search and the groups, and no header row', async () => {
+  it('has New Conversation, the history search and the groups, and no header row', async () => {
     const { sidebar, loaded } = setup();
     await loaded();
     expect(
       [...sidebar.querySelectorAll('[data-group]')].map(g => g.getAttribute('data-group')),
-    ).toEqual(['conversations', 'initiatives', 'other-sessions', 'history']);
+    ).toEqual(['conversations', 'initiatives', 'history']);
     expect(sidebar.querySelector('input')).toBeTruthy();
     // Maximizing is the top bar's toggle's double click (operator, 2026-11-18).
     expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
@@ -190,6 +190,49 @@ describe('the left sidebar', () => {
 
     fireEvent.click(pill);
     expect(row('sess-fm-mgr')).toBeNull();
+  });
+
+  it('groups every live session under its branch: Active branches, no Other sessions', async () => {
+    const { sidebar, row, loaded } = setup();
+    await loaded();
+    const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
+    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(sidebar.textContent).not.toContain('Other sessions');
+    expect(sidebar.textContent).not.toContain('Initiatives');
+    const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
+    // Waiting on the operator first, then the most recently active.
+    expect(
+      rows.map(r => [
+        r.getAttribute('data-kind'),
+        r.querySelector('[data-row-title]')!.textContent,
+      ]),
+    ).toEqual([
+      ['plan', 'Manager UX'],
+      ['branch', 'oauth2-refresh'],
+      ['branch', 'hub-https'],
+      ['workdir', '~/ah (no branch)'],
+      ['plan', 'Self-hosted fleet'],
+    ]);
+    // A plan's row: its title, then its branch, muted and monospace.
+    const branch = row('initiative:Manager UX', 'initiative')!.querySelector(
+      '[data-testid="branch-name"]',
+    )!;
+    expect(branch.textContent).toBe('agents');
+    expect(branch.className).toContain('font-mono');
+    expect(branch.className).toContain('text-muted');
+    // The session on the plan's branch is in the plan's row, not a row of its own.
+    expect(
+      group.querySelector(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-id="sess-typeahead"]',
+      ),
+    ).toBeTruthy();
+    // A plan-less branch has no pie unless a session reports progress.
+    expect(
+      row('branch:agent-harbor:hub-https', 'initiative')!.querySelector(
+        '[data-testid="initiative-progress-dot"]',
+      ),
+    ).toBeNull();
+    expect(row('sess-ah-claude')).toBeTruthy();
   });
 
   it('shows no pill for one active session (the session itself shows) or none', async () => {

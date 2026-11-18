@@ -11,7 +11,7 @@
  *
  * The widths show the progressive reflow (the operator's design, 2026-11-18):
  * rows at 320 px; the dashboard's session cards (and the same card frame for
- * conversations, initiatives and history) in two columns at 640, three at 960
+ * conversations, branches and history) in two columns at 640, three at 960
  * and four at 1280. `InPage` and `FullScreen` put it in the pages' resizable
  * shell under a top bar with the sidebar toggle: drag its edge, double-click the
  * edge, or double-click the toggle (or Shift+Enter on it) to maximize it in
@@ -71,7 +71,7 @@ function sidebar(
             left={
               <TaskDetailsSidebarToggleButton
                 side="left"
-                label="Toggle the conversations and initiatives tree"
+                label="Toggle the conversations and branches sidebar"
                 active={visible()}
                 onClick={() => setVisible(v => !v)}
                 maximized={expanded() === 'left'}
@@ -115,7 +115,7 @@ export const Default: Story = {
 
 /**
  * As the task page shows it, on a session nested in a campaign: the campaign
- * and its initiative show they hold it until its count pill opens the tree.
+ * and its branch show they hold it until its count pill opens the tree.
  */
 export const NestedSessionSelected: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-ux-ledger-explore' }),

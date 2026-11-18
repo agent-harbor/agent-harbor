@@ -5,8 +5,8 @@
  * The left sidebar's ViewModel (specs/WebUI-PRD.md, WHOME-AREQ2/3): ONE
  * sidebar, which the home page and the task page both render (operator,
  * 2026-11-18: "There is only one sidebar, both pages should get the same").
- * It reads the workspace tree (conversations, initiatives with their
- * campaigns, other sessions, history) and polls it while its page is on
+ * It reads the workspace tree (conversations, the active branches with their
+ * plans and sessions, history) and polls it while its page is on
  * screen, keeps which rows show their nested sessions, the History group's
  * search, and the progress popup. The only per-page input is what is selected:
  * the open conversation on the home page, the current session on the task page.
@@ -281,11 +281,7 @@ export function createWorkspaceSidebarVM(
   /** Every session the tree holds, so the history list does not repeat one. */
   const treeSessionIds = createMemo(() => {
     const t = tree();
-    const forests = [
-      ...t.initiatives.flatMap(initiativeSessions),
-      ...t.otherSessions,
-      ...t.history,
-    ];
+    const forests = [...t.initiatives.flatMap(initiativeSessions), ...t.history];
     return new Set(flattenSessions(forests).map(entry => entry.node.id));
   });
 

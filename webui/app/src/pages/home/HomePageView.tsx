@@ -159,7 +159,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and initiatives tree"
+              label="Toggle the conversations and branches sidebar"
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
               maximized={vm.fullWidth() === 'left'}

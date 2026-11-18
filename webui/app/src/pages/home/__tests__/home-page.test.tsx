@@ -102,7 +102,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
           title: `Plan ${n}`,
           repo: 'agent-harbor',
           planPath: `milestones/p${n}.milestones.org`,
-          branch: 'agents',
+          // Each on its own branch: plans on one branch share one row.
+          branch: `plan-${n}`,
           state: 'running',
           milestonesCompleted: n,
           milestonesTotal: 20,
@@ -116,11 +117,19 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
     // A lone plan is one row: its title once, its progress as the row's pie dot.
-    const first = tree.querySelector('[data-node="initiative"]')!;
+    const first = tree.querySelector(
+      '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
+    )!;
     expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
     expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
+    // Its branch is the second, muted line.
+    expect(first.querySelector('[data-testid="branch-name"]')!.textContent).toBe('plan-0');
+    expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
+      'Show all 24 active branches',
+    );
     fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
-    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+    // The 20 plans, and the fixture's plan-less branches (its sessions on `agents` among them) and directory.
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(24);
   });
 
   it("renders sessions as rows with the task page's TaskListItem spacing", async () => {

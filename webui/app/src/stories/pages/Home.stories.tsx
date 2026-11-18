@@ -7,7 +7,7 @@
  * render (WTA-AREQ3/4), with navigation kept inside the story. One story per
  * state the operator reviews: a new and an open conversation, loading,
  * empty, a server error, a missing conversation, the mock banner, the
- * deployment note, a real workspace's number of initiatives, and the changes
+ * deployment note, a real workspace's number of active branches, and the changes
  * sidebar's placeholder. Every story injects the changes stand-in
  * (`changes-mock.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
  * workspace switcher, as the /home demo shows them.
@@ -117,7 +117,7 @@ function manyInitiatives(n: number): Initiative[] {
           title: `Plan ${i + 1}`,
           repo: 'agent-harbor',
           planPath: `milestones/plan-${i}.milestones.org`,
-          branch: 'agents',
+          branch: `plan-${i}`,
           state: 'running',
           milestonesCompleted: i % total,
           milestonesTotal: total,
@@ -154,7 +154,7 @@ export const Loading: Story = {
     }),
 };
 
-/** A new workspace: no conversations, initiatives or sessions. */
+/** A new workspace: no conversations, branches or sessions. */
 export const Empty: Story = {
   render: () =>
     page({
@@ -188,8 +188,11 @@ export const DeploymentNote: Story = {
     }),
 };
 
-/** A real workspace's number of initiatives (286 on the demo daemon): 12 show, then "Show all". */
-export const ManyInitiatives: Story = {
+/**
+ * A real workspace's number of plans (286 on the demo daemon), each on its own
+ * branch: 12 active branches show, then "Show all".
+ */
+export const ManyBranches: Story = {
   render: () => page({ api: { listInitiatives: async () => manyInitiatives(286) } }),
 };
 

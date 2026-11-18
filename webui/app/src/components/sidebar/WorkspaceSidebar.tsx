@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar (specs/WebUI-PRD.md, WHOME-AREQ2/3), the same on the home
- * page and the task page: New conversation and the history search, then Manager conversations,
- * initiatives with their campaigns, other sessions and History. Every row has
+ * page and the task page: New Conversation and the history search, then Manager
+ * conversations, Active branches (every live session under its workspace
+ * branch, with the branch's plans and their campaigns) and History. Every row has
  * the task list's spacing and size (`TaskListItem`: `px-3 py-2 rounded-lg`,
  * `text-xs`, session prompts in `font-mono`). A progress pie is a button that
  * opens the progress popup; a row with more than one active session under it
@@ -14,7 +15,7 @@
  * top bar's sidebar toggle, which widens it in place and never changes the URL) reflows it progressively, the operator's
  * design of 2026-11-18: from about 640 px (600) the rows become the dashboard's
  * own cards (`LiveSessionCard`, the dashboard `SessionCard`'s body, for
- * sessions; the same card frame for conversations, initiatives and history
+ * sessions; the same card frame for conversations, branches and history
  * entries) in two columns, three from about 960 px (900) and four from about
  * 1280 px (1200): container queries on the sidebar, which is a CSS container.
  * The breakpoints sit a little below the round widths so that a 640 px column
@@ -41,7 +42,7 @@ import type {
 } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
-import { activeSessions, forestHas, initiativeSessions } from './workspace-tree';
+import { activeSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
 
 /** The colour a campaign's or an initiative's state gives its pie. */
 const STATE_TONE: Record<string, ProgressDotTone> = {
@@ -542,61 +543,140 @@ function CampaignRow(props: {
   );
 }
 
+/**
+ * One row of Active branches (`InitiativeNode`): a branch with its plans (the
+ * plans' title, the branch name as a muted second line, a pie per campaign),
+ * a branch with sessions and no plan (titled by its name, a pie only when a
+ * session reports progress), or the sessions of a working directory with no
+ * known branch. Its live sessions no campaign names nest under it, with the
+ * count pill, as a campaign's do.
+ */
 function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }) {
   const vm = props.vm;
+  const kind = () => props.node.kind ?? 'plan';
+  const sessions = () => props.node.sessions ?? [];
+  const sessionsKey = () => `${props.node.id}/sessions`;
+  // A lone session shows itself (with its own pill for its sub-sessions);
+  // several are counted by the row's pill.
+  const lone = () => (sessions().length === 1 ? sessions()[0] : undefined);
+  const active = () => (lone() ? [] : activeSessions(sessions()));
+  const hasPlan = () => props.node.campaigns.length > 0;
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
+  // A plan-less branch draws a pie only when a session under it reports progress.
+  const sessionProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
-  const holds = () => forestHas(initiativeSessions(props.node), vm.selectedSessionId());
+  const holds = () =>
+    forestHas(initiativeSessions(props.node), vm.selectedSessionId()) &&
+    (hasPlan() || (!lone() && holdsHidden(vm, sessionsKey(), sessions())));
+  const pie = (p: { completed: number; total: number }) => (
+    <ProgressPie
+      tone={stateTone(state())}
+      completed={p.completed}
+      total={p.total}
+      label={`${props.node.title} (${state()})`}
+      testId="initiative-progress-dot"
+      onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
+    />
+  );
   return (
-    <div
-      class={vm.cards() ? `${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!` : ''}
-      data-block="initiative"
-      data-id={props.node.id}
-      data-testid={vm.cards() ? 'sidebar-card' : undefined}
-      data-card={vm.cards() ? 'initiative' : undefined}
-    >
-      <Row
-        node="initiative"
-        id={props.node.id}
-        title={props.node.title}
-        bold
-        holdsSelection={holds()}
-        attrs={{ 'data-state': props.node.state }}
-        leading={
-          <ProgressPie
-            tone={stateTone(state())}
-            completed={completed()}
-            total={total()}
-            label={`${props.node.title} (${state()})`}
-            testId="initiative-progress-dot"
-            onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
-          />
-        }
-        trailing={
-          <>
-            <Show when={props.node.undeliveredAreqs > 0}>
-              <span
-                class="flex-none text-[9px] text-muted"
-                title="Approved AREQs of this initiative not shipped yet"
-                data-testid="initiative-undelivered"
-              >
-                {props.node.undeliveredAreqs} undelivered
-              </span>
+    <>
+      <div
+        class={vm.cards() ? `${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!` : ''}
+        data-block="initiative"
+        data-kind={kind()}
+        data-id={props.node.id}
+        data-testid={vm.cards() ? 'sidebar-card' : undefined}
+        data-card={vm.cards() ? 'initiative' : undefined}
+      >
+        <Row
+          node="initiative"
+          id={props.node.id}
+          title={props.node.title}
+          bold={kind() !== 'workdir'}
+          mono={kind() === 'branch'}
+          class={kind() === 'workdir' ? '[&_[data-row-title]]:text-muted' : ''}
+          holdsSelection={holds()}
+          attrs={{ 'data-state': props.node.state, 'data-kind': kind() }}
+          leading={
+            <Show
+              when={hasPlan()}
+              fallback={
+                <Show
+                  when={sessionProgress()}
+                  fallback={
+                    <span
+                      class="h-2.5 w-2.5 flex-none rounded-full border border-bdr"
+                      aria-hidden="true"
+                    />
+                  }
+                >
+                  {p => pie(p())}
+                </Show>
+              }
+            >
+              {pie({ completed: completed(), total: total() })}
             </Show>
-            <span class="flex-none font-mono text-[10px] text-muted">
-              {completed()}/{total()}
-            </span>
-            <Badge count={props.node.inbox} label="Sessions waiting on you" />
-          </>
-        }
-        onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
-      />
-      <For each={props.node.campaigns}>
-        {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
-      </For>
-    </div>
+          }
+          trailing={
+            <>
+              <Show when={props.node.undeliveredAreqs > 0}>
+                <span
+                  class="flex-none text-[9px] text-muted"
+                  title="Approved AREQs of this branch's plans not shipped yet"
+                  data-testid="initiative-undelivered"
+                >
+                  {props.node.undeliveredAreqs} undelivered
+                </span>
+              </Show>
+              <Show when={hasPlan()}>
+                <span class="flex-none font-mono text-[10px] text-muted">
+                  {completed()}/{total()}
+                </span>
+              </Show>
+              <Badge count={props.node.inbox} label="Sessions waiting on you" />
+              <Show when={active().length > 1}>
+                <ActiveCount
+                  count={active().length}
+                  open={vm.isExpanded(sessionsKey())}
+                  onToggle={() => vm.toggleExpanded(sessionsKey())}
+                />
+              </Show>
+            </>
+          }
+          second={
+            <Show when={kind() === 'plan' && props.node.branch}>
+              {branch => (
+                <div
+                  class="truncate pl-[1.125rem] font-mono text-[10px] text-muted"
+                  title={`Branch ${branch()}`}
+                  data-testid="branch-name"
+                >
+                  {branch()}
+                </div>
+              )}
+            </Show>
+          }
+          onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
+        />
+        <For each={props.node.campaigns}>
+          {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
+        </For>
+        <Show when={!vm.cards()}>
+          <Show
+            when={lone()}
+            fallback={<Nested expandKey={sessionsKey()} sessions={sessions()} depth={1} vm={vm} />}
+          >
+            {node => <SessionRow node={node()} depth={1} vm={vm} />}
+          </Show>
+        </Show>
+      </div>
+      {/* Widened, the branch's sessions are the dashboard's cards beside it. */}
+      <Show when={vm.cards()}>
+        <For each={sessions()}>{node => <SessionCardBlock node={node} vm={vm} />}</For>
+      </Show>
+    </>
   );
 }
 
@@ -783,7 +863,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
     <SessionCardServicesProvider services={vm.cardServices}>
       <nav
         ref={nav}
-        aria-label="Conversations, initiatives and sessions"
+        aria-label="Conversations, active branches and history"
         class="flex h-full min-h-0 flex-col"
         data-testid="left-sidebar"
         data-cards={vm.cards() ? '' : undefined}
@@ -814,7 +894,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 d="M12 4v16m8-8H4"
               />
             </svg>
-            New conversation
+            New Conversation
           </button>
           <HistorySearch
             value={vm.query()}
@@ -878,13 +958,13 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           </section>
 
           <section data-group="initiatives">
-            <GroupHeading title="Initiatives" />
+            <GroupHeading title="Active branches" />
             <Show
               when={vm.tree().initiatives.length > 0}
               fallback={
                 <Show
                   when={!vm.loaded()}
-                  fallback={<p class="px-4 text-[11px] text-muted">No active initiatives.</p>}
+                  fallback={<p class="px-4 text-[11px] text-muted">No active branches.</p>}
                 >
                   <LoadingRows />
                 </Show>
@@ -902,20 +982,11 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 >
                   {vm.allInitiatives()
                     ? 'Show fewer'
-                    : `Show all ${vm.tree().initiatives.length} initiatives`}
+                    : `Show all ${vm.tree().initiatives.length} active branches`}
                 </button>
               </Show>
             </Show>
           </section>
-
-          <Show when={vm.tree().otherSessions.length > 0}>
-            <section data-group="other-sessions">
-              <GroupHeading title="Other sessions" />
-              <div class={GRID}>
-                <For each={vm.tree().otherSessions}>{s => <TopSession node={s} vm={vm} />}</For>
-              </div>
-            </section>
-          </Show>
 
           <section data-group="history">
             <button

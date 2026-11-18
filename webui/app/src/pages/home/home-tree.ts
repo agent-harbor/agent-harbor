@@ -3,11 +3,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page's left tree (specs/WebUI-PRD.md, WHOME-AREQ2): Manager
- * conversations (active newest first, then settled), active initiatives with
- * one progress indicator per milestones campaign, each expandable to the
- * campaign's sessions and their sub-sessions, forks and observed sub-agents
- * (FM-AREQ20); then sessions in no initiative ("Other sessions") and finished
- * ones ("History"). Computed from records alone, with no LLM call (FM-AREQ11).
+ * conversations (active newest first, then settled); the active branches; and
+ * the finished sessions ("History"). Computed from records alone, with no LLM
+ * call (FM-AREQ11).
+ *
+ * Active branches (the operator, 2026-11-18): every live session goes under
+ * its workspace branch (its repository and `vcs.branch`). A branch that has
+ * plans (initiatives, whose campaigns carry `branch`) is ONE row: the plans'
+ * title, the branch name, one progress indicator per campaign, each
+ * expandable to the campaign's sessions and their sub-sessions, forks and
+ * observed sub-agents (FM-AREQ20), and the branch's other sessions. A branch
+ * with sessions and no plan is titled by its name. A session with no known
+ * branch goes under its working directory ("~/ah (no branch)"). Branches with
+ * a session waiting on the operator come first, then the most recently active.
  */
 
 import type { Session } from '@agent-harbor/rest-client';
@@ -51,6 +59,12 @@ export interface CampaignNode {
   sessions: SessionNode[];
 }
 
+/**
+ * One row of the Active branches group: a branch with its plans (an
+ * initiative, or the initiatives sharing the branch) and its live sessions; a
+ * branch with sessions and no plan; or the sessions of a working directory
+ * with no known branch. The name stays `InitiativeNode`, the REST type's.
+ */
 export interface InitiativeNode {
   id: string;
   title: string;
@@ -60,12 +74,23 @@ export interface InitiativeNode {
   campaigns: CampaignNode[];
   /** Sessions waiting on the operator anywhere under it. */
   inbox: number;
+  /**
+   * `plan`: a branch with plans (the default); `branch`: a branch with
+   * sessions and no plan; `workdir`: sessions with no known branch.
+   */
+  kind?: 'plan' | 'branch' | 'workdir';
+  /** The workspace branch, when known (the second, muted line of a plan's row). */
+  branch?: string;
+  /** The branch's live sessions no campaign names (absent: none). */
+  sessions?: SessionNode[];
+  /** The most recent activity of a session under it (ISO 8601; absent: none known). */
+  lastActivityAt?: string;
 }
 
 export interface HomeTree {
   conversations: { active: ConversationNode[]; settled: ConversationNode[] };
+  /** The Active branches group. */
   initiatives: InitiativeNode[];
-  otherSessions: SessionNode[];
   history: SessionNode[];
 }
 
@@ -106,6 +131,42 @@ function sumInbox(nodes: SessionNode[]): number {
   return nodes.reduce((n, s) => n + s.inbox + sumInbox(s.children), 0);
 }
 
+/** The latest `lastActivityAt` of a forest ('' when none is known). */
+function latestActivity(nodes: SessionNode[]): string {
+  return nodes.reduce((latest, s) => {
+    const own = s.lastActivityAt ?? '';
+    const below = latestActivity(s.children);
+    const best = own > below ? own : below;
+    return best > latest ? best : latest;
+  }, '');
+}
+
+/** A repository's name, whether a URL (`https://…/agent-harbor.git`) or a plan's `repo`. */
+export function repoName(repo: string | null | undefined): string {
+  if (!repo) return '';
+  const last = repo.replace(/\/+$/, '').split(/[/:]/).pop() ?? '';
+  return last.replace(/\.git$/, '');
+}
+
+/** A working directory as the sidebar names it: the home directory as `~`. */
+export function workdirLabel(dir: string | undefined): string {
+  if (!dir) return 'Unknown directory';
+  return dir.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, '~');
+}
+
+/** The branch an initiative's campaigns agree on (`null`: none, or they disagree). */
+function initiativeBranch(i: Initiative): { repo: string; branch: string } | null {
+  const branches = new Set(i.campaigns.map(c => c.branch ?? ''));
+  const repos = new Set(i.campaigns.map(c => repoName(c.repo)));
+  const [branch] = [...branches];
+  if (branches.size !== 1 || !branch) return null;
+  return { repo: repos.size === 1 ? [...repos][0]! : '', branch };
+}
+
+/** Whether a session's branch is a plan's: the same branch, and the same repository when both name one. */
+const sameBranch = (a: { repo: string; branch: string }, b: { repo: string; branch: string }) =>
+  a.branch === b.branch && (!a.repo || !b.repo || a.repo === b.repo);
+
 export function buildHomeTree(input: {
   conversations: ConversationSummary[];
   initiatives: Initiative[];
@@ -139,9 +200,9 @@ export function buildHomeTree(input: {
   // Each campaign takes the roots it names; a sub-session it names directly
   // stays under its parent, wherever that is.
   const claimed = new Set<string>();
-  const initiatives = input.initiatives
+  const plans = input.initiatives
     .filter(i => i.state !== 'completed')
-    .map<InitiativeNode>(i => {
+    .map(i => {
       const campaigns = i.campaigns.map<CampaignNode>(c => {
         const sessions = c.sessionIds
           .map(id => nodes.get(id))
@@ -159,25 +220,111 @@ export function buildHomeTree(input: {
           sessions,
         };
       });
-      return {
-        id: i.id,
-        title: i.title,
-        state: i.state,
-        undeliveredAreqs: i.undeliveredAreqs,
-        campaigns,
-        inbox: campaigns.reduce((n, c) => n + sumInbox(c.sessions), 0),
-      };
+      return { initiative: i, campaigns, where: initiativeBranch(i) };
     });
 
-  const unclaimed = roots.filter(r => !claimed.has(r.id));
+  // One row per branch: the initiatives sharing a branch are merged into one.
+  const rows: InitiativeNode[] = [];
+  const planRows: { where: { repo: string; branch: string }; node: InitiativeNode }[] = [];
+  for (const { initiative: i, campaigns, where } of plans) {
+    const shared = where ? planRows.find(r => sameBranch(r.where, where)) : undefined;
+    if (shared) {
+      const node = shared.node;
+      node.title = `${node.title} · ${i.title}`;
+      node.campaigns.push(...campaigns);
+      node.undeliveredAreqs += i.undeliveredAreqs;
+      if (i.state === 'running') node.state = 'running';
+      continue;
+    }
+    const node: InitiativeNode = {
+      id: i.id,
+      title: i.title,
+      state: i.state,
+      undeliveredAreqs: i.undeliveredAreqs,
+      campaigns,
+      inbox: 0,
+      kind: 'plan',
+      ...(where ? { branch: where.branch } : {}),
+    };
+    rows.push(node);
+    if (where) planRows.push({ where, node });
+  }
+
+  // The live sessions no campaign names go under their branch: a plan's row,
+  // else a row of their own per branch, else one per working directory.
+  const loose = new Map<string, InitiativeNode>();
+  const history: SessionNode[] = [];
+  for (const root of roots) {
+    if (claimed.has(root.id)) continue;
+    if (isFinished(root.status)) {
+      history.push(root);
+      continue;
+    }
+    const where = root.branch ? { repo: repoName(root.repo), branch: root.branch } : null;
+    const plan = where ? planRows.find(r => sameBranch(r.where, where))?.node : undefined;
+    if (plan) {
+      (plan.sessions ??= []).push(root);
+      continue;
+    }
+    const key = where ? `branch\0${where.repo}\0${where.branch}` : `dir\0${root.workdir ?? ''}`;
+    let row = loose.get(key);
+    if (!row) {
+      row = where
+        ? {
+            id: `branch:${where.repo ? `${where.repo}:` : ''}${where.branch}`,
+            title: where.branch,
+            state: 'running',
+            undeliveredAreqs: 0,
+            campaigns: [],
+            inbox: 0,
+            kind: 'branch',
+            branch: where.branch,
+            sessions: [],
+          }
+        : {
+            id: `workdir:${root.workdir ?? ''}`,
+            title: `${workdirLabel(root.workdir)} (no branch)`,
+            state: 'running',
+            undeliveredAreqs: 0,
+            campaigns: [],
+            inbox: 0,
+            kind: 'workdir',
+            sessions: [],
+          };
+      loose.set(key, row);
+    }
+    row.sessions!.push(root);
+  }
+  rows.push(...loose.values());
+
+  for (const row of rows) {
+    const forests = [...row.campaigns.map(c => c.sessions), row.sessions ?? []];
+    row.inbox = forests.reduce((n, f) => n + sumInbox(f), 0);
+    const latest = forests.reduce((l, f) => {
+      const a = latestActivity(f);
+      return a > l ? a : l;
+    }, '');
+    if (latest) row.lastActivityAt = latest;
+  }
+  // Waiting on the operator first, then the most recently active (stable:
+  // rows with no known activity keep the server's order).
+  const initiatives = rows
+    .map((row, index) => ({ row, index }))
+    .sort(
+      (a, b) =>
+        Number(b.row.inbox > 0) - Number(a.row.inbox > 0) ||
+        (b.row.lastActivityAt ?? '').localeCompare(a.row.lastActivityAt ?? '') ||
+        a.index - b.index,
+    )
+    .map(entry => entry.row);
+
   return {
     conversations: {
       active: conversations.filter(c => c.state === 'active').sort(byRecent),
       settled: conversations.filter(c => c.state === 'settled').sort(bySettled),
     },
     initiatives,
-    otherSessions: unclaimed.filter(s => !isFinished(s.status)),
-    history: unclaimed.filter(s => isFinished(s.status)),
+    history,
   };
 }
 
@@ -188,6 +335,10 @@ export function sessionToTreeSession(s: Session): TreeSession {
   const title = (s.prompt ?? '').split('\n')[0]!.trim() || fallback;
   const parent = s.parentSessionIds?.[0];
   const handle = sessionHandleDisplay(s);
+  const branch = s.vcs?.branch || undefined;
+  const repo = s.vcs?.repo_url || undefined;
+  const workdir = s.workspace?.mountPath || s.workspace?.host || undefined;
+  const lastActivityAt = s.updatedAt || s.createdAt || undefined;
   return {
     id: s.id,
     title,
@@ -196,6 +347,10 @@ export function sessionToTreeSession(s: Session): TreeSession {
     ...(s.agent?.type ? { agent: s.agent.type } : {}),
     ...(parent ? { parentId: parent } : {}),
     ...(handle ? { handle } : {}),
+    ...(branch ? { branch } : {}),
+    ...(repo ? { repo } : {}),
+    ...(workdir ? { workdir } : {}),
+    ...(lastActivityAt ? { lastActivityAt } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
     record: s,
   };
