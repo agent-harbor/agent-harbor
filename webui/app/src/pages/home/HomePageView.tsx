@@ -21,7 +21,7 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
-import { Markdown } from '../../components/markdown/Markdown';
+import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -31,37 +31,34 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   system: 'System',
 };
 
+/** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
 function Turn(props: { turn: TurnRecord }) {
-  const mine = () => props.turn.author === 'operator';
   return (
     <div
-      class={`flex ${mine() ? 'justify-end' : 'justify-start'}`}
       data-turn={props.turn.seq}
       data-role={props.turn.author}
       data-pending={props.turn.seq < 0 ? '' : undefined}
     >
-      <div
-        class={`max-w-[80%] rounded-lg border px-3 py-2 text-sm ${
-          mine()
-            ? 'border-brand/30 bg-brand/10 text-primary'
-            : 'border-bdr bg-surface-overlay text-primary'
-        }`}
-      >
-        <div class="mb-1 flex items-center gap-2 text-[10px] text-muted">
-          <span class="font-bold">{AUTHOR_LABEL[props.turn.author]}</span>
-          <span>{new Date(props.turn.at).toLocaleTimeString()}</span>
+      <ConversationTurnCard
+        speaker={AUTHOR_LABEL[props.turn.author]}
+        role={props.turn.author}
+        mine={props.turn.author === 'operator'}
+        content={props.turn.text}
+        timestamp={new Date(props.turn.at).toLocaleTimeString()}
+        meta={
           <Show when={props.turn.forkSessionId}>
-            <a
-              class="font-mono hover:text-primary"
-              href={`/tasks/${encodeURIComponent(props.turn.forkSessionId!)}`}
-              title="The fork that served this turn"
-            >
-              {props.turn.forkSessionId}
-            </a>
+            {fork => (
+              <a
+                class="font-mono hover:text-primary"
+                href={`/tasks/${encodeURIComponent(fork())}`}
+                title="The fork that served this turn"
+              >
+                {fork()}
+              </a>
+            )}
           </Show>
-        </div>
-        <Markdown source={props.turn.text} />
-      </div>
+        }
+      />
     </div>
   );
 }
