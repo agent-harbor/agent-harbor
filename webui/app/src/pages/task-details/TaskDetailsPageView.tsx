@@ -10,21 +10,18 @@
 
 import { Present } from '../../lib/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
-import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
-import { formatLastActivity } from '../../lib/chat-history-time';
-import { Show, For, createEffect, type JSX } from 'solid-js';
-import { addHistoryQueryFilterValue } from '@agent-harbor/webui-shared/lib/history-query-edit';
+import { Show, For, createEffect, getOwner, runWithOwner, untrack, type JSX } from 'solid-js';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
   agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
-import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
-import { FilesOrChanges } from '../../components/changes-sidebar/FilesOrChanges';
+import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
@@ -35,26 +32,27 @@ import {
 import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
-  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   PageStatusBar,
-  STATUS_BAR_CHIP_CLASS,
   StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { LlmTrafficTab } from './LlmTrafficTab';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { MilestoneDetailView } from '../../components/task-details/MilestoneProgress';
 import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
 import { SemanticSearchPanel } from '../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
-import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
+import {
+  ActiveAgentsPill,
+  SessionBreadcrumbs,
+} from '../../components/task-details/SessionBreadcrumbs';
+import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
@@ -68,9 +66,8 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
-import { TaskListItem } from '../../components/task-details/TaskListItem';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
-import { HistorySearch } from '../../components/task-details/HistorySearch';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
 import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
 import { SuggestionCard } from '../../components/task-details/cards/SuggestionCard';
@@ -214,10 +211,7 @@ function TaskDetailsNotFoundState(): JSX.Element {
   );
 }
 
-function ChatConversationHistoryView(props: {
-  detail: ChatHistorySessionDetailDto;
-  onBackToCoding?: (() => void) | undefined;
-}): JSX.Element {
+function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDto }): JSX.Element {
   const accountBadge = () => props.detail.accountEmail || props.detail.profileName || null;
 
   return (
@@ -274,16 +268,6 @@ function ChatConversationHistoryView(props: {
                 Open in provider
               </a>
             </Show>
-            <Show when={props.onBackToCoding}>
-              <button
-                type="button"
-                onClick={() => props.onBackToCoding?.()}
-                class="rounded border border-bdr px-2.5 py-1 text-xs text-secondary transition-colors hover:border-brand/40 hover:text-brand"
-                data-testid="chat-session-back-to-coding"
-              >
-                Back to coding session
-              </button>
-            </Show>
           </div>
         </div>
       </div>
@@ -330,11 +314,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const {
     api,
     answerQuestion,
+    sidebar,
     menuSections,
     workspaceSwitcher,
     expandedSidebar,
     setExpandedSidebar,
-    toggleFilesFullWidth,
     filesListPinned,
     events,
     activeChatSession,
@@ -345,10 +329,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesGrouped,
     contextFilesTotalCount,
     contextReconstructionHint,
+    startingPointEvent,
     domainApprovals,
     exportError,
     exportingFormat,
-    filteredCodingTaskHistoryItems,
     filePreviews,
     filteredModifiedFiles,
     focusedSessionHandle,
@@ -377,15 +361,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
-    historyFacets,
-    historySignInRequired,
     historyStepUp,
     initialActivityEvents,
     initialActivityEventsOwnerSessionId,
     approvalRequests,
     loginRequests,
     managerFollowup,
-    milestoneData,
     milestoneProgress,
     modifiedFilesEmptyState,
     navigate,
@@ -398,7 +379,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     refetchSessionFsSnapshots,
     requestSessionFileDiff,
     selectedBranchId,
-    selectedChatSessionId,
     semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
@@ -412,11 +392,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setHistoryStepUp,
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
-    setSelectedChatSessionId,
     setShowFeedbackPanel,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
-    setSidebarSearchQuery,
     setStreamTerminalSessionId,
     setTaskListVisible,
     setTerminalGrid,
@@ -425,9 +403,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     showFeedbackPanel,
     showSemanticSearch,
     showSnapshotBrowser,
-    sidebarChatHistoryItems,
-    sidebarListStale,
-    sidebarSearchQuery,
     statusChips,
     contextBreakdown,
     sudoApprovals,
@@ -463,6 +438,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setShowTaskProgress,
     handleTerminalTextExport,
     stripViewingMs,
+    changesApi,
+    reviewTab,
+    openReviewFile,
   } = props.vm;
 
   // The focused session's priority: the breadcrumb's light shows and sets it.
@@ -470,6 +448,125 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     () => focusedSessionId(),
     () => task()?.priority,
   );
+
+  // The right sidebar, built once, under the page, the first time the shell shows it:
+  // a JSX prop would otherwise be built again (and remount, and read again) whenever
+  // the shell re-reads it.
+  const pageOwner = getOwner();
+  let builtReviewSidebar: JSX.Element | undefined;
+  const reviewSidebar = (): JSX.Element =>
+    (builtReviewSidebar ??= runWithOwner(pageOwner, () =>
+      untrack(() => (
+        <div class="flex min-h-0 flex-1 flex-col" data-testid="task-details-review-sidebar">
+          {/* A file opened from a link (click-to-open) shows above the categories. */}
+          <Present when={openedReadonlyFile()}>
+            {opened => (
+              <OpenedFileReadonly opened={opened()} onClose={() => setOpenedReadonlyFile(null)} />
+            )}
+          </Present>
+          {/* The right sidebar IS the changes sidebar in the branch scope
+                  (Task-Details-Review-Sidebar.md RS-AREQ9..14): AREQs, Spec Changes,
+                  Tests, Implementation Details and Code, the last being this
+                  session's own diff with Load Full File and the context files. */}
+          <ChangesSidebar
+            class="min-h-0 flex-1"
+            api={changesApi}
+            active={() => props.vm.active()}
+            scope={{ kind: 'branch', sessionId: focusedSessionId() ?? taskId() ?? '' }}
+            {...(reviewTab ? { initialTab: reviewTab } : {})}
+            onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+            onOpenFile={path => openReviewFile(path)}
+            renderCode={() => (
+              <>
+                {/* The Files view: the restored April design (sticky title, the
+                      "N files changed" list with its pin, one continuous diff). */}
+                <ChangedFilesPanel
+                  scroll
+                  initialPinned={filesListPinned}
+                  class="min-h-0 flex-1"
+                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
+                  files={filteredModifiedFiles()}
+                  diffFor={getDiffForFile}
+                  diffStateFor={path => {
+                    const state = getDiffStateForFile(path);
+                    if (!state) return undefined;
+                    return {
+                      ...(state.loading ? { loading: true } : {}),
+                      ...(state.error ? { error: state.error } : {}),
+                    };
+                  }}
+                  {...(sessionFileBrowsingAvailable()
+                    ? { onLoadDiff: requestSessionFileDiff }
+                    : {})}
+                  {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
+                  previewFor={path => filePreviews()[path]}
+                  notice={
+                    <Show
+                      when={filteredModifiedFiles().length === 0 || sessionFilesComparisonNote()}
+                    >
+                      <p
+                        class="px-4 py-2 text-xs"
+                        classList={{
+                          'text-muted': modifiedFilesEmptyState().tone !== 'warning',
+                          'text-status-warning': modifiedFilesEmptyState().tone === 'warning',
+                        }}
+                        data-testid="changed-files-notice"
+                      >
+                        {filteredModifiedFiles().length === 0
+                          ? modifiedFilesEmptyState().message
+                          : sessionFilesComparisonNote()}
+                      </p>
+                    </Show>
+                  }
+                />
+                <ContextFilesPanel
+                  grouped={contextFilesGrouped()}
+                  totalCount={contextFilesTotalCount()}
+                />
+              </>
+            )}
+          />
+        </div>
+      )),
+    ));
+
+  // The Manager's popup, opened from the live-agents pill's chevron.
+  const renderManagerPopup = () => {
+    const mgr = managerFollowup.managerAgent();
+    if (!mgr) return null;
+    return (
+      <>
+        <ManagerPopupHeader managerAgent={mgr} onClose={() => managerFollowup.closePopup()} />
+        <div class="p-2">
+          <InstructionsCard
+            onSubmit={text => {
+              void managerFollowup.submitManagerInstruction(text);
+            }}
+            onStop={() => console.log('[TaskDetails] Stop Manager')}
+            showModelSelector={true}
+            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+            onModelsChange={s => console.log('Manager models:', s)}
+            contextUsagePercent={28}
+            placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+            registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
+            submissionState={
+              managerFollowup.submissionState() === 'submitting'
+                ? 'submitting'
+                : managerFollowup.submissionState() === 'confirmed'
+                  ? 'confirmed'
+                  : 'idle'
+            }
+          />
+          <Show when={managerFollowup.submissionState() === 'error'}>
+            <div class="mt-1 px-1 text-[10px] text-red-400">
+              Failed to send: {managerFollowup.lastError()}
+            </div>
+          </Show>
+        </div>
+      </>
+    );
+  };
 
   return (
     <Show
@@ -479,7 +576,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           when={!taskDetailsResolving()}
           fallback={<TaskDetailsLoadingPageView taskId={taskId()} />}
         >
-          <TaskDetailsNotFoundState />
+          {/* A chat the route names, held back until the viewer confirms it is them (SDS6). */}
+          <Present when={historyStepUp()} fallback={<TaskDetailsNotFoundState />}>
+            {requirement => (
+              <div class="mx-auto mt-16 w-full max-w-md px-4" data-testid="chat-history-step-up">
+                <StepUpPrompt
+                  requirement={requirement()}
+                  onGranted={() => {
+                    setHistoryStepUp(null);
+                    setHistoryReadGeneration(generation => generation + 1);
+                  }}
+                  onDismiss={() => setHistoryStepUp(null)}
+                />
+              </div>
+            )}
+          </Present>
         </Show>
       }
     >
@@ -495,7 +606,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             menu; the priority light and the single breadcrumb (workspace › task,
             copy branch, milestone progress, live agents); the inbox, the search,
             share and open-in-IDE icons; the files toggle — and the session's
-            activity strip as its bottom edge. What is only informational lives in
+            activity strip as its top edge, flush with the top of the viewport. What is only informational lives in
             the status bar at the bottom of the page (operator, 2026-11-18). The
             bar is the shared `PageTopBar`, which the home page uses too. */}
         <PageTopBar
@@ -509,6 +620,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'left') setExpandedSidebar(null);
                   setTaskListVisible(visible => !visible);
                 }}
+                maximized={expandedSidebar() === 'left'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'left' : null)}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
             </>
@@ -596,50 +709,32 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         </Present>
                       </>
                     }
-                    activeAgents={managerFollowup.activeAgents()}
-                    focusedAgentId={managerFollowup.focusedAgentId()}
-                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
-                    onFocusAgent={managerFollowup.setFocusedAgentId}
-                    onToggleManagerPopup={managerFollowup.togglePopup}
-                    onCloseManagerPopup={managerFollowup.closePopup}
-                    renderManagerPopup={() => {
-                      const mgr = managerFollowup.managerAgent();
-                      if (!mgr) return null;
-                      return (
-                        <>
-                          <ManagerPopupHeader
-                            managerAgent={mgr}
-                            onClose={() => managerFollowup.closePopup()}
-                          />
-                          <div class="p-2">
-                            <InstructionsCard
-                              onSubmit={text => {
-                                void managerFollowup.submitManagerInstruction(text);
-                              }}
-                              onStop={() => console.log('[TaskDetails] Stop Manager')}
-                              showModelSelector={true}
-                              selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-                              onModelsChange={s => console.log('Manager models:', s)}
-                              contextUsagePercent={28}
-                              placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
-                              registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
-                              submissionState={
-                                managerFollowup.submissionState() === 'submitting'
-                                  ? 'submitting'
-                                  : managerFollowup.submissionState() === 'confirmed'
-                                    ? 'confirmed'
-                                    : 'idle'
+                    leading={
+                      <Present when={breadcrumbProgress()}>
+                        {progress => (
+                          <button
+                            type="button"
+                            onClick={() => setShowTaskProgress(true)}
+                            class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                            title={`${progress().completed} of ${progress().total} milestones${
+                              progress().current ? ` · now ${progress().current}` : ''
+                            } — milestones and sessions`}
+                            aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                            data-testid="breadcrumb-progress"
+                          >
+                            <ProgressDot
+                              tone={progressDotTone(focusedSessionStatus())}
+                              fraction={
+                                progress().total > 0 ? progress().completed / progress().total : 0
                               }
+                              size={12}
+                              title={`${progress().completed} of ${progress().total} milestones`}
+                              testId="breadcrumb-progress-dot"
                             />
-                            <Show when={managerFollowup.submissionState() === 'error'}>
-                              <div class="mt-1 px-1 text-[10px] text-red-400">
-                                Failed to send: {managerFollowup.lastError()}
-                              </div>
-                            </Show>
-                          </div>
-                        </>
-                      );
-                    }}
+                          </button>
+                        )}
+                      </Present>
+                    }
                   />
                 </div>
                 {/* Share, Open in IDE and the priority: small icons at the end of
@@ -687,36 +782,25 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     )}
                   </Present>
                 </div>
-                <Present when={breadcrumbProgress()}>
-                  {progress => (
-                    <button
-                      type="button"
-                      onClick={() => setShowTaskProgress(true)}
-                      class="group ml-0.5 inline-flex h-6 flex-none items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                      title={`${progress().completed} of ${progress().total} milestones${
-                        progress().current ? ` · now ${progress().current}` : ''
-                      } — milestones and sessions`}
-                      aria-label={`Milestones: ${progress().completed} of ${progress().total} done. Open the milestones and sessions`}
-                      data-testid="breadcrumb-progress"
-                    >
-                      <span class="hidden h-1 w-12 overflow-hidden rounded-full bg-surface-hover group-hover:bg-bdr-interactive sm:block">
-                        <span
-                          class="block h-full rounded-full bg-brand/60"
-                          style={{ width: `${progress().percent}%` }}
-                        />
-                      </span>
-                      <span class="font-mono text-[10px] text-muted group-hover:text-primary">
-                        {progress().completed}/{progress().total}
-                      </span>
-                    </button>
-                  )}
-                </Present>
+                {/* The live agents after the crumb icons (operator, 2026-11-18). */}
+                <Show when={managerFollowup.activeAgents().length > 0}>
+                  <ActiveAgentsPill
+                    agents={managerFollowup.activeAgents()}
+                    {...(managerFollowup.focusedAgentId()
+                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
+                      : {})}
+                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
+                    onFocusAgent={managerFollowup.setFocusedAgentId}
+                    onToggleManagerPopup={managerFollowup.togglePopup}
+                    onCloseManagerPopup={managerFollowup.closePopup}
+                    renderManagerPopup={renderManagerPopup}
+                  />
+                </Show>
               </div>
             </>
           }
           actions={
             <>
-              <InboxNavigation />
               {/* The "Search specs, tasks, sessions…" entry of the April design
                   (⌘K / Ctrl+K); it opens the semantic search panel. */}
               <TopBarSearch
@@ -730,29 +814,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           right={
             <>
-              {/* The Files view at the full width, as the home page's changes
-                  sidebar: the diff and the pinned list reflow to the page's width. */}
-              <TopBarIconButton
-                label="Files at the full width"
-                pressed={expandedSidebar() === 'right'}
-                testId="task-details-files-fullscreen"
-                onClick={() => toggleFilesFullWidth()}
-              >
-                <svg
-                  class="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                  />
-                </svg>
-              </TopBarIconButton>
               <TaskDetailsSidebarToggleButton
                 side="right"
                 active={taskDetailsLayout().isFilesVisible}
@@ -761,11 +822,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'right') setExpandedSidebar(null);
                   setFilesVisible(visible => !visible);
                 }}
+                // Double-click (or Shift+Enter) maximizes the Files view, as the
+                // home page's changes sidebar: the diff and the pinned list
+                // reflow to the page's width.
+                maximized={expandedSidebar() === 'right'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'right' : null)}
               />
             </>
           }
           edge={
-            /* TDP-AREQ7: the session timeline, the bottom edge of the top bar. */
+            /* TDP-AREQ7: the session timeline, the top edge of the top bar (flush
+               with the viewport's top); its popups open downward. */
             <Present when={activityStrip()}>
               {strip => (
                 <div class="hidden px-3 sm:block" data-testid="task-details-activity-strip">
@@ -776,6 +843,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     events={strip().events}
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
+                    placement="below"
                     {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
@@ -809,204 +877,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           resizable
           expanded={expandedSidebar()}
           onExpandedChange={setExpandedSidebar}
-          taskList={
-            <>
-              <div class="space-y-2 border-b border-bdr-subtle p-2">
-                <button
-                  type="button"
-                  onClick={() => navigate('/')}
-                  class="w-full flex items-center justify-center gap-2 rounded-lg border border-brand/15 bg-transparent px-3 py-2 text-xs font-medium text-brand/60 transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand"
-                >
-                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M12 4v16m8-8H4"
-                    />
-                  </svg>
-                  New Task
-                </button>
-                <HistorySearch
-                  value={sidebarSearchQuery()}
-                  onChange={setSidebarSearchQuery}
-                  facets={historyFacets()}
-                />
-              </div>
-              <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
-                <Present when={historyStepUp()}>
-                  {requirement => (
-                    <StepUpPrompt
-                      requirement={requirement()}
-                      onGranted={() => {
-                        setHistoryStepUp(null);
-                        setHistoryReadGeneration(generation => generation + 1);
-                      }}
-                      onDismiss={() => setHistoryStepUp(null)}
-                    />
-                  )}
-                </Present>
-                <Show when={sidebarListStale() && !historySignInRequired() && !historyStepUp()}>
-                  {/* TDP-AREQ12: a refused or failed read keeps the last good list and says so. */}
-                  <div
-                    role="status"
-                    data-testid="sessions-list-stale"
-                    class="mb-2 flex items-center justify-between gap-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
-                  >
-                    <span>
-                      {staleMessage(sidebarListStale()!.reason, sidebarListStale()!.error)}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="sessions-list-retry"
-                      class="rounded px-2 py-1 font-medium text-brand hover:bg-surface-hover"
-                      onClick={() => setHistoryReadGeneration(generation => generation + 1)}
-                    >
-                      Retry
-                    </button>
-                  </div>
-                </Show>
-                <Show when={historySignInRequired()}>
-                  <div
-                    role="status"
-                    data-testid="history-sign-in-required"
-                    class="mb-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
-                  >
-                    <p class="font-medium text-primary">Sign in to see your history</p>
-                    <p class="mt-1">
-                      This window is not signed in to the Agent Harbor daemon, so it cannot show
-                      past sessions and chats. Run <code class="font-mono">{SIGN_IN_COMMAND}</code>{' '}
-                      in a terminal to open a signed-in window.
-                    </p>
-                  </div>
-                </Show>
-                <For each={filteredCodingTaskHistoryItems()}>
-                  {item => <TaskListItem {...item} />}
-                </For>
-                <For each={sidebarChatHistoryItems()}>
-                  {chatItem => {
-                    const isSelected = () =>
-                      selectedChatSessionId() === chatItem.id ||
-                      activeChatSession()?.id === chatItem.id;
-                    const accountLabel = () =>
-                      chatItem.accountEmail || chatItem.profileName || null;
-                    // Tag clicks add the tag as a filter (spec: "Clicking a
-                    // provider or account tag on a sidebar item adds that
-                    // filter"). The label shows the account email, else the
-                    // browser profile, so the filter key follows suit.
-                    const addTagFilter = (key: 'provider' | 'account' | 'profile', value: string) =>
-                      setSidebarSearchQuery(query => addHistoryQueryFilterValue(query, key, value));
-                    const addAccountFilter = () => {
-                      if (chatItem.accountEmail) addTagFilter('account', chatItem.accountEmail);
-                      else if (chatItem.profileName) addTagFilter('profile', chatItem.profileName);
-                    };
-                    const tagClass =
-                      'relative z-10 cursor-pointer rounded hover:text-brand focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
-                    return (
-                      // The title button is stretched over the whole card
-                      // (its ::after covers it), so the card selects on a
-                      // click anywhere; the tag buttons sit above it.
-                      <div
-                        data-testid={`chat-history-sidebar-item-${chatItem.id}`}
-                        data-session-kind="chat"
-                        class={`relative w-full rounded-lg border px-3 py-2 text-left transition-colors duration-150 ${
-                          isSelected()
-                            ? 'border-brand/30 bg-surface-hover'
-                            : 'border-transparent hover:bg-surface-hover/50'
-                        }`}
-                        title={chatItem.title}
-                      >
-                        <div class="flex min-w-0 items-center gap-2">
-                          <span
-                            class="h-2 w-2 flex-shrink-0 rounded-full bg-brand/70"
-                            title="Chat session"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setSelectedChatSessionId(chatItem.id)}
-                            aria-current={isSelected() ? 'page' : undefined}
-                            class={`min-w-0 cursor-pointer truncate text-left font-mono text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none ${
-                              isSelected() ? 'text-primary' : 'text-secondary'
-                            }`}
-                          >
-                            {chatItem.title}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => addTagFilter('provider', chatItem.provider)}
-                            title={`Filter by provider:${chatItem.provider.toLowerCase()}`}
-                            class={`flex-shrink-0 border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted ${tagClass}`}
-                            data-testid={`chat-history-sidebar-provider-${chatItem.id}`}
-                          >
-                            {chatItem.provider}
-                          </button>
-                          <Present when={formatLastActivity(chatItem.updatedAt)}>
-                            {label => (
-                              <time
-                                class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted"
-                                dateTime={chatItem.updatedAt}
-                                title={`Last activity ${new Date(chatItem.updatedAt).toLocaleString()}`}
-                                data-testid={`chat-history-sidebar-updated-${chatItem.id}`}
-                              >
-                                {label()}
-                              </time>
-                            )}
-                          </Present>
-                        </div>
-                        <Show when={accountLabel()}>
-                          <div class="mt-1 ml-4 flex min-w-0">
-                            <button
-                              type="button"
-                              onClick={addAccountFilter}
-                              title={
-                                chatItem.accountEmail
-                                  ? `Filter by account:${chatItem.accountEmail}`
-                                  : `Filter by profile:${chatItem.profileName ?? ''}`
-                              }
-                              class={`truncate text-left font-mono text-[10px] text-muted ${tagClass}`}
-                              data-testid={`chat-history-sidebar-account-${chatItem.id}`}
-                            >
-                              {accountLabel()}
-                            </button>
-                          </div>
-                        </Show>
-                        <Show when={chatItem.snippet}>
-                          <div class="mt-1 ml-4 line-clamp-2 text-[10px] text-muted">
-                            {chatItem.snippet}
-                          </div>
-                        </Show>
-                      </div>
-                    );
-                  }}
-                </For>
-                <Show
-                  when={
-                    filteredCodingTaskHistoryItems().length === 0 &&
-                    sidebarChatHistoryItems().length === 0
-                  }
-                >
-                  <div class="px-3 py-4 text-center text-xs text-muted">No sessions loaded</div>
-                </Show>
-              </div>
-              <Show when={milestoneProgress().hasData}>
-                <div class="max-h-72 overflow-y-auto border-t border-bdr-subtle px-3 py-3">
-                  <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
-                    Milestone Progress
-                  </h3>
-                  <MilestoneDetailView data={milestoneData.latest ?? null} />
-                </div>
-              </Show>
-            </>
-          }
+          taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show
               when={!activeChatSession()}
-              fallback={
-                <ChatConversationHistoryView
-                  detail={activeChatSession()!}
-                  onBackToCoding={task() ? () => setSelectedChatSessionId(null) : undefined}
-                />
-              }
+              fallback={<ChatConversationHistoryView detail={activeChatSession()!} />}
             >
               <>
                 <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
@@ -1206,6 +1081,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           sessionStatus={focusedSessionStatus()!}
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                          leading={
+                            <Present when={startingPointEvent()}>
+                              {event => <StartingPointCard event={event()} />}
+                            </Present>
+                          }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
@@ -1361,69 +1241,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </>
             </Show>
           }
-          files={
-            <FilesOrChanges
-              sessionId={focusedSessionId()}
-              files={
-                <>
-                  {/* The Files view: the restored April design (sticky title, the
-                      "N files changed" list with its pin, one continuous diff). */}
-                  <ChangedFilesPanel
-                    scroll
-                    initialPinned={filesListPinned}
-                    class="min-h-0 flex-1"
-                    title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
-                    {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
-                    files={filteredModifiedFiles()}
-                    diffFor={getDiffForFile}
-                    diffStateFor={path => {
-                      const state = getDiffStateForFile(path);
-                      if (!state) return undefined;
-                      return {
-                        ...(state.loading ? { loading: true } : {}),
-                        ...(state.error ? { error: state.error } : {}),
-                      };
-                    }}
-                    {...(sessionFileBrowsingAvailable()
-                      ? { onLoadDiff: requestSessionFileDiff }
-                      : {})}
-                    {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
-                    previewFor={path => filePreviews()[path]}
-                    notice={
-                      <Show
-                        when={filteredModifiedFiles().length === 0 || sessionFilesComparisonNote()}
-                      >
-                        <p
-                          class="px-4 py-2 text-xs"
-                          classList={{
-                            'text-muted': modifiedFilesEmptyState().tone !== 'warning',
-                            'text-status-warning': modifiedFilesEmptyState().tone === 'warning',
-                          }}
-                          data-testid="changed-files-notice"
-                        >
-                          {filteredModifiedFiles().length === 0
-                            ? modifiedFilesEmptyState().message
-                            : sessionFilesComparisonNote()}
-                        </p>
-                      </Show>
-                    }
-                  />
-                  <ContextFilesPanel
-                    grouped={contextFilesGrouped()}
-                    totalCount={contextFilesTotalCount()}
-                  />
-                  <Present when={openedReadonlyFile()}>
-                    {opened => (
-                      <OpenedFileReadonly
-                        opened={opened()}
-                        onClose={() => setOpenedReadonlyFile(null)}
-                      />
-                    )}
-                  </Present>
-                </>
-              }
-            />
-          }
+          files={reviewSidebar()}
         />
 
         {/* The page status bar: ONE line of what is informational about the
@@ -1433,10 +1251,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             feedback, cost and context. The agent is the chat's avatars, the
             priority the breadcrumb's light and the editor the Open in IDE
             icon's own choice; the starting point is not shown ("technical
-            information that's not that relevant"). */}
-        <Show when={task()}>
+            information that's not that relevant"). Last, at the right end, the
+            inbox's ‹ Prev, bell and Next › (operator, 2026-11-18), there while
+            the task loads too. */}
+        <Show
+          when={task()}
+          fallback={
+            <PageStatusBar
+              testId="task-details-status-bar"
+              label="Session status"
+              trailing={<StatusBarInbox />}
+            />
+          }
+        >
           <PageStatusBar
             testId="task-details-status-bar"
+            trailing={<StatusBarInbox />}
             label="Session status"
             start={
               <>
@@ -1489,6 +1319,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     value={selectedBranchId() ?? ''}
                     onInput={event => handleBranchSelection(event.currentTarget.value)}
                     onChange={event => handleBranchSelection(event.currentTarget.value)}
+                    // "Fork": a session-level branch ("branch" is the workspace's).
+                    aria-label="Fork"
+                    title="Fork: the session's diff, or one of its forks'"
                     data-testid="task-details-branch-selector"
                   >
                     <option value="">Session diff</option>
@@ -1521,11 +1354,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                <Show when={semanticIndexStatus()?.exists}>
-                  <span class={STATUS_BAR_CHIP_CLASS} data-testid="semantic-index-badge">
-                    {semanticIndexStatus()!.documentCount ?? 0} docs
-                  </span>
-                </Show>
                 {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context. Each opens
                     its popup (upward, from here); none shows without a usage source. */}
                 <StatusRowChips

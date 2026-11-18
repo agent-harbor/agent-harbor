@@ -65,7 +65,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const ALICE: &str = "user-alice";
 const BOB: &str = "user-bob";
+/// The last segment of the GitHub App's webhook URL, fixed at App
+/// registration; the server does not read it.
 const GITHUB_URL_SECRET: &str = "wh-route-badge-github";
+/// The GitHub App's webhook secret (`ServerConfig::github_webhook_secret`).
 const GITHUB_SIGNING_SECRET: &str = "badge-github-app-webhook-secret";
 const GITLAB_URL_SECRET: &str = "wh-route-badge-gitlab";
 const GITLAB_SIGNING_SECRET: &str = "badge-gitlab-hook-token";
@@ -244,6 +247,8 @@ fn request() -> CreateTaskRequest {
 
 struct Harness {
     state: AppState,
+    /// The GitLab install's id: the first segment of its hook URL.
+    gitlab_install_id: i64,
     addr: std::net::SocketAddr,
     serve: tokio::task::JoinHandle<()>,
     store: DatabaseSessionStore,
@@ -261,15 +266,29 @@ impl Harness {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             database_path: ":memory:".to_string(),
             recordings_dir: Some(recordings.path().to_path_buf()),
+            // The GitHub App's webhook secret: every GitHub delivery is
+            // verified with it before anything else is read.
+            github_webhook_secret: Some(GITHUB_SIGNING_SECRET.to_string()),
             ..ServerConfig::default()
         };
         let state = DefaultServerDependencies::new(config.clone())
             .await
             .expect("dependencies")
             .into_state();
-        for (network, url_secret, signing_secret) in [
-            ("github", GITHUB_URL_SECRET, GITHUB_SIGNING_SECRET),
-            ("gitlab", GITLAB_URL_SECRET, GITLAB_SIGNING_SECRET),
+        // The installs as the install flows write them: GitHub's names its
+        // forge installation (no per-install secret); GitLab's carries the
+        // hook URL's routing secret and the hook's token.
+        let mut gitlab_install_id = 0;
+        for (network, metadata) in [
+            ("github", json!({ "installation_id": 99 })),
+            (
+                "gitlab",
+                json!({
+                    "webhook_secret": GITLAB_URL_SECRET,
+                    "signing_secret": GITLAB_SIGNING_SECRET,
+                    "signature_scheme": "legacy",
+                }),
+            ),
         ] {
             let channel = state
                 .channel_store
@@ -291,7 +310,7 @@ impl Harness {
                 )
                 .await
                 .expect("channel");
-            state
+            let install = state
                 .chat_org_installs
                 .create(CreateOrgInstallParams {
                     channel_id: channel.record.id.clone(),
@@ -301,16 +320,14 @@ impl Harness {
                     access_token_enc: b"placeholder".to_vec(),
                     org_id: DEFAULT_TENANT_ID.to_string(),
                     installed_by_ah_user_id: "installer".to_string(),
-                    install_metadata: Some(json!({
-                        "webhook_secret": url_secret,
-                        "signing_secret": signing_secret,
-                        "installation_id": 99,
-                        "signature_scheme": "legacy",
-                    })),
+                    install_metadata: Some(metadata),
                     enterprise_id: None,
                 })
                 .await
                 .expect("install");
+            if network == "gitlab" {
+                gitlab_install_id = install.id;
+            }
         }
         let task_id = task_of(&state, ALICE).await;
         let store = DatabaseSessionStore::new(Arc::clone(&state.db));
@@ -322,6 +339,7 @@ impl Harness {
         });
         Self {
             state,
+            gitlab_install_id,
             addr,
             serve,
             store,
@@ -468,11 +486,25 @@ impl Harness {
         self.github(delivery, event, &body, Some(&signature)).await
     }
 
+    /// A GitLab delivery to the install's hook URL as the server registers it
+    /// (`/api/v1/chat/gitlab/webhook/{install_id}/{secret}`).
     async fn gitlab(&self, delivery: &str, envelope: &Value, headers: &[(&str, String)]) -> u16 {
+        let path = format!("{}/{GITLAB_URL_SECRET}", self.gitlab_install_id);
+        self.gitlab_at(&path, delivery, envelope, headers).await
+    }
+
+    /// A GitLab delivery to `/api/v1/chat/gitlab/webhook/{path}`.
+    async fn gitlab_at(
+        &self,
+        path: &str,
+        delivery: &str,
+        envelope: &Value,
+        headers: &[(&str, String)],
+    ) -> u16 {
         let mut post = self
             .http
             .post(format!(
-                "http://{}/api/v1/chat/gitlab/webhook/{GITLAB_URL_SECRET}",
+                "http://{}/api/v1/chat/gitlab/webhook/{path}",
                 self.addr
             ))
             .header(GITLAB_DELIVERY_HEADER, delivery)
@@ -776,6 +808,8 @@ async fn test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs() {
         "after": head,
         "repository": external[0]["repository"].clone(),
         "commits": [{ "id": head, "message": "Top secret launch plan" }],
+        // Every GitHub App delivery names its installation.
+        "installation": { "id": 99 },
     });
     assert_eq!(h.github_signed("external-push", "push", &push).await, 200);
     let after_external = h.snapshot().await;
@@ -929,6 +963,43 @@ async fn bad_or_missing_signatures_are_refused_before_any_write() {
             "{delivery}"
         );
     }
+    // The App signature is checked before anything else is read: a forged
+    // delivery naming an installation no install carries, or with no delivery
+    // id at all, is still a 401 (not the 404 of an unresolved install, nor the
+    // 400 of a missing delivery id).
+    let mut stranger = merge.clone();
+    stranger["installation"]["id"] = json!(31_337);
+    let stranger = serde_json::to_vec(&stranger).expect("json");
+    let forged_stranger = github_signature(b"not-the-app-secret", &stranger);
+    assert_eq!(
+        h.github(
+            "forged-stranger",
+            "pull_request",
+            &stranger,
+            Some(&forged_stranger)
+        )
+        .await,
+        401,
+        "a bad signature is refused before the installation is looked up"
+    );
+    let no_delivery_id = h
+        .http
+        .post(format!(
+            "http://{}/api/v1/chat/github/webhook/{GITHUB_URL_SECRET}",
+            h.addr
+        ))
+        .header(GITHUB_EVENT_HEADER, "pull_request")
+        .header(GITHUB_SIGNATURE_HEADER, forged.as_str())
+        .body(body.clone())
+        .send()
+        .await
+        .expect("post")
+        .status()
+        .as_u16();
+    assert_eq!(
+        no_delivery_id, 401,
+        "the signature is checked before the delivery id"
+    );
     assert_eq!(
         h.snapshot().await,
         baseline,
@@ -1047,6 +1118,177 @@ async fn gitlab_merge_confirms_only_with_the_install_token() {
         assert_no_private_names(&log, table, &rows.join("\n"));
     }
     assert_no_private_names(&log, "the server's log", &captured_text());
+}
+
+/// How a delivery finds its install before any organization is known
+/// (operator decision 2026-11-18; `specs/External-Conversation-Routing.md`,
+/// "Webhook receivers"), on a single-database deployment:
+///
+/// * GitHub: every installation's deliveries arrive on the App's one URL, so
+///   an App-signed merge resolves by its `installation.id`. One naming an
+///   installation no install carries, or none, resolves no install (404) and
+///   changes nothing. While a second organization's install links the same
+///   forge installation the delivery resolves to neither (404); once that
+///   install is revoked, the same merge confirms the request.
+/// * GitLab: the server registers each hook at `{install_id}/{secret}`, and
+///   both must match: a wrong secret, another install's id (the GitHub one),
+///   an unknown id or a non-numeric one is a 404 that writes nothing. The
+///   legacy one-segment URL, resolved by the routing secret alone, still
+///   serves single-database deployments.
+#[tokio::test(flavor = "multi_thread")]
+async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_url() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = TestLog::new(dir.path(), "forge_deliveries_resolve_their_install");
+    let h = Harness::start().await;
+    let now = unix_now();
+    let (widgets, github_head) = repository(
+        dir.path(),
+        "widgets",
+        "https://github.com/acme-private/secret-widgets",
+    );
+    let (tool, gitlab_head) = repository(
+        dir.path(),
+        "tool",
+        "https://gitlab.com/hush-group/sub/classified-tool.git",
+    );
+    h.session(|id| {
+        let mut events = vec![pull_request_event(
+            id,
+            &opened(&widgets, BadgeForgeKind::Github, 5, &github_head),
+            now - 600,
+        )];
+        events.extend(commit_events(id, &tool, &commit(&gitlab_head), now - 600));
+        events.push(pull_request_event(
+            id,
+            &opened(&tool, BadgeForgeKind::Gitlab, 9, ""),
+            now - 600,
+        ));
+        events
+    })
+    .await;
+    h.rollup(now).await;
+    let baseline = h.snapshot().await;
+
+    // ── GitHub: unresolved installations ──
+    let merge = github_pull_request(
+        "closed",
+        true,
+        5,
+        &github_head,
+        "acme-private",
+        "secret-widgets",
+        now - 60,
+    );
+    let mut stranger = merge.clone();
+    stranger["installation"]["id"] = json!(31_337);
+    let mut anonymous = merge.clone();
+    anonymous.as_object_mut().expect("object").remove("installation");
+    assert_eq!(
+        h.github_signed("stranger", "pull_request", &stranger).await,
+        404
+    );
+    assert_eq!(
+        h.github_signed("anonymous", "pull_request", &anonymous).await,
+        404
+    );
+
+    // A second organization links the same forge installation: ambiguous.
+    let channel = h
+        .state
+        .channel_store
+        .create(
+            &TenantContext::default(),
+            &CreateChannelParams {
+                channel_type: "github".to_string(),
+                chat_id: None,
+                token: Some("placeholder".to_string()),
+                agent: None,
+                workspace_path: None,
+                model: None,
+                config: HashMap::new(),
+                purpose: None,
+                transport: None,
+                production: false,
+                id: None,
+            },
+        )
+        .await
+        .expect("channel");
+    let second = h
+        .state
+        .chat_org_installs
+        .create(CreateOrgInstallParams {
+            channel_id: channel.record.id.clone(),
+            channel_type: "github".to_string(),
+            platform_org_id: "installing-org".to_string(),
+            platform_base_url: None,
+            access_token_enc: b"placeholder".to_vec(),
+            org_id: "another-organization".to_string(),
+            installed_by_ah_user_id: "someone-else".to_string(),
+            install_metadata: Some(json!({ "installation_id": 99 })),
+            enterprise_id: None,
+        })
+        .await
+        .expect("second organization's install");
+    assert_eq!(
+        h.github_signed("ambiguous", "pull_request", &merge).await,
+        404,
+        "an installation linked to two organizations resolves to neither"
+    );
+
+    // ── GitLab: the hook URL's id and secret must both match ──
+    let github_install_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM chat_org_installs WHERE channel_type = 'github' AND org_id = ?",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_one(h.state.db.pool())
+    .await
+    .expect("GitHub install id");
+    let gitlab_merge =
+        gitlab_merge_request("merge", 9, &gitlab_head, "hush-group/sub/classified-tool");
+    let token = vec![(
+        GITLAB_LEGACY_TOKEN_HEADER,
+        GITLAB_SIGNING_SECRET.to_string(),
+    )];
+    let id = h.gitlab_install_id;
+    for (label, path) in [
+        ("wrong secret", format!("{id}/wh-route-badge-gitlaB")),
+        ("unknown id", format!("{}/{GITLAB_URL_SECRET}", id + 1_000)),
+        (
+            "another network's install",
+            format!("{github_install_id}/{GITLAB_URL_SECRET}"),
+        ),
+        ("non-numeric id", format!("x{id}/{GITLAB_URL_SECRET}")),
+    ] {
+        assert_eq!(
+            h.gitlab_at(&path, label, &gitlab_merge, &token).await,
+            404,
+            "{label}; {}",
+            log.hint()
+        );
+    }
+    assert_eq!(
+        h.snapshot().await,
+        baseline,
+        "an unresolved delivery writes no badge row and is not recorded as seen; {}",
+        log.hint()
+    );
+
+    // ── resolved deliveries confirm ──
+    h.state.chat_org_installs.revoke(second.id).await.expect("revoke");
+    assert_eq!(
+        h.github_signed("resolved", "pull_request", &merge).await,
+        200
+    );
+    let (status, verified, _) = h.request_row("github", 5).await;
+    assert_eq!((status.as_str(), verified), ("merged", 1), "{}", log.hint());
+    assert_eq!(
+        h.gitlab_at(GITLAB_URL_SECRET, "legacy-url", &gitlab_merge, &token).await,
+        200,
+        "the legacy one-segment URL still resolves on a single-database deployment"
+    );
+    let (status, verified, _) = h.request_row("gitlab", 9).await;
+    assert_eq!((status.as_str(), verified), ("merged", 1), "{}", log.hint());
 }
 
 #[tokio::test(flavor = "multi_thread")]

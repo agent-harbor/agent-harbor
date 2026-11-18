@@ -475,7 +475,8 @@ export class BrowserWindow {
           const message = markerMatch[1];
           state().consoleMessages.push(message);
           for (const listener of [...this.consoleMessageListeners]) {
-            listener({}, 'info', message, 1, 'mock://page');
+            // Electron 35+ shape: the details are on the event object.
+            listener({ level: 'info', message, lineNumber: 1, sourceId: 'mock://page' });
           }
         }
         if (source.includes('pageText.includes')) {
@@ -517,7 +518,7 @@ export class BrowserWindow {
           toPNG: () => png,
           isEmpty: () => frame.empty ?? png.length === 0,
           getSize: () => ({ width, height }),
-          getBitmap: () => bitmap,
+          toBitmap: () => bitmap,
         };
         for (const listener of listeners) {
           listener({}, { x: 0, y: 0, width: this.options.width, height: this.options.height }, image);

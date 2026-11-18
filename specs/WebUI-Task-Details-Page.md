@@ -33,10 +33,24 @@ row for secondary chips and actions. The row of controls, left to right:
 | 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
 
 The info row (`task-details-header-info`) holds the agent badge, the health
-chips, the pending-feedback badge, the starting-point, maintenance and image
-cleanup chips, the session and branch selectors, Share, Open in IDE, export,
-the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
+chips, the pending-feedback badge, the session and branch selectors, Share,
+Open in IDE, export, the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
 painted over the breadcrumb, whatever the width.
+
+☐ Amended (operator, 2026-11-18): "The starting point is a timeline event."
+The starting-point, maintenance and image-cleanup chips are gone from the info
+row and the status bar. A session that started from a starting point opens its
+activity timeline (Rich Text) with a STARTED event, before its own events:
+"Started from _starting point_ · build _commit_ _state_ · image _artifact_",
+in the timeline's event-card style beside EDITED and RAN. Its expand control
+shows what the chips' tooltips carried (the selection, the artifact, the
+fallback reason, the build's repository, ref, message, commits and retries,
+the image cleanup's counts). The build (branch maintenance) is raised on the
+event only while it is in flight or failing, the image cleanup only while it
+is pending or failed. The page reads `GET
+/api/v1/starting-points/branch-maintenance/status` and `GET
+/api/v1/starting-points/gc/status` once per such session, never polled, and
+neither for a session that did not start from a starting point.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
 except `/tasks/<id>`, which supplies the header above. The row of controls is a

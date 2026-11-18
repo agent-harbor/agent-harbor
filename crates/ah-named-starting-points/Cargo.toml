@@ -12,6 +12,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+ah-cache-algebra = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }

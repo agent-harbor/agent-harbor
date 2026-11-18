@@ -1,0 +1,46 @@
+{
+  "method": "hello",
+  "params": {
+    "protocol": "1.2",
+    "plugins": [
+      {
+        "id": "promotion-monitor",
+        "version": "0.2.0",
+        "experimental": true,
+        "surfaces": ["web", "tui"],
+        "contributes": {
+          "panels": [
+            {
+              "id": "promotions",
+              "title": "Promotions",
+              "minSize": { "w": 40, "h": 3 },
+              "span": "row"
+            }
+          ]
+        },
+        "options": [
+          {
+            "key": "refresh-interval",
+            "type": "duration",
+            "default": "5m",
+            "label": "Refresh interval"
+          },
+          {
+            "key": "campaigns",
+            "type": "json",
+            "label": "Campaign map",
+            "description": "Session description -> the repositories it promotes.",
+            "schema": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" }
+              }
+            }
+          }
+        ],
+        "capabilities": { "network": ["api.github.com"], "secrets": ["github_token"] }
+      }
+    ]
+  }
+}

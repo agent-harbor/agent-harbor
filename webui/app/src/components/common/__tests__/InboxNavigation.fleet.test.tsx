@@ -19,7 +19,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxProvider } from '../../../contexts/InboxContext';
-import { InboxNavigation } from '../InboxNavigation';
+import { InboxNavigation, StatusBarInbox } from '../InboxNavigation';
 
 const inboxResponse = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
 
@@ -43,7 +43,10 @@ function item(id: string, position: number, server?: string) {
   };
 }
 
-async function openList(response: { items: unknown[]; degraded?: unknown[] }) {
+async function openList(
+  response: { items: unknown[]; degraded?: unknown[] },
+  Nav: () => ReturnType<typeof InboxNavigation> = () => <InboxNavigation />,
+) {
   inboxResponse.current = { generatedAt: new Date().toISOString(), ...response };
   const history = createMemoryHistory();
   history.set({ value: '/' });
@@ -53,7 +56,7 @@ async function openList(response: { items: unknown[]; degraded?: unknown[] }) {
         path="*"
         component={() => (
           <InboxProvider>
-            <InboxNavigation />
+            <Nav />
           </InboxProvider>
         )}
       />
@@ -110,5 +113,27 @@ describe('the inbox list of a daemon connected to a hub (DAPP-AREQ3 item 3)', ()
     const list = await openList({ items: [] });
     expect(list.textContent).toContain('Nothing waits for you.');
     expect(list.querySelector('[data-testid="inbox-list-degraded"]')).toBeNull();
+  });
+});
+
+describe('the inbox in the status bar (operator, 2026-11-18)', () => {
+  it('is compact and opens its list upward, fixed above the bar and within the window', async () => {
+    const list = await openList({ items: [item('local-1', 1)] }, () => <StatusBarInbox />);
+    const nav = screen.getByTestId('inbox-navigation');
+    expect(nav.getAttribute('data-placement')).toBe('above');
+    // The bar's one line: 20 px controls.
+    expect(screen.getByTestId('inbox-prev').className.split(/\s+/)).toContain('h-5');
+    expect(screen.getByTestId('inbox-next').className.split(/\s+/)).toContain('h-5');
+    expect(screen.getByTestId('input-required-trigger').className.split(/\s+/)).toContain('h-5');
+    // Fixed to the viewport (the bar clips), its bottom above the controls.
+    expect(list.className.split(/\s+/)).toContain('fixed');
+    expect(list.className).not.toContain('top-full');
+    expect(list.style.bottom).toMatch(/px$/);
+    expect(list.style.maxHeight).toMatch(/px$/);
+    // The accessible names and the shortcuts' hints stay.
+    expect(screen.getByTestId('inbox-prev').getAttribute('aria-label')).toBe('Previous inbox item');
+    expect(screen.getByTestId('inbox-next').getAttribute('title')).toBe(
+      'Next item waiting for you (])',
+    );
   });
 });

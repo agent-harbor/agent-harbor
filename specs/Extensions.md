@@ -1030,8 +1030,11 @@ syntax is checked: a consumer that needs a floor (a schedule's one-minute
 precision) applies it. The schema-driven forms validate it as they validate
 `int`.
 
-☐ **`json`** (2026-11-11, operator decision recorded as
-[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2)) is the type for a
+🚧 **`json`** (2026-11-11, operator decision recorded as
+[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2); built 2026-11-17 for
+a plugin manifest's `options`, not yet for an Extension's `[[options]]`, so
+`ah extensions options --set` and the `${options.<key>}` refusal below are
+still to come) is the type for a
 structured value, such as the promotion monitor's campaign map (a table from a
 session description to its repositories). Its value is any JSON value, a TOML
 table or array in a configuration file, validated against the option's
@@ -1042,7 +1045,11 @@ no string form, so an Extension that interpolates it with `${options.<key>}`
 fails install-time validation, naming the option. The schema-driven forms edit
 it as text and validate it against `schema`.
 
-☐ **Options of UI plugins** (2026-11-11, the same decision). A
+🚧 **Options of UI plugins** (2026-11-11, the same decision; built 2026-11-17
+for a plugin installed on its own, see
+[Plugin-Framework → Plugin Options](Plugin-Framework.md#plugin-options); the
+merge into an enclosing Extension's schema under `[[ui_plugins]]` is not built
+yet). A
 [Plugin-Framework](Plugin-Framework.md) plugin declares its own options in its
 `ah-plugin.json` (`options`, with these fields and types except `secret-ref`)
 and the plugin host passes the resolved values to it

@@ -52,11 +52,11 @@ export interface SnapshotBrowserProps {
   providerStatus: FsProviderStatus;
   /** ID of the currently active snapshot */
   currentSnapshotId?: string;
-  /** Called when "Create Branch" is clicked on a snapshot */
+  /** Called when "Create fork" is clicked on a snapshot */
   onCreateBranch?: (snapshotId: string, branchName: string) => void;
   /**
    * Render as a strictly read-only tree (Session-Sharing M16 shared viewer):
-   * suppresses every mutating affordance — the per-snapshot "Create Branch"
+   * suppresses every mutating affordance — the per-snapshot "Create fork"
    * button — while preserving the branch-point badge for context. The
    * reclamation surface is independently gated on its own callbacks/data.
    */
@@ -222,7 +222,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 <span class="font-medium text-heading text-sm">{node.snapshot.label}</span>
                 <Show when={node.snapshot.isBranchPoint}>
                   <span class="inline-flex items-center rounded-full bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
-                    Branch Point
+                    Fork Point
                   </span>
                 </Show>
                 <Show when={isCurrent}>
@@ -247,7 +247,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                       setNewBranchName('');
                     }}
                   >
-                    Create Branch
+                    Create fork
                   </button>
                 </Show>
               </div>
@@ -524,7 +524,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               class="flex w-full items-center justify-between rounded-t-lg border border-bdr-subtle bg-surface-card/50 px-3 py-2 text-xs font-medium uppercase tracking-wider text-muted hover:bg-surface-hover/30 transition-colors"
               onClick={() => setShowBranches(!showBranches())}
             >
-              <span>Branches ({props.branches.length})</span>
+              <span>Forks ({props.branches.length})</span>
               <svg
                 class={`h-3.5 w-3.5 transition-transform ${showBranches() ? 'rotate-180' : ''}`}
                 fill="none"
@@ -572,13 +572,13 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
         </Show>
       </div>
 
-      {/* Create Branch Dialog */}
+      {/* Create fork dialog */}
       <Show when={branchDialogSnapshotId()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div class="rounded-xl border border-bdr-subtle bg-surface-page p-6 shadow-xl w-96">
-            <h4 class="text-sm font-semibold text-heading mb-4">Create Branch</h4>
+            <h4 class="text-sm font-semibold text-heading mb-4">Create fork</h4>
             <div>
-              <label class="mb-1 block text-xs font-medium text-muted">Branch Name</label>
+              <label class="mb-1 block text-xs font-medium text-muted">Fork name</label>
               <input
                 type="text"
                 class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"

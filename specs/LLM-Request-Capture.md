@@ -2476,7 +2476,16 @@ compaction delivers each record once, live.
   at `POST /api/v1/llm-proxy/usage` with its service token, which needs the
   `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
   The posting never delays a request: a bounded queue drops and counts what does
-  not fit. Each item names the
+  not fit. A post that gets no answer within the proxy's 10-second limit (or a
+  transient one: `408`, `429`, `5xx`) is posted again, the same batch, up to
+  five posts 1, 2, 4 and 8 s apart, and the hub takes a record whose request id
+  the session already holds as a re-post, without forwarding it again, so a
+  re-post neither loses nor duplicates a record whether or not the hub took
+  the first post. The hub answers within that limit while it is busy writing,
+  and both sides log a failed post with its cause
+  ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy),
+  `POST /api/v1/llm-proxy/usage`: "The hub answers in time", "Re-posts",
+  "Diagnostics"). Each item names the
   digest of the device proxy token its capture session runs on, which the proxy
   authenticated; its owner is the user who issued that token (or, for a token
   issued without a user, the device).
@@ -2490,6 +2499,29 @@ compaction delivers each record once, live.
   - A session with no row is bound to the owner of its first item, and items of
     any other owner are refused. The binding lasts until its owner has posted
     nothing for a day; only the owner's items refresh it.
+  - **A binding outlasts a hub restart** (operator decision, 2026-11-18:
+    "Persist bindings in the DB"). The hub stores each binding in its database
+    (table `llm_proxy_usage_bindings`): the organization, the session, the
+    owner's user and device, the capture session, and the time of the owner's
+    last item. The stored rows follow the bindings the hub holds. A row is
+    written when its binding is made, changes owner or capture session, and
+    otherwise at most every ten minutes while the owner posts, so a binding
+    reloaded after a restart can expire up to ten minutes early. It is deleted
+    when its binding goes (the day's expiry, its owner's quota, the
+    launcher's takeover). One writer per hub makes these changes after the
+    item is answered, from the bindings as they are when it writes, so a post
+    never waits for the database and no write can undo a later one; a failed
+    write is retried five seconds later, and a restart before it succeeds
+    loses that binding as before. At start the hub deletes the rows
+    past their day and reloads the others, oldest first under the same
+    quotas; a row that does not fit is deleted. A failed reload is logged and
+    does not stop the hub. Only the open server, which alone serves the usage
+    route, stores bindings. The proxy announces a capture session only once,
+    so without the stored binding a restarted hub refused the stream of every
+    idle session until its agent's next request. A binding still lasts its
+    day after the device token or user it came from is revoked, across a
+    restart as in memory. Only the bindings are stored: a restart still loses
+    the records the hub held, which the device's recording keeps.
   - Each owner has its own quota of sessions and bytes per organization (its
     records and the live channel's buffered copies of them). An owner over it
     drops only its own least recently used session, so no owner's traffic
@@ -2511,8 +2543,8 @@ compaction delivers each record once, live.
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
   again. A recorded remote-mode launch
-  reads that stream with its own credential for the hub, reconnecting with a
-  backoff, and passes only `remote-proxy` records on: a direct launcher
+  reads that stream with its own credential for the hub, reconnecting as the
+  next item says, and passes only `remote-proxy` records on: a direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
   REST executor's recorder) resolves it from the same configuration its recorded
   agent launch reads; a configuration it cannot resolve, or a launch routed by an
@@ -2522,6 +2554,38 @@ compaction delivers each record once, live.
   [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md#sources) are still delivered by
   the device.
 
+- **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
+  while it does not serve the session's records, which is before the proxy
+  announces the capture session, and for a session it never serves. A stream
+  it served ends when the hub restarts, or when a session with no row loses
+  its binding. The recorder's feed reconnects after every refusal, failure or
+  end for as long as the recorder wants records, and never gives up:
+  - **Backoff.** The wait before the next attempt starts at 250 ms and
+    doubles with each attempt, up to 5 minutes. Each wait is drawn uniformly
+    from the upper half of the current step, so recorders refused together do
+    not retry together. A session refused for an hour costs the hub 20 to 35
+    requests from each recorder.
+  - **Reset on progress.** The wait returns to 250 ms only when a connection
+    delivers a record the feed had not received before. A connection that
+    opens and ends without a new record, such as the hub's replay of records
+    already received, does not reset it. The hub replays a session's records
+    on each connection, so a wait delays records and never loses them. A launch
+    whose capture session opens after the recorder started (the REST
+    executor's `ah agent start`) is connected within the current wait, at
+    most 5 minutes.
+  - **Logging.** The first refusal or failure is logged at info, with the
+    hub's answer (its HTTP status, or the connection error) and the wait
+    before the next attempt. Each failure that differs from the one before is
+    logged at info too, and the same failure again at debug. A new record
+    starts this over, so the first failure after a working stream is logged
+    at info.
+  - **One TLS connector per process.** Every session event stream connects
+    through one TLS connector, with the platform's root certificates loaded
+    once per process. Loading them is costly: on macOS it asks `trustd` for
+    the trust settings of every keychain certificate. Each connection still
+    opens its own HTTP connection. A stream the hub answers `401` renews the
+    stored session's credential, and every refresh request is sent with one
+    HTTP client per process too.
 - **One feed in the recorder** (`ah_tui::live_usage_feed`): every record, whatever
   its feed, passes through it before the live view, the recording and the daemon,
   and only what changes the ledger is passed on, so the hub's replay after a

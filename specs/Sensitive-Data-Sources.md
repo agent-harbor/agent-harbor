@@ -1874,7 +1874,13 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   per-query index with the on-disk FTS5 indexes it already plans; the query
   language, the model and every caller stay as they are. `Fts5HistoryStore`
   implements the whole seam with these semantics (built and tested on Linux,
-  2026-11-17); the daemon does not use it yet (see
+  2026-11-17). What a chat or coding session keeps beside its transcript
+  (origin, surface, profile, account key and label, source capture, summary)
+  has no place in the model; the `ah chat-history` and
+  `/api/v1/chat-history/*` readers reach it through a second seam,
+  `ChatSessionStore`, which both stores implement alike (SDS3 cutover step
+  2, 2026-11-18), and which `history.sqlite` keeps page-encrypted. The
+  daemon does not use either SDS3 store yet (see
   [Encrypted-Chat-History-Database.md § Page-level encryption](Encrypted-Chat-History-Database.md#-page-level-encryption-of-the-history-database-sds2-sds3),
   "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the

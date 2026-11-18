@@ -606,8 +606,7 @@ impl AutostartPaths {
         //   redirected home instead;
         // * the host's system-wide unit directories would show the
         //   developer's own NixOS-installed unit.
-        let test_home =
-            env::var_os(crate::user_home::AH_TEST_HOME_ENV).is_some_and(|value| !value.is_empty());
+        let test_home = test_home_redirected();
         let xdg_config_home = if test_home {
             None
         } else {
@@ -1084,6 +1083,24 @@ pub enum AutostartError {
     #[error("start at startup is unmanaged on this install: {detail}")]
     Unmanaged { detail: String },
 
+    /// A test process asked the engine for the real host to change the real
+    /// user's login registration ([`RealHostGuard`]).
+    ///
+    /// Never a silent success: a test that reached this would otherwise have
+    /// left a unit whose `ExecStart` names a test executable in a cargo target
+    /// directory, enabled at every login and shadowing the installed one.
+    #[error(
+        "refusing to {operation} the real user's login registration ({registration}) from a \
+         test process: a test must redirect it. Set {test_home_env} to a per-test directory \
+         (ah_core::user_home::AH_TEST_HOME_ENV), or drive the engine through \
+         AutostartPaths::for_test with an injected CommandRunner",
+        test_home_env = crate::user_home::AH_TEST_HOME_ENV
+    )]
+    RealHostUnderTest {
+        operation: &'static str,
+        registration: String,
+    },
+
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -1405,6 +1422,67 @@ pub fn parse_loginctl_linger(stdout: &str) -> Option<bool> {
 }
 
 // =============================================================================
+// Test isolation of the real host
+// =============================================================================
+
+/// What the engine for the real host ([`AutostartEngine::for_current_host`])
+/// checks before it changes anything: a test process may change the login
+/// registration only once its home is redirected.
+///
+/// [`AutostartPaths::from_env`] resolves the REAL user home on purpose (the
+/// desktop session and launchd never see our `$HOME`), so a test that drove
+/// `ah server autostart`, the onboarding backend or the engine itself without
+/// `_AH_TEST_HOME` wrote the developer's own `~/.config/systemd/user` unit —
+/// with `ExecStart` naming the test executable — and enabled it. This guard
+/// makes that impossible for every caller, rather than relying on each test
+/// remembering the variable: the refusal happens before any file is written
+/// or supervisor command runs.
+///
+/// An engine built with [`AutostartEngine::new`] (injected paths and runner,
+/// what tests use) carries no guard: its paths are whatever the test chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealHostGuard {
+    /// The process is a test ([`ah_domain_types::test_harness::under_test_process`]).
+    pub under_test: bool,
+    /// `_AH_TEST_HOME` redirects the paths [`AutostartPaths::from_env`]
+    /// resolves into a per-test home.
+    pub home_redirected: bool,
+}
+
+impl RealHostGuard {
+    /// The guard for this process, from its environment and executable.
+    pub fn from_process() -> Self {
+        Self {
+            under_test: ah_domain_types::test_harness::under_test_process(),
+            home_redirected: test_home_redirected(),
+        }
+    }
+
+    /// Refuse `operation` on `registration` when a test process has not
+    /// redirected the home. Outside a test, and in a redirected test, `Ok`.
+    pub fn check(
+        &self,
+        operation: &'static str,
+        registration: impl FnOnce() -> String,
+    ) -> Result<(), AutostartError> {
+        if self.under_test && !self.home_redirected {
+            return Err(AutostartError::RealHostUnderTest {
+                operation,
+                registration: registration(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether `_AH_TEST_HOME` is set (non-empty), which is what makes
+/// [`AutostartPaths::from_env`] resolve a per-test home and no system unit
+/// directory.
+fn test_home_redirected() -> bool {
+    env::var_os(crate::user_home::AH_TEST_HOME_ENV).is_some_and(|value| !value.is_empty())
+}
+
+// =============================================================================
 // The engine
 // =============================================================================
 
@@ -1423,6 +1501,8 @@ pub struct AutostartEngine<'r> {
     /// The uid the per-user supervisor is addressed by (`gui/<uid>`,
     /// `show-user <uid>`).
     uid: u32,
+    /// Set for the engine of the real host; checked before every mutation.
+    real_host_guard: Option<RealHostGuard>,
 }
 
 impl<'r> AutostartEngine<'r> {
@@ -1438,7 +1518,22 @@ impl<'r> AutostartEngine<'r> {
             app,
             runner,
             uid: current_uid(),
+            real_host_guard: None,
         }
+    }
+
+    /// Check `guard` before every mutation, as the engine for the real host
+    /// does. Tests use it to exercise the guard over paths of their own.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_real_host_guard(mut self, guard: RealHostGuard) -> Self {
+        self.real_host_guard = Some(guard);
+        self
+    }
+
+    /// The guard this engine checks before a mutation, if any.
+    pub fn real_host_guard(&self) -> Option<RealHostGuard> {
+        self.real_host_guard
     }
 
     #[must_use]
@@ -1448,13 +1543,17 @@ impl<'r> AutostartEngine<'r> {
     }
 
     /// The engine for this host, driving the real supervisor.
+    ///
+    /// It refuses every mutation from a test process whose home is not
+    /// redirected ([`RealHostGuard`]); reading the status stays allowed.
     pub fn for_current_host(app: AutostartApp) -> anyhow::Result<AutostartEngine<'static>> {
         Ok(AutostartEngine::new(
             AutostartPlatform::current(),
             AutostartPaths::from_env()?,
             app,
             &SYSTEM_COMMAND_RUNNER,
-        ))
+        )
+        .with_real_host_guard(RealHostGuard::from_process()))
     }
 
     pub fn platform(&self) -> AutostartPlatform {
@@ -1976,6 +2075,7 @@ impl<'r> AutostartEngine<'r> {
     /// a moved binary is rewritten **in place**, so the user ends with one
     /// registration rather than a duplicate.
     pub fn enable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
+        self.guard_real_host("register")?;
         self.guard_mutation(spec)?;
         let before = self.status(spec);
         let action = match self.platform {
@@ -1999,6 +2099,7 @@ impl<'r> AutostartEngine<'r> {
     /// Deactivate the registration. Removing something that is not there is a
     /// success, not an error.
     pub fn disable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
+        self.guard_real_host("remove")?;
         if !self.platform.is_supported() {
             return Err(AutostartError::UnsupportedPlatform {
                 os: env::consts::OS.to_owned(),
@@ -2015,6 +2116,19 @@ impl<'r> AutostartEngine<'r> {
             action,
             status: self.status(spec),
         })
+    }
+
+    /// Refuse a test's change to the real host's login registration
+    /// ([`RealHostGuard`]). First in every mutation, before anything is read,
+    /// written or run.
+    fn guard_real_host(&self, operation: &'static str) -> Result<(), AutostartError> {
+        match self.real_host_guard {
+            Some(guard) => guard.check(operation, || {
+                self.registration_id()
+                    .unwrap_or_else(|| "no registration on this platform".into())
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The two refusals that must never become a fallback.

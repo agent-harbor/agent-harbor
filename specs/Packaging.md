@@ -83,10 +83,14 @@ present.
 
 ### PKG-AREQ5: The shipped macOS app runs on Electron 35 or newer, so it can run the workflows itself `[status:approved]`
 
-☐ Not yet implemented: the app still pins Electron 33 (Node.js 20.18) in
-`electron-app/package.json` and [`nix/macos-app.nix`](../nix/macos-app.nix).
-Operator decision of 2026-11-17, settling the choice in
-[the issue on Electron 33 and the ESM-only SDK](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+✓ Implemented 2026-11-18: the app pins Electron 41.10.7 (Node.js 24.18) in
+`electron-app/package.json`, which both the electron-builder DMG and
+[`nix/macos-app.nix`](../nix/macos-app.nix) take (Evidence below; `ah review` on
+a Mac with only this app is not yet observed, and the full Nix app build is not
+verified). It reaches users with the next release.
+Operator decision of 2026-11-17, settling the choice in issue
+`2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node`
+(resolved by this pin, and removed).
 
 The macOS app that Agent Harbor ships (the electron-builder DMG and the Nix-built
 `agent-harbor-macos-app` alike) is upgraded to Electron 35 or newer, whose Node.js
@@ -106,6 +110,47 @@ change. _Observed by:_ `ELECTRON_RUN_AS_NODE=1` with the installed app's executa
 printing a Node.js version of 22.14 or newer and `process.features.require_module`
 true; the automatic choice selecting the app on a Mac with no `node` on `PATH`; and
 `ah review` and an `ah exec` workflow completing there.
+
+_Evidence (2026-11-18, macOS 26 on Apple Silicon):_ the bundle was assembled by
+`scripts/assemble-macos-app.py` (the Nix derivation's assembly step) from the pinned
+upstream archive and the `yarn build:dev` output, without the CLI payload. Its
+executable, run with `ELECTRON_RUN_AS_NODE=1` and the probe script, prints
+`v24.18.0 true`, where the installed app (Electron 33.4.11) prints `v20.18.3 false`. With that
+installed app hidden from the process by a Seatbelt profile, no `node` on `PATH` and
+the bundle in `~/Applications`, `ah exec --no-daemon` chose the bundle and ran a
+script that `require()`s `ah-lib/dist/loops/review-fan-out.js`, and through it
+`@agent-harbor/sdk`, on Electron 41.10.7; with the installed app visible the same
+command refuses with "cannot require() an ES module", because the lookup stops at the
+first location that holds the app. The `launched_sub_session_notifications` cells
+pass (6 of 6) with the dev shell's Node.js. The probe and `select_adequate_runtime`
+are unchanged, and their unit tests pass.
+_Nix (2026-11-18, on `agents` at 66ae650c5d5 plus this change):_
+`.#webui-csr-deps` builds under the repinned fixed-output hash, and `.#webui-csr`
+builds offline from it. Of `.#agent-harbor-macos-app`'s inputs, the Electron
+archive (`electron-v41.10.7-darwin-arm64.zip`) is fetched under its pinned hash, and
+`agent-harbor-electron-app-dist` builds offline from the same cache.
+☐ Not verified: the full `.#agent-harbor-macos-app` build. It was stopped while
+compiling the bundled `ah` CLI (that host's free disk fell below its 35 GB floor), so
+the assembled, ad-hoc-signed Nix app at this pin has not been built. This change
+touches the CLI only in comments.
+☐ Not yet observed: `ah review` completing with the app's runtime as the only
+Node.js. A daemon-backed review cannot run under the Seatbelt profile that hides the
+installed app (the CLI refuses a daemon that runs under one), so this needs a Mac
+whose only app is one built at this pin.
+
+_Why 41.10.7:_ it is the final release of the 41 line, and the Agent Harbor nixpkgs fork
+carries it with the same archive hash (the flake's pinned nixpkgs carries an older
+41, 41.3.0; `nix/macos-app.nix` fetches the upstream archive either way). It
+includes the fix (41.10.4) by which a popup opened from a sandboxed frame inherits
+the frame's sandbox flags. 42 was not taken because of two of its changes. macOS
+notifications moved to `UNNotification`, which needs a code-signed app: the release
+DMG is Developer ID signed and keeps them, but the Nix-built app and development
+runs are ad-hoc signed, and whether an ad-hoc signature is enough was not checked.
+And the `electron` package stopped downloading its binary at install time, which
+the dev shell and the Playwright tests rely on. Electron supports only its three
+newest majors, 43 to 45 as of this date, so 41 (and 42) no longer receive upstream
+security fixes, and every supported major needs 42's work first. Moving on is
+tracked in [the open issue](../issues/2026-11-18-the-app-pins-electron-41-which-upstream-no-longer-supports.org).
 
 ### PKG-AREQ6: Every release publishes the metadata a fleet needs to roll it out `[status:proposed]`
 
@@ -550,14 +595,34 @@ Build contract:
   before the Linux package/portable/musl builds and before the Docker build; the
   macOS/Windows Electron builds run the CSR build before compiling `ah`.
 - `git add`-ing the bundle dirties the tree, and the release-channel Nix
-  outputs refuse a dirty tree ([Local-State-Channels.md § Build
-  channels](Local-State-Channels.md#build-channels)). A release job step that
-  evaluates them therefore runs before the embed in that job. The Linux
-  packages job builds the Electron x64 app, whose bundled CLI is the
-  `*-portable-release` Nix outputs, before `just build-webui-csr-embed`. With
-  no git-tracked bundle the flake builds the CSR bundle itself and embeds that
-  (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
-  job, which has no embed step.
+  outputs refuse a dirty tree, already at evaluation ([Local-State-Channels.md
+  § Build channels](Local-State-Channels.md#build-channels)). A release job
+  step that builds or evaluates them therefore runs before the embed in that
+  job. The Electron Linux x64 app, whose bundled CLI is the
+  `*-portable-release` Nix outputs, is built once per release run, by the
+  dedicated Electron x64 job, which has no embed step: with no git-tracked
+  bundle the flake builds the CSR bundle itself and embeds that
+  (`webuiClientDir` in `nix/packages.nix`).
+- The Linux packages job does not build the Electron app. It reuses the app
+  the Electron x64 job built, and so starts only when that job has finished.
+  Besides its AppImage, `.deb` and `.rpm`, the Electron x64 job uploads the
+  `electron-linux-x64-app` artifact: the unpacked app (`linux-unpacked`) that
+  electron-builder made those packages from, as one tar archive so that file
+  modes and links survive, and a manifest of the commit, the app version, the
+  archive's SHA-256, two digests of the app tree (with and without file modes)
+  and the `*-portable-release` and `ah-background-portable-release`
+  derivations whose outputs the app carries. Before its embed, the Linux
+  packages job refuses the artifact unless the archive matches the manifest,
+  the commit and the version are its own, and its own evaluation of those
+  derivations names the same ones. It then unpacks the app where the unified
+  `agent-harbor` packages read it. After building them, it refuses a unified
+  package whose Electron tree does not have the manifest's digest. The unified
+  packages, the Electron x64 job's packages and the packages
+  `verify-electron-linux` checks therefore carry one app, built once. Built in
+  both jobs, the app took up to 10 of the Linux packages job's 18 hours
+  (release dry run 44049785248, 2026-11-17) while the Electron x64 job built
+  the same derivations; with only the pull credential of the binary cache
+  (below), an artifact is the way to share it.
 - The amd64 Docker image is built in the Linux packages job, after that job's
   embed and after its Nix-bundler `agent-harbor` packages, and reaches the
   Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
@@ -1227,13 +1292,13 @@ driver compiles to CommonJS and `require()`s the ESM-only
 (`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
 therefore runs each runtime it finds, Electron first and then `node` on
 `PATH`, with a probe that reads Node.js's `process.features.require_module`,
-and takes the first that reports it. The Electron 33 the app pins embeds
-Node.js 20.18, which does not, so today the installed app is skipped and a
-system Node.js is required: see
-[the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
-[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-decides the fix: the app moves to Electron 35 or newer, and the probe stays as it
-is (pending).
+and takes the first that reports it. The app pins Electron 41.10.7, which
+embeds Node.js 24.18 and reports it, so the app's own runtime runs the
+workflows and no system Node.js is needed
+([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)).
+An app built before that pin (Electron 33.4.11, Node.js 20.18, as in release
+0.6.17) fails the probe and is skipped; `node` on `PATH` is then used. The lookup takes the first install location that holds the app, so an old
+app in `/Applications` is skipped even when a newer one is in `~/Applications`.
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -1403,16 +1468,15 @@ sandbox:
 
 The alternatives were rejected for these reasons:
 
-- **nixpkgs' `electron`.** The pinned nixpkgs ships Electron 35 to 41, while the
-  app pins and is tested against 33. Building the app against a different
-  Chromium/Node major than the DMG means the Nix-installed app and the
-  released app would behave differently. The pin to 33 is superseded by
-  [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-  (Electron 35 or newer, for both the DMG and this derivation); the upgrade is
-  pending. Both builds still move together, from the one `electron` version in
-  `electron-app/package.json`. Fetching the upstream archive is
-  exactly what nixpkgs' own `electron-bin` does on Darwin, at the version the
-  app requires.
+- **nixpkgs' `electron`.** The app pins Electron 41.10.7
+  ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)),
+  while the pinned nixpkgs' `electron_41` is 41.3.0. Building the app against
+  a different Electron release than the DMG means the Nix-installed app and
+  the released app would behave differently, so both builds move together,
+  from the one `electron` version in `electron-app/package.json`. Fetching the
+  upstream archive is exactly what nixpkgs' own `electron-bin` does on Darwin,
+  at the version the app requires; the Agent Harbor nixpkgs fork carries
+  41.10.7 with the same hash.
 - **electron-builder inside the sandbox.** It downloads Electron and its
   helper binaries at build time, and it signs through Apple's `codesign` and
   Keychain. Neither works in a sandboxed build.
@@ -3212,6 +3276,24 @@ After electron-builder, the recipe compares the image's first bytes with the
 runtime for its architecture (`scripts/appimage-toolset.py verify-release`),
 and a mismatch fails the build.
 
+**Into the release.** electron-builder names the x64 AppImage
+`Agent Harbor-<version>.AppImage`, with no architecture, and the arm64 one
+`Agent Harbor-<version>-arm64.AppImage`; the `.deb` and `.rpm` carry
+`amd64`/`arm64` and `x86_64`/`aarch64`. GitHub publishes the AppImage as
+`Agent.Harbor-<version>[-arm64].AppImage`, replacing the space. Each Electron
+Linux release job copies its architecture's packages into its artifact with
+`just collect-electron-artifacts <arch>`
+(`scripts/collect-electron-artifacts.sh`), which takes the AppImage by the
+rule `verify-release` uses (`scripts/appimage-toolset.py release-images`), so
+the image collected is the image checked. It requires exactly one AppImage,
+one `.deb` and one `.rpm` of that architecture in `release/<version>/` and
+copies nothing otherwise, and the release's `verify-electron-linux` job
+requires the three in the x64 artifact before it verifies them. Until
+2026-11-18 the collector matched only AppImage names that carry an
+architecture, so no release up to v0.6.17 carried the x64 AppImage
+([issue](../issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org);
+`tests/collect_electron_artifacts_test.py`).
+
 **Verification.** The flake's `checks` build both runtimes and the toolset.
 For each runtime they check a static PIE with no `PT_INTERP`, no `DT_NEEDED`
 and no `RUNPATH`, the right ELF machine, the magic bytes, the `.appimage`
@@ -3269,6 +3351,7 @@ the post-build check stay, so the runtime keeps a known source.
 | `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
 | `upstream-patches/type2-runtime-*/`                           | The runtime's two fixes, prepared as upstream pull requests (`SERIES.md`)    |
 | `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
+| `scripts/collect-electron-artifacts.sh`                       | Copies one AppImage, `.deb` and `.rpm` of an architecture into the release   |
 | `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |

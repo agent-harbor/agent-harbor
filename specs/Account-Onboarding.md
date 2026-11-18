@@ -457,16 +457,41 @@ device registry lists, so `ah accounts list` does not show it and nothing can en
   - **The registration is pull's.** The entry is written by the registration `ah credentials
 pull` runs for one object (`vault_bridge::register_account_object`: a live envelope becomes a
     new entry with the object's name, agent, credential kind, aliases not taken here, at-rest
-    encryption and credential, key file first) and then the registry's view of the vault
-    (`refresh_view`), so an account whose secret is on other devices is listed as a metadata entry,
-    as a pull lists it. The standing is then written by the library's one write
+    encryption and credential, key file first) and then the registry's view of the vault for that
+    account (`refresh_view_of`), so an account whose secret is on other devices is listed as a
+    metadata entry, as a pull lists it. Only that account's entry is written (review, 2026-11-18):
+    the whole view, which a pull recomputes, would also list every other account of the vault that
+    has no secret here, so a restore of one account would change the listing of others. The standing is then written by the library's one write
     (`set_standing`, so the audit event fires), with an empty `actor` (the actor is the operator's
     only), sealed into the account's vault entry with the vault the restore unlocked, and shared
     with the hub; an unreachable hub exits `3` as for the other verbs.
+  - **The credentials' lifecycle (review, 2026-11-18).** The restore honours what the vault
+    records about the restored account's credentials, and touches no other account. A secret
+    the vault records as a retired or removed credential is never written to a key file: neither
+    when the account entry was re-derived by the retirement (`active, no credential`) nor when
+    the account entry still carries that credential's secret (it and its credential entries
+    disagree, as when the credential entry reaches the vault before the re-derived account
+    entry, or an older version of the account entry is sealed again). The registration refuses
+    such an envelope (`credential_not_active`, for `pull` as for the restore) and the registry's
+    view lists the account without a secret, as
+    [Vault-Account-Credentials-Operations.md § Retire and remove](Vault-Account-Credentials-Operations.md#retire-and-remove-at-both-levels-q89)
+    lists an account with no active credential. A sealed copy of a rotating login is never
+    materialized (Q60) and is listed `unclaimed`. In each case the restore still registers the
+    account (exit `0`, its standing written): it is not refused, because an account without
+    an active credential stays listed and the next credential is minted into it (Q85), and an
+    inert rotating copy stays listed (Q78). It says so instead of only "metadata entry": the
+    `restore` object gains `noCredential`, `null` when the credential was written, else
+    `{"code", "message"}` with code `credential_not_active` (naming the credential and
+    `ah credentials mint --provider <agent> --account <name>`),
+    `single_holder_login_not_distributed` (naming `ah credentials add` on this device),
+    `held_elsewhere` (naming the holders), `no_credential_recorded`, or `not_materialized` (the
+    registration's own reason, when it wrote no credential where one was expected); the text
+    report appends `no credential is restored on this device (<code>): <message>`, `--dry-run`
+    included.
   - **Flags.** `--force` with `--from-vault` and `--dry-run` without it are usage errors (`1`).
   - **Output.** `--json` prints the verbs' object with `action: "restore"` and a `restore` object
     `{"object", "provider", "credentialKind", "entry" ("credential" or "metadata"),
-"credentialObjects", "registered", "dryRun"}`. A `--dry-run` prints the standing it would write
+"noCredential", "credentialObjects", "registered", "dryRun"}`. A `--dry-run` prints the standing it would write
     under `standing`, `previous: null`, `changed: false`, `vault: "unchanged"`,
     `hub: "not_contacted"`; in text, one line beginning `Would restore <agent>:<name>` and ending
     `nothing was changed (--dry-run)`.
@@ -481,11 +506,15 @@ and `--json` show state and reason and never "available" for a non-active accoun
 audit event for a change and none for a no-op; `ASC-T-8` `--from-vault` re-registers an account
 whose objects are sealed and unlisted (the `account-A` fixture shape), prints no secret, and
 refuses a missing, a retired and an identity-mismatched object; `ASC-T-9` a locked vault is not
-guessed. Falsifying mutations: `ASC-MUT-1` (disable deletes or rotates the credential), `ASC-MUT-2`
+guessed; `ASC-T-10` `--from-vault` writes no secret of a credential the vault retired (the
+account entry re-derived or still carrying it) and no sealed rotating copy, lists the account and
+reports why (`noCredential`), refuses a removed and a merged object, a store with no vault, and
+exits `3` with a hub it cannot reach. Falsifying mutations: `ASC-MUT-1` (disable deletes or rotates the credential), `ASC-MUT-2`
 (the record is local only and not synced), `ASC-MUT-3` (`enable` ignores a live automatic state),
 `ASC-MUT-4` (equal `since` lets `active` win), `ASC-MUT-5` (`--from-vault` writes the entry
 without reading the sealed object, or accepts a retired one), `ASC-MUT-6` (the audit event stores
-the detail text).
+the detail text), `ASC-MUT-7` (the registration writes a secret the vault records as a retired
+credential).
 
 ## Probe-then-seal
 

@@ -98,6 +98,42 @@ pub fn read_snapshot(vault: &mut Vault) -> Result<VaultSnapshot> {
     Ok(snapshot)
 }
 
+/// The two-level model's view of one account: `payload` (its account
+/// entry, already opened) and the credential entries of `vault` (unlocked)
+/// that belong to it. Opens only that account's objects, so a per-object
+/// caller (the registration a pull runs once per pulled object) does not
+/// open the whole vault for each; a credential entry that does not open, or
+/// names another id, is left out as in [`read_snapshot`].
+pub fn read_account_snapshot(
+    vault: &mut Vault,
+    payload: &RegistryVaultPayload,
+) -> Result<VaultSnapshot> {
+    let name = &payload.account.name;
+    let agent = payload.account.agent;
+    let mut snapshot = VaultSnapshot {
+        accounts: vec![payload.clone()],
+        ..VaultSnapshot::default()
+    };
+    let ids: Vec<String> = vault
+        .read_sync_state()?
+        .objects
+        .keys()
+        .filter(|id| {
+            id.starts_with(ah_vault::CREDENTIAL_PREFIX)
+                && model::is_credential_object_of(id, name, agent)
+        })
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(entry) = open_plaintext(vault, &id).and_then(|p| CredentialEntry::parse(&p)) {
+            if entry.object_id() == id {
+                snapshot.credentials.push(entry);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Overlay `snapshot` with the relay's newer versions of the two-level
 /// model's objects, read (never installed) through `client`: a publish then
 /// writes over the vault's current state even when this device has not
@@ -185,7 +221,33 @@ pub async fn refresh_view(
     vault: &mut Vault,
     config: &CredentialsConfig,
 ) -> Result<model::ProjectionReport> {
-    let snapshot = read_snapshot(vault)?;
+    refresh_view_of(vault, config, None).await
+}
+
+/// [`refresh_view`], or with `only = Some((name, agent))` the view of that
+/// one account of the vault: its entry is listed, updated or unlisted as
+/// the whole view would, from its own account, credential and status
+/// objects, and no other entry of the registry is listed, unlisted or
+/// given another account's vault state. `ah accounts enable --from-vault`
+/// restores one account and touches no other
+/// (`specs/Account-Onboarding.md` § Restore from the vault).
+pub async fn refresh_view_of(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    only: Option<(&str, AgentSoftware)>,
+) -> Result<model::ProjectionReport> {
+    let mut snapshot = read_snapshot(vault)?;
+    if let Some((name, agent)) = only {
+        snapshot
+            .accounts
+            .retain(|entry| entry.account.name == name && entry.account.agent == agent);
+        snapshot
+            .credentials
+            .retain(|entry| entry.account.name == name && entry.account.agent == agent);
+        snapshot
+            .statuses
+            .retain(|status| status.account.name == name && status.account.agent == agent);
+    }
     let mut registry = load_registry(config).await.context("load the credential registry")?;
     let before = registry.clone();
     let this_device = this_host_device_id(config);
