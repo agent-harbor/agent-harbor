@@ -90,10 +90,22 @@
   bind (=ah_server::lifecycle::bind_paths= still unlinks unconditionally), so
   a daemon that binds the path in that window is not detected; and
   =ah server start='s access point still unlinks the default ACP socket
-  unconditionally (=access_point.rs=); and a dev-mode worktree's daemon with
-  no =AH_HOME= still binds the per-user task-manager socket on Unix, so it
-  can still take it over (Local-State-Channels.md § State roots gives it an
-  =ah-dev/<checkout>= socket directory that the code does not implement).
+  unconditionally (=access_point.rs=).
+
+  4. (2026-11-18) A dev-mode worktree's daemon with no =AH_HOME= bound the
+     per-user task-manager socket on Unix and took it over the same way: on
+     arch a 0.6.14-dev debug daemon started from a =spec-refine= dev shell
+     (=AH_DEV_MODE=1=) has held =/run/user/1000/ah/task-manager.sock= since
+     2026-11-16 12:28, and seven sessions launched there since, among them
+     =arch:ux-home@agent-upgrades=, are missing from the hub. Its recorders'
+     events are not even decodable by that older build
+     (=UnionSelectorInvalid(43)=). Now =task_manager_socket_path()= puts a
+     dev-mode worktree's socket in =ah-dev/<checkout>/= as
+     Local-State-Channels.md § State roots specifies, and such a daemon
+     counts as having a state root of its own, so it refuses a live socket
+     at its path. Dev mode counts as it applies to paths (a =dev= build in a
+     checkout), not as the raw variable, so a =release= daemon started from
+     a dev shell still reclaims the user's paths.
 
 * Recovery on the affected host
 
