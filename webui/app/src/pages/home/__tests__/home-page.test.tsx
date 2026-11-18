@@ -177,6 +177,18 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(screen.queryByTestId('home-deployment-note')).toBeNull();
   });
 
+  it("is laid out in the task page's shell, whose toggles hide the tree and the changes", async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-task-list-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+  });
+
   it('says which data is a fixture', async () => {
     setup({ mocked: ['conversations'] });
     expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');
