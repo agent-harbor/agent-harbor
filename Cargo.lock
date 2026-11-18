@@ -4170,6 +4170,7 @@ dependencies = [
  "lettre",
  "libc",
  "llm-api-proxy",
+ "log",
  "mailparse",
  "mime_guess",
  "mock-agent",

@@ -276,7 +276,8 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 pub use llm_proxy::{
     ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
     NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
+    session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -821,6 +822,7 @@ pub use models::{
     StartingPointFilter,
     StartingPointRecord,
     StartingPointStore,
+    TASK_LAUNCH_PARAMS_BY_SESSION_SQL,
     TaskFilter,
     TaskId,
     TaskLaunchParamsRecord,

@@ -2476,7 +2476,16 @@ compaction delivers each record once, live.
   at `POST /api/v1/llm-proxy/usage` with its service token, which needs the
   `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
   The posting never delays a request: a bounded queue drops and counts what does
-  not fit. Each item names the
+  not fit. A post that gets no answer within the proxy's 10-second limit (or a
+  transient one: `408`, `429`, `5xx`) is posted again, the same batch, up to
+  five posts 1, 2, 4 and 8 s apart, and the hub takes a record whose request id
+  the session already holds as a re-post, without forwarding it again, so a
+  re-post neither loses nor duplicates a record whether or not the hub took
+  the first post. The hub answers within that limit while it is busy writing,
+  and both sides log a failed post with its cause
+  ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy),
+  `POST /api/v1/llm-proxy/usage`: "The hub answers in time", "Re-posts",
+  "Diagnostics"). Each item names the
   digest of the device proxy token its capture session runs on, which the proxy
   authenticated; its owner is the user who issued that token (or, for a token
   issued without a user, the device).

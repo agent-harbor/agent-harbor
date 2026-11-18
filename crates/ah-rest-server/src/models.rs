@@ -1391,6 +1391,33 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             .await?
             .map(|_| None))
     }
+    /// Of `session_ids`, for which a read of the database's `sessions` table
+    /// found no row in organization `org_id`, those this store still holds
+    /// there ([`Self::session_team_scope_for_tenant`] is `Some`): a session it
+    /// keeps only in memory. A batched lookup that read the table once
+    /// (`handlers::sessions::session_launchers_in_org`) asks this about the
+    /// ids it did not find, so a store that answers from memory adds no query.
+    ///
+    /// The default asks [`Self::session_team_scope_for_tenant`] of each id, which
+    /// is right for every store and costs whatever that costs.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut held = HashSet::new();
+        for session_id in session_ids {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert((*session_id).to_string());
+            }
+        }
+        Ok(held)
+    }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
     async fn get_session_logs(
@@ -4843,6 +4870,41 @@ impl SessionStore for DatabaseSessionStore {
         };
         internal_session.session.org_id = Some(org_id.to_string());
         Ok(Some(internal_session))
+    }
+
+    /// Only a session in this store's cache can be held without a row (the
+    /// cache-before-DB window), so only the cached ones that match the
+    /// organization are asked about, through the full check, which fails
+    /// closed as it does for one session. The others cost no query.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let cached: Vec<&str> = {
+            let cache = self.sessions.read().await;
+            session_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    cache.get(*id).is_some_and(|cached| {
+                        session_matches_tenant(&cached.session, org_id, allow_unscoped)
+                    })
+                })
+                .collect()
+        };
+        let mut held = HashSet::new();
+        for session_id in cached {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert(session_id.to_string());
+            }
+        }
+        Ok(held)
     }
 
     async fn session_team_scope_for_tenant(
