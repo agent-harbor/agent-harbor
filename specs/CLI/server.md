@@ -444,8 +444,14 @@ ENVIRONMENT (hub database)
                               to the current schema.
                               With it set, the fleet QUIC service
                               keeps its durable state in the same
-                              database, `--db-path` stops naming a
-                              database, and `--db-url` is refused.
+                              database, `--db-url` is refused, and
+                              `--db-path` stops naming the hub's
+                              database: it names the machine's own
+                              SQLite file, which keeps only per-machine
+                              state (the agent-notification queue, the
+                              recorder's database, the account-limits
+                              import). The notification routing store
+                              and inbox are in the PostgreSQL database.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients

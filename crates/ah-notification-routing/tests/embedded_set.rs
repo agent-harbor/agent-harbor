@@ -98,3 +98,30 @@ fn embedded_notification_migrations_match_tree() {
         versions.last().copied()
     );
 }
+
+/// The PostgreSQL routing schema of the single-owner mode (`pg-migrations/`)
+/// is embedded the same way: one `include_str!` per file, equal to the tree and
+/// to the digest `build.rs` compiled in.
+#[test]
+fn embedded_postgres_routing_migrations_match_tree() {
+    use ah_notification_routing::postgres_routes::POSTGRES_MIGRATION_FILES;
+    use ah_notification_routing::store::NOTIFICATION_POSTGRES_EMBEDDED_SET;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tree = MigrationSetListing::scan(manifest_dir, NOTIFICATION_POSTGRES_EMBEDDED_SET.root)
+        .expect("list the PostgreSQL routing migration root");
+    let embedded =
+        MigrationSetListing::from_embedded_files("pg-migrations", &POSTGRES_MIGRATION_FILES)
+            .expect("list the embedded PostgreSQL routing migrations");
+    assert_eq!(NOTIFICATION_POSTGRES_EMBEDDED_SET.root, "pg-migrations");
+    assert!(
+        NOTIFICATION_POSTGRES_EMBEDDED_SET.matches(&tree),
+        "build.rs compiled in a different PostgreSQL set than the files on disk"
+    );
+    assert_eq!(
+        embedded.entries(),
+        tree.entries(),
+        "postgres_routes::POSTGRES_MIGRATION_FILES does not embed exactly the files in pg-migrations/"
+    );
+    assert_eq!(NOTIFICATION_POSTGRES_EMBEDDED_SET.head_version, Some(2));
+}

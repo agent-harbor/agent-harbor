@@ -332,7 +332,9 @@ fn rejected_runtimes_help(rejected: &[(NodejsCommand, String)]) -> String {
 /// capability: true where `require(esm)` is enabled (unflagged from 20.19.0,
 /// 22.12.0 and 23.0.0; behind `--experimental-require-module` in 22.10 and
 /// 22.11, where it reflects the flag) and absent before it existed, as in the
-/// Node.js 20.18 that Electron 33 embeds.
+/// Node.js 20.18 that Electron 33 embeds (the app's runtime until PKG-AREQ5
+/// moved it to Electron 41, Node.js 24.18, which reports it; see
+/// `specs/Packaging.md`).
 /// <https://nodejs.org/api/process.html#processfeaturesrequire_module>
 /// <https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require>
 const REQUIRE_ESM_PROBE: &str =
@@ -1567,7 +1569,7 @@ mod tests {
             path
         }
 
-        /// The installed app's Electron 33 embeds Node.js 20.18, which cannot
+        /// An app built before PKG-AREQ5 (Electron 33, Node.js 20.18) cannot
         /// `require()` the ESM-only SDK: it is skipped, and system node runs
         /// the loop driver.
         #[test]
@@ -1792,7 +1794,8 @@ mod tests {
 
         /// A real `node` that cannot `require()` an ES module is rejected,
         /// both when it reports `require_module: false` and when it does not
-        /// report the feature at all, as Node.js 20.18 (Electron 33) does not.
+        /// report the feature at all, as Node.js 20.18 (Electron 33, the app's
+        /// runtime before PKG-AREQ5) does not.
         /// The second is made with a preload that hides the property, so the
         /// probe's `=== true` (absent means not adequate) is checked against
         /// a real runtime rather than a fake's canned answer.

@@ -242,6 +242,8 @@ describe('sessionToTreeSession', () => {
       agent: 'claude',
       parentId: 'p',
       kind: 'session',
+      // The record the dashboard's session card draws (WHOME-AREQ3).
+      record: expect.objectContaining({ id: 'x', prompt: 'Fix the tree\nand more' }),
     });
   });
 

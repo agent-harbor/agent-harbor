@@ -7,10 +7,10 @@
  * pill), the session forest flattened with its depths (the indented tree a pill
  * opens), whether a forest holds a session (the highlight of the selection's
  * collapsed ancestors), and the plans the progress popup draws from the tree's
- * own records. No framework imports.
+ * own records, and the record a session card draws. No framework imports.
  */
 
-import type { MilestoneProgressResponse } from '@agent-harbor/rest-client';
+import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
 
 import type { Milestone } from '../../viewmodel/milestone-vm';
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
@@ -164,4 +164,30 @@ export function planFromMilestonesResponse(
     })),
     ...(file.currentMilestone ? { currentMilestone: file.currentMilestone } : {}),
   };
+}
+
+/**
+ * The record the dashboard's session card draws for a tree session: the REST
+ * record the tree was read from, else one built from the tree's own fields (a
+ * fixture session), with nothing invented beyond its id, title, status and agent.
+ */
+export function sessionCardRecord(node: {
+  id: string;
+  title: string;
+  status: string;
+  agent?: string;
+  inbox?: number;
+  record?: Session;
+}): Session {
+  if (node.record) return node.record;
+  return {
+    id: node.id,
+    status: node.status as Session['status'],
+    prompt: node.title,
+    createdAt: '',
+    updatedAt: '',
+    ...(node.agent ? { agent: { type: node.agent, version: '' } } : {}),
+    ...(node.inbox ? { awaiting_input: true } : {}),
+    recent_events: [],
+  } as unknown as Session;
 }
