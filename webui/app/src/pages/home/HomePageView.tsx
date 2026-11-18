@@ -84,7 +84,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
   });
   return (
     <aside
-      class="hidden w-80 shrink-0 flex-col border-l border-bdr bg-surface-page lg:flex"
+      class="hidden w-96 shrink-0 flex-col overflow-hidden border-l border-bdr bg-surface-page lg:flex"
       aria-label="Changes"
       data-testid="home-changes-sidebar"
     >

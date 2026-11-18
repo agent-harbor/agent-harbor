@@ -13,6 +13,7 @@ import { apiClient } from '../../lib/api';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
+import { createChangesSidebarSlot } from './changes-slot';
 import { createFixtureHomeApi } from './fixture-api';
 import { sessionToTreeSession } from './home-tree';
 import { createRestHomeApi, type RestHomeApi } from './rest-api';
@@ -55,5 +56,12 @@ export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
-  return { api, mocked: api.mocked, navigate, pollMs: HOME_POLL_MS, models };
+  return {
+    api,
+    mocked: api.mocked,
+    navigate,
+    pollMs: HOME_POLL_MS,
+    models,
+    changesSidebar: createChangesSidebarSlot(path => navigate(path)),
+  };
 }
