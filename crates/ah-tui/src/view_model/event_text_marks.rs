@@ -152,14 +152,6 @@ impl<K: std::hash::Hash + Eq + Clone, V> BoundedMap<K, V> {
         self.map.get_mut(&key).expect("inserted above")
     }
 
-    fn insert(&mut self, key: K, value: V) {
-        let mut value = Some(value);
-        let slot = self.entry_or(key, || value.take().expect("taken once"));
-        if let Some(value) = value {
-            *slot = value;
-        }
-    }
-
     fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         self.map.retain(|k, v| keep(k, v));
         let map = &self.map;
@@ -473,13 +465,34 @@ mod tests {
         };
         // Unchanged line.
         let placed = place_marks("see src/foo.rs", "see src/foo.rs", 100, &[mark(4, 14)]);
-        assert_eq!(placed, vec![PlacedMark { start: 4, end: 14, mark: 0 }]);
+        assert_eq!(
+            placed,
+            vec![PlacedMark {
+                start: 4,
+                end: 14,
+                mark: 0
+            }]
+        );
         // A bullet drawn as "• ": the content keeps its place from the end.
         let placed = place_marks("- src/foo.rs ok", "• src/foo.rs ok", 100, &[mark(2, 12)]);
-        assert_eq!(placed, vec![PlacedMark { start: 2, end: 12, mark: 0 }]);
+        assert_eq!(
+            placed,
+            vec![PlacedMark {
+                start: 2,
+                end: 12,
+                mark: 0
+            }]
+        );
         // A heading's "## " dropped, a prefix added.
         let placed = place_marks("## src/foo.rs", "  src/foo.rs", 100, &[mark(3, 13)]);
-        assert_eq!(placed, vec![PlacedMark { start: 2, end: 12, mark: 0 }]);
+        assert_eq!(
+            placed,
+            vec![PlacedMark {
+                start: 2,
+                end: 12,
+                mark: 0
+            }]
+        );
         // A mark reaching into the changed start is not placed.
         assert!(place_marks("xsrc/a.rs", "ysrc/a.rs", 100, &[mark(0, 9)]).is_empty());
         // A mark past the shown characters (truncated line) is not placed.
@@ -502,7 +515,7 @@ mod tests {
         assert!(marks.observe(&batch(newest, &[(at - 4, at, "a.rs")])));
         for i in 0..(MAX_MARKED_LINES + 5) {
             let line = format!("l{i} a.rs");
-            marks.texts.insert(1_000_000 + i as u64, Some(line.clone()));
+            marks.observe(&thought(&line, 1_000_000 + i as u64));
             let at = line.chars().count() as u32;
             marks.observe(&batch(1_000_000 + i as u64, &[(at - 4, at, "a.rs")]));
         }
