@@ -837,6 +837,7 @@ mod tests {
         ManagerFeedSpec {
             role,
             baseline_conversation: BASELINE.into(),
+            fork_conversation: None,
             state_dir: dir.to_path_buf(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
@@ -1099,6 +1100,7 @@ mod tests {
         let spec = ManagerFeedSpec {
             role: ManagerFeedRole::Host,
             baseline_conversation: String::new(),
+            fork_conversation: None,
             state_dir: dir.join("feed"),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
@@ -1329,6 +1331,7 @@ mod tests {
         let spec = ManagerFeedSpec {
             role: ManagerFeedRole::Host,
             baseline_conversation: String::new(),
+            fork_conversation: None,
             state_dir: dir.path().to_path_buf(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
