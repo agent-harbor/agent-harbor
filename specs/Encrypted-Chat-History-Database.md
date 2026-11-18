@@ -1574,20 +1574,90 @@ encryption that hides its structure. That means encrypting the database pages.
     refusals, the sync state, aliases, the own-source conversation reads, the
     scope, and a migrated `history.sqlite` against its pre-migration backup.
   - Moved onto the seam (still served by `daemon.sqlite`): `ah chat-history
-list`, `search` and `show`, the storage totals of `ah chat-history
-status`, `GET /api/v1/chat-history/sessions/:id` and the session counts
-    of `GET /api/v1/chat-history/status`. Not moved yet, because the seam
-    does not cover what they use: the structured listing, search and facets
-    behind `GET /api/v1/chat-history/sessions` and the WebUI sidebar
-    (`ChatHistoryFilter` predicates over the table's columns); the backfill
-    and its sync state machine (`apply_envelope_page`, `store_sync_read`,
-    the open-time duplicate merge and seeding, label rewrites), which
-    update `chat_sessions` rows in the same transaction as sync rows; the
-    coding-session index (`replace_session_index_in_batches`,
-    `session_index_*`, which also writes `chat_sessions` per tenant over
-    PostgreSQL); and the bundle export and import. No production writer
-    records `ah ask` consultations yet (`ChatOrigin::AgentAsk` is written
-    only by tests); the seam keeps their origin as the SDS8 store does.
+list`, `search`, `show` and `status` (its record counts, storage totals
+    and search-index summary; its sync-state reads go through
+    `ChatSessionStore::sync_state`), `ah chat-history backfill` (2026-11-18),
+    `ah chat-history export` and `import` (2026-11-18), and every
+    `/api/v1/chat-history/*` route: `sessions` with its structured filters
+    and search, `sessions/:id`, `facets` and `status` (2026-11-18). No
+    production writer records `ah ask` consultations yet
+    (`ChatOrigin::AgentAsk` is written only by tests); the seam keeps their
+    origin as the SDS8 store does.
+  - **The structured reads (2026-11-18).** The `ChatHistoryFilter`
+    predicates, paging, ranking and facet counts are one code over a record
+    table (`structured::RecordTable`) that each store provides. The search
+    chunk's statement now orders its rows by session id, which the SDS8
+    store's primary-key lookup already returned; ranking ties stay
+    deterministic in both. The model-facet cache tells two `history.sqlite`
+    files apart by a digest of the file's own random adapter-id key.
+  - **The sync state machine (2026-11-18).** `ChatSessionStore` carries the
+    operations that touch a record (`apply_envelope_page`, `store_sync_read`,
+    `upsert_imported_session`, and the open-time steps); everything else the
+    backfill and `status` use reads and writes only `daemon.sqlite`'s sync
+    tables and is reached through `sync_state()` (`ChatSyncState`). The SDS8
+    code runs for both stores, with the records named by
+    `sync::RecordConn`: on the sync state's connection (SDS8) or on a
+    `history.sqlite` connection (SDS3). `Fts5HistoryStore::with_sync_state`
+    now takes the SDS8 store over `daemon.sqlite` (its keys seal the listing
+    envelopes the sync rows keep) and runs the open-time duplicate merge and
+    seeding over `history.sqlite`'s records, as opening the SDS8 store does
+    over its own. The seeding asks the sync state which records are linked
+    instead of one cross-table query.
+  - **Label rewrites move the own-source conversations (2026-11-18).** When a
+    sighting reports a new label, the SDS3 store rewrites the sessions'
+    `account_email` and re-derives each of their conversations
+    (`transcript_of`), whose partition, participants and own-message authors
+    name the label; a merged-away session's conversation and tokens are
+    removed, and the winner's conversation re-derived.
+  - **Every write to both files** takes the `daemon.sqlite` write lock first
+    and commits `history.sqlite` first. A crash between the two commits
+    therefore leaves records ahead of the sync state, never a sync row
+    naming a record that is not there. **The open-time repair** restores
+    what such a crash leaves: a keyed session whose account has no row gets
+    one with the session's label (as the lost commit would have created
+    it); the seeding links a session with no sync row; and the sessions of
+    an account whose label differs from the account's label take the
+    account's label again (§4.1.3 of `Chat-History-Sync-State.md`: the
+    account's label is the sessions' label), so a lost relabelling is
+    undone and the next sweep's sighting makes it again. A read's lost sync
+    update (its `fetched` state) is not restored; the next listing finds the
+    row stale and reads it once more. The repair runs only over
+    `history.sqlite`; an SDS8 store has no such window.
+  - **Bundles (2026-11-18).** Export and import are functions over the seam
+    (`export_bundle_from`, `import_bundle_into`); a store supplies the
+    stored session an entry would replace (`import_target`) and its own
+    `content_hash` of a payload (`content_hash_of`), so "unchanged" compares
+    hashes of one store's own kind.
+  - **`status`'s search-index summary.** The SDS8 store reports its saved
+    warm snapshot (documents and the latest `updated_at` it covers, none
+    before the first backfill saved one); the SDS3 store, whose index is on
+    disk and always current, reports its sessions and their latest
+    `updated_at`, and `save_fts_snapshot` writes nothing there and returns
+    the session count. The two agree after a backfill; before the first
+    backfill the SDS3 store reports a summary where the SDS8 store reported
+    none. This is the one observable difference the cutover will bring, and
+    it is in `status` only.
+  - **Not moved: the coding-session index (open, needs a decision).** The
+    index (`session_index_*`, `replace_session_index_in_batches`) writes
+    its entries as `chat_sessions` rows per tenant on the caller's
+    connection, the request's signed tenant transaction, so that on hosted
+    PostgreSQL forced row-level security applies; and its backlog query
+    (`session_index_backlog_scoped`) joins `sessions` and `recordings_index`
+    in `daemon.sqlite` with the entries in one statement with its order and
+    limit. With the entries in `history.sqlite` that join spans two files.
+    Moving the SQLite side needs one of: attaching `history.sqlite` to the
+    caller's `daemon.sqlite` connection (which keys that connection with the
+    history key and changes the API's connection contract), a two-step
+    backlog (read every candidate session, then filter by the entries, which
+    drops the statement's limit and costs a scan of the recordings), or
+    keeping coding-session entries in `daemon.sqlite` and only the chat
+    records in `history.sqlite`. Each changes cost, contract or the
+    decision (1) of 2026-11-17, so it is left for a human. Until it is
+    decided, `migrate_history` must not drop `chat_sessions` (the entries
+    live there), so step 3 waits for it. `/api/v1/search/sessions`, the
+    session deletion and import paths and the coding-session reads of
+    `GET /api/v1/chat-history/sessions` therefore still meet the entries in
+    `daemon.sqlite`'s `chat_sessions` through the SDS8 store.
 - **What the live cutover still needs (open, 2026-11-17).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
@@ -1600,10 +1670,9 @@ status`, `GET /api/v1/chat-history/sessions/:id` and the session counts
      them. Decided 2026-11-17: the fields the conversation model has no
      place for move into `history.sqlite`, and the readers move onto a
      store seam step by step before the table is dropped. Step 2 (above,
-     "The chat-session records") built the seam and moved the record
-     readers; the structured listing and facets, the backfill's sync state
-     machine, the coding-session index and the bundles still use the table
-     directly.
+     "The chat-session records") built the seam and moved every reader and
+     writer except the coding-session index, which needs a decision (see
+     "Not moved: the coding-session index").
   2. Keying `history.sqlite` declares the process the history-key holder
      (the SDS2 isolation rule above), so the daemon process must open no
      foreign database: after the first history read a foreign open would
