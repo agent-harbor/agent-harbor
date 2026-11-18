@@ -33,6 +33,10 @@ import {
   type LinkTarget,
 } from '@agent-harbor/webui-shared/lib/hit-test';
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
+import type {
+  BranchMaintenanceStatusResponse,
+  StartingPointImageGcStatusResponse,
+} from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
 import { terminalLinkLookups } from '../../lib/terminal-link-rest';
@@ -102,6 +106,10 @@ import {
   resolveSelectedLeafSessionId,
 } from '../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
+import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
+import { buildStartingPointEvent } from '../../viewmodel/task-details-starting-point-event-vm';
 import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
 import {
   isTaskDetailsRouteResolving,
@@ -1234,6 +1242,55 @@ export function createTaskDetailsPageVM(
     buildTaskDetailsContextReconstructionHint(task()),
   );
 
+  // The starting point is the first event of the activity timeline (the
+  // operator, 2026-11-18: "The starting point is a timeline event"). Its
+  // build (`GET /api/v1/starting-points/branch-maintenance/status`) and image
+  // cleanup (`GET /api/v1/starting-points/gc/status`) are read once per
+  // session that started from a starting point, never polled; a refused read
+  // only leaves its part out.
+  const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
+  const startingPointReadKey = createMemo(() =>
+    startingPointSummary() ? browserTaskId() : undefined,
+  );
+  // Signals, not resources: the timeline must not wait (suspend) on them.
+  const [branchMaintenanceStatusData, setBranchMaintenanceStatusData] =
+    createSignal<BranchMaintenanceStatusResponse | null>(null);
+  const [startingPointImageGcStatusData, setStartingPointImageGcStatusData] =
+    createSignal<StartingPointImageGcStatusResponse | null>(null);
+  createEffect(
+    on(startingPointReadKey, key => {
+      setBranchMaintenanceStatusData(null);
+      setStartingPointImageGcStatusData(null);
+      if (!key) return;
+      let current = true;
+      onCleanup(() => (current = false));
+      services.api.getStartingPointBranchMaintenanceStatus().then(
+        value => current && setBranchMaintenanceStatusData(value),
+        () => undefined,
+      );
+      services.api.getStartingPointImageGcStatus().then(
+        value => current && setStartingPointImageGcStatusData(value),
+        () => undefined,
+      );
+    }),
+  );
+  const startingPointEvent = createMemo(
+    () =>
+      buildStartingPointEvent({
+        summary: startingPointSummary(),
+        maintenance: buildTaskDetailsStartingPointMaintenanceStatus({
+          session: task(),
+          status: branchMaintenanceStatusData(),
+        }),
+        imageGc: buildTaskDetailsStartingPointImageGcStatus(startingPointImageGcStatusData()),
+        createdAt: task()?.createdAt,
+      }),
+    undefined,
+    // A refresh of the session record that changes nothing keeps the same
+    // event, so the card (and whether its details are open) stays.
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+
   // Fetch semantic index status when workspace path is available
   createEffect(() => {
     const wp = workspacePath();
@@ -2142,6 +2199,8 @@ export function createTaskDetailsPageVM(
     contextFilesGrouped,
     contextFilesTotalCount,
     contextReconstructionHint,
+    /** The starting point as the activity timeline's first event; null when none. */
+    startingPointEvent,
     displayedDiffSummary,
     domainApprovals,
     exportError,

@@ -396,7 +396,16 @@ not after the production protocol exists. Four parts make that possible:
    WTA-AREQ10 run under a selectable network profile: a latency, a bandwidth
    and, optionally, a jitter and a failure rate. The profile is chosen
    globally in Storybook (the toolbar's "Network" item; the default, Instant,
-   adds no delay) and a story may fix its own with the `network` parameter. A
+   adds no delay). A story, or its meta, may declare a default profile
+   (`parameters: { network: { default: 'slow-3g' } }`): on arrival at the
+   story the toolbar shows that profile and the story runs under it; the
+   toolbar can then switch to another profile for the current viewing; and
+   navigating to another story applies that story's own default (a story
+   that declares none runs under the operator's last choice made on such a
+   story). A story's default never locks the toolbar, which is why it is a
+   parameter and not Storybook's story-level `globals`, which do. A profile
+   named in the URL (`&globals=network:4g`, as the harness opens stories) is
+   an explicit choice that the first story's default does not replace. A
    single wrapper around the injected services applies the profile uniformly:
    every asynchronous operation waits the latency, plus jitter, plus the size
    of its result over the bandwidth, and fails at the failure rate.
@@ -433,8 +442,10 @@ ViewModel and measured before the server side exists.
   instant responses of a stand-in hides the waterfalls and oversized payloads
   that the product will meet on a real network.
 - _Design:_ the profiles and the wrapper (`withNetwork`, `streamOf`) are in
-  `webui/app/src/stories/stand-in-network.ts`; the toolbar item and the
-  decorator that publishes the selected profile to it in
+  `webui/app/src/stories/stand-in-network.ts`, with the precedence of a
+  story's default over the toolbar (`createNetworkSelection`); the toolbar
+  item and the decorator that applies it and publishes the selected profile
+  to the wrapper in
   `webui/app/.storybook/preview.tsx`; the marks (`markFirst`, `markReady`,
   `readinessReport`) in `webui/shared/src/lib/readiness.ts`; the harness in
   `webui/app/scripts/measure-story-readiness.ts`, run with

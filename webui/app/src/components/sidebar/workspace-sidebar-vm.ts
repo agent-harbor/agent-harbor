@@ -10,6 +10,13 @@
  * screen, keeps which rows show their nested sessions, the History group's
  * search, and the progress popup. The only per-page input is what is selected:
  * the open conversation on the home page, the current session on the task page.
+ *
+ * Widening (the operator, 2026-11-18): "gradual resizing of the sessions
+ * sidebar turns it into a card grid similar to the current dashboard". The
+ * View reports the sidebar's width; from {@link CARD_MIN_WIDTH} up its rows are
+ * the dashboard's session cards (and initiative, conversation and history
+ * cards in the same frame), in more columns as it grows. The full-width button
+ * widens the sidebar in place: it never navigates.
  */
 
 import {
@@ -47,13 +54,22 @@ import {
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import type { ConversationSummary, Initiative, TreeSession } from '../../pages/home/types';
+import type { SessionCardServicesOverride } from '../../contexts/SessionCardServicesContext';
 import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
 import {
   flattenSessions,
   initiativeSessions,
+  sessionCardRecord,
   sessionInfos,
   type ProgressPlan,
 } from './workspace-tree';
+
+/**
+ * From this width (px) up the sidebar shows cards instead of rows: two columns
+ * from here (about 640), three from 900, four from 1200 (the View's container
+ * queries, which match it).
+ */
+export const CARD_MIN_WIDTH = 600;
 
 /** What the page has open: the sidebar highlights it. */
 export type SidebarSelection =
@@ -106,6 +122,18 @@ export function createWorkspaceSidebarVM(
 ) {
   const active = options.active ?? (() => true);
   const [ownFullWidth, setOwnFullWidth] = createSignal(false);
+  const fullWidth = options.fullWidth ?? ownFullWidth;
+  /** The sidebar's width as the View measured it (0 until measured). */
+  const [width, setWidth] = createSignal(0);
+  /** A session card's notice (a refused Stop, a copied share link). */
+  const [notice, setNotice] = createSignal<{ kind: 'success' | 'error'; message: string } | null>(
+    null,
+  );
+  const cardServices: SessionCardServicesOverride = {
+    subscribe: services.cards.events,
+    diffSession: services.cards.diffSession,
+    createShare: services.cards.createShare,
+  };
 
   const [conversations, setConversations] = createSignal<ConversationSummary[]>();
   const [initiatives, setInitiatives] = createSignal<Initiative[]>();
@@ -380,8 +408,32 @@ export function createWorkspaceSidebarVM(
       setProgress(null);
     },
 
-    fullWidth: options.fullWidth ?? ownFullWidth,
+    /** The sidebar fills the page's width (widened in place; the URL stays). */
+    fullWidth,
+    /** The header's full-width button: widen the sidebar in place, or narrow it back. */
     toggleFullWidth: options.toggleFullWidth ?? (() => setOwnFullWidth(v => !v)),
+    /** The sidebar's measured width (px). */
+    width,
+    setWidth,
+    /** The rows are cards: the sidebar is wide enough, or at the full width. */
+    cards: () => fullWidth() || width() >= CARD_MIN_WIDTH,
+    /** What the dashboard's session cards reach (their `SessionCardServicesProvider`). */
+    cardServices,
+    /** The REST record a session's card draws. */
+    cardRecord: sessionCardRecord,
+    stopSession: (id: string) => {
+      services.cards
+        .stop(id)
+        .catch(error => setNotice({ kind: 'error', message: `Stop failed: ${message(error)}` }));
+    },
+    cancelSession: (id: string) => {
+      services.cards
+        .cancel(id)
+        .catch(error => setNotice({ kind: 'error', message: `Cancel failed: ${message(error)}` }));
+    },
+    notice,
+    notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),
+    dismissNotice: () => setNotice(null),
 
     newConversation: () => services.navigate(withQuery(HOME_PATH)),
     openConversation: (id: string) => services.navigate(withQuery(conversationPath(id))),

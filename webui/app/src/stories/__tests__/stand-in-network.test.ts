@@ -11,10 +11,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   NETWORK_PROFILES,
   SimulatedNetworkError,
+  createNetworkSelection,
   currentNetworkProfile,
   estimateSize,
   resolveNetworkProfile,
+  networkProfileId,
   setNetworkProfile,
+  storyNetworkDefault,
   streamOf,
   withNetwork,
   type NetworkProfile,
@@ -67,6 +70,88 @@ describe('profiles', () => {
     circular['self'] = circular;
     expect(estimateSize(circular)).toBe(0);
     expect(estimateSize(10n)).toBe(0);
+  });
+});
+
+describe('story default profile', () => {
+  it('reads parameters.network.default as an id or a name', () => {
+    expect(storyNetworkDefault({ network: { default: 'slow-3g' } })).toBe('slow-3g');
+    expect(storyNetworkDefault({ network: { default: 'Slow 3G' } })).toBe('slow-3g');
+    expect(storyNetworkDefault({ network: { default: 'nope' } })).toBeUndefined();
+    expect(storyNetworkDefault({ network: 'slow-3g' })).toBeUndefined();
+    expect(storyNetworkDefault({})).toBeUndefined();
+    expect(storyNetworkDefault(undefined)).toBeUndefined();
+    expect(networkProfileId('4G')).toBe('4g');
+  });
+
+  it('wta_areq12_story_default_shows_on_arrival_and_the_toolbar_can_switch_it', () => {
+    const select = createNetworkSelection('instant');
+    // Arrival: the story's default applies and the toolbar is set to show it.
+    expect(select({ storyId: 'a', selected: 'instant', storyDefault: 'slow-3g' })).toEqual({
+      profileId: 'slow-3g',
+      update: 'slow-3g',
+    });
+    // A render before the toolbar reports the update keeps the default.
+    expect(select({ storyId: 'a', selected: 'instant', storyDefault: 'slow-3g' })).toEqual({
+      profileId: 'slow-3g',
+    });
+    expect(select({ storyId: 'a', selected: 'slow-3g', storyDefault: 'slow-3g' })).toEqual({
+      profileId: 'slow-3g',
+    });
+    // The operator switches: the switch applies to the current viewing.
+    expect(select({ storyId: 'a', selected: '4g', storyDefault: 'slow-3g' })).toEqual({
+      profileId: '4g',
+    });
+    expect(select({ storyId: 'a', selected: '4g', storyDefault: 'slow-3g' })).toEqual({
+      profileId: '4g',
+    });
+  });
+
+  it('wta_areq12_navigating_applies_the_next_story_default', () => {
+    const select = createNetworkSelection('instant');
+    select({ storyId: 'a', selected: 'instant', storyDefault: 'slow-3g' });
+    select({ storyId: 'a', selected: 'slow-3g', storyDefault: 'slow-3g' });
+    select({ storyId: 'a', selected: 'lan', storyDefault: 'slow-3g' });
+    expect(select({ storyId: 'b', selected: 'lan', storyDefault: '4g' })).toEqual({
+      profileId: '4g',
+      update: '4g',
+    });
+    // A story without a default returns to the operator's own choice, not to
+    // the profile the previous story declared or the switch made on it.
+    select({ storyId: 'b', selected: '4g', storyDefault: '4g' });
+    expect(select({ storyId: 'c', selected: '4g', storyDefault: undefined })).toEqual({
+      profileId: 'instant',
+      update: 'instant',
+    });
+  });
+
+  it('keeps the operator choice across stories without a default', () => {
+    const select = createNetworkSelection('instant');
+    expect(select({ storyId: 'c', selected: 'instant', storyDefault: undefined })).toEqual({
+      profileId: 'instant',
+    });
+    expect(select({ storyId: 'c', selected: 'broadband', storyDefault: undefined })).toEqual({
+      profileId: 'broadband',
+    });
+    expect(select({ storyId: 'd', selected: 'broadband', storyDefault: undefined })).toEqual({
+      profileId: 'broadband',
+    });
+    select({ storyId: 'a', selected: 'broadband', storyDefault: 'slow-3g' });
+    select({ storyId: 'a', selected: 'slow-3g', storyDefault: 'slow-3g' });
+    expect(select({ storyId: 'd', selected: 'slow-3g', storyDefault: undefined })).toEqual({
+      profileId: 'broadband',
+      update: 'broadband',
+    });
+  });
+
+  it('an explicit URL profile is not replaced by the first story default', () => {
+    const select = createNetworkSelection('instant');
+    expect(
+      select({ storyId: 'a', selected: '4g', storyDefault: 'slow-3g', explicitInUrl: true }),
+    ).toEqual({ profileId: '4g' });
+    expect(
+      select({ storyId: 'b', selected: '4g', storyDefault: 'lan', explicitInUrl: true }),
+    ).toEqual({ profileId: 'lan', update: 'lan' });
   });
 });
 
