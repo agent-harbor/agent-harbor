@@ -362,13 +362,6 @@ OPTIONS
                          the terminal it ran in shows the run from now on.
                          Conflicts with --running, --split and --title. Attaching
                          does not restart the session's own process.
-  --check-viewer <STATE_FILE>, --resume-viewer <STATE_FILE>
-                         Internal, hidden: the two halves of an in-place viewer
-                         upgrade, run by the old viewer in the new build
-                         (Live-Upgrades.md § Viewer Upgrades). --check-viewer
-                         follows the session the state names, prints `ready`
-                         and exits; --resume-viewer becomes the viewer the state
-                         describes, its duties included, and removes the file.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -435,6 +428,14 @@ DESCRIPTION
   running the session does NOT need a public address, an SSH daemon, or an open
   inbound port. Its executor already holds an outbound connection to the
   server, and the terminal stream rides that.
+
+  Two internal flags are hidden from `--help` and are not part of the
+  reference: `--check-viewer <STATE_FILE>` and `--resume-viewer <STATE_FILE>`
+  are the two halves of an in-place viewer upgrade, run by the old viewer in
+  the new build (Live-Upgrades.md § Viewer Upgrades). `--check-viewer` follows
+  the session the state names, prints `ready` and exits; `--resume-viewer`
+  becomes the viewer the state describes, its duties included, and removes the
+  file.
 
 BEHAVIOR
   - On attach the current screen is repainted from the session's scrollback
