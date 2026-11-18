@@ -1495,45 +1495,68 @@ const ARGV_PASSWORD: &str = "hunter2-from-argv";
 const ENV_SECRET: &str = "sk-ant-api03-environment-secret-value";
 const OUTPUT_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
-/// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS: confidence
-/// by level" (and the fixture table for Linux) documents for each fixture's
-/// category, and whether reaching that category needs the engine's L2
-/// kernel stacks.
-///
-/// The last field matters only on Linux, where `/proc/<pid>/stack` is
-/// readable only with `CAP_SYS_ADMIN`: a blocked fixture is still
-/// classified from `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy
-/// loop is in no syscall at all and only the stack-plus-CPU verdict names
-/// it, so on a host without that capability its category is `Unknown` and
-/// the bundle says why. See the gate in the test body.
-const STUCK_FIXTURES: &[(
-    &str,
-    FixtureStdinKind,
-    ah_hang_diag::BlockedCategory,
-    f32,
-    bool,
-)] = &[
-    (
-        "hang_stdin_block",
-        FixtureStdinKind::Pty,
-        ah_hang_diag::BlockedCategory::Interactive,
-        0.9,
-        false,
-    ),
-    (
-        "hang_deadlock",
-        FixtureStdinKind::Null,
-        ah_hang_diag::BlockedCategory::DeadlockOrContention,
-        0.85,
-        false,
-    ),
-    (
-        "hang_busyloop_cpu",
-        FixtureStdinKind::Null,
-        ah_hang_diag::BlockedCategory::BusyLoop,
-        0.9,
-        true,
-    ),
+/// One real fixture this suite puts under the monitor, and what the engine's
+/// verdict on it has to be.
+#[derive(Clone, Copy)]
+struct StuckFixture {
+    /// The `ah-hang-diag-fixtures` binary.
+    name: &'static str,
+    stdin: FixtureStdinKind,
+    /// The category the engine must reach.
+    category: ah_hang_diag::BlockedCategory,
+    /// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS:
+    /// confidence by level" (and the fixture table for Linux) documents for
+    /// that category.
+    min_confidence: f32,
+    /// Whether reaching the category needs the engine's L2 kernel stacks.
+    ///
+    /// Matters only on Linux, where `/proc/<pid>/stack` is readable only
+    /// with `CAP_SYS_ADMIN`: a blocked fixture is still classified from
+    /// `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy loop is in no
+    /// syscall at all and only the stack-plus-CPU verdict names it, so on a
+    /// host without that capability its category is `Unknown` and the bundle
+    /// says why. See the gate in the test body.
+    needs_stacks: bool,
+    /// The category the same fixture is honestly given when the diagnosis is
+    /// blind -- L2 delivered no stacks and the levels below it cannot see the
+    /// blocking call either.
+    ///
+    /// A deadlocked thread is the case where it differs: with the stacks it
+    /// is `DeadlockOrContention`, and without them macOS sees only a thread
+    /// waiting on something that never arrives, which is `WaitingForEvent`
+    /// (run 44226093686, job 134541997841 on m3-agent-harbor-001:
+    /// "hang_deadlock: reached L3, degraded=true", left `WaitingForEvent`,
+    /// right `DeadlockOrContention`). `None` means the levels below L2 name
+    /// this fixture's category on their own, which the stdin and busy-loop
+    /// fixtures do on both platforms.
+    blind_category: Option<ah_hang_diag::BlockedCategory>,
+}
+
+const STUCK_FIXTURES: &[StuckFixture] = &[
+    StuckFixture {
+        name: "hang_stdin_block",
+        stdin: FixtureStdinKind::Pty,
+        category: ah_hang_diag::BlockedCategory::Interactive,
+        min_confidence: 0.9,
+        needs_stacks: false,
+        blind_category: None,
+    },
+    StuckFixture {
+        name: "hang_deadlock",
+        stdin: FixtureStdinKind::Null,
+        category: ah_hang_diag::BlockedCategory::DeadlockOrContention,
+        min_confidence: 0.85,
+        needs_stacks: false,
+        blind_category: Some(ah_hang_diag::BlockedCategory::WaitingForEvent),
+    },
+    StuckFixture {
+        name: "hang_busyloop_cpu",
+        stdin: FixtureStdinKind::Null,
+        category: ah_hang_diag::BlockedCategory::BusyLoop,
+        min_confidence: 0.9,
+        needs_stacks: true,
+        blind_category: None,
+    },
 ];
 
 /// The confidence a category carries when the level that would have
@@ -1574,7 +1597,15 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
     use ah_hang_diag_fixtures::FixtureCommand;
 
     let mut log = TestLog::new("test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process");
-    for &(name, stdin, category, min_confidence, needs_stacks) in STUCK_FIXTURES {
+    for &StuckFixture {
+        name,
+        stdin,
+        category,
+        min_confidence,
+        needs_stacks,
+        blind_category,
+    } in STUCK_FIXTURES
+    {
         log.line(format!("=== {name}"));
         let fixture = FixtureCommand::new(name)
             .arg(format!("--token={ARGV_TOKEN}"))
@@ -1645,6 +1676,59 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // *why* on Linux.
         #[cfg(not(target_os = "linux"))]
         let stacks_readable = true;
+        // The bundle is read here, before the category is asserted, because
+        // what the ladder was able to see is recorded in it, and a blind
+        // diagnosis cannot be held to the category only the stacks could
+        // have named. Everything the bundle itself has to contain is
+        // asserted further down, where it was before.
+        let path = conclusion
+            .bundle_path
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: the bundle was persisted: {log}"));
+        let raw = std::fs::read_to_string(&path).expect("read the bundle");
+        log.line(format!("bundle {}:\n{raw}", path.display()));
+        let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+        // Whether the level that raises a category's confidence actually ran.
+        // On Linux it is refused outright (no CAP_SYS_ADMIN); on macOS it was
+        // allowed and ran out of budget -- run 44164801831, job 134368303917
+        // on m3-agent-harbor-001: "hang_stdin_block: confidence 0.70000005 is
+        // below the documented 0.9", with the bundle recording "L2
+        // unavailable: sample(1) did not finish within 2.999998666s and was
+        // killed". Both are degraded mode, and degraded mode carries L0's own
+        // reading; what neither may do is leave the reason unrecorded, which
+        // the block further down requires.
+        let l2_delivered = bundle.stacks.is_some();
+        // What the ladder can still see when L2 delivers nothing. On Linux L1
+        // reads `/proc/<pid>/syscall` and `wchan`, which name all but the busy
+        // loop on their own -- that is what `needs_stacks` marks. macOS has
+        // neither without `task_for_pid` and says so in the bundle
+        // (`MACOS_DEGRADED_NOTE`), so there every category rests on L2, and
+        // the first darwin leg of this campaign to run proved it: 0.70 for
+        // `hang_stdin_block` where 0.9 is documented, with no stacks and
+        // "sample(1) did not finish within 2.999999417s" in the reasons.
+        let blind_without_stacks = needs_stacks
+            || bundle
+                .degradation_reasons
+                .iter()
+                .any(|reason| reason == ah_hang_diag::macos::MACOS_DEGRADED_NOTE);
+        let blind = !l2_delivered && blind_without_stacks;
+        let min_confidence = if blind {
+            log.line(format!(
+                "{name}: L2 delivered no stacks here ({:?}), so this fixture's category carries \
+                 only L0's confidence",
+                bundle.degradation_reasons
+            ));
+            L0_ONLY_CONFIDENCE
+        } else {
+            min_confidence
+        };
+        // A blind diagnosis may also name the category one level lower: see
+        // `blind_category` in the fixture table.
+        let categories: Vec<ah_hang_diag::BlockedCategory> = if blind {
+            [Some(category), blind_category].into_iter().flatten().collect()
+        } else {
+            vec![category]
+        };
         // Say what the verdict actually was, in the message. This suite
         // writes its detail to a log under the process's temp dir, which the
         // Rust-shard job does not collect (its artifact takes
@@ -1655,10 +1739,11 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // reached and whether its evidence was degraded were the two facts
         // that would have identified the cause, and both were already in
         // hand here and thrown away.
-        assert_eq!(
-            conclusion.category,
-            category,
-            "{name}: reached {level:?}, degraded={degraded}, bundle={bundle:?}; {log}",
+        assert!(
+            categories.contains(&conclusion.category),
+            "{name}: {got:?} is none of {categories:?}; reached {level:?}, degraded={degraded}, \
+             blind={blind}, bundle={bundle:?}; {log}",
+            got = conclusion.category,
             level = conclusion.diagnostic_level,
             degraded = conclusion.degraded,
             bundle = conclusion.bundle_path,
@@ -1693,48 +1778,13 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             "{name}: {log}"
         );
 
-        // The persisted bundle is the engine's, and is redacted.
-        let path = conclusion
-            .bundle_path
-            .clone()
-            .unwrap_or_else(|| panic!("{name}: the bundle was persisted: {log}"));
-        let raw = std::fs::read_to_string(&path).expect("read the bundle");
-        log.line(format!("bundle {}:\n{raw}", path.display()));
-        let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
-        // Whether the level that raises a category's confidence actually ran.
-        // On Linux it is refused outright (no CAP_SYS_ADMIN); on macOS it was
-        // allowed and ran out of budget -- run 44164801831, job 134368303917
-        // on m3-agent-harbor-001: "hang_stdin_block: confidence 0.70000005 is
-        // below the documented 0.9", with the bundle recording "L2
-        // unavailable: sample(1) did not finish within 2.999998666s and was
-        // killed". Both are degraded mode, and degraded mode carries L0's own
-        // reading; what neither may do is leave the reason unrecorded, which
-        // the block further down requires.
-        let l2_delivered = bundle.stacks.is_some();
-        // What the ladder can still see when L2 delivers nothing. On Linux L1
-        // reads `/proc/<pid>/syscall` and `wchan`, which name all but the busy
-        // loop on their own -- that is what `needs_stacks` marks. macOS has
-        // neither without `task_for_pid` and says so in the bundle
-        // (`MACOS_DEGRADED_NOTE`), so there every category rests on L2, and
-        // the first darwin leg of this campaign to run proved it: 0.70 for
-        // `hang_stdin_block` where 0.9 is documented, with no stacks and
-        // "sample(1) did not finish within 2.999999417s" in the reasons.
-        let blind_without_stacks = needs_stacks
-            || bundle
-                .degradation_reasons
-                .iter()
-                .any(|reason| reason == ah_hang_diag::macos::MACOS_DEGRADED_NOTE);
-        let min_confidence = if l2_delivered || !blind_without_stacks {
-            min_confidence
-        } else {
-            log.line(format!(
-                "{name}: L2 delivered no stacks here ({:?}), so this fixture's category carries \
-                 only L0's confidence",
-                bundle.degradation_reasons
-            ));
-            L0_ONLY_CONFIDENCE
-        };
-        assert_eq!(bundle.classification.category, category, "{name}: {log}");
+        // The persisted bundle is the engine's, and is redacted. It was read
+        // above, where the category expectation was derived from it.
+        assert!(
+            categories.contains(&bundle.classification.category),
+            "{name}: {:?} is none of {categories:?}: {log}",
+            bundle.classification.category
+        );
         assert!(
             bundle.classification.confidence >= min_confidence,
             "{name}: confidence {} is below the documented {min_confidence}: {log}",
@@ -1759,7 +1809,7 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // Only for a fixture the ladder had to climb to L2 for: the others
         // stop early at L0/L1 with a confident, correct category, which is
         // the engine working as designed.
-        if !l2_delivered && blind_without_stacks {
+        if blind {
             log.line(format!(
                 "{name}: L2 delivered no stacks; this host can{} read kernel stacks",
                 if stacks_readable { "" } else { "not" }

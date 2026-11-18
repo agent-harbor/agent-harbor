@@ -293,10 +293,20 @@ mod integration_tests {
     }
 
     /// Test complete workflow from detection to intervention.
+    ///
+    /// CAREFUL: the two phases are told apart by how old the baseline is,
+    /// with a wide margin on either side of the timeout, because
+    /// [`StallDetector::detect_stall`] compares the baseline's real-time age
+    /// against it. A 1 ms timeout here made the first assertion a race the
+    /// test lost on a loaded host: between `update` and `detect_stall` more
+    /// than a millisecond passed, the fresh baseline already looked stale,
+    /// and "active work is not a stall" failed with nothing wrong (run
+    /// 44226093686, job 134541997841 on m3-agent-harbor-001, 21194 tests on
+    /// 16 cores: `assertion failed: detector.detect_stall().is_none()`).
     #[test]
     fn test_complete_workflow() {
         let config = StallDetectorConfig::default()
-            .with_stall_timeout(Duration::from_millis(1))
+            .with_stall_timeout(Duration::from_secs(60))
             .with_analysis_paralysis_threshold(5);
         let mut detector = StallDetector::new(config);
 
@@ -308,7 +318,7 @@ mod integration_tests {
 
         // Now set old baseline and simulate paralysis
         let old_baseline =
-            WorkspaceState::new().with_timestamp(Instant::now() - Duration::from_secs(10));
+            WorkspaceState::new().with_timestamp(Instant::now() - Duration::from_secs(600));
         detector.set_baseline(old_baseline);
 
         // Record API calls
