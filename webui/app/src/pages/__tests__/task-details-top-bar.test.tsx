@@ -5,9 +5,10 @@
  * The task details page's top bar, view switch and status bar after the
  * redesign of 2026-11-18 (operator: "the header has gone overcrowded"), over
  * the fake services, as the Storybook page story renders it:
- *  - the breadcrumb has its workspace crumb, the copy-branch button and the
- *    milestone progress that opens the progress viewer again (the April design,
- *    `c09a6c019:webui/app/src/stories/Pages.stories.tsx`);
+ *  - the breadcrumb has its workspace crumb, then the milestone ring that opens
+ *    the progress viewer, the priority light and the title (operator,
+ *    2026-11-19), the live agents, a divider and the share / IDE icons; the
+ *    branch is in the status bar (the copy-branch button is gone);
  *  - the session's activity strip is the bar's top edge, above the row;
  *  - the informational chips are in the status bar, the health chips only when
  *    they have something to count;
@@ -79,9 +80,7 @@ function renderPage(
 }
 
 describe('the task details top bar', () => {
-  it('leads the crumbs with the workspace switcher, then the copy-branch button and the milestone progress', async () => {
-    const writeText = vi.fn(async () => undefined);
-    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+  it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
@@ -104,9 +103,11 @@ describe('the task details top bar', () => {
     expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
     fireEvent.click(trigger);
 
-    // The branch is copied.
-    fireEvent.click(within(header).getByTestId('copy-branch-button'));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith('feature/oauth2'));
+    // No copy-branch button: the branch is the status bar's text.
+    expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+    const branch = await screen.findByTestId('task-details-branch-name');
+    expect(branch.textContent).toContain('feature/oauth2');
+    expect(screen.getByTestId('task-details-status-bar').contains(branch)).toBe(true);
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
@@ -118,16 +119,22 @@ describe('the task details top bar', () => {
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
       .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    // Ring › priority › title.
+    const light = within(header).getByTestId('priority-light');
+    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      progress.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+      light.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    // The title's ▾ lists the task's sessions.
+    expect(crumbName.getAttribute('title')).toBe('Sessions of this task');
+    expect(crumbName.getAttribute('aria-label')).toMatch(/: sessions of this task$/);
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
   });
 
-  it('puts the live agents after the crumb icons, outside the crumbs', async () => {
+  it('puts the live agents right of the title, before the divider and the icons', async () => {
     const base = defaultTaskDetailsFixture();
     const session = (id: string, role: string) => ({
       id,
@@ -151,11 +158,19 @@ describe('the task details top bar', () => {
     const header = await screen.findByTestId('task-details-header');
     const pill = await within(header).findByTestId('active-agents-row');
     expect(within(header).getByTestId('session-breadcrumbs').contains(pill)).toBe(false);
-    const light = await within(header).findByTestId('priority-light');
-    expect(light.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const title = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    expect(title.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const divider = within(header).getByTestId('breadcrumb-actions-divider');
+    expect(pill.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      divider.compareDocumentPosition(within(header).getByTestId('breadcrumb-actions')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
-  it('ends the crumbs with share, IDE and priority after the copy icon; the search stays on the right', async () => {
+  it('ends the crumbs with share and IDE; the priority leads the title; the search stays on the right', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
@@ -169,10 +184,11 @@ describe('the task details top bar', () => {
     await waitFor(() => expect(within(actions).getByTestId('share-button')).toBeTruthy());
     const ide = within(actions).getByTestId('open-ide-button');
     expect(ide.getAttribute('aria-label')).toMatch(/^Open in IDE/);
-    const light = within(actions).getByTestId('priority-light');
-    const copy = within(header).getByTestId('copy-branch-button');
-    // In order: copy, share, IDE, priority; all as small as the copy icon.
-    const order = [copy, within(actions).getByTestId('share-button'), ide, light];
+    expect(within(actions).queryByTestId('priority-light')).toBeNull();
+    const light = within(header).getByTestId('priority-light');
+    const share = within(actions).getByTestId('share-button');
+    // In order: priority, share, IDE; all 24 px.
+    const order = [light, share, ide];
     for (let i = 0; i < order.length - 1; i++) {
       expect(
         order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -187,7 +203,6 @@ describe('the task details top bar', () => {
       'focus-visible:ring-brand/60',
     ]) {
       expect(light.className.split(/\s+/)).toContain(cls);
-      expect(copy.className.split(/\s+/)).toContain(cls);
     }
     // The editor stays reachable from the IDE icon's own caret.
     fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
@@ -220,14 +235,14 @@ describe('the task details top bar', () => {
     expect(names()).toContain('Sign out');
   });
 
-  it('without a plan or a branch, the breadcrumb has no progress and no copy button', async () => {
+  it('without a plan or a branch, the breadcrumb has no progress and the status bar no branch', async () => {
     const base = defaultTaskDetailsFixture();
     const { milestones: _plan, ...withoutPlan } = base;
     renderPage({ ...withoutPlan, session: { ...base.session, vcs: {} } });
     const header = await screen.findByTestId('task-details-header');
     await within(header).findByTestId('session-breadcrumbs');
     expect(within(header).queryByTestId('breadcrumb-progress')).toBeNull();
-    expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+    expect(screen.queryByTestId('task-details-branch-name')).toBeNull();
   });
 });
 

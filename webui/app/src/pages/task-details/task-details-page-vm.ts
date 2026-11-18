@@ -1213,20 +1213,8 @@ export function createTaskDetailsPageVM(
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
-  /** The session's branch, for the breadcrumb's copy button (the April design). */
+  /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
-  const [branchCopied, setBranchCopied] = createSignal(false);
-  const copyBranchName = async () => {
-    const branch = branchName();
-    if (!branch || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(branch);
-      setBranchCopied(true);
-      setTimeout(() => setBranchCopied(false), 1500);
-    } catch {
-      // The clipboard refused (no permission): nothing to undo.
-    }
-  };
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -2317,8 +2305,6 @@ export function createTaskDetailsPageVM(
     workspaceName,
     workspacePath,
     branchName,
-    branchCopied,
-    copyBranchName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,

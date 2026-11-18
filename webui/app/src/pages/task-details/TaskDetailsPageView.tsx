@@ -430,8 +430,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     workspaceName,
     workspacePath,
     branchName,
-    branchCopied,
-    copyBranchName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -603,9 +601,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       >
         {/* Task detail top bar (TDP-AREQ2, TDP-AREQ5, TDP-AREQ7, TDP-AREQ8, TDP-AREQ9): ONE
             row of controls, every control 28 px tall — the sidebar toggle and the
-            menu; the priority light and the single breadcrumb (workspace › task,
-            copy branch, milestone progress, live agents); the inbox, the search,
-            share and open-in-IDE icons; the files toggle — and the session's
+            menu; the single breadcrumb (workspace › milestone ring, priority light,
+            task title, live agents | share, open in IDE); the search; the files
+            toggle — and the session's
             activity strip as its top edge, flush with the top of the viewport. What is only informational lives in
             the status bar at the bottom of the page (operator, 2026-11-18). The
             bar is the shared `PageTopBar`, which the home page uses too. */}
@@ -635,10 +633,47 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 fallbackName={workspaceName()}
                 separator
               />
-              {/* The crumbs, then their icons. The icons sit outside the nav, which
-                  clips sideways to truncate a long title, so that their menus (share,
-                  editor, priority) are never cut off at its edge. */}
+              {/* Ring › priority › title (the operator, 2026-11-19), then the live
+                  agents, a divider and the session's icons (share, open in IDE).
+                  The ring, the priority and the icons sit outside the crumbs' nav,
+                  which clips sideways to truncate a long title, so that their menus
+                  are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
+                <Present when={breadcrumbProgress()}>
+                  {progress => (
+                    <button
+                      type="button"
+                      onClick={() => setShowTaskProgress(true)}
+                      class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                      title={`${progress().completed} of ${progress().total} milestones${
+                        progress().current ? ` · now ${progress().current}` : ''
+                      } — milestones and sessions`}
+                      aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                      data-testid="breadcrumb-progress"
+                    >
+                      <ProgressDot
+                        tone={progressDotTone(focusedSessionStatus())}
+                        fraction={
+                          progress().total > 0 ? progress().completed / progress().total : 0
+                        }
+                        size={12}
+                        title={`${progress().completed} of ${progress().total} milestones`}
+                        testId="breadcrumb-progress-dot"
+                      />
+                    </button>
+                  )}
+                </Present>
+                <Present when={focusedSessionId()}>
+                  {sessionId => (
+                    <TaskPriorityLight
+                      compact
+                      sessionId={sessionId()}
+                      priority={task()?.priority}
+                      active={active()}
+                      state={priority}
+                    />
+                  )}
+                </Present>
                 <div class="min-w-0">
                   <SessionBreadcrumbs
                     sessionPath={[
@@ -647,7 +682,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         name: promptDisplayTitle(
                           task()?.prompt,
                           `Task ${focusedSessionId() ?? taskId()}`,
-                          80,
+                          160,
                         ),
                         isActive: true,
                       },
@@ -656,90 +691,28 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     sessionGraph={sessionGraph()}
                     currentSessionId={focusedSessionId() ?? taskId() ?? ''}
                     onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-                    trailing={
-                      <>
-                        <Present when={branchName()}>
-                          {branch => (
-                            <button
-                              type="button"
-                              onClick={() => void copyBranchName()}
-                              class="hidden h-6 w-6 flex-none items-center justify-center rounded text-muted sm:inline-flex transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                              title={
-                                branchCopied() ? `Copied ${branch()}` : `Copy branch: ${branch()}`
-                              }
-                              aria-label={`Copy branch name ${branch()}`}
-                              data-testid="copy-branch-button"
-                              data-copied={branchCopied() ? 'true' : undefined}
-                            >
-                              <Show
-                                when={branchCopied()}
-                                fallback={
-                                  <svg
-                                    class="h-3.5 w-3.5"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    viewBox="0 0 24 24"
-                                    aria-hidden="true"
-                                  >
-                                    <path
-                                      stroke-linecap="round"
-                                      stroke-linejoin="round"
-                                      stroke-width="2"
-                                      d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                    />
-                                  </svg>
-                                }
-                              >
-                                <svg
-                                  class="h-3.5 w-3.5 text-status-success"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  viewBox="0 0 24 24"
-                                  aria-hidden="true"
-                                >
-                                  <path
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    stroke-width="2"
-                                    d="M5 13l4 4L19 7"
-                                  />
-                                </svg>
-                              </Show>
-                            </button>
-                          )}
-                        </Present>
-                      </>
-                    }
-                    leading={
-                      <Present when={breadcrumbProgress()}>
-                        {progress => (
-                          <button
-                            type="button"
-                            onClick={() => setShowTaskProgress(true)}
-                            class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                            title={`${progress().completed} of ${progress().total} milestones${
-                              progress().current ? ` · now ${progress().current}` : ''
-                            } — milestones and sessions`}
-                            aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
-                            data-testid="breadcrumb-progress"
-                          >
-                            <ProgressDot
-                              tone={progressDotTone(focusedSessionStatus())}
-                              fraction={
-                                progress().total > 0 ? progress().completed / progress().total : 0
-                              }
-                              size={12}
-                              title={`${progress().completed} of ${progress().total} milestones`}
-                              testId="breadcrumb-progress-dot"
-                            />
-                          </button>
-                        )}
-                      </Present>
-                    }
                   />
                 </div>
-                {/* Share, Open in IDE and the priority: small icons at the end of
-                          the crumbs, beside the copy icon (operator, 2026-11-18). */}
+                {/* The live agents right of the title, before the divider (the
+                    operator, 2026-11-19). */}
+                <Show when={managerFollowup.activeAgents().length > 0}>
+                  <ActiveAgentsPill
+                    agents={managerFollowup.activeAgents()}
+                    {...(managerFollowup.focusedAgentId()
+                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
+                      : {})}
+                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
+                    onFocusAgent={managerFollowup.setFocusedAgentId}
+                    onToggleManagerPopup={managerFollowup.togglePopup}
+                    onCloseManagerPopup={managerFollowup.closePopup}
+                    renderManagerPopup={renderManagerPopup}
+                  />
+                </Show>
+                <span
+                  class="mx-0.5 h-4 w-px flex-none bg-bdr"
+                  aria-hidden="true"
+                  data-testid="breadcrumb-actions-divider"
+                />
                 <div class="flex flex-none items-center" data-testid="breadcrumb-actions">
                   {/* Session-Sharing M7: Share control (mode/scope/TTL + Manage). */}
                   <Show when={focusedSessionId()}>
@@ -771,32 +744,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       platformMode={capabilities().mode}
                     />
                   </div>
-                  <Present when={focusedSessionId()}>
-                    {sessionId => (
-                      <TaskPriorityLight
-                        compact
-                        sessionId={sessionId()}
-                        priority={task()?.priority}
-                        active={active()}
-                        state={priority}
-                      />
-                    )}
-                  </Present>
                 </div>
-                {/* The live agents after the crumb icons (operator, 2026-11-18). */}
-                <Show when={managerFollowup.activeAgents().length > 0}>
-                  <ActiveAgentsPill
-                    agents={managerFollowup.activeAgents()}
-                    {...(managerFollowup.focusedAgentId()
-                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
-                      : {})}
-                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
-                    onFocusAgent={managerFollowup.setFocusedAgentId}
-                    onToggleManagerPopup={managerFollowup.togglePopup}
-                    onCloseManagerPopup={managerFollowup.closePopup}
-                    renderManagerPopup={renderManagerPopup}
-                  />
-                </Show>
               </div>
             </>
           }
@@ -1276,6 +1224,34 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <Show when={focusedSessionHandle()}>
                   {handle => <SessionHandleChip handle={handle()} />}
                 </Show>
+                {/* The session's git branch, as text to select and copy (the
+                    breadcrumb's copy-branch button is gone, operator 2026-11-19). */}
+                <Present when={branchName()}>
+                  {branch => (
+                    <span
+                      class="inline-flex min-w-0 max-w-56 flex-none select-text items-center gap-1 font-mono text-[11px] text-secondary"
+                      title={`Branch: ${branch()}`}
+                      data-testid="task-details-branch-name"
+                    >
+                      <svg
+                        class="h-3 w-3 flex-none text-muted"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M6 3v12m0 0a3 3 0 103 3m-3-3a3 3 0 013 3m0 0h3a6 6 0 006-6V9m0 0a3 3 0 10-3-3 3 3 0 003 3z"
+                        />
+                      </svg>
+                      <span class="sr-only">Branch </span>
+                      <span class="min-w-0 truncate">{branch()}</span>
+                    </span>
+                  )}
+                </Present>
                 {/* Live Upgrades: the upgrade state and `reconnecting`, as the
                     session list shows them. */}
                 <SessionUpgradeBadges state={upgradeState()} class="text-[11px]" />

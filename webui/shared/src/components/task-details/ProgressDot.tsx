@@ -83,6 +83,19 @@ export function progressDotTone(status: string | null | undefined): ProgressDotT
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
+/**
+ * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
+ * slightly slower pie indicators everywhere"): a change of the part done or of
+ * the colour eases over this many milliseconds, and a pulse's cycle lasts
+ * {@link PROGRESS_DOT_PULSE_CYCLES} of them.
+ */
+export const PROGRESS_DOT_ANIMATION_MS = 700;
+
+/** How many {@link PROGRESS_DOT_ANIMATION_MS} a pulse's cycle lasts (4 × 700 = 2.8 s; Tailwind's is 2 s). */
+export const PROGRESS_DOT_PULSE_CYCLES = 4;
+
+const ARC_TRANSITION = `stroke-dasharray ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out, color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`;
+
 /** The ring's stroke width for a ring `size` px across: 2 px at 12, never under 1.5. */
 export function ringStroke(size: number): number {
   return Math.max(1.5, Math.round((size / 6) * 2) / 2);
@@ -117,7 +130,14 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
   return (
     <span
       class={`inline-flex flex-none ${TONE_CLASS[props.tone]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
-      style={{ width: `${size()}px`, height: `${size()}px` }}
+      style={{
+        width: `${size()}px`,
+        height: `${size()}px`,
+        transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
+        ...(props.pulse
+          ? { 'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms` }
+          : {}),
+      }}
       title={title()}
       role="img"
       aria-label={title()}
@@ -169,6 +189,7 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
               stroke-dasharray={ringDashArray(fraction()!, r())}
               stroke-linecap={fraction()! >= 1 ? 'butt' : 'round'}
               transform={`rotate(-90 ${c()} ${c()})`}
+              style={{ transition: ARC_TRANSITION }}
               data-testid="progress-dot-wedge"
             />
           </Show>

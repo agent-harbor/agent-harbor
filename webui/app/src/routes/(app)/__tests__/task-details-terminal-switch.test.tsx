@@ -403,16 +403,16 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     const main = within(header).getByTestId('task-details-header-main');
     const controls = within(header).getByTestId('task-details-header-controls');
 
-    // The row, in order: sidebar toggle, menu, the workspace switcher, the one
-    // breadcrumb ending in the IDE icon and the priority light, the search, the
-    // files toggle.
+    // The row, in order: sidebar toggle, menu, the workspace switcher, the
+    // priority light in front of the one breadcrumb, the crumb icons ending in
+    // the IDE icon, the search, the files toggle.
     const order = [
       within(main).getByTestId('task-details-left-sidebar-toggle'),
       within(main).getByRole('button', { name: 'Menu' }),
       within(main).getByTestId('workspace-switcher'),
+      within(main).getByTestId('priority-light'),
       within(main).getByTestId('session-breadcrumbs'),
       within(main).getByTestId('open-ide-desktop-actions'),
-      within(main).getByTestId('priority-light'),
       within(controls).getByTestId('semantic-search-toggle'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),
     ];
