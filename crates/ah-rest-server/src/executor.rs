@@ -4775,7 +4775,19 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject newline-terminated terminal input into a connected recorder.
+    /// Inject terminal input into a connected recorder, ended with Enter as
+    /// a terminal sends it: a carriage return (`\r`).
+    ///
+    /// A TUI agent reads its terminal in raw mode, where Enter is `\r` and a
+    /// line feed is Ctrl+J: Claude Code's input inserts a line break for it
+    /// and does not submit, so a message ended with `\n` was typed into its
+    /// prompt and never sent (found by the Manager's full-loop end-to-end
+    /// test: the Manager's decision reached the leaf's terminal and the leaf
+    /// never ran its next turn). A program reading its terminal line by line
+    /// (canonical mode) gets the `\r` translated to `\n` by the terminal
+    /// (`ICRNL`, <https://man7.org/linux/man-pages/man3/termios.3.html>), so
+    /// it reads one line, as before. Line feeds inside `message` are kept:
+    /// a TUI shows them as line breaks within the one message.
     ///
     /// This is the fallback delivery route for a live session whose launcher
     /// registered no structured-prompt consumer (every one-turn
@@ -4787,7 +4799,7 @@ impl TaskExecutor {
     /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
+        payload.push(b'\r');
         self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(payload))
             .await
     }
