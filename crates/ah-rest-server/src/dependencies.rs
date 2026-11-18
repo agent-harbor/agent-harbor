@@ -118,7 +118,9 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// installs are created by the install callbacks, read by the install routes
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
-/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`. The
+/// schema owner reads them through the SELECT-only policy of the webhook
+/// install resolvers ([`CHAT_ORG_INSTALLS_OWNER_ACCESS`]).
 /// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
 /// and given a new counter or disabled by the person-passkey routes; nothing
 /// deletes one (no DELETE, no sequence).
@@ -2272,6 +2274,14 @@ async fn validate_real_hosted_session_delivery_posture(
                 worker: None,
                 member_owner: false,
             }
+        } else if tenant_table == "chat_org_installs" {
+            // The webhook install resolvers read the installs as the schema
+            // owner.
+            RelationAccess {
+                owner: Some(CHAT_ORG_INSTALLS_OWNER_ACCESS),
+                worker: None,
+                member_owner: false,
+            }
         } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
             RelationAccess {
                 member_owner: true,
@@ -2327,6 +2337,7 @@ async fn validate_real_hosted_session_delivery_posture(
     )
     .await?;
     validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
+    validate_real_hosted_chat_install_resolvers(pool, names, delivery_worker_role).await?;
 
     // `resource_intents` (the Task-Resource-Management ledger) is keyed by
     // its nullable `owner_org_id`: a drift that widens the tenant policy to
@@ -3436,6 +3447,54 @@ async fn validate_real_hosted_share_grant_resolver(
     .await
 }
 
+/// Assert the hosted webhook install resolvers
+/// [`ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`] (keyed by the forge
+/// installation id of an App-signed GitHub delivery) and
+/// [`ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION`] (keyed by the hook
+/// URL's install id and routing secret) carry exactly the hardening ah-migrate
+/// converges (see [`validate_real_hosted_request_definer`]): the exact
+/// arguments, the `(install_id, org_id)` result only, the exact body, and not
+/// executable by the delivery worker.
+async fn validate_real_hosted_chat_install_resolvers(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    for (label, function, arguments, body) in [
+        (
+            "GitHub webhook install resolver",
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY,
+        ),
+        (
+            "GitLab webhook install resolver",
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY,
+        ),
+    ] {
+        validate_real_hosted_request_definer(
+            pool,
+            names,
+            label,
+            &RequestDefinerSpec {
+                function,
+                arguments,
+                result: ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+                search_path: ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH,
+                body,
+                language: "sql",
+                volatility: "s",
+            },
+            &names.request,
+            &[delivery_worker_role],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Assert the hosted resource-ledger clearing function
 /// [`ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION`] carries exactly
 /// the hardening ah-migrate converges (see
@@ -3581,6 +3640,16 @@ fn normalize_owner_policy_expression(expression: &str) -> String {
 /// resolver's constant-`true` policy.
 const SHARE_GRANTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy: Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
+    policy_using: "true",
+    table_privileges: "SELECT",
+    column_privileges: "",
+    update_policy: None,
+};
+
+/// The schema owner's posture on `chat_org_installs`: SELECT through the
+/// webhook install resolvers' constant-`true` policy.
+const CHAT_ORG_INSTALLS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: Some(ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY),
     policy_using: "true",
     table_privileges: "SELECT",
     column_privileges: "",
