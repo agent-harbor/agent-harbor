@@ -24,7 +24,7 @@ vi.mock('../../../lib/api', () => ({
   },
 }));
 vi.mock('../changes-slot', () => ({
-  createChangesSidebarSlot: () => ({ component: () => null, mocked: () => [] }),
+  createHomeChangesApi: () => ({ mocked: () => [] }),
 }));
 
 import { createLiveHomeServices } from '../live-services';

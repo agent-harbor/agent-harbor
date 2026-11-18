@@ -34,6 +34,12 @@ import {
   type ChatHistorySessionsResponseDto,
 } from './history-types';
 import type { TaskDetailsServices } from './services';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import {
+  createLiveChangesApi,
+  withReviewRecordFallback,
+} from '../../components/changes-sidebar/changes-client';
+import { withMilestoneReviews } from '../../components/changes-sidebar/milestone-review';
 import type { StepUpRequirement } from '../../lib/data-access';
 
 /**
@@ -172,5 +178,20 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     },
     platform: { capabilities, signedInToHub: () => webSession() !== null },
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
+    changes: createLiveTaskChangesApi(),
   };
+}
+
+/**
+ * The right sidebar's service (Task-Details-Review-Sidebar.md RS-AREQ9..14):
+ * the ledger and the branch's changes over REST (the review record when the
+ * session route answers 404), and the milestones the branch changes read
+ * through the session file route for the Tests and Implementation Details tabs.
+ */
+function createLiveTaskChangesApi(): ChangesApi {
+  return withMilestoneReviews(withReviewRecordFallback(createLiveChangesApi()), {
+    milestoneFiles: async sessionId =>
+      (await apiClient.getTaskMilestones(sessionId)).files.map(file => file.path),
+    read: async (sessionId, path) => (await apiClient.readSessionFile(sessionId, path)).blob.text(),
+  });
 }

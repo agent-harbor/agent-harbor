@@ -329,6 +329,7 @@ import type { ActivityEvent, ActivityLink } from '../../viewmodel/activity-strip
 import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
+import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
 
 /**
  * What the viewer chose, which holds for every task page (TDP-AREQ1: a warm page must
@@ -377,8 +378,10 @@ export interface TaskDetailsPageOptions {
   filesVisible?: boolean;
   /** The sidebar shown at the full width when the page opens (a story's wide Files view). */
   expanded?: 'left' | 'right' | null;
-  /** Whether the Files view's file list opens pinned beside the diff. */
+  /** Whether the Code category's file list opens pinned beside the diff. */
   filesListPinned?: boolean;
+  /** The right sidebar's category to open on instead of what needs the operator (a story's). */
+  reviewTab?: SidebarTabId;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -2509,6 +2512,11 @@ export function createTaskDetailsPageVM(
     setExpandedSidebar,
     toggleFilesFullWidth,
     toggleTaskListFullWidth,
+    /** The right sidebar's service (the changes sidebar, branch scope). */
+    changesApi: services.changes,
+    /** A file a milestone names (Key Source Files, a test): its diff, else read-only. */
+    openReviewFile: (path: string) => handleOpenFileLink({ path }),
+    reviewTab: options.reviewTab,
     filesListPinned: options.filesListPinned ?? false,
     setFootprintOverride,
     setHistoryReadGeneration,

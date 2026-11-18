@@ -21,6 +21,11 @@
  */
 
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import {
+  createBranchSessionFixture,
+  createMockChangesApi,
+  type MockChangesFixture,
+} from '../../components/changes-sidebar/changes-mock';
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
@@ -97,6 +102,8 @@ export interface TaskDetailsFixture {
   fileContents?: Record<string, string>;
   /** Files that are binary at the head: their type and bytes (the binary preview). */
   binaryFiles?: Record<string, { contentType: string; bytes: Uint8Array }>;
+  /** The right sidebar's data (the changes sidebar); none: the OAuth2 branch's. */
+  changes?: MockChangesFixture;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -829,5 +836,12 @@ export function createMockTaskDetailsServices(
     platform: { capabilities: () => fixture.capabilities },
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
+    // (approve, reword, reject and comments change what later reads return).
+    changes: createMockChangesApi({
+      fixture:
+        fixture.changes ??
+        createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
+    }),
   };
 }

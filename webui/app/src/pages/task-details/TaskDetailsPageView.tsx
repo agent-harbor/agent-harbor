@@ -13,7 +13,7 @@ import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-ow
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import { formatLastActivity } from '../../lib/chat-history-time';
-import { Show, For, createEffect, type JSX } from 'solid-js';
+import { Show, For, createEffect, getOwner, runWithOwner, untrack, type JSX } from 'solid-js';
 import { addHistoryQueryFilterValue } from '@agent-harbor/webui-shared/lib/history-query-edit';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
@@ -22,7 +22,7 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
-import { FilesOrChanges } from '../../components/changes-sidebar/FilesOrChanges';
+import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
@@ -467,6 +467,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setShowTaskProgress,
     handleTerminalTextExport,
     stripViewingMs,
+    changesApi,
+    reviewTab,
+    openReviewFile,
   } = props.vm;
 
   // The focused session's priority: the breadcrumb's light shows and sets it.
@@ -474,6 +477,87 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     () => focusedSessionId(),
     () => task()?.priority,
   );
+
+  // The right sidebar, built once, under the page, the first time the shell shows it:
+  // a JSX prop would otherwise be built again (and remount, and read again) whenever
+  // the shell re-reads it.
+  const pageOwner = getOwner();
+  let builtReviewSidebar: JSX.Element | undefined;
+  const reviewSidebar = (): JSX.Element =>
+    (builtReviewSidebar ??= runWithOwner(pageOwner, () =>
+      untrack(() => (
+        <div class="flex min-h-0 flex-1 flex-col" data-testid="task-details-review-sidebar">
+          {/* A file opened from a link (click-to-open) shows above the categories. */}
+          <Present when={openedReadonlyFile()}>
+            {opened => (
+              <OpenedFileReadonly opened={opened()} onClose={() => setOpenedReadonlyFile(null)} />
+            )}
+          </Present>
+          {/* The right sidebar IS the changes sidebar in the branch scope
+                  (Task-Details-Review-Sidebar.md RS-AREQ9..14): AREQs, Spec Changes,
+                  Tests, Implementation Details and Code, the last being this
+                  session's own diff with Load Full File and the context files. */}
+          <ChangesSidebar
+            class="min-h-0 flex-1"
+            api={changesApi}
+            scope={{ kind: 'branch', sessionId: focusedSessionId() ?? taskId() ?? '' }}
+            {...(reviewTab ? { initialTab: reviewTab } : {})}
+            onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+            onOpenFile={path => openReviewFile(path)}
+            renderCode={() => (
+              <>
+                {/* The Files view: the restored April design (sticky title, the
+                      "N files changed" list with its pin, one continuous diff). */}
+                <ChangedFilesPanel
+                  scroll
+                  initialPinned={filesListPinned}
+                  class="min-h-0 flex-1"
+                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
+                  files={filteredModifiedFiles()}
+                  diffFor={getDiffForFile}
+                  diffStateFor={path => {
+                    const state = getDiffStateForFile(path);
+                    if (!state) return undefined;
+                    return {
+                      ...(state.loading ? { loading: true } : {}),
+                      ...(state.error ? { error: state.error } : {}),
+                    };
+                  }}
+                  {...(sessionFileBrowsingAvailable()
+                    ? { onLoadDiff: requestSessionFileDiff }
+                    : {})}
+                  {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
+                  previewFor={path => filePreviews()[path]}
+                  notice={
+                    <Show
+                      when={filteredModifiedFiles().length === 0 || sessionFilesComparisonNote()}
+                    >
+                      <p
+                        class="px-4 py-2 text-xs"
+                        classList={{
+                          'text-muted': modifiedFilesEmptyState().tone !== 'warning',
+                          'text-status-warning': modifiedFilesEmptyState().tone === 'warning',
+                        }}
+                        data-testid="changed-files-notice"
+                      >
+                        {filteredModifiedFiles().length === 0
+                          ? modifiedFilesEmptyState().message
+                          : sessionFilesComparisonNote()}
+                      </p>
+                    </Show>
+                  }
+                />
+                <ContextFilesPanel
+                  grouped={contextFilesGrouped()}
+                  totalCount={contextFilesTotalCount()}
+                />
+              </>
+            )}
+          />
+        </div>
+      )),
+    ));
 
   // The Manager's popup, opened from the live-agents pill's chevron.
   const renderManagerPopup = () => {
@@ -1374,69 +1458,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </>
             </Show>
           }
-          files={
-            <FilesOrChanges
-              sessionId={focusedSessionId()}
-              files={
-                <>
-                  {/* The Files view: the restored April design (sticky title, the
-                      "N files changed" list with its pin, one continuous diff). */}
-                  <ChangedFilesPanel
-                    scroll
-                    initialPinned={filesListPinned}
-                    class="min-h-0 flex-1"
-                    title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
-                    {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
-                    files={filteredModifiedFiles()}
-                    diffFor={getDiffForFile}
-                    diffStateFor={path => {
-                      const state = getDiffStateForFile(path);
-                      if (!state) return undefined;
-                      return {
-                        ...(state.loading ? { loading: true } : {}),
-                        ...(state.error ? { error: state.error } : {}),
-                      };
-                    }}
-                    {...(sessionFileBrowsingAvailable()
-                      ? { onLoadDiff: requestSessionFileDiff }
-                      : {})}
-                    {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
-                    previewFor={path => filePreviews()[path]}
-                    notice={
-                      <Show
-                        when={filteredModifiedFiles().length === 0 || sessionFilesComparisonNote()}
-                      >
-                        <p
-                          class="px-4 py-2 text-xs"
-                          classList={{
-                            'text-muted': modifiedFilesEmptyState().tone !== 'warning',
-                            'text-status-warning': modifiedFilesEmptyState().tone === 'warning',
-                          }}
-                          data-testid="changed-files-notice"
-                        >
-                          {filteredModifiedFiles().length === 0
-                            ? modifiedFilesEmptyState().message
-                            : sessionFilesComparisonNote()}
-                        </p>
-                      </Show>
-                    }
-                  />
-                  <ContextFilesPanel
-                    grouped={contextFilesGrouped()}
-                    totalCount={contextFilesTotalCount()}
-                  />
-                  <Present when={openedReadonlyFile()}>
-                    {opened => (
-                      <OpenedFileReadonly
-                        opened={opened()}
-                        onClose={() => setOpenedReadonlyFile(null)}
-                      />
-                    )}
-                  </Present>
-                </>
-              }
-            />
-          }
+          files={reviewSidebar()}
         />
 
         {/* The page status bar: ONE line of what is informational about the

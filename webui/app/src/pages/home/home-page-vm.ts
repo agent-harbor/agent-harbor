@@ -305,7 +305,8 @@ export function createHomePageVM(
     /** The top bar's workspace switcher (its list and template picker). */
     workspaceSwitcher: services.workspaceSwitcher,
     models: () => services.models?.() ?? [],
-    changesSidebar: services.changesSidebar,
+    /** The changes sidebar's service (RS-AREQ10, Manager scope); absent: its placeholder. */
+    changes: services.changes,
     /** Re-reads the tree and the open conversation now. */
     refresh,
 

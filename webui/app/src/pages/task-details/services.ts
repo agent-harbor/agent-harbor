@@ -26,6 +26,7 @@ import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/s
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -84,6 +85,12 @@ export interface TaskDetailsServices {
   router: RouterService;
   /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /**
+   * The right sidebar's reads and writes (the changes sidebar in the branch
+   * scope, RS-AREQ9..14): the AREQ ledger, the branch's changes and the
+   * milestones it changes. Production: the REST routes; Storybook: the stand-in.
+   */
+  changes: ChangesApi;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

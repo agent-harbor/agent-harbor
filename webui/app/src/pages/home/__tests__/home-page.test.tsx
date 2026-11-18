@@ -18,6 +18,7 @@ import { createHomePageVM, type HomePageVM } from '../home-page-vm';
 import { createFixtureHomeApi } from '../fixture-api';
 import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
+import { createMockChangesApi } from '../../../components/changes-sidebar/changes-mock';
 
 afterEach(() => cleanup());
 
@@ -26,7 +27,7 @@ function setup(
     conversationId?: string;
     mocked?: string[];
     api?: Partial<HomeApi>;
-    changesSidebar?: HomeServices['changesSidebar'];
+    changes?: HomeServices['changes'];
     notice?: string;
   } = {},
 ) {
@@ -39,7 +40,7 @@ function setup(
     navigate,
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
-    ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.changes ? { changes: opts.changes } : {}),
     ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
@@ -468,22 +469,16 @@ describe('robustness (review of increment 1)', () => {
   });
 
   describe('the changes sidebar (WHOME-AREQ6)', () => {
-    it("mounts ux-changes' sidebar in the right column with the page's scope", async () => {
-      const { setConversationId } = setup({
-        changesSidebar: props => (
-          <div data-testid="fake-changes" data-scope={JSON.stringify(props.scope)} />
-        ),
-      });
-      const fake = await screen.findByTestId('fake-changes');
+    it('shows the changes sidebar over its service, in the Manager scope of the open conversation', async () => {
+      const changes = createMockChangesApi();
+      const managerChanges = vi.spyOn(changes, 'managerChanges');
+      const { setConversationId } = setup({ changes });
+      const sidebar = await screen.findByTestId('changes-sidebar');
+      expect(sidebar.getAttribute('data-scope')).toBe('manager');
       expect(screen.queryByTestId('home-changes-placeholder')).toBeNull();
-      expect(JSON.parse(fake.getAttribute('data-scope')!)).toEqual({ kind: 'manager' });
+      await waitFor(() => expect(managerChanges).toHaveBeenCalledWith(undefined));
       setConversationId('conv-areq-ledger');
-      await waitFor(() =>
-        expect(JSON.parse(screen.getByTestId('fake-changes').getAttribute('data-scope')!)).toEqual({
-          kind: 'manager',
-          conversationId: 'conv-areq-ledger',
-        }),
-      );
+      await waitFor(() => expect(managerChanges).toHaveBeenCalledWith('conv-areq-ledger'));
     });
   });
 });

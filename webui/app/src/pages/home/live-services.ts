@@ -16,7 +16,7 @@ import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
-import { createChangesSidebarSlot } from './changes-slot';
+import { createHomeChangesApi } from './changes-slot';
 import { createFixtureHomeApi } from './fixture-api';
 import { sessionToTreeSession } from './home-tree';
 import { createRestHomeApi, type RestHomeApi } from './rest-api';
@@ -64,9 +64,12 @@ export function createLiveHomeServices(
   const { api, models } = sharedServices();
   // The same app menu the task page's top bar builds from the platform's capabilities.
   const { capabilities, webSession } = usePlatform();
-  const changes = createChangesSidebarSlot(
-    path => navigate(path),
+  const changes = createHomeChangesApi(
     input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
+    {
+      read: async (sessionId, path) =>
+        (await apiClient.readSessionFile(sessionId, path)).blob.text(),
+    },
   );
   return {
     api,
@@ -75,7 +78,7 @@ export function createLiveHomeServices(
     navigate,
     pollMs: HOME_POLL_MS,
     models,
-    changesSidebar: changes.component,
+    changes,
     // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
     menuSections: () =>
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),

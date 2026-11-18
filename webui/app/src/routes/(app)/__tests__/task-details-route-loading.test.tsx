@@ -467,6 +467,8 @@ describe('TaskDetails route loading', () => {
     });
 
     render(() => <TaskDetailsPage />);
+    // The session's diff is the right sidebar's Code category (RS-AREQ9).
+    fireEvent.click(await screen.findByTestId('changes-tab-code'));
 
     await waitFor(() => {
       expect(screen.getByTestId('load-diff-src-one-ts'), `log: ${logPath}`).toBeTruthy();

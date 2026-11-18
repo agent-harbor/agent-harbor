@@ -10,13 +10,13 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { Dynamic } from 'solid-js/web';
 import { For, Show, createEffect, on, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { HomeTree } from '../../components/home/HomeTree';
+import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
 import {
@@ -97,7 +97,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
       data-testid="home-changes-sidebar"
     >
       <Show
-        when={props.vm.changesSidebar}
+        when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
@@ -108,7 +108,15 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           </div>
         }
       >
-        {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
+        {api => (
+          <ReviewSidebar
+            api={api()}
+            scope={scope()}
+            onOpenConversation={props.vm.openConversation}
+            onOpenSession={props.vm.openSession}
+            class="min-h-0 flex-1"
+          />
+        )}
       </Show>
     </aside>
   );

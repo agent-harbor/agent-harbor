@@ -295,6 +295,8 @@ describe('TaskDetailsPageView over fake services', () => {
         if (polyfilled) delete (Blob.prototype as { text?: unknown }).text;
       });
       renderPage();
+      // The session's diff is the right sidebar's Code category (RS-AREQ9).
+      fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 5000 }));
       const button = await screen.findByTestId(
         'load-full-file-src-config-ts',
         {},
@@ -315,6 +317,7 @@ describe('TaskDetailsPageView over fake services', () => {
 
   it('the_files_view_load_full_file_of_a_binary_file_shows_the_binary_preview', async () => {
     renderPage();
+    fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 5000 }));
     const button = await screen.findByTestId(
       'load-full-file-docs-oauth2-flow-png',
       {},

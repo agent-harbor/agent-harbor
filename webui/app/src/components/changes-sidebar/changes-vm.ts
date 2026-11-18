@@ -14,6 +14,7 @@ import {
   type AreqStage,
   type BranchChanges,
   type FileChange,
+  type MilestoneReview,
   type ReviewRecord,
 } from './changes-api';
 import type { BranchGrouping, UndeliveredGrouping } from './changes-config';
@@ -175,7 +176,18 @@ export function filesForTab(record: ReviewRecord, tab: SidebarTabId): FileChange
   }
 }
 
-export function tabHasContent(groups: readonly ScopeGroup[], tab: SidebarTabId): boolean {
+export function tabHasContent(
+  groups: readonly ScopeGroup[],
+  tab: SidebarTabId,
+  milestones: readonly MilestoneReview[] = [],
+): boolean {
+  if (tab === 'tests' && milestones.some(m => m.verifications.length > 0)) return true;
+  if (
+    tab === 'implementation' &&
+    milestones.some(m => m.implementationDetails !== '' || m.keySourceFiles.length > 0)
+  ) {
+    return true;
+  }
   return groups.some(g =>
     tab === 'areqs' ? g.record.areq_changes.length > 0 : filesForTab(g.record, tab).length > 0,
   );
@@ -188,10 +200,80 @@ export function tabHasContent(groups: readonly ScopeGroup[], tab: SidebarTabId):
 export function chooseInitialTab(input: {
   needsApproval: number;
   groups: readonly ScopeGroup[];
+  milestones?: readonly MilestoneReview[];
 }): SidebarTabId {
   if (input.needsApproval > 0) return 'areqs';
   const order: SidebarTabId[] = ['areqs', 'spec', 'tests', 'implementation', 'code'];
-  return order.find(tab => tabHasContent(input.groups, tab)) ?? 'areqs';
+  return order.find(tab => tabHasContent(input.groups, tab, input.milestones)) ?? 'areqs';
+}
+
+/** The spec files of a scope with a one-line summary each (the Spec Changes tab). */
+export interface SpecFileSummary {
+  file: FileChange;
+  /** The AREQs this file adds, changes or removes. */
+  areqs: { id: string; change: AreqChangeKind }[];
+  summary: string;
+  wideBlastRadius: boolean;
+}
+
+/**
+ * A spec file's summary: the one its source wrote, else what its AREQ changes
+ * and its diff say ("Adds RS-AREQ9, RS-AREQ10; changes RS-AREQ1 · +12 −3").
+ */
+export function specSummary(
+  file: FileChange,
+  areqs: readonly { id: string; change: AreqChangeKind }[],
+): string {
+  if (file.summary) return file.summary;
+  const verbs: Record<AreqChangeKind, string> = {
+    added: 'Adds',
+    modified: 'Changes',
+    removed: 'Removes',
+  };
+  const parts = (['added', 'modified', 'removed'] as const)
+    .map(kind => {
+      const ids = areqs.filter(a => a.change === kind).map(a => a.id);
+      return ids.length > 0 ? `${verbs[kind]} ${ids.join(', ')}` : '';
+    })
+    .filter(Boolean);
+  const counts = patchLineCounts(file.patch);
+  const lines = file.patch ? `+${counts.added} −${counts.removed}` : '';
+  const what =
+    parts.length > 0
+      ? parts.join('; ')
+      : file.status === 'added'
+        ? 'New spec file'
+        : file.status === 'deleted'
+          ? 'Spec file removed'
+          : 'Prose changes, no AREQ changed';
+  return [what, lines].filter(Boolean).join(' · ');
+}
+
+export function specFileSummaries(record: ReviewRecord): SpecFileSummary[] {
+  const wide = new Set(record.wide_blast_radius.map(f => f.path));
+  return uniqueFiles(record.spec_files).map(file => {
+    const areqs = record.areq_changes
+      .filter(a => a.path === file.path)
+      .map(a => ({ id: a.id, change: a.change }));
+    return { file, areqs, summary: specSummary(file, areqs), wideBlastRadius: wide.has(file.path) };
+  });
+}
+
+/** Verification counts of a set of milestones (the Tests tab's header and count). */
+export function verificationCounts(milestones: readonly MilestoneReview[]): {
+  passing: number;
+  failing: number;
+  pending: number;
+  added: number;
+} {
+  const c = { passing: 0, failing: 0, pending: 0, added: 0 };
+  for (const m of milestones) {
+    for (const v of m.verifications) {
+      c[v.status] += 1;
+      if (v.added) c.added += 1;
+    }
+  }
+  return c;
 }
 
 /** Compact age of an AREQ in its stage: `3d`, `5h`, `15m`; empty for an unreadable time. */

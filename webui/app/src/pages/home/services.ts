@@ -9,8 +9,7 @@
  * supplies the fixture alone.
  */
 
-import type { Component } from 'solid-js';
-
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { NavSection } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
@@ -61,8 +60,11 @@ export interface HomeServices {
   pollMs: number;
   /** Models the Advanced Launch Task dialog offers. */
   models?: () => string[];
-  /** The changes sidebar (ux-changes); absent: an empty slot. */
-  changesSidebar?: Component<{ scope: ChangesSidebarScope }>;
+  /**
+   * The changes sidebar's reads and writes (the AREQ ledger, the Manager's
+   * branches, the milestones they change); absent: the sidebar's placeholder.
+   */
+  changes?: ChangesApi;
   /**
    * A note the deployment puts on the page, e.g. that its ledger is a demo's
    * (`VITE_HOME_DEMO_NOTE`); absent: none.

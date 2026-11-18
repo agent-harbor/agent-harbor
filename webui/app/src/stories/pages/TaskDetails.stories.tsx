@@ -111,14 +111,54 @@ export const Narrow: Story = {
 };
 
 /**
- * The Files view widened to the full width (the full-width icon beside the right
- * sidebar toggle): the continuous diff with the file list pinned beside it.
+ * The right sidebar's Code category widened to the full width (the full-width
+ * icon beside the right sidebar toggle): the session's continuous diff with the
+ * file list pinned beside it.
  */
-export const FilesWide: Story = {
-  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', filesListPinned: true }),
+export const CodeWide: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      expanded: 'right',
+      filesListPinned: true,
+      reviewTab: 'code',
+    }),
 };
 
-/** The Files view at the full width with the list unpinned: the diffs alone, side by side. */
-export const FilesWideDiffOnly: Story = {
-  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right' }),
+/** The Code category at the full width with the list unpinned: the diffs alone, side by side. */
+export const CodeWideDiffOnly: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'code' }),
+};
+
+/**
+ * The right sidebar opened on its AREQs category (RS-AREQ9): the proposals that
+ * need the operator (approve, reword, reject work over the stand-in), the
+ * branch's AREQ changes, and the undelivered inventory.
+ */
+export const ReviewAreqs: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+};
+
+/** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
+export const ReviewSpecChanges: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'spec' }),
+};
+
+/** Tests: the plan's Verification entries per milestone, failing first, the added ones marked. */
+export const ReviewTests: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'tests' }),
+};
+
+/** Implementation Details: each milestone's text as written and its Key Source Files. */
+export const ReviewImplementationDetails: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'implementation' }),
+};
+
+/** Code: the session's diff (Load Full File, the pinned list) and the context files. */
+export const ReviewCode: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'code' }),
+};
+
+/** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
+export const ReviewTestsWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
 };
