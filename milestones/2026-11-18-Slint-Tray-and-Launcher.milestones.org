@@ -130,7 +130,7 @@
    fixed. No new features.
 
 *** Deliverables
-    - [x] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass. (Recorded in ~/ah/tray-audit/stl-m1-evidence.md: red on the baseline were the menu-ids test, the two Q18 tests; the rest passed; two launcher tests were red on their first draft because of defects in the tests and were rewritten.)
+    - [x] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass. (Recorded in ~/ah/fixes/tray-audit/stl-m1-evidence.md (outside the repo, on m3): red on the baseline were the menu-ids test, the two Q18 tests; the rest passed; two launcher tests were red on their first draft because of defects in the tests and were rewritten.)
     - [x] Remove the dead =TRAY_MENU_SHOW_ID= action: the menu has no Show Window item (the Tier 1 menu, Agent-Harbor-GUI.md), so no mapped action stays unreachable.
     - [x] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
     - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend. (Done under the testing backend: Ctrl+, opens the panel, Esc ordering, prompt and coding selections across a mode switch, and the launcher is placed only on its first show. Not shown: the macOS Command key reaching Slint as =control= (Slint's winit backend does that mapping) and the window manager keeping the moved position; the testing backend has neither. Both stay for STL-M17.)
@@ -140,7 +140,7 @@
 
 *** Verification
     - test_name: test_tray_menu_ids_all_map_to_reachable_actions
-      description: Every id in the built tray menu model maps to an action and every mapped id appears in the menu; fails today on the dead Show Window id.
+      description: Every id in the built tray menu model maps to an action and every id in the declared action list appears in the menu; fails today on the dead Show Window id. A dead mapping that is not in the list is caught only by the m12g id assertion (verifier finding).
       status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline (show-window id mapped but not in the menu), green after the fix, red again with the fix reverted
 
     - test_name: test_tray_click_mapping_per_platform
