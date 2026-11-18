@@ -5271,7 +5271,8 @@
           "transfer",
           "payment",
           "contract",
-          "captcha"
+          "captcha",
+          "site_pack"
         ]
       },
       "ApprovalSurface": {

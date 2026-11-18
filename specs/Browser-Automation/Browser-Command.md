@@ -142,6 +142,10 @@ ah browser run-script   [SCRIPT_PATH] [--profile NAME] [--service SVC]
                         [--instance ID|NAME] [--new]
                         [--output-dir DIR] [--headed] [--timeout SECS]
                         [--json]
+ah browser run-script   --pack PACK SCRIPT [--profile NAME]
+                        [--instance ID|NAME] [--new]
+                        [--output-dir DIR] [--headed] [--timeout SECS]
+                        [--json]
 ah browser screenshot   [--profile NAME] [--instance ID|NAME] [--new]
                         [--url URL] --output FILE
                         [--service SVC] [--headed] [--full-page]
@@ -234,6 +238,12 @@ Script execution follows the same lifecycle as [`ah desktop run-script`](../Comp
 3. The CLI writes artifacts under `--output-dir` and prints a manifest.
 
 The script does **not** run in the user's Node.js — it runs inside the Electron host, sharing the renderer's event loop with the page itself. Long-running synchronous code in the user script blocks the page, so scripts must `await`.
+
+With `--pack PACK SCRIPT` the command runs the script named `SCRIPT` of the
+installed or bundled site pack `PACK` (`<pack>` or `<extension>/<pack>`)
+instead of a file, after the pack passed the trust gate, and confined to the
+pack's declared domains ([Site packs](#site-packs)). `--service` and `--os`
+cannot be combined with it.
 
 `--url` on the convenience commands below is optional when the command targets a durable instance ([The durable host and its page](#the-durable-host-and-its-page)): omitted, the command acts on the instance's current page.
 
@@ -1543,6 +1553,61 @@ profile's pages; they do not restrict the person's own use of the profile
   profile restricts a site) is not driven by `ah browser`. The local and
   Playwright test backends (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site
   modes and refuse a profile that restricts any site with `PROFILE_NOT_READY`.
+
+### Site packs
+
+How `ah browser` runs a site pack's scripts
+([Extensions.md § Site packs](../Extensions.md#site-packs-site-areq1site-areq6),
+SITE-AREQ3). The format, the trust gate (signed or approved by a person for
+that exact version) and the approval request are specified there; this
+section is the browser's half.
+
+- **The gate comes first.** `ah browser run-script --pack PACK SCRIPT` finds
+  the pack, checks that it is signed or that a person approved its exact
+  version, and refuses the run otherwise (`SITE_PACK_UNAPPROVED`, naming the
+  approval request it raised or found; `SITE_PACK_INVALID` for an unknown
+  pack or script), before any instance is created or Electron started. The
+  script that runs is the pack's own bytes, those its version hash covers.
+  Inside an agent session the daemon's browser host runs the gate on its own
+  store and database (`POST /api/v1/browser-runs` with `site_pack: { pack,
+script }` and an empty `script`).
+- **Confinement in the host.** The run's `sessionEvalScript` carries
+  `options.sitePack: { name, domains, defaultMode }`. For the run's duration
+  the Electron host decides the instance's requests and checks by the pack's
+  policy (`sitePackPolicy` in
+  `electron-app/src/main/browser-automation/site-modes.ts`): the profile's
+  site modes confined to the declared domains, every other host
+  `operator-only`. It is enforced at every point the profile's modes are
+  ([Site modes](#site-modes)): `webRequest.onBeforeRequest` for every request
+  of the session, each redirect hop and WebSocket included (a request no
+  window owns, such as a service worker's, is decided by the running pack's
+  policy even when another agent-driven instance shares the profile), the
+  navigation gate of every
+  window and popup (installed on every agent-driven window, whatever the
+  profile's modes, so a pack can be confined on a profile that restricts
+  nothing), the window-open handler, and the `browser.goto`/`browser.fetch`
+  pre-checks, so a refused host receives no connection. The policy is cleared
+  when the run ends, however it ends.
+- **What else the run sees.** Before the script runs, a page or popup an
+  earlier command left on a host outside the pack's domains is sent to
+  `about:blank` (popups are closed). During the run `browser.cookies()` and
+  `browser.network()` answer only for the pack's domains.
+- **How a refusal looks.** As a site-mode refusal (`SITE_MODE_REFUSED`), whose
+  `refusal` carries `reason: "outside-pack-domains"` and `pack`, and an
+  `events[]` entry `{ "type": "site_mode_refused", "url", "text", "reason":
+"outside-pack-domains", "pack" }`. A refusal of a declared domain by the
+  operator's own modes has no `reason`.
+- **Audit.** After the run, `ah browser` (or the daemon's browser host)
+  appends one `domain_refused` record per such event to the site-pack audit
+  log (`<Extensions store>/site-pack-audit.jsonl`) and to the `ah_audit`
+  tracing target, beside the gate's own decisions.
+- **Engines that cannot confine.** The local and Playwright test backends
+  (`AH_BROWSER_SCRIPT_BACKEND`) and guest VMs (`--os`) refuse a pack run
+  (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
+- **Durable instances.** A pack's run on a durable instance carries the same
+  option through the instance's host. The confinement belongs to the run, not
+  to the instance: the next command that is not a pack's run follows the
+  profile's modes again.
 
 ### Integration with the rest of the platform
 
