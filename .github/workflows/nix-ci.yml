@@ -314,6 +314,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # CAREFUL: ten draws of `Build package | x86_64-linux` have been killed
+      # on this branch -- exit 137 at 29 minutes, a single rustc cut down
+      # under a one-derivation-one-core bound at 49, exit 137 again at 2h34m
+      # (run 44257087807, job 134641258902) -- and not one of them recorded
+      # how much memory the runner had. Every conclusion about it so far has
+      # been an inference from the kill signature. These two steps cost
+      # milliseconds and make the next failure say it outright: what the host
+      # has, what the cgroup allows, and afterwards whether the kernel's OOM
+      # killer fired inside this job's own cgroup (`memory.events`'
+      # `oom_kill` counter) or outside it. That distinction is the whole
+      # question -- a container limit is one fix and an exhausted host is
+      # another -- and it is unanswerable from the logs we have.
+      - name: Record the memory and parallelism budget
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "cpus: $(nproc 2>/dev/null || echo 'nproc absent')"
+          awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ { printf "%s %d MiB\n", $1, $2 / 1024 }' /proc/meminfo || true
+          for f in memory.max memory.high memory.current memory.peak; do
+            if [[ -r "/sys/fs/cgroup/$f" ]]; then echo "cgroup $f: $(cat "/sys/fs/cgroup/$f")"; fi
+          done
+          nix show-config 2>/dev/null | grep -E '^(max-jobs|cores|substituters) ' || true
+
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
       #
@@ -358,6 +382,20 @@ jobs:
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}-agents.json \
             ".#packages.${{ matrix.system }}.ah-agents"
+
+      # The other half of the pair above: read after a failure, so an exit 137
+      # carries its own cause. `memory.events`' `oom_kill` is non-zero only
+      # when the kill came from THIS cgroup's limit; a host-level kill leaves
+      # it at zero, and then `MemAvailable` here is the number that matters.
+      - name: Why the build was killed (memory)
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -uo pipefail
+          awk '/^(MemTotal|MemAvailable|SwapFree):/ { printf "%s %d MiB\n", $1, $2 / 1024 }' /proc/meminfo || true
+          for f in memory.max memory.peak memory.current memory.events memory.events.local; do
+            if [[ -r "/sys/fs/cgroup/$f" ]]; then echo "--- cgroup $f"; cat "/sys/fs/cgroup/$f"; fi
+          done
 
       - name: Upload build metadata
         uses: actions/upload-artifact@v4
