@@ -148,16 +148,16 @@ export const Timeline: Story = {
         isConfirmed={true}
         timestamp="10:24:00"
       />
-      <BranchInsertionPoint position={0} onBranch={pos => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={0} onBranch={pos => alert(`Fork from position ${pos}`)} />
       <ThoughtCard thought="Analyzing the connection pool configuration..." timestamp="10:25:00" />
-      <BranchInsertionPoint position={1} onBranch={pos => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={1} onBranch={pos => alert(`Fork from position ${pos}`)} />
       <EditedCard
         files={[{ path: 'config.json', linesAdded: 5, linesRemoved: 1 }]}
         timestamp="10:25:30"
       />
-      <BranchInsertionPoint position={2} onBranch={pos => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={2} onBranch={pos => alert(`Fork from position ${pos}`)} />
       <RanCard command="npm install" exitCode={0} timestamp="10:26:00" />
-      <BranchInsertionPoint position={3} onBranch={pos => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={3} onBranch={pos => alert(`Fork from position ${pos}`)} />
       <ThoughtCard
         thought="The connection pooling has been configured correctly."
         timestamp="10:26:30"
@@ -174,7 +174,7 @@ export const Standalone: Story = {
     <div class="py-8">
       <BranchInsertionPoint
         position={42}
-        onBranch={pos => alert(`Branch from position ${pos}`)}
+        onBranch={pos => alert(`Fork from position ${pos}`)}
         alwaysVisible
       />
     </div>

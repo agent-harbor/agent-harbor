@@ -259,7 +259,7 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number 
               live
               placement="below"
               onLink={(link, event) => setLast(`${link.label}: ${event.label}`)}
-              onCreateBranch={event => setLast(`Create Branch from ${event.label}`)}
+              onCreateBranch={event => setLast(`Fork here from ${event.label}`)}
             />
           </div>
         }

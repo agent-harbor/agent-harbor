@@ -1308,6 +1308,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     value={selectedBranchId() ?? ''}
                     onInput={event => handleBranchSelection(event.currentTarget.value)}
                     onChange={event => handleBranchSelection(event.currentTarget.value)}
+                    // "Fork": a session-level branch ("branch" is the workspace's).
+                    aria-label="Fork"
+                    title="Fork: the session's diff, or one of its forks'"
                     data-testid="task-details-branch-selector"
                   >
                     <option value="">Session diff</option>
