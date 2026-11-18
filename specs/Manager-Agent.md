@@ -786,7 +786,7 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      the structural schema for Manager Journal entries is declared in
      `ah-lib/specs/manager-journal.schema.toml` (loaded via `ah-lib-loader` and
      overridable via `--ah-lib-overlay`) and validated/queried by **`oq`** (`github.com/agent-harbor/oq` —
-     the standalone public `oq` CLI / `oq-core` library crate providing `jq`/`yq`-style
+     the standalone public `oq` CLI / `org-query` library crate providing `jq`/`yq`-style
      querying, mutation, and schema validation for Org-mode) in `ah lint`,
      `ah-notification-routing`, and agent shell workflows.
 
