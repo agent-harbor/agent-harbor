@@ -1,0 +1,24 @@
+{
+  "id": "options-probe",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": {
+    "panels": [{ "id": "probe", "title": "Options probe", "minSize": { "w": 20, "h": 3 } }]
+  },
+  "options": [
+    { "key": "interval", "type": "duration", "default": "5m", "label": "Interval" },
+    { "key": "limit", "type": "int", "default": 10 },
+    {
+      "key": "campaigns",
+      "type": "json",
+      "schema": {
+        "type": "object",
+        "additionalProperties": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    { "key": "owner", "type": "string", "required": true }
+  ],
+  "capabilities": {}
+}
