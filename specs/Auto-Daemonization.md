@@ -290,16 +290,20 @@ session's estimate stays unknown.
 
 ✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
 and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
-`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`;
+`the_daemon_client_route_spawns_daemon_serve_not_a_bare_ah` in
+`crates/ah-tui/src/acp_client.rs` for the ACP client's forwarders, which
+until 2026-11-18 spawned a bare `ah`: the interactive dashboard).
 
 Decision of the operator, 2026-11-17, settling the two argv this spec and
 [CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
 the spawn: CLI/server.md, the later decision, is followed. Every on-demand
 spawner of the per-user daemon — an `ah` command that finds no daemon
 (`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
---execution server`), the recorder, the background service, the daemon port
-helper, the footprint measurement — runs the hidden
-`ah daemon serve --daemon-child`, never `ah server start
+--execution server`), the recorder, the ACP client's session-event and
+command-trace forwarders (which take the recorder's discovery), the
+background service, the daemon port helper, the footprint measurement — runs
+the hidden `ah daemon serve --daemon-child`, never `ah server start
 --no-access-point-loop`. The deprecation banner of `ah daemon serve` is
 addressed to a person who runs it; a spawn writes none, to its stderr or to
 the daemon's log. The spawner marks itself with `--daemon-child`
@@ -669,6 +673,16 @@ The new spawn path uses the same primitives. Differences:
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
   appear and the control socket to accept a connection, then proceeds.
+- A daemon that exits during initialisation, before it signals readiness,
+  is respawned a bounded number of times (5), because under load that is
+  usually transient. It is not respawned when the directory of its PID
+  file, its home, existed when it was spawned and is gone when it has
+  exited: the home was removed under it (a test ended and dropped its
+  temporary home, § Test-run binding; or a person deleted it), and a
+  respawn would only recreate it for a daemon nobody runs there any more.
+  The discovery then fails, naming the directory
+  (`ensure_daemon_does_not_respawn_into_a_removed_home` in
+  `crates/ah-server/tests/readiness_handshake.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
