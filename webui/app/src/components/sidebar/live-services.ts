@@ -5,12 +5,15 @@
  * The left sidebar's live services (WTA-AREQ4), the same for the home page and
  * the task page: the tree over the REST API (with the home fixture for the
  * routes the server does not have yet), the app-wide history list, the
- * milestones of `GET /api/v1/tasks/{id}/milestones`, and the router's navigation.
+ * milestones of `GET /api/v1/tasks/{id}/milestones`, the session cards' reads
+ * and actions (the dashboard's, `pages/dashboard/live-services.ts`), and the
+ * router's navigation.
  */
 
 import { isSignInRequired } from '../../lib/chat-history-access';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
+import { subscribeToSession } from '../../lib/sse-manager.js';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import {
   emptyHistoryFacets,
@@ -181,6 +184,15 @@ export function createLiveWorkspaceSidebarServices(
     tree: api,
     history: { list: historyList, facets: fetchChatHistoryFacets },
     milestones: liveMilestones,
+    cards: {
+      events: subscribeToSession,
+      diffSession: id => apiClient.diffSession(id),
+      createShare: request => apiClient.createAgentHarborFsShare(request),
+      stop: async id => {
+        await apiClient.stopSession(id);
+      },
+      cancel: id => apiClient.cancelSession(id),
+    },
     navigate,
     pollMs: HOME_POLL_MS,
     mocked: api.mocked,

@@ -56,6 +56,17 @@ const ACTION_BUTTON = `
 `;
 
 /**
+ * The dashboard card's frame (its shape, padding and type size), shared with
+ * every card that sits beside a session card: the left sidebar's initiative,
+ * conversation and history cards when it is widened (WHOME-AREQ3).
+ */
+export const SESSION_CARD_FRAME =
+  'relative rounded-lg border px-4 py-3 text-[11px] leading-relaxed transition-colors hover:border-white/[0.14]';
+
+/** The frame's surface for a card in no particular state. */
+export const SESSION_CARD_SURFACE = 'border-white/[0.08] bg-white/[0.05]';
+
+/**
  * Pure presentational view for a session card.
  */
 export const SessionCardView = (props: SessionCardViewProps) => {
@@ -92,7 +103,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       return 'border-white/[0.08] bg-white/[0.05] border-l-2 border-l-red-500/40';
     }
     if (props.sessionStatus === 'completed') return 'border-white/[0.06] bg-white/[0.03]';
-    return 'border-white/[0.08] bg-white/[0.05]';
+    return SESSION_CARD_SURFACE;
   };
 
   return (
@@ -102,11 +113,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       data-task-id={props.sessionId}
       aria-labelledby={`session-heading-${props.sessionId}`}
       aria-selected={props.isSelected}
-      class={`
-        relative cursor-pointer rounded-lg border px-4 py-3 text-[11px] leading-relaxed
-        transition-colors hover:border-white/[0.14]
-        ${surfaceClass()}
-      `}
+      class={`${SESSION_CARD_FRAME} cursor-pointer ${surfaceClass()}`}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
       onContextMenu={event => {

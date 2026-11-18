@@ -32,7 +32,14 @@
 #   the hub's state is in that PostgreSQL: the migrated schema is there as
 #   seen over the same peer connection, a REST write lands in it, the bootstrap
 #   token redeems once (200, then 410, wrong 401) and the owner key
-#   authenticates, and all of it survives a hub restart.
+#   authenticates, and all of it survives a hub restart. The routing store
+#   (`/api/v1/notification-routes`) is in that PostgreSQL too: a route created
+#   and patched over REST is a row there, survives a restart and is deleted
+#   from there, while the hub's per-host SQLite file holds no route. So is
+#   the notification inbox (`/api/v1/notifications`): an item published over
+#   REST and acknowledged is a row of `notifications` and
+#   `notification_deliveries` there, survives a restart, and the per-host
+#   SQLite file holds no inbox row.
 # * `rootvol` has `dataVolume.enable` but no volume: /var/lib/ah is a plain
 #   directory of the root file system. The hub must refuse to start and must
 #   leave no state there.
@@ -421,6 +428,92 @@ pkgs.testers.runNixOSTest {
         assert code == "200", code
         status, body = redeem(pghub, token)
         assert status == 410, (status, body)
+
+    with subtest("postgresql profile: the routing store is in PostgreSQL, not in the per-host SQLite file"):
+        routes = f"{REST}/api/v1/notification-routes"
+        auth = f"-H 'Authorization: ApiKey {pg_key}' -H 'Content-Type: application/json'"
+        body = json.dumps({
+            "owner_scope": "user",
+            "owner_id": "vm-user",
+            "name": "approvals to the inbox",
+            "match_filter": {"kind": {"kind": "any_of", "kinds": ["DraftApproval"]}},
+            "sink_kind": {"kind": "webui_inbox"},
+            "sink_config": {},
+            "priority": 10,
+            "fanout": "first_available",
+            "failover": None,
+            "enabled": True,
+        })
+        # It answered 503 before the routing store moved to PostgreSQL.
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' {auth} {routes}")
+        assert code == "200", code
+        reply = pghub.succeed(f"curl -sS -X POST {auth} -d '{body}' {routes}")
+        route_id = json.loads(reply)["id"]
+        assert psql(f"SELECT count(*) FROM notification_routes WHERE id = '{route_id}'") == "1"
+        pghub.succeed(
+            f"curl -sS -X PATCH {auth} -d '{{\"priority\": 500}}' {routes}/{route_id} | grep -q 500"
+        )
+        assert psql(f"SELECT priority FROM notification_routes WHERE id = '{route_id}'") == "500"
+        # The per-host SQLite file keeps only the queue; it holds no route.
+        sqlite_routes = pghub.succeed(
+            f"sqlite3 {VOL}/db/daemon.sqlite 'SELECT COUNT(*) FROM notification_routes'"
+        ).strip()
+        assert sqlite_routes == "0", sqlite_routes
+        # The route survives a hub restart, and a delete removes the row.
+        pghub.succeed("systemctl restart ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' {auth} {routes}/{route_id}")
+        assert code == "200", code
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' -X DELETE {auth} {routes}/{route_id}")
+        assert code == "204", code
+        assert psql("SELECT count(*) FROM notification_routes") == "0"
+
+    with subtest("postgresql profile: the inbox is in PostgreSQL, not in the per-host SQLite file"):
+        inbox = f"{REST}/api/v1/notifications"
+        auth = f"-H 'Authorization: ApiKey {pg_key}' -H 'Content-Type: application/json'"
+        item = json.dumps({
+            "recipient": {"kind": "user", "id": "vm-user"},
+            "kind": "TaskCompletion",
+            "urgency": "Medium",
+            "source": {"kind": "infrastructure", "component": "ah-fleet-hub-volume-test"},
+            "payload": {
+                "title": "vm inbox item",
+                "body": "published over REST",
+                "body_format": "markdown",
+                "attachments": [],
+                "extras": {},
+            },
+            "expect_response": True,
+        })
+        reply = pghub.succeed(f"curl -sS -X POST {auth} -d '{item}' {inbox}")
+        item_id = json.loads(reply)["id"]
+        # The item and its WebUI inbox delivery are PostgreSQL rows (read over
+        # the peer-authenticated socket) ...
+        assert psql(f"SELECT count(*) FROM notifications WHERE id = '{item_id}'") == "1"
+        assert psql(
+            f"SELECT count(*) FROM notification_deliveries WHERE notification_id = '{item_id}'"
+        ) == "1"
+        # ... and the per-host SQLite file holds no inbox row at all.
+        for table in ("notifications", "notification_deliveries"):
+            sqlite_rows = pghub.succeed(
+                f"sqlite3 {VOL}/db/daemon.sqlite 'SELECT COUNT(*) FROM {table}'"
+            ).strip()
+            assert sqlite_rows == "0", (table, sqlite_rows)
+        # The inbox endpoints read and write it there: list, acknowledge.
+        listing = pghub.succeed(f"curl -sS {auth} '{inbox}?recipient_user=vm-user'")
+        assert item_id in listing, listing
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' -X POST {auth} -d '{{}}' {inbox}/{item_id}/acknowledge")
+        assert code.startswith("2"), code
+        assert psql(
+            f"SELECT count(*) FROM notification_deliveries WHERE notification_id = '{item_id}' AND state = 'acknowledged'"
+        ) == "1"
+        # It survives a hub restart (the state is the volume's PostgreSQL, not
+        # process memory).
+        pghub.succeed("systemctl restart ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        listing = pghub.succeed(f"curl -sS {auth} '{inbox}?recipient_user=vm-user'")
+        assert item_id in listing, listing
+        assert psql("SELECT count(*) FROM notifications") == "1"
 
     with subtest("the hub refuses to start when /var/lib/ah is not a mountpoint"):
         rootvol.wait_for_unit("multi-user.target")

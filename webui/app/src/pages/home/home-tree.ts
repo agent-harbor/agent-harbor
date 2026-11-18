@@ -197,6 +197,7 @@ export function sessionToTreeSession(s: Session): TreeSession {
     ...(parent ? { parentId: parent } : {}),
     ...(handle ? { handle } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
+    record: s,
   };
 }
 

@@ -15,7 +15,7 @@ import { createStore, reconcile } from 'solid-js/store';
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
+import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError } from './types';
@@ -299,14 +299,12 @@ export function createHomePageVM(
      */
     fullWidth,
     setFullWidth,
-    /** The sidebar's full-width button: widen the sidebar, or narrow it back. */
+    /**
+     * The sidebar's full-width button: widen the sidebar in place, or narrow it
+     * back. It never navigates: the dashboard is a page of its own, in the menu.
+     */
     openFullScreen: sidebar.toggleFullWidth,
     toggleChangesFullScreen: () => setFullWidth(e => (e === 'right' ? null : 'right')),
-    /** The existing dashboard page (`/dashboard`), told where to return to. */
-    openDashboard: () => {
-      const id = params.conversationId();
-      services.navigate(DASHBOARD_PATH, { fullScreenFrom: id ? conversationPath(id) : HOME_PATH });
-    },
     newConversation: () => services.navigate(HOME_PATH),
     openConversation: (id: string) => services.navigate(conversationPath(id)),
     openSession: (id: string) => services.navigate(`/tasks/${encodeURIComponent(id)}`),
