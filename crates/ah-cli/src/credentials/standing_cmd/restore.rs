@@ -27,7 +27,8 @@
 //! 6. Otherwise the account is registered by **the registration
 //!    `ah credentials pull` runs**
 //!    ([`vault_bridge::register_account_object`], then the registry's view
-//!    of the vault, [`vault_accounts::refresh_view`]), so the restored entry
+//!    of the vault for this one account, [`vault_accounts::refresh_view_of`]:
+//!    no other entry is listed or changed), so the restored entry
 //!    is exactly what a pull leaves: the provider (agent), the credential
 //!    kind and the credential are read from the sealed object. Its standing
 //!    is then written through the library's one write path
@@ -35,11 +36,21 @@
 //!    which appends the audit event; the record is sealed into the account's
 //!    vault entry and shared with the hub as the verbs' are.
 //!
+//! The vault's lifecycle of the account's **credentials** is the
+//! registration's, so it holds for this one account as for a pull: a
+//! secret the vault records as retired or removed, and a sealed copy of a
+//! rotating login (Q60), are never written to a key file. The account is
+//! then listed without a secret (`active, no credential`, or `unclaimed`),
+//! and the report says so and why ([`no_credential`]; `restore.noCredential`
+//! in `--json`). Nothing of another account is read or changed.
+//!
 //! No secret is printed: the reports name the account, the provider, the
 //! kind and object ids only.
 
 use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
-use ah_credentials::vault_account::{AccountIdentity, EntryState, Selector, identity_of};
+use ah_credentials::vault_account::{
+    AccountIdentity, EntryState, Selector, VaultSnapshot, identity_of,
+};
 use ah_credentials::{AccountStatus, CredentialsConfig, RegistryVaultPayload};
 use anyhow::Result;
 
@@ -144,37 +155,144 @@ pub(super) async fn run_restore(
     outcome
 }
 
+/// Why a restore writes no credential on this device: the `noCredential`
+/// object of the `--json` `restore` object (`code`, `message`), and the
+/// clause of the text report. The account is still registered, listed
+/// without a secret, as a pull lists it (spec § Restore, "Decided while
+/// implementing ASC4": "What the restore registers").
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NoCredential {
+    code: &'static str,
+    message: String,
+}
+
+/// The code of an account whose active credentials are all held by
+/// devices (non-reusable logins, never sealed for every device).
+const HELD_ELSEWHERE: &str = "held_elsewhere";
+/// The code of an account whose vault object records no credential at all.
+const NO_CREDENTIAL_RECORDED: &str = "no_credential_recorded";
+/// The code of a restore the registration did not write a credential for,
+/// for a reason the plan did not foresee (the registration's own words).
+const NOT_MATERIALIZED: &str = "not_materialized";
+
+impl NoCredential {
+    /// `reason` is a registration reason of the form `<code>: <message>`.
+    fn of_reason(code: &'static str, reason: &str) -> Self {
+        let message = reason
+            .strip_prefix(code)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(reason)
+            .to_string();
+        Self { code, message }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "code": self.code, "message": self.message })
+    }
+}
+
+/// Why restoring the account object `object` writes no credential on this
+/// device, read from the vault's objects (`snapshot`), or `None` when the
+/// registration writes the object's credential to the key file. The same
+/// decisions as the registration's (`vault_bridge::register_account_object`):
+///
+/// - a sealed copy of a rotating login is never materialized (Q60), listed
+///   `unclaimed`; the operator signs in on this device for a login of its own;
+/// - a live envelope whose secret is a credential the vault retired or
+///   removed is never materialized (`credential_not_active`);
+/// - an envelope without a secret: the active credentials are held by
+///   devices (`held_elsewhere`), or every credential the vault records is
+///   retired or removed (`credential_not_active`, the account is `active, no
+///   credential`), or there is none (`no_credential_recorded`).
+fn no_credential(object: &RegistryVaultPayload, snapshot: &VaultSnapshot) -> Option<NoCredential> {
+    if !object.tombstone && !object.credential.is_null() {
+        if object.is_rotating() {
+            return Some(NoCredential::of_reason(
+                vault_bridge::SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED,
+                &vault_bridge::single_holder_not_materialized_reason(),
+            ));
+        }
+        return snapshot.inactive_carried_credential(object).map(|(credential, state)| {
+            NoCredential::of_reason(
+                vault_bridge::CREDENTIAL_NOT_ACTIVE,
+                &vault_bridge::credential_not_active_reason(credential, state),
+            )
+        });
+    }
+    let credentials = snapshot.credentials_of(object);
+    let active: Vec<_> = credentials
+        .iter()
+        .filter(|credential| snapshot.effective_state_of(credential) == EntryState::Active)
+        .collect();
+    let holders: Vec<String> = active
+        .iter()
+        .filter_map(|credential| credential.holder.as_ref())
+        .chain(object.holder.as_ref().filter(|_| active.is_empty() && credentials.is_empty()))
+        .map(|holder| holder.device_name.clone().unwrap_or_else(|| holder.device.clone()))
+        .collect();
+    if !holders.is_empty() {
+        return Some(NoCredential {
+            code: HELD_ELSEWHERE,
+            message: format!(
+                "its credentials are held by {} (a login with a rotating refresh token has one \
+                 holder and is never sealed for every device); this device lists the account \
+                 without a secret",
+                holders.join(", ")
+            ),
+        });
+    }
+    if active.is_empty() {
+        if let Some(last) = credentials.last() {
+            return Some(NoCredential::of_reason(
+                vault_bridge::CREDENTIAL_NOT_ACTIVE,
+                &vault_bridge::credential_not_active_reason(
+                    last,
+                    snapshot.effective_state_of(last),
+                ),
+            ));
+        }
+    }
+    Some(NoCredential {
+        code: NO_CREDENTIAL_RECORDED,
+        message: "the vault's object carries no credential this device can store; the account is \
+                  listed without a secret"
+            .to_string(),
+    })
+}
+
 /// What a restore registers (or would): the `restore` object of `--json`.
 struct Plan {
     object_id: String,
     account_id: String,
     provider: &'static str,
     credential_kind: Option<&'static str>,
-    /// `credential` when the object carries a secret this device stores
-    /// (a key file is written), `metadata` when the account is listed with
-    /// its secrets on other devices (a holder's login).
-    entry: &'static str,
+    /// `None` when the object's credential is written to the key file
+    /// (entry `credential`), else why not (entry `metadata`: the account is
+    /// listed without a secret on this device).
+    no_credential: Option<NoCredential>,
     /// The credential objects (`cred_…`) of the account in the vault.
     credential_objects: usize,
 }
 
 impl Plan {
-    fn of(object: &RegistryVaultPayload, credential_objects: usize) -> Self {
+    fn of(object: &RegistryVaultPayload, snapshot: &VaultSnapshot) -> Self {
         let name = &object.account.name;
         let agent = object.account.agent;
-        let carries_secret =
-            !object.tombstone && !object.credential.is_null() && !object.is_rotating();
         Self {
             object_id: vault_bridge::registry_object_id(name, &agent),
             account_id: format!("{}:{name}", agent.cli_arg()),
             provider: agent.cli_arg(),
             credential_kind: object.account.credential_kind.map(|kind| kind.as_str()),
-            entry: if carries_secret {
-                "credential"
-            } else {
-                "metadata"
-            },
-            credential_objects,
+            no_credential: no_credential(object, snapshot),
+            credential_objects: snapshot.credentials_of(object).len(),
+        }
+    }
+
+    fn entry(&self) -> &'static str {
+        if self.no_credential.is_none() {
+            "credential"
+        } else {
+            "metadata"
         }
     }
 
@@ -183,7 +301,8 @@ impl Plan {
             "object": self.object_id,
             "provider": self.provider,
             "credentialKind": self.credential_kind,
-            "entry": self.entry,
+            "entry": self.entry(),
+            "noCredential": self.no_credential.as_ref().map(NoCredential::json),
             "credentialObjects": self.credential_objects,
             "registered": registered,
             "dryRun": dry_run,
@@ -191,14 +310,21 @@ impl Plan {
     }
 
     fn line(&self) -> String {
-        format!(
+        let mut line = format!(
             "from the vault object {} (provider {}, kind {}, {} entry, {} credential object(s))",
             self.object_id,
             self.provider,
             self.credential_kind.unwrap_or("unclassified"),
-            self.entry,
+            self.entry(),
             self.credential_objects
-        )
+        );
+        if let Some(why) = &self.no_credential {
+            line.push_str(&format!(
+                "; no credential is restored on this device ({}): {}",
+                why.code, why.message
+            ));
+        }
+        line
     }
 }
 
@@ -323,7 +449,7 @@ async fn restore_unlocked(
             ));
         }
     };
-    let plan = Plan::of(&object, snapshot.credentials_of(&object).len());
+    let mut plan = Plan::of(&object, &snapshot);
     let account_id = plan.account_id.clone();
     let name = object.account.name.clone();
     let agent = object.account.agent;
@@ -472,7 +598,7 @@ async fn restore_unlocked(
             ));
         }
     };
-    if let Err(error) = vault_accounts::refresh_view(vault, config).await {
+    if let Err(error) = vault_accounts::refresh_view_of(vault, config, Some((&name, agent))).await {
         return Err(fail(
             json,
             &account_id,
@@ -480,13 +606,27 @@ async fn restore_unlocked(
             format!("{account_id}: the registry's view of the vault was not written: {error:#}"),
         ));
     }
-    let listed = ah_credentials::storage::load_registry(config)
-        .await
-        .ok()
-        .is_some_and(|registry| registry.find_account_by_name_and_agent(&name, &agent).is_some());
-    if !listed {
-        let mut reasons: Vec<String> = registration.skipped.clone();
-        reasons.extend(registration.refused.iter().cloned());
+    let mut reasons: Vec<String> = registration.skipped.clone();
+    reasons.extend(registration.refused.iter().cloned());
+    let listed = ah_credentials::storage::load_registry(config).await.ok().and_then(|registry| {
+        registry
+            .find_account_by_name_and_agent(&name, &agent)
+            .map(ah_credentials::Account::is_metadata_entry)
+    });
+    // The report says what was registered, not what was foreseen: an entry
+    // listed without a secret where the plan expected the credential names
+    // the registration's reason.
+    if listed == Some(true) && plan.no_credential.is_none() {
+        plan.no_credential = Some(NoCredential {
+            code: NOT_MATERIALIZED,
+            message: if reasons.is_empty() {
+                "the registration wrote no credential on this device".to_string()
+            } else {
+                reasons.join("; ")
+            },
+        });
+    }
+    if listed.is_none() {
         if reasons.is_empty() {
             reasons.push("the vault's object registers no entry on this device".to_string());
         }

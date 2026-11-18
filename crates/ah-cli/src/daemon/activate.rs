@@ -776,6 +776,9 @@ fn runs_installed_version_given(
 }
 
 /// What reading a process's environment gave.
+// Only Linux has `/proc/<pid>/environ`, so elsewhere `process_environment`
+// constructs `Unavailable` alone; the match above still names every variant.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 enum ProcessEnvironment {
     /// `/proc/<pid>/environ`, as `(name, value)` pairs.

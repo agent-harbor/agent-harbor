@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (to be resolved by NSP3, before a server reads tracked refs)
+  :status: resolved (NSP3, branch =nsp3=, 2026-11-18)
   :recorded: 2026-11-17
   :observed_in: agent-harbor =nsp1= (NSP1 review, on =agents= =78c08c5f34f=)
   :area: crates/ah-named-starting-points/src/stale.rs (=GitLsRemote=, =tracked_heads=)
@@ -40,3 +40,21 @@
     =reliable_output()=, no timeout; the error string embeds =url=).
   - =grep -rn GitLsRemote crates= finds only the crate itself and the
     NSP1 end-to-end test.
+
+* Resolution (NSP3, 2026-11-18)
+
+  =GitLsRemote= now has a deadline (=deadline=, 30 s by default): =git
+  ls-remote= runs in a process group of its own, with no terminal prompt and
+  no askpass helper, and when the deadline passes the whole group is killed
+  (killing =git= alone left =git-remote-http= holding the pipes, and the read
+  hung; seen in the unit test). Every error names the ref as
+  =<repository>:<branch>= and never the URL (=TrackedRefHeads::head= now
+  receives the repository id), and Git's stderr is passed on only through
+  =redact_user_information=, which replaces any =scheme://user:password@=
+  user information with =***=. A server reads the heads the workspace feed
+  recorded (=RecordedRefHeads=) and runs no Git against a tenant URL.
+  =specs/Named-Starting-Points.md= § "Staleness" states both. Tests:
+  =stale::tests::ls_remote_is_bounded_and_never_reports_the_token= (real Git
+  against a socket that accepts and never answers),
+  =redaction_removes_user_information_only=,
+  =recorded_heads_answer_only_what_was_recorded=.

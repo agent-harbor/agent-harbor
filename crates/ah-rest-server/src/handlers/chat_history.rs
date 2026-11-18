@@ -391,7 +391,7 @@ pub async fn get_status(
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -399,15 +399,10 @@ pub async fn get_status(
     .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
 
-    let all_sessions = ChatSessionStore::list_sessions(
-        &store,
-        SessionKindFilter::All,
-        ChatOriginFilter::All,
-        None,
-        1000,
-    )
-    .await
-    .map_err(map_chat_history_err)?;
+    let all_sessions = store
+        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1000)
+        .await
+        .map_err(map_chat_history_err)?;
 
     let mut chat_sessions = 0usize;
     let mut coding_sessions = 0usize;
@@ -420,7 +415,11 @@ pub async fn get_status(
 
     let mut cursors = Vec::new();
     for provider in ["chatgpt", "claude", "gemini", "grok"] {
-        if let Ok(Some(cursor)) = store.get_backfill_cursor(provider, "default").await {
+        let cursor = match store.sync_state() {
+            Ok(sync) => sync.get_backfill_cursor(provider, "default").await,
+            Err(error) => Err(error),
+        };
+        if let Ok(Some(cursor)) = cursor {
             cursors.push(cursor);
         }
     }
@@ -555,7 +554,7 @@ pub async fn list_or_search_sessions(
             },
         )
         .await?;
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -564,7 +563,7 @@ pub async fn list_or_search_sessions(
     if request.may_include_coding() {
         let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     }
-    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut response = sessions_response(store.as_ref(), &request).await?;
     // A deleted session is in no channel; its entry is removed by the
     // deletion, and one a failed removal left behind is not served.
     let listed = response.items.len();

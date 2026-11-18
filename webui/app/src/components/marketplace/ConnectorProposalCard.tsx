@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * A read-only card of a held write-gated connector tool call (Department SaaS
+ * The card of a held write-gated connector tool call (Department SaaS
  * Connectors M6, `specs/Department-SaaS-Connectors.md` "WebUI Surface" item
  * 2). It renders a {@link ProposalCard} view-model: the exact API parameters
  * that run on approval, the requesting session, the required authority
@@ -10,15 +10,23 @@
  * level's per-request envelope covers the amount), the approval route, the
  * decision and the execution receipt.
  *
- * It offers no decision: the Approve and Reject actions (operator decision
- * Q) are not built yet.
+ * A pending card offers **Approve & Execute** (confirmed first, with an
+ * optional note) and **Reject with Feedback** (the feedback is required),
+ * operator decision Q. The decision logic is the view-model's
+ * ({@link decideProposal}); after an answer the card shows the proposal the
+ * server returned, and a refusal is shown beside the actions.
  */
 
-import { For, Show } from 'solid-js';
-import type {
-  ExecutionTone,
-  ProposalCard,
-  SpendEnvelopeSummary,
+import { createSignal, For, Show } from 'solid-js';
+import {
+  approveConfirmation,
+  decideProposal,
+  feedbackError,
+  type DecideConnectorProposals,
+  type ExecutionTone,
+  type ProposalCard,
+  type ProposalDecisionRequest,
+  type SpendEnvelopeSummary,
 } from '~/viewmodel/connector-proposal-card-vm';
 
 const STATUS_CLASS: Record<ProposalCard['status'], string> = {
@@ -71,8 +79,175 @@ function SpendEnvelopeView(props: { envelope: SpendEnvelopeSummary }) {
   );
 }
 
-export function ConnectorProposalCardView(props: { card: ProposalCard }) {
-  const card = () => props.card;
+/** Which form of the decision actions is open. */
+type DecisionStep = 'choose' | 'confirm-approve' | 'reject-feedback';
+
+/**
+ * Approve & Execute and Reject with Feedback for a pending card. `onDecided`
+ * receives the card the server answered; `onSettled` is told whether the
+ * queue should be loaded again.
+ */
+function DecisionActions(props: {
+  card: ProposalCard;
+  decide: DecideConnectorProposals;
+  onDecided: (card: ProposalCard) => void;
+  onSettled?: ((reload: boolean) => void) | undefined;
+}) {
+  const [step, setStep] = createSignal<DecisionStep>('choose');
+  const [note, setNote] = createSignal('');
+  const [feedback, setFeedback] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const [refusal, setRefusal] = createSignal<string | undefined>();
+  const id = () => props.card.id;
+
+  const submit = async (request: ProposalDecisionRequest) => {
+    setBusy(true);
+    setRefusal(undefined);
+    const outcome = await decideProposal(props.decide, id(), request);
+    setBusy(false);
+    if (outcome.kind === 'decided') {
+      props.onDecided(outcome.card);
+      props.onSettled?.(true);
+      return;
+    }
+    setRefusal(outcome.message);
+    if (outcome.reload) props.onSettled?.(true);
+  };
+
+  const cancel = () => {
+    setStep('choose');
+    setRefusal(undefined);
+  };
+
+  return (
+    <section class="mt-3 space-y-2" aria-label="Decision" data-testid="proposal-actions">
+      <Show when={step() === 'choose'}>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class="rounded bg-emerald-500/20 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            disabled={busy()}
+            onClick={() => {
+              setRefusal(undefined);
+              setStep('confirm-approve');
+            }}
+          >
+            Approve &amp; Execute
+          </button>
+          <button
+            type="button"
+            class="rounded bg-red-500/15 px-3 py-1 text-xs font-medium text-red-300 hover:bg-red-500/25 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            disabled={busy()}
+            onClick={() => {
+              setRefusal(undefined);
+              setStep('reject-feedback');
+            }}
+          >
+            Reject with Feedback
+          </button>
+        </div>
+      </Show>
+
+      <Show when={step() === 'confirm-approve'}>
+        <form
+          class="space-y-1.5 rounded border border-emerald-400/30 p-2"
+          data-testid="proposal-approve-confirm"
+          onSubmit={event => {
+            event.preventDefault();
+            void submit({ verdict: 'approve', note: note() });
+          }}
+        >
+          <p class="text-xs text-heading">{approveConfirmation(props.card)}</p>
+          <label class="block text-[11px] text-secondary">
+            Note (optional)
+            <input
+              type="text"
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+              value={note()}
+              onInput={event => setNote(event.currentTarget.value)}
+              disabled={busy()}
+            />
+          </label>
+          <div class="flex gap-2">
+            <button
+              type="submit"
+              class="rounded bg-emerald-500/30 px-3 py-1 text-xs font-medium text-emerald-200 disabled:opacity-50"
+              disabled={busy()}
+            >
+              {busy() ? 'Approving…' : 'Confirm Approve & Execute'}
+            </button>
+            <button
+              type="button"
+              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              disabled={busy()}
+              onClick={cancel}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </Show>
+
+      <Show when={step() === 'reject-feedback'}>
+        <form
+          class="space-y-1.5 rounded border border-red-400/30 p-2"
+          data-testid="proposal-reject-form"
+          onSubmit={event => {
+            event.preventDefault();
+            void submit({ verdict: 'reject', feedback: feedback() });
+          }}
+        >
+          <label class="block text-[11px] text-secondary">
+            Feedback for the agent (required)
+            <textarea
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+              rows={3}
+              value={feedback()}
+              onInput={event => setFeedback(event.currentTarget.value)}
+              disabled={busy()}
+            />
+          </label>
+          <div class="flex gap-2">
+            <button
+              type="submit"
+              class="rounded bg-red-500/30 px-3 py-1 text-xs font-medium text-red-200 disabled:opacity-50"
+              disabled={busy() || feedbackError(feedback()) !== undefined}
+            >
+              {busy() ? 'Rejecting…' : 'Reject'}
+            </button>
+            <button
+              type="button"
+              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              disabled={busy()}
+              onClick={cancel}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </Show>
+
+      <Show when={refusal()}>
+        {message => (
+          <p role="alert" class="text-xs text-red-400" data-testid="proposal-decision-error">
+            {message()}
+          </p>
+        )}
+      </Show>
+    </section>
+  );
+}
+
+export function ConnectorProposalCardView(props: {
+  card: ProposalCard;
+  /** Decides proposals; without it the card offers no decision. */
+  decide?: DecideConnectorProposals | undefined;
+  /** Called after a decision answer or a conflict, with whether to reload the queue. */
+  onSettled?: ((reload: boolean) => void) | undefined;
+}) {
+  // The card the server last answered for this proposal, once decided here.
+  const [answered, setAnswered] = createSignal<ProposalCard | undefined>();
+  const card = () => answered() ?? props.card;
   const titleId = () => `proposal-${card().id}-title`;
   return (
     <article
@@ -222,10 +397,24 @@ export function ConnectorProposalCardView(props: { card: ProposalCard }) {
       <Show when={card().decision}>
         {decision => (
           <p class="mt-3 text-xs text-secondary" data-testid="proposal-decision">
-            Decided by <span class="font-mono text-heading">{decision().by}</span> at{' '}
-            <span class="font-mono">{decision().at}</span>
+            Decided by <span class="font-mono text-heading">{decision().by}</span>
+            <Show when={decision().credential}>
+              {credential => <span> with {credential()}</span>}
+            </Show>{' '}
+            at <span class="font-mono">{decision().at}</span>
             <Show when={decision().note}>{note => <span>: “{note()}”</span>}</Show>
           </p>
+        )}
+      </Show>
+
+      <Show when={card().decidable && props.decide}>
+        {decide => (
+          <DecisionActions
+            card={card()}
+            decide={decide()}
+            onDecided={setAnswered}
+            onSettled={props.onSettled}
+          />
         )}
       </Show>
 

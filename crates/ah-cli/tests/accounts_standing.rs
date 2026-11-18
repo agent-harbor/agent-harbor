@@ -2181,3 +2181,474 @@ async fn test_enable_from_vault_registers_a_sealed_unlisted_account() {
     assert_eq!(run.code, Some(2), "{}", run.all());
     assert!(run.stderr.contains("retired"), "{}", run.stderr);
 }
+
+/// The invented setup tokens of the lifecycle test's accounts (each carries
+/// [`SECRET_MARKER`]).
+const LIVE_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-live-one-0123456789";
+const STALE_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-stale-envelope-01234";
+const CRED_RETIRED_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-cred-retired-0123";
+const REMOVED_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-removed-one-012345";
+const MERGED_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-merged-away-012345";
+const TARGET_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-merge-target-01234";
+
+/// The id of the one credential entry the vault records for `claude:<name>`,
+/// after checking that the account entry names it as the credential whose
+/// secret it carries.
+fn primary_credential_id(
+    snapshot: &ah_credentials::vault_account::VaultSnapshot,
+    name: &str,
+) -> String {
+    let account = snapshot.account(name, AgentSoftware::Claude).expect("the account entry");
+    let credentials = snapshot.credentials_of(account);
+    assert_eq!(credentials.len(), 1, "one credential of {name}");
+    let id = credentials[0].credential.id.clone();
+    assert_eq!(
+        account.entry.as_ref().and_then(|meta| meta.primary_credential.as_deref()),
+        Some(id.as_str()),
+        "the account entry of {name} carries its credential's secret"
+    );
+    id
+}
+
+/// Every key file of `device` whose content holds `token`.
+fn key_files_holding(device: &Device, token: &str) -> Vec<PathBuf> {
+    device
+        .credential_files()
+        .into_iter()
+        .filter(|(_, bytes)| String::from_utf8_lossy(bytes).contains(token))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The registry entry of `claude:<name>`, which must exist.
+async fn registry_entry(device: &Device, name: &str) -> Account {
+    ah_credentials::storage::load_registry(&device.config())
+        .await
+        .expect("registry")
+        .find_account_by_name_and_agent(name, &AgentSoftware::Claude)
+        .cloned()
+        .unwrap_or_else(|| panic!("claude:{name} is in the registry"))
+}
+
+/// The ASC4 review's residuals, through the real binary: `--from-vault`
+/// honours the vault's lifecycle of the account it restores and says what it
+/// did not restore.
+///
+/// - A credential the vault retired is never written to a key file, both
+///   when the account entry was re-derived by the retirement (`active, no
+///   credential`) and when the account entry still carries the retired
+///   secret (sealed again from its version before the retirement, the
+///   disagreement a sync can deliver). The account is listed without a
+///   secret, the report names the credential and `credential_not_active`,
+///   and the way back (`ah credentials mint`).
+/// - A sealed copy of a rotating login (Q60) is never materialized: listed
+///   without a secret, reported `single_holder_login_not_distributed` with
+///   the path the spec gives (`ah credentials add`), in text and `--json`.
+/// - A removed and a merged object are refused (`2`), naming the removal and
+///   the account it was merged into, changing nothing byte for byte.
+/// - A hub that cannot be reached: the restore is applied here and exits
+///   `3`, reported not yet shared.
+/// - A credentials root with no vault: refused (`2`), changing nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_enable_from_vault_honours_the_vault_lifecycle() {
+    let log = TestLog::new("from_vault_lifecycle");
+    for token in [
+        LIVE_TOKEN,
+        STALE_TOKEN,
+        CRED_RETIRED_TOKEN,
+        REMOVED_TOKEN,
+        MERGED_TOKEN,
+        TARGET_TOKEN,
+    ] {
+        assert!(
+            token.contains(SECRET_MARKER),
+            "every output is checked for it"
+        );
+    }
+
+    // --- No vault at all: refused, nothing changes. ---
+    {
+        let bare = Device::new("asc4-n-");
+        seed_accounts(&bare, &[claude("local")]).await;
+        let kept = RestoreState::of(&bare);
+        assert!(kept.vault.is_empty(), "the store has no vault");
+        let run = bare
+            .ah_with(
+                &log,
+                &["accounts", "enable", "lost", "--from-vault", "--json"],
+                &[("AH_VAULT_PASSPHRASE", RESTORE_PASSPHRASE)],
+                None,
+            )
+            .await;
+        assert_eq!(run.code, Some(2), "{}", run.all());
+        let out = run.json();
+        let message = out["error"]["message"].as_str().expect("a message");
+        assert!(message.contains("has no vault"), "{message}");
+        assert!(message.contains("nothing was changed"), "{message}");
+        kept.assert_kept(&bare, "a store with no vault");
+    }
+
+    let device = Device::new("asc4-l-");
+    let config = device.config();
+    let unlocked = [("AH_VAULT_PASSPHRASE", RESTORE_PASSPHRASE)];
+
+    // --- The fixture. ---
+    let run = device
+        .ah_with(
+            &log,
+            &["credentials", "init", "--device-name", DEVICE_NAME],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let minted = [
+        ("live-one", LIVE_TOKEN),
+        ("stale-envelope", STALE_TOKEN),
+        ("cred-retired", CRED_RETIRED_TOKEN),
+        ("removed-one", REMOVED_TOKEN),
+        ("merged-away", MERGED_TOKEN),
+        ("merge-target", TARGET_TOKEN),
+    ];
+    for (name, token) in minted {
+        let run = device
+            .ah_with(
+                &log,
+                &[
+                    "credentials",
+                    "mint",
+                    "--provider",
+                    "claude",
+                    "--account",
+                    name,
+                    "--from-stdin",
+                ],
+                &unlocked,
+                Some(&format!("{token}\n")),
+            )
+            .await;
+        assert_eq!(run.code, Some(0), "{}", run.all());
+    }
+    // The two-level objects (what `push` publishes), and the version of
+    // stale-envelope's account entry before its credential is retired.
+    let (stale_id, retired_id, stale_before) = {
+        let mut vault = ah_vault::Vault::open(device.credentials_dir());
+        vault.unlock(RESTORE_PASSPHRASE).expect("unlock the vault");
+        let published = ah_cli::credentials::vault_accounts::publish(
+            &mut vault,
+            &config,
+            Some(RESTORE_PASSPHRASE),
+            &|_| true,
+            ah_cli::credentials::vault_accounts::PublishOptions::default(),
+        )
+        .await
+        .expect("record the accounts in the vault");
+        assert_eq!(
+            published.published.len(),
+            minted.len(),
+            "every fixture account is recorded: {:?}",
+            published.warnings
+        );
+        let snapshot =
+            ah_cli::credentials::vault_accounts::read_snapshot(&mut vault).expect("snapshot");
+        let stale_id = primary_credential_id(&snapshot, "stale-envelope");
+        let retired_id = primary_credential_id(&snapshot, "cred-retired");
+        let stale_before = vault
+            .open_object(&ah_vault::object_id("stale-envelope", "claude"))
+            .expect("open the account entry");
+        vault.lock();
+        (stale_id, retired_id, stale_before)
+    };
+    for (args, what) in [
+        (
+            vec![
+                "credentials".to_string(),
+                "retire".to_string(),
+                format!("claude:stale-envelope/{stale_id}"),
+            ],
+            "retire stale-envelope's credential",
+        ),
+        (
+            vec![
+                "credentials".to_string(),
+                "retire".to_string(),
+                format!("claude:cred-retired/{retired_id}"),
+            ],
+            "retire cred-retired's credential",
+        ),
+        (
+            vec![
+                "credentials".to_string(),
+                "remove".to_string(),
+                "claude:removed-one".to_string(),
+            ],
+            "remove removed-one",
+        ),
+        (
+            vec![
+                "credentials".to_string(),
+                "merge".to_string(),
+                "claude:merged-away".to_string(),
+                "--into".to_string(),
+                "claude:merge-target".to_string(),
+                "--same-account".to_string(),
+            ],
+            "merge merged-away",
+        ),
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let run = device.ah_with(&log, &args, &unlocked, None).await;
+        assert_eq!(run.code, Some(0), "{what}: {}", run.all());
+    }
+    {
+        let mut vault = ah_vault::Vault::open(device.credentials_dir());
+        vault.unlock(RESTORE_PASSPHRASE).expect("unlock the vault");
+        // stale-envelope's account entry is sealed again from its version
+        // before the retirement: live, carrying the retired secret, while
+        // its credential entry says retired.
+        vault
+            .seal_personal_with_id(
+                &ah_vault::object_id("stale-envelope", "claude"),
+                &stale_before,
+            )
+            .expect("seal the earlier account entry");
+        // A copy of a rotating login sealed for every device, as an `add`
+        // before Q59 sealed one (no current command writes it).
+        let mut rotating = Account::new("rotating-login".to_string(), AgentSoftware::Claude);
+        rotating.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
+        let payload = ah_credentials::RegistryVaultPayload::from_account(
+            &rotating,
+            json!({ "claudeAiOauth": {
+                "accessToken": format!("{SECRET_MARKER}-rotating"),
+                "refreshToken": format!("{SECRET_MARKER}-rotating-refresh"),
+                "expiresAt": now_ms() + 6 * 60 * MINUTE_MS,
+            }}),
+            None,
+        );
+        assert!(payload.is_rotating(), "a single-holder login");
+        vault
+            .seal_personal_with_id(
+                &ah_vault::object_id("rotating-login", "claude"),
+                &payload.to_bytes().expect("encode"),
+            )
+            .expect("seal the rotating login");
+        // Vacuity guard: the vault holds the disagreement the restore must
+        // honour.
+        let snapshot =
+            ah_cli::credentials::vault_accounts::read_snapshot(&mut vault).expect("snapshot");
+        vault.lock();
+        let stale = snapshot.account("stale-envelope", AgentSoftware::Claude).expect("stale");
+        assert!(
+            !stale.tombstone && stale.credential.to_string().contains(STALE_TOKEN),
+            "the account entry carries the retired secret"
+        );
+        let (credential, state) =
+            snapshot.inactive_carried_credential(stale).expect("its credential is retired");
+        assert_eq!(credential.credential.id, stale_id);
+        assert_eq!(state, ah_credentials::vault_account::EntryState::Retired);
+    }
+    // The registry loses every fixture account.
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    for account in &registry.accounts {
+        for encrypted in [false, true] {
+            let path = ah_credentials::storage::credential_file_path(
+                &config,
+                &account.name,
+                &account.agent,
+                encrypted,
+            )
+            .expect("key path");
+            if path.exists() {
+                std::fs::remove_file(&path).expect("lose the key file");
+            }
+        }
+    }
+    registry.accounts.clear();
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    for (name, token) in minted {
+        assert!(
+            listed_account(&device, &log, &format!("claude:{name}")).await.is_none(),
+            "claude:{name} is unlisted before the restore"
+        );
+        assert!(key_files_holding(&device, token).is_empty());
+    }
+
+    // --- A removed and a merged object: refused, nothing changes. ---
+    let kept = RestoreState::of(&device);
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "accounts",
+                "enable",
+                "removed-one",
+                "--from-vault",
+                "--json",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    let message = run.json()["error"]["message"].as_str().expect("a message").to_string();
+    assert!(message.contains("as removed (it was removed)"), "{message}");
+    assert!(message.contains("nothing was changed"), "{message}");
+    kept.assert_kept(&device, "a removed object");
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "claude:merged-away", "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    assert!(
+        run.stderr.contains("merged into claude:merge-target"),
+        "{}",
+        run.stderr
+    );
+    kept.assert_kept(&device, "a merged object");
+
+    // --- The account entry still carries a retired credential's secret. ---
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "accounts",
+                "enable",
+                "stale-envelope",
+                "--from-vault",
+                "--json",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["changed"], true, "{out}");
+    assert_eq!(out["restore"]["registered"], true, "{out}");
+    assert_eq!(out["restore"]["entry"], "metadata", "{out}");
+    let why = &out["restore"]["noCredential"];
+    assert_eq!(why["code"], "credential_not_active", "{out}");
+    let message = why["message"].as_str().expect("a message");
+    assert!(message.contains("is retired in the vault"), "{message}");
+    assert!(
+        message.contains("ah credentials mint --provider claude --account stale-envelope"),
+        "{message}"
+    );
+    assert!(
+        key_files_holding(&device, STALE_TOKEN).is_empty(),
+        "the retired secret is not written to any key file"
+    );
+    let entry = registry_entry(&device, "stale-envelope").await;
+    assert!(
+        entry.is_metadata_entry(),
+        "listed without a secret: {entry:?}"
+    );
+    assert_eq!(
+        device.standing("stale-envelope").await.source,
+        Some(StandingSource::Restore)
+    );
+
+    // --- Retired and re-derived: `active, no credential`, in text. ---
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "cred-retired", "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(
+        run.stdout.contains("Restored claude:cred-retired")
+            && run.stdout.contains("metadata entry")
+            && run
+                .stdout
+                .contains("no credential is restored on this device (credential_not_active)")
+            && run.stdout.contains("is retired in the vault"),
+        "{}",
+        run.stdout
+    );
+    assert!(key_files_holding(&device, CRED_RETIRED_TOKEN).is_empty());
+    assert!(registry_entry(&device, "cred-retired").await.is_metadata_entry());
+
+    // --- A sealed copy of a rotating login (Q60). ---
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "accounts",
+                "enable",
+                "rotating-login",
+                "--from-vault",
+                "--dry-run",
+                "--json",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["restore"]["entry"], "metadata", "{out}");
+    assert_eq!(
+        out["restore"]["noCredential"]["code"], "single_holder_login_not_distributed",
+        "{out}"
+    );
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "rotating-login", "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(
+        run.stdout.contains("Restored claude:rotating-login")
+            && run.stdout.contains(
+                "no credential is restored on this device (single_holder_login_not_distributed)"
+            )
+            && run.stdout.contains("ah credentials add"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        key_files_holding(&device, &format!("{SECRET_MARKER}-rotating")).is_empty(),
+        "the rotating login is not materialized"
+    );
+    assert!(registry_entry(&device, "rotating-login").await.is_metadata_entry());
+
+    // --- Exit 3: a hub that cannot be reached; applied here. ---
+    device.set_user_config(UNREACHABLE_HUB);
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "live-one", "--from-vault", "--json"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(3), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["changed"], true, "{out}");
+    assert_eq!(out["hub"], "not_yet_shared", "{out}");
+    assert_eq!(out["restore"]["registered"], true, "{out}");
+    assert_eq!(out["restore"]["entry"], "credential", "{out}");
+    assert!(out["restore"]["noCredential"].is_null(), "{out}");
+    assert!(run.stderr.contains("not yet shared"), "{}", run.stderr);
+    let entry = registry_entry(&device, "live-one").await;
+    assert!(!entry.is_metadata_entry(), "{entry:?}");
+    assert_eq!(
+        key_files_holding(&device, LIVE_TOKEN).len(),
+        1,
+        "the live credential is restored to its key file"
+    );
+    assert_eq!(
+        device.standing("live-one").await.source,
+        Some(StandingSource::Restore)
+    );
+}

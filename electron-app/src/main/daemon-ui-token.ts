@@ -67,6 +67,28 @@ export const READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/credentials'];
  */
 export const PERSON_ANSWER_PATH_PREFIXES = ['/api/v1/notifications'];
 
+/**
+ * The connector proposal tree. Only its decision `POST`s
+ * (`/api/v1/proposals/{id}/approve` and `…/reject`) take the GUI token: on a
+ * single-user daemon the person's UI credential decides a proposal as the
+ * local owner (operator decision Q, `specs/Department-SaaS-Connectors.md`
+ * § Approval Proposals). The reads and the gateway's `POST /api/v1/proposals`
+ * need no credential and are sent as before.
+ */
+export const PROPOSAL_DECISION_PATH_PREFIX = '/api/v1/proposals';
+
+/** Whether a `method` request to `pathname` decides a connector proposal. */
+function isProposalDecision(pathname: string, method: string | undefined): boolean {
+  if ((method ?? '').toUpperCase() !== 'POST') return false;
+  if (!pathname.startsWith(`${PROPOSAL_DECISION_PATH_PREFIX}/`)) return false;
+  const segments = pathname.slice(PROPOSAL_DECISION_PATH_PREFIX.length + 1).split('/');
+  return (
+    segments.length === 2 &&
+    segments[0] !== '' &&
+    (segments[1] === 'approve' || segments[1] === 'reject')
+  );
+}
+
 /** Whether `method` is a read (`GET`, `HEAD`), as the daemon classifies it. */
 function isReadMethod(method: string | undefined): boolean {
   const upper = (method ?? '').toUpperCase();
@@ -194,6 +216,7 @@ export function dataEndpointPatterns(credential: GuiCredential): string[] {
     ...DATA_ENDPOINT_PATH_PREFIXES,
     ...READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES,
     ...PERSON_ANSWER_PATH_PREFIXES,
+    PROPOSAL_DECISION_PATH_PREFIX,
   ].map(prefix => `${origin}${prefix}*`);
 }
 
@@ -220,6 +243,7 @@ export function isDataEndpointRequest(
   return (
     DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)) ||
     PERSON_ANSWER_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)) ||
+    isProposalDecision(pathname, method) ||
     (isReadMethod(method) &&
       READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)))
   );

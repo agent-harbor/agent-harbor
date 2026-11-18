@@ -24,35 +24,124 @@
 //!   the [`super::HistoryStore`] reads of Agent Harbor's own sources see what
 //!   the SDS8 store derives from `chat_sessions`.
 //!
-//! One difference is not observable through the seam and is recorded in the
-//! spec: a keyed write commits `history.sqlite` and then `daemon.sqlite`, two
-//! files, so a crash between the two commits leaves the record without its
-//! account or sync row; the next write of the session restores both.
+//! The sync state machine (listing pages, reads, the open-time duplicate
+//! merge and seeding, label rewrites) runs the SDS8 code
+//! (`chat_history::sync`) with the records on a second connection
+//! (`RecordConn::Paged`). Every operation that writes both files holds the
+//! `daemon.sqlite` write lock first and commits `history.sqlite` first. A
+//! crash between the two commits leaves records ahead of the sync state;
+//! the open-time repair ([`Fts5HistoryStore::with_sync_state`]) restores the
+//! account rows and labels such records need, and the seeding links them to
+//! sync rows, as the spec describes.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row as _};
 
 use super::fts_store::Fts5HistoryStore;
 use super::sessions::{ChatSessionRecord, ChatSessionStore, SESSION_COLUMNS};
+use super::sessions::{ChatSyncState, no_sync_state};
 use super::transcript_of;
+use crate::chat_history::structured::{
+    RecordTable, facets_in, list_structured_in, search_structured_in,
+};
 use crate::chat_history::sync::{
-    SyncWriteMode, WriteIdentity, ensure_account_row_in, resolve_write_target_in,
-    unmatched_write_collides, update_sync_after_write, write_is_keyed,
+    PAGED_SOURCE_COLUMN, RecordConn, SyncWriteMode, WriteIdentity, apply_page_in,
+    ensure_account_row_in, open_maintenance_in, record_failure_in, resolve_write_target_in,
+    rewrite_account_labels, unmatched_write_collides, update_sync_after_write, write_is_keyed,
 };
 use crate::chat_history::{
-    BindHistoryScope as _, ChatHistoryError, ChatHistoryResult, ChatOriginFilter, ChatSearchHit,
-    ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
-    DecryptedChatSession, HistoryScope, ImmediateTx, ListingFilter, SearchProbes, SessionColumns,
-    SessionKind, SessionKindFilter, UpsertChatSessionRequest, classify_upsert, compress_framed,
-    decompress_framed, for_each_session_token, format_chat_timestamp, kept_identity,
-    listing_fetch_limit, normalize_chat_timestamp, origin_columns, select_listed, summary_of,
+    BindHistoryScope as _, BundleEntry, BundleError, BundleExportFilter, ChatHistoryError,
+    ChatHistoryFacets, ChatHistoryFilter, ChatHistoryResult, ChatModelFacetCache, ChatOriginFilter,
+    ChatSearchHit, ChatSearchQuery, ChatSessionCount, ChatSessionSummary, ChatSourceCapture,
+    ChatStorageTotals, ChatStructuredSearchHit, ConflictingConversation, DecryptedChatSession,
+    EncryptedChatHistoryStore, EnvelopePage, HistoryScope, ImmediateTx, ImportTarget,
+    ListingFilter, OpenMaintenanceReport, PageComparison, SearchProbes, SessionColumns,
+    SessionKind, SessionKindFilter, SyncReadStored, SyncReadWrite, UpsertChatSessionRequest,
+    classify_upsert, compress_framed, decompress_framed, for_each_session_token,
+    format_chat_timestamp, kept_identity, listing_fetch_limit, normalize_chat_timestamp,
+    origin_columns, select_listed, summary_of,
 };
 
 /// The source-capture column of `history.sqlite`'s `chat_sessions`.
-const SOURCE_COLUMN: &str = "source_frame";
+const SOURCE_COLUMN: &str = PAGED_SOURCE_COLUMN;
+
+/// What the open-time repair of the two-file commit window did
+/// ([`Fts5HistoryStore::with_sync_state`]). Never carries ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenRepairReport {
+    /// Account rows created for keyed sessions that had none.
+    pub accounts_restored: u64,
+    /// Accounts whose sessions' labels were brought back to the account's.
+    pub labels_restored: u64,
+}
+
+/// Remove the conversation of `session_id` from `conversations` and both of
+/// its external-content FTS5 indexes, on `conn` (a session the duplicate
+/// merge removed).
+pub(crate) async fn delete_conversation_in(
+    conn: &mut AnyConnection,
+    session_id: &str,
+) -> ChatHistoryResult<()> {
+    let row = sqlx::query("SELECT seq, title, body FROM conversations WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let seq: i64 = row.try_get("seq")?;
+    let title: String = row.try_get("title")?;
+    let body: String = row.try_get("body")?;
+    // https://sqlite.org/fts5.html#external_content_tables
+    for table in ["conversations_words", "conversations_subs"] {
+        sqlx::query(&format!(
+            "INSERT INTO {table} ({table}, rowid, title, body) VALUES ('delete', ?, ?, ?)"
+        ))
+        .bind(seq)
+        .bind(&title)
+        .bind(&body)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query("DELETE FROM conversations WHERE seq = ?")
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Keep the conversation of `session_id` (an own source of the conversation
+/// model) in step with its record: the transcript the SDS8 store derives
+/// from the same session, or none when the record is gone.
+pub(crate) async fn refresh_conversation_in(
+    conn: &mut AnyConnection,
+    session_id: &str,
+) -> ChatHistoryResult<()> {
+    let Some(session) = Fts5HistoryStore::session_exact_in(conn, session_id).await? else {
+        return delete_conversation_in(conn, session_id).await;
+    };
+    Fts5HistoryStore::upsert_in(conn, &transcript_of(session))
+        .await
+        .map_err(|error| match error {
+            super::HistoryError::Store(inner) => inner,
+            other => ChatHistoryError::InvalidArgument(other.to_string()),
+        })
+}
+
+/// The decode of a summary-only row (`session_id, summary_frame`).
+fn decode_summary(row: &AnyRow) -> ChatHistoryResult<ChatSessionSummary> {
+    let frame: Vec<u8> = row.try_get("summary_frame")?;
+    Ok(serde_json::from_slice(&decompress_framed(&frame)?)?)
+}
+
+/// The columns a full decode selects.
+fn full_select() -> String {
+    format!("{SESSION_COLUMNS}, summary_frame, payload_frame")
+}
 
 /// The plaintext tokens of a session, as the SDS8 blind index keys them.
 fn session_tokens(
@@ -83,20 +172,72 @@ fn frame_json<T: serde::Serialize>(value: &T) -> ChatHistoryResult<(Vec<u8>, usi
 }
 
 impl Fts5HistoryStore {
-    /// The store with the chat history's sync state attached: `pool` is
-    /// `daemon.sqlite`'s, whose schema
-    /// ([`crate::chat_history::EncryptedChatHistoryStore::ensure_schema`]) is
-    /// in place. A keyed session (a chat of a backfill provider) can only be
-    /// written, and an alias only resolved, with the sync state attached.
+    /// The store with the chat history's sync state attached: `sync` is the
+    /// SDS8 store over `daemon.sqlite`, whose sync-state tables (FSA12) stay
+    /// there and whose keys seal what they hold (listing envelopes). A keyed
+    /// session (a chat of a backfill provider) can only be written, an alias
+    /// only resolved and the backfill only run with the sync state attached.
+    ///
+    /// Attaching runs the open-time steps over `history.sqlite`'s records,
+    /// as opening the SDS8 store runs them over its own: the duplicate merge
+    /// and the seeding, then the repair of what a crash between the two
+    /// files' commits can leave (a keyed session without its account row, or
+    /// with a label its account no longer has), in one transaction of each
+    /// file.
     ///
     /// # Errors
     ///
-    /// The database error when the backend cannot be determined.
-    pub async fn with_sync_state(mut self, pool: sqlx::AnyPool) -> ChatHistoryResult<Self> {
-        let postgres = crate::db_time::backend_is_postgres(&pool).await?;
-        self.scope = HistoryScope::single_user().stored_for(postgres);
-        self.sync_state = Some(pool);
+    /// [`ChatHistoryError::ScopeRefused`] for a sync state scoped to any
+    /// member but tenant zero's one, or the database error.
+    pub async fn with_sync_state(
+        mut self,
+        sync: EncryptedChatHistoryStore,
+    ) -> ChatHistoryResult<Self> {
+        if !sync.scope().is_single_user()
+            && sync.scope() != &HistoryScope::single_user().stored_for(true)
+        {
+            return Err(ChatHistoryError::ScopeRefused(
+                "history.sqlite holds tenant zero's one member only".to_string(),
+            ));
+        }
+        self.scope = sync.scope().clone();
+        let mut state_tx = ImmediateTx::begin(sync.pool()).await?;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = async {
+            let now = chrono::Utc::now();
+            let report = open_maintenance_in(
+                state_tx.conn(),
+                &mut RecordConn::Paged(tx.conn()),
+                &self.scope,
+                now,
+            )
+            .await?;
+            let repair = repair_in(state_tx.conn(), tx.conn(), &self.scope, now).await?;
+            Ok((report, repair))
+        }
+        .await;
+        let (report, repair) = commit_both(tx, Some(state_tx), result).await?;
+        if repair != OpenRepairReport::default() {
+            tracing::info!(
+                accounts_restored = repair.accounts_restored,
+                labels_restored = repair.labels_restored,
+                "history.sqlite: repaired sessions a crash left ahead of the sync state"
+            );
+        }
+        self.open_report = Arc::new(report);
+        self.repair_report = Arc::new(repair);
+        self.sync = Some(sync);
         Ok(self)
+    }
+
+    /// What the open-time repair did ([`Self::with_sync_state`]).
+    pub fn repair_report(&self) -> &OpenRepairReport {
+        &self.repair_report
+    }
+
+    /// The attached sync state.
+    fn sync(&self) -> ChatHistoryResult<&EncryptedChatHistoryStore> {
+        self.sync.as_ref().ok_or_else(no_sync_state)
     }
 
     /// The store scoped to `scope` (FSA12): a `history.sqlite` holds tenant
@@ -131,9 +272,9 @@ impl Fts5HistoryStore {
         )
         .bind(session_id)
         .bind_scope(&self.scope);
-        let row = match (conn, &self.sync_state) {
+        let row = match (conn, &self.sync) {
             (Some(conn), _) => statement.fetch_optional(conn).await?,
-            (None, Some(pool)) => statement.fetch_optional(pool).await?,
+            (None, Some(sync)) => statement.fetch_optional(sync.pool()).await?,
             (None, None) => return Ok(None),
         };
         Ok(match row {
@@ -155,7 +296,7 @@ impl Fts5HistoryStore {
     }
 
     /// The session stored under exactly `session_id`, read on `conn`.
-    async fn session_exact_in(
+    pub(super) async fn session_exact_in(
         conn: &mut AnyConnection,
         session_id: &str,
     ) -> ChatHistoryResult<Option<DecryptedChatSession>> {
@@ -201,24 +342,6 @@ impl Fts5HistoryStore {
         Ok(())
     }
 
-    /// Keep the session's conversation (an own source of the conversation
-    /// model) in step with its record: the transcript the SDS8 store derives
-    /// from the same session.
-    async fn refresh_conversation_in(
-        conn: &mut AnyConnection,
-        session_id: &str,
-    ) -> ChatHistoryResult<()> {
-        let Some(session) = Self::session_exact_in(conn, session_id).await? else {
-            return Ok(());
-        };
-        Self::upsert_in(conn, &transcript_of(session))
-            .await
-            .map_err(|error| match error {
-                super::HistoryError::Store(inner) => inner,
-                other => ChatHistoryError::InvalidArgument(other.to_string()),
-            })
-    }
-
     /// The upsert of [`ChatSessionStore::upsert_session`] on the open
     /// `history.sqlite` transaction `conn` and, for a session with an
     /// account, the open sync-state transaction `state`.
@@ -227,7 +350,8 @@ impl Fts5HistoryStore {
         conn: &mut AnyConnection,
         mut state: Option<&mut AnyConnection>,
         req: &UpsertChatSessionRequest,
-    ) -> ChatHistoryResult<String> {
+        mode: &SyncWriteMode<'_>,
+    ) -> ChatHistoryResult<SyncReadStored> {
         let (session_kind, payload_email) = classify_upsert(req)?;
         let payload_json = serde_json::to_vec(&req.payload)?;
         let is_chat = session_kind == SessionKind::Chat;
@@ -259,6 +383,52 @@ impl Fts5HistoryStore {
             req.session_id.clone()
         };
         let existing = resolve_write_target_in(conn, &write, &target_id, SOURCE_COLUMN).await?;
+        let payload_hash = content_hash(&payload_json);
+        if let (SyncWriteMode::Read(read), Some(existing), Some(state)) =
+            (mode, &existing, state.as_deref_mut())
+        {
+            // A page-scraped body never replaces one read through the
+            // endpoint (§6.6 of the domain spec), not even under `--force`.
+            if req.source.is_none() && existing.has_source {
+                if let Some(failure) = &read.page_only {
+                    record_failure_in(
+                        state,
+                        &self.scope,
+                        &read.provider,
+                        &read.account_key,
+                        &read.conversation_id,
+                        failure,
+                        read.read_at,
+                    )
+                    .await?;
+                }
+                return Ok(SyncReadStored::KeptCaptured {
+                    session_id: existing.session_id.clone(),
+                });
+            }
+            // An unversioned refresh (spec §5.6.1) replaces the body only
+            // when its content changed; otherwise only `fetched_at` moves.
+            if read.pre_read_remote_updated_at.is_none()
+                && existing.content_hash == payload_hash
+                && (existing.has_source || req.source.is_none())
+            {
+                update_sync_after_write(
+                    state,
+                    &self.scope,
+                    mode,
+                    &req.provider,
+                    req.provider_conversation_id.as_deref().unwrap_or_default(),
+                    &existing.session_id,
+                    &read.account_key,
+                    existing.has_source,
+                    req.payload.turns.len(),
+                )
+                .await?;
+                return Ok(SyncReadStored::Unchanged {
+                    session_id: existing.session_id.clone(),
+                });
+            }
+        }
         let had_source = existing.as_ref().is_some_and(|e| e.has_source);
         let (session_id, origin) = match existing {
             Some(row) => kept_identity(row, req),
@@ -361,7 +531,7 @@ impl Fts5HistoryStore {
         .bind(normalize_chat_timestamp(&req.created_at))
         .bind(normalize_chat_timestamp(&req.updated_at))
         .bind(format_chat_timestamp(now))
-        .bind(content_hash(&payload_json))
+        .bind(&payload_hash)
         .bind(&summary_frame)
         .bind(&payload_frame)
         .bind(account_key)
@@ -382,7 +552,7 @@ impl Fts5HistoryStore {
             .await?;
         }
         Self::write_tokens_in(conn, &session_id, &session_tokens(&req.payload)).await?;
-        Self::refresh_conversation_in(conn, &session_id).await?;
+        refresh_conversation_in(conn, &session_id).await?;
 
         let syncs = is_chat && crate::chat_history::is_sync_provider(&req.provider);
         if let (true, Some(conversation), Some(key), Some(state)) = (
@@ -394,7 +564,7 @@ impl Fts5HistoryStore {
             update_sync_after_write(
                 state,
                 &self.scope,
-                &SyncWriteMode::Generic,
+                mode,
                 &req.provider,
                 conversation,
                 &session_id,
@@ -404,7 +574,31 @@ impl Fts5HistoryStore {
             )
             .await?;
         }
-        Ok(session_id)
+        Ok(SyncReadStored::Written { session_id })
+    }
+
+    /// Run an upsert in `mode`: the sync state's write lock first, then
+    /// `history.sqlite`'s; `history.sqlite` committed first.
+    async fn upsert_with(
+        &self,
+        req: &UpsertChatSessionRequest,
+        mode: &SyncWriteMode<'_>,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        let state_tx = match (&req.account, &self.sync) {
+            (Some(_), Some(sync)) => Some(ImmediateTx::begin(sync.pool()).await?),
+            _ => None,
+        };
+        let mut state_tx = state_tx;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = self
+            .upsert_session_in(
+                tx.conn(),
+                state_tx.as_mut().map(ImmediateTx::conn),
+                req,
+                mode,
+            )
+            .await;
+        commit_both(tx, state_tx, result).await
     }
 
     /// Store `record` under its own id unless a session with that id is
@@ -492,6 +686,27 @@ impl Fts5HistoryStore {
         )
     }
 
+    /// The candidate sessions of a search: those holding every word token,
+    /// and those holding every 3-gram token, as the SDS8 blind index finds
+    /// them.
+    async fn token_candidates(&self, probes: &SearchProbes) -> ChatHistoryResult<BTreeSet<String>> {
+        use crate::chat_history::BlindTokenKind;
+        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+        if !probes.word_tokens.is_empty() {
+            candidate_ids.extend(
+                self.intersect_tokens(&probes.word_tokens, BlindTokenKind::Word.as_i32())
+                    .await?,
+            );
+        }
+        if !probes.trigram_tokens.is_empty() {
+            candidate_ids.extend(
+                self.intersect_tokens(&probes.trigram_tokens, BlindTokenKind::Trigram.as_i32())
+                    .await?,
+            );
+        }
+        Ok(candidate_ids)
+    }
+
     /// The sessions holding every token of `tokens` of `kind`.
     async fn intersect_tokens(
         &self,
@@ -530,26 +745,7 @@ impl ChatSessionStore for Fts5HistoryStore {
     }
 
     async fn upsert_session(&self, req: &UpsertChatSessionRequest) -> ChatHistoryResult<String> {
-        // The sync state's write lock is taken first and released last, so
-        // two writers always take the two files' locks in the same order.
-        let mut state_tx = match (&req.account, &self.sync_state) {
-            (Some(_), Some(pool)) => Some(ImmediateTx::begin(pool).await?),
-            _ => None,
-        };
-        let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = self
-            .upsert_session_in(tx.conn(), state_tx.as_mut().map(ImmediateTx::conn), req)
-            .await;
-        let committed = tx.finish(result).await;
-        match (committed, state_tx) {
-            (Ok(id), Some(state)) => state.commit().await.map(|()| id),
-            (Ok(id), None) => Ok(id),
-            (Err(error), Some(state)) => {
-                state.rollback().await;
-                Err(error)
-            }
-            (Err(error), None) => Err(error),
-        }
+        Ok(self.upsert_with(req, &SyncWriteMode::Generic).await?.session_id())
     }
 
     async fn get_session(
@@ -574,8 +770,8 @@ impl ChatSessionStore for Fts5HistoryStore {
         limit: usize,
     ) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
         let rows = sqlx::query(&format!(
-            "SELECT {SESSION_COLUMNS}, summary_frame, payload_frame FROM chat_sessions \
-             ORDER BY updated_at DESC LIMIT ?"
+            "SELECT {} FROM chat_sessions ORDER BY updated_at DESC LIMIT ?",
+            full_select()
         ))
         .bind(listing_fetch_limit(limit))
         .fetch_all(&self.pool)
@@ -601,20 +797,7 @@ impl ChatSessionStore for Fts5HistoryStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        use crate::chat_history::BlindTokenKind;
-        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-        if !probes.word_tokens.is_empty() {
-            candidate_ids.extend(
-                self.intersect_tokens(&probes.word_tokens, BlindTokenKind::Word.as_i32())
-                    .await?,
-            );
-        }
-        if !probes.trigram_tokens.is_empty() {
-            candidate_ids.extend(
-                self.intersect_tokens(&probes.trigram_tokens, BlindTokenKind::Trigram.as_i32())
-                    .await?,
-            );
-        }
+        let candidate_ids = self.token_candidates(&probes).await?;
         if candidate_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -689,4 +872,267 @@ impl ChatSessionStore for Fts5HistoryStore {
         }
         Ok(out)
     }
+
+    async fn list_sessions_structured(
+        &self,
+        filter: &ChatHistoryFilter,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
+        let select = full_select();
+        let decode = |row: &AnyRow| Self::decode_session(row);
+        let table = RecordTable {
+            pool: &self.pool,
+            select: &select,
+            decode: &decode,
+        };
+        list_structured_in(&table, filter, limit).await
+    }
+
+    async fn search_sessions_structured(
+        &self,
+        text: &str,
+        filter: &ChatHistoryFilter,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<ChatStructuredSearchHit>> {
+        let Some(probes) = SearchProbes::of(text) else {
+            return Ok(Vec::new());
+        };
+        let candidates = self.token_candidates(&probes).await?;
+        let select = full_select();
+        let decode = |row: &AnyRow| Self::decode_session(row);
+        let table = RecordTable {
+            pool: &self.pool,
+            select: &select,
+            decode: &decode,
+        };
+        search_structured_in(&table, &probes, candidates, filter, limit).await
+    }
+
+    async fn facets(&self, cache: &ChatModelFacetCache) -> ChatHistoryResult<ChatHistoryFacets> {
+        // The file's own random adapter-id key tells two `history.sqlite`
+        // files apart in the shared cache, as the SDS8 store's keys do.
+        let id_key = self.adapter_id_key().await.map_err(|error| match error {
+            super::HistoryError::Store(inner) => inner,
+            other => ChatHistoryError::InvalidArgument(other.to_string()),
+        })?;
+        let digest = Sha256::new()
+            .chain_update(b"AH/history-sqlite/model-facet-cache/v1")
+            .chain_update(id_key.as_bytes())
+            .finalize();
+        let mut identity = [0u8; 16];
+        identity.copy_from_slice(&digest[..16]);
+        facets_in(
+            &self.pool,
+            cache,
+            identity,
+            "session_id, summary_frame",
+            &decode_summary,
+        )
+        .await
+    }
+
+    async fn chat_session_counts(&self) -> ChatHistoryResult<Vec<ChatSessionCount>> {
+        crate::chat_history::status::chat_session_counts_in(&self.pool).await
+    }
+
+    async fn coding_session_count(&self) -> ChatHistoryResult<u64> {
+        crate::chat_history::status::coding_session_count_in(&self.pool).await
+    }
+
+    async fn conflicting_account_conversations(
+        &self,
+    ) -> ChatHistoryResult<Vec<ConflictingConversation>> {
+        crate::chat_history::status::conflicting_account_conversations_in(&self.pool).await
+    }
+
+    async fn save_fts_snapshot(&self, _snapshot_id: &str) -> ChatHistoryResult<usize> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM chat_sessions")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(usize::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0))
+    }
+
+    async fn search_index_summary(
+        &self,
+        _snapshot_id: &str,
+    ) -> ChatHistoryResult<Option<super::sessions::SearchIndexSummary>> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), '') AS latest FROM chat_sessions",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(super::sessions::SearchIndexSummary {
+            documents: usize::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0),
+            covered_up_to: row.try_get("latest")?,
+        }))
+    }
+
+    fn open_report(&self) -> &OpenMaintenanceReport {
+        &self.open_report
+    }
+
+    fn sync_state(&self) -> ChatHistoryResult<ChatSyncState<'_>> {
+        Ok(ChatSyncState::of(self.sync()?))
+    }
+
+    async fn apply_envelope_page(
+        &self,
+        page: &EnvelopePage<'_>,
+    ) -> ChatHistoryResult<PageComparison> {
+        let sync = self.sync()?;
+        // Sealed outside the write locks, as the SDS8 store seals them.
+        let mut sealed = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            let id = crate::chat_history::sync_conversation_id(page.provider, &item.id);
+            sealed.push(sync.seal_envelope(page.provider, page.account_key, &id, item)?);
+        }
+        let mut state_tx = ImmediateTx::begin(sync.pool()).await?;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = apply_page_in(
+            state_tx.conn(),
+            &mut RecordConn::Paged(tx.conn()),
+            &self.scope,
+            page,
+            &sealed,
+        )
+        .await;
+        commit_both(tx, Some(state_tx), result).await
+    }
+
+    async fn store_sync_read(
+        &self,
+        req: &UpsertChatSessionRequest,
+        read: &SyncReadWrite,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        self.sync()?;
+        self.upsert_with(req, &SyncWriteMode::Read(read)).await
+    }
+
+    async fn bundle_session_ids(
+        &self,
+        filter: &BundleExportFilter,
+    ) -> Result<Vec<String>, BundleError> {
+        crate::chat_history::bundle::bundle_session_ids_in(&self.pool, filter).await
+    }
+
+    async fn import_target(&self, entry: &BundleEntry) -> ChatHistoryResult<ImportTarget> {
+        let mut conn = self.pool.acquire().await?;
+        let identity = crate::chat_history::bundle::import_identity(entry);
+        let target_id = if write_is_keyed(&identity) {
+            let stored = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
+                .bind(&entry.session_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .is_some();
+            if stored {
+                entry.session_id.clone()
+            } else {
+                self.alias_target(None, &entry.session_id)
+                    .await?
+                    .unwrap_or_else(|| entry.session_id.clone())
+            }
+        } else {
+            entry.session_id.clone()
+        };
+        crate::chat_history::bundle::import_target_in(&mut conn, entry, &target_id, SOURCE_COLUMN)
+            .await
+    }
+
+    fn content_hash_of(&self, payload_json: &[u8]) -> Vec<u8> {
+        content_hash(payload_json)
+    }
+
+    async fn upsert_imported_session(
+        &self,
+        req: &UpsertChatSessionRequest,
+    ) -> ChatHistoryResult<String> {
+        Ok(self.upsert_with(req, &SyncWriteMode::Import).await?.session_id())
+    }
+}
+
+/// Commit `history.sqlite`'s transaction, then the sync state's, when
+/// `result` is `Ok`; roll both back otherwise. `history.sqlite` goes first, so
+/// a crash between the two commits leaves records ahead of the sync state,
+/// which the open-time repair and seeding restore
+/// ([`Fts5HistoryStore::with_sync_state`]); never sync rows naming a record
+/// that is not there.
+async fn commit_both<T>(
+    tx: ImmediateTx,
+    state_tx: Option<ImmediateTx>,
+    result: ChatHistoryResult<T>,
+) -> ChatHistoryResult<T> {
+    let committed = tx.finish(result).await;
+    match (committed, state_tx) {
+        (Ok(value), Some(state)) => state.commit().await.map(|()| value),
+        (Ok(value), None) => Ok(value),
+        (Err(error), Some(state)) => {
+            state.rollback().await;
+            Err(error)
+        }
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// The open-time repair of what a crash between the two commits can leave
+/// (see [`commit_both`]): a keyed session whose account has no row gets one,
+/// with the session's label, as the write would have created it; and the
+/// sessions of an account whose label differs from the account's (a label
+/// rewrite committed in `history.sqlite` only) take the account's label
+/// again, so that every keyed session's label is its account's (spec
+/// `Chat-History-Sync-State.md` §4.1.3). A missing sync row is the
+/// seeding's to restore, which runs before this.
+async fn repair_in(
+    state: &mut AnyConnection,
+    records: &mut AnyConnection,
+    scope: &HistoryScope,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ChatHistoryResult<OpenRepairReport> {
+    let mut report = OpenRepairReport::default();
+    let rows = sqlx::query(&format!(
+        "SELECT provider, account_key, MIN(account_email) AS label, \
+         COUNT(DISTINCT COALESCE(account_email, '')) AS labels FROM chat_sessions \
+         WHERE session_kind = 'chat' AND account_key IS NOT NULL \
+         AND provider IN {} GROUP BY provider, account_key ORDER BY provider, account_key",
+        crate::chat_history::sync::SYNC_PROVIDERS_SQL
+    ))
+    .fetch_all(&mut *records)
+    .await?;
+    for row in &rows {
+        let provider: String = row.try_get("provider")?;
+        let account_key: String = row.try_get("account_key")?;
+        let label: Option<String> = row.try_get("label")?;
+        let labels: i64 = row.try_get("labels")?;
+        let stored = sqlx::query(
+            "SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ? \
+             AND org_id = ? AND owner_user_id = ?",
+        )
+        .bind(&provider)
+        .bind(&account_key)
+        .bind_scope(scope)
+        .fetch_optional(&mut *state)
+        .await?;
+        let email: Option<String> = match stored {
+            Some(row) => row.try_get("email")?,
+            None => {
+                report.accounts_restored += 1;
+                ensure_account_row_in(state, scope, &provider, &account_key, label.as_deref(), now)
+                    .await?
+            }
+        };
+        let Some(email) = email else {
+            continue;
+        };
+        if labels > 1 || label.as_deref() != Some(email.as_str()) {
+            report.labels_restored += 1;
+            rewrite_account_labels(
+                &mut RecordConn::Paged(&mut *records),
+                state,
+                &provider,
+                &account_key,
+                &email,
+            )
+            .await?;
+        }
+    }
+    Ok(report)
 }

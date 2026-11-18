@@ -1299,7 +1299,7 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// AH-managed home, where such an agent writes nothing, and the session's
 /// transcript content never reached the event store.
 use crate::record_native_sessions::{
-    listing_recorded_native_sessions, prepare_native_session_lease,
+    launch_fork_of, listing_recorded_native_sessions, prepare_native_session_lease,
 };
 
 fn watcher_env_with_agent_home(
@@ -1943,6 +1943,8 @@ mod session_metadata_tests {
             follow_native_session: None,
             follow_native_session_in_place: false,
             resume_native_session: None,
+            fork_native_session: None,
+            fork_native_origin: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -4952,6 +4954,37 @@ pub struct RecordArgs {
         conflicts_with = "follow_native_session"
     )]
     pub resume_native_session: Option<String>,
+
+    /// The new native session the recorded agent forks into, under this id
+    /// its own arguments name (Claude Code's `--resume S --fork-session
+    /// --session-id F`), which the launcher read. The fork's transcript,
+    /// `F.jsonl`, opens with the copied history of the session it forks; the
+    /// recorder follows it from the fork's own records when it is new, born
+    /// during the launch and declares the launch's workspace
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant",
+    /// rule 4, the fork exception). Without it, the recorder reads the fork
+    /// from the recorded command's own arguments after its first `--` (the
+    /// `ah claude … --` passthrough). Hidden: plumbing between a launcher and
+    /// the recorder.
+    #[arg(
+        long = "fork-native-session",
+        value_name = "ID",
+        hide = true,
+        requires = "agent_software",
+        conflicts_with_all = ["follow_native_session", "resume_native_session"]
+    )]
+    pub fork_native_session: Option<String>,
+
+    /// The session the `--fork-native-session` fork copies (Claude Code's
+    /// `--resume S`), whose records open the fork's transcript and may
+    /// declare it. Hidden: plumbing between a launcher and the recorder.
+    #[arg(
+        long = "fork-native-origin",
+        value_name = "ID",
+        hide = true,
+        requires = "fork_native_session"
+    )]
+    pub fork_native_origin: Option<String>,
 
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
@@ -9118,7 +9151,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.resume_native_session.as_deref(),
         )?
         .map(|plan| listing_recorded_native_sessions(plan, &args))
-        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+        .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -12025,7 +12059,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.resume_native_session.as_deref(),
             )?
             .map(|plan| listing_recorded_native_sessions(plan, &args))
-            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+            .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
             None => None,
         };
 

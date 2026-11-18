@@ -210,8 +210,10 @@
 //! agent-home variables and provider endpoint variables are removed from what
 //! the chain inherits, `apply_isolated_home`). Every capture chain refuses a
 //! connect its redirect does not cover (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`,
-//! `request_capture_process_env`), and the socket watcher fails the cell on
-//! any non-loopback socket. Every other
+//! `request_capture_process_env`), the socket watcher fails the cell on
+//! any non-loopback socket, and the capture shims' connect logs fail it on any
+//! connect they refused or let leave the host without a redirect
+//! (`ConnectLogPaths`, `common/connect_redirect_log.rs`). Every other
 //! real-agent cell is a tracked `ci_skip_tracker` skip citing
 //! `REAL_AGENT_HERMETICITY_ISSUE`. Otherwise a cell is skipped only when the
 //! agent binary is genuinely absent on this host (real `which`-based
@@ -223,6 +225,8 @@
 #![cfg(unix)]
 
 use ah_process_output::ReliableOutput;
+#[path = "common/connect_redirect_log.rs"]
+mod connect_redirect_log;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 #[path = "common/socket_watcher.rs"]
@@ -1552,12 +1556,6 @@ fn request_capture_process_env(
             ));
         }
     }
-    // Opt-in Node connect-redirect debug: when the parent test env sets
-    // `AH_NODE_CONNECT_REDIRECT_DEBUG`, forward it to the agent so the shim writes
-    // its per-connect decisions under `<out_dir>/node-connect-redirect.log`.
-    if std::env::var("AH_NODE_CONNECT_REDIRECT_DEBUG").is_ok() {
-        env.push(("AH_NODE_CONNECT_REDIRECT_DEBUG".into(), "1".into()));
-    }
     // Codex: the launcher points codex at its REAL provider origin and uses a
     // non-secret mock key so a broken redirect fails closed (the real provider
     // rejects the key) instead of leaking a token. The scenario key matches the
@@ -1790,6 +1788,11 @@ fn real_agent_acp_cmd(
             // Keep qwen from relaunching itself under a wrapper (mirrors the
             // production `QwenAgent::prepare_launch`).
             env.push(("QWEN_CODE_NO_RELAUNCH".into(), "true".into()));
+            // qwen-code reports usage statistics to Alibaba Cloud RUM
+            // (`gb4w8c3ygj-default-sea.rum.aliyuncs.com`) unless this is off;
+            // those connects are outside the capture, and the fail-closed
+            // redirect refused them (seen 2026-11-18 on Linux).
+            env.push(("QWEN_USAGE_STATISTICS_ENABLED".into(), "false".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Gemini => {
@@ -1941,6 +1944,19 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
                 "ZDOTDIR".into(),
                 session_home.to_string_lossy().into_owned(),
             ));
+            // cursor-agent's local worker starts a TypeScript language server
+            // with `npx -y typescript-language-server --stdio` whenever `npx` is
+            // on PATH (it is, in the dev shell), and has no setting to turn
+            // that off. npx would fetch the package from `registry.npmjs.org`,
+            // a connect outside the capture that the fail-closed shim refuses
+            // and the connect-log check fails the cell on (seen 2026-11-18 on
+            // `nixos-ci-bare-001`). npm's offline mode answers from the empty
+            // throwaway cache instead, and npm's update notifier, which checks
+            // the registry even in offline mode, is off; npx then fails
+            // without a connect, leaving cursor without a language server the
+            // cells do not use.
+            env.push(("npm_config_offline".into(), "true".into()));
+            env.push(("npm_config_update_notifier".into(), "false".into()));
         }
         AgentType::Grok => {
             // grok (xAI Grok Build) speaks ACP over stdio via
@@ -2260,25 +2276,39 @@ enum RealAgentLaunch {
 
 /// Whether `agent` launched as `launch` has been shown hermetic on this OS.
 ///
-/// Only macOS has evidence (m3, recorded in the issue). 2026-11-08: the grok
+/// The evidence is recorded in the issue. macOS (m3): 2026-11-08, the grok
 /// ACP cell and the cursor ACP consent cell made no non-loopback connection
 /// and read no developer agent directory under a Seatbelt profile that denied
 /// both. 2026-11-17 (SRS-AREQ4): the goose and codex ACP cells, with the
 /// fail-closed connect redirect on, redirected every connect they made to the
 /// capture (none refused, none outside it) and the socket watcher saw no
-/// non-loopback socket on their process trees. Nothing has been shown on Linux, where
-/// the capture redirect works differently (`LD_PRELOAD` connect redirect, and
-/// proxy variables for the static grok), so every cell skips there until it is.
+/// non-loopback socket on their process trees.
+///
+/// Linux (`nixos-ci-bare-001`, 2026-11-18): the cursor, goose, codex and
+/// claude ACP cells passed inside a network namespace with only loopback and
+/// with the developer's agent directories hidden, with every connect in the
+/// capture shims' logs redirected to the capture (none refused, none
+/// uncovered; cursor's `npx` language-server fetch, refused at first, is now
+/// kept offline by its npm settings) and a clean socket watcher, and again
+/// without that namespace. grok stays off on Linux: it is a static
+/// executable outside both shims, reaching the capture only through proxy
+/// variables, so nothing would refuse a connect it made around them. qwen
+/// stays off: its connects meet the bar, but inside that namespace its marker
+/// cell's routed command finds the remote command-exec socket refused (it
+/// passes outside it), see
+/// `issues/2026-11-18-qwens-routed-marker-command-finds-the-remote-command-exec-socket-refused-inside-a-network-namespace.org`.
+/// Every cell checks the shims' logs itself (`ConnectLogPaths`).
+///
 /// Extend this list only with the same kind of evidence, recorded in the issue.
 fn real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(
-            (agent, launch),
-            (AgentType::Grok, RealAgentLaunch::Acp)
-                | (AgentType::CursorCli, RealAgentLaunch::Acp)
-                | (AgentType::Goose, RealAgentLaunch::Acp)
-                | (AgentType::Codex, RealAgentLaunch::Acp)
-        )
+    match (agent, launch) {
+        (AgentType::CursorCli | AgentType::Goose | AgentType::Codex, RealAgentLaunch::Acp) => {
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        }
+        (AgentType::ClaudeCode, RealAgentLaunch::Acp) => cfg!(target_os = "linux"),
+        (AgentType::Grok, RealAgentLaunch::Acp) => cfg!(target_os = "macos"),
+        _ => false,
+    }
 }
 
 /// Gate a real-agent cell: `true` (after recording a tracked skip for the
@@ -2413,12 +2443,15 @@ fn hermetic_agent_home_env_points_every_home_under_the_root() {
 fn only_launches_shown_hermetic_run_real_agents() {
     for agent in AgentType::real_agents() {
         for launch in [RealAgentLaunch::Acp, RealAgentLaunch::NativeTui] {
-            let expected = cfg!(target_os = "macos")
-                && launch == RealAgentLaunch::Acp
-                && matches!(
-                    agent,
-                    AgentType::Grok | AgentType::CursorCli | AgentType::Goose | AgentType::Codex
-                );
+            let expected = launch == RealAgentLaunch::Acp
+                && match agent {
+                    AgentType::CursorCli | AgentType::Goose | AgentType::Codex => {
+                        cfg!(any(target_os = "macos", target_os = "linux"))
+                    }
+                    AgentType::ClaudeCode => cfg!(target_os = "linux"),
+                    AgentType::Grok => cfg!(target_os = "macos"),
+                    _ => false,
+                };
             assert_eq!(
                 real_agent_launch_is_hermetic(agent, launch),
                 expected,
@@ -2577,16 +2610,14 @@ fn run_real_agent_recorded(
         "RUST_LOG".into(),
         std::env::var("AH_M12_RUST_LOG").unwrap_or_else(|_| "warn".into()),
     ));
-    for key in [
-        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
-        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                child_env.push((key.to_string(), value));
-            }
-        }
-    }
+    // SRS-AREQ1 evidence: both capture shims log every connect decision of
+    // every process that carries them (`connect_redirect_log`), checked after
+    // the run below. The ACP client passes the native log variable on to the
+    // agent; the Node agents inherit the Node shim's through the capture
+    // wrapper.
+    let connect_logs = ConnectLogPaths::in_dir(&out_dir);
+    connect_logs.clear()?;
+    child_env.extend(connect_logs.env());
     // Decisiveness hatch (negative test only): disable the command-trace shim so
     // the agent's self-exec'd command bypasses the remote command-exec routing.
     // The marker then lacks the daemon-injected nonce, proving the positive
@@ -2727,6 +2758,10 @@ fn run_real_agent_recorded(
     if let Some(report) = &socket_report {
         report.assert_clean(&format!("real agent {agent:?} (ACP launch)"));
     }
+    // A refused or uncovered connect fails the cell outright, like a socket
+    // the watcher saw: it is a hermeticity violation, not a transient a retry
+    // or a tracked skip may absorb.
+    connect_logs.assert_no_violation(&format!("real agent {agent:?} (ACP launch)"));
     drain_result?;
     let runtime_log = std::fs::read_to_string(&runtime_log_path).unwrap_or_default();
     let watchdog_triggered = acp_client_watchdog_triggered(&runtime_log);
@@ -2912,6 +2947,86 @@ struct RealAgentOutcome {
     capture_log: String,
     /// The port of the scripted scenario backend the capture routed to.
     backend_port: u16,
+    /// Connects the capture shims redirected to the capture during the cell
+    /// ([`ConnectLogPaths`]); the run already failed on any refused or
+    /// uncovered one.
+    connect_redirects: usize,
+}
+
+/// Where a real-agent cell has the two capture shims log their connect
+/// decisions: under the cell's capture out-dir, beside `captures.ndjson`.
+struct ConnectLogPaths {
+    /// The native command-trace shim's log (`AH_CMDTRACE_CONNECT_REDIRECT_LOG`).
+    native: PathBuf,
+    /// The Node connect shim's log (`AH_NODE_CONNECT_REDIRECT_LOG`), written by
+    /// every Node process the capture wrapper loads that shim into (cursor's).
+    node: PathBuf,
+}
+
+impl ConnectLogPaths {
+    fn in_dir(out_dir: &Path) -> Self {
+        Self {
+            native: out_dir.join("native-connect-redirect.log"),
+            node: out_dir.join("node-connect-redirect.log"),
+        }
+    }
+
+    /// Remove logs a previous run with the same out-dir left.
+    fn clear(&self) -> anyhow::Result<()> {
+        for path in [&self.native, &self.node] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", path.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The variables that turn both logs on, for the recorded chain.
+    fn env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "AH_CMDTRACE_CONNECT_REDIRECT_LOG".into(),
+                self.native.to_string_lossy().into_owned(),
+            ),
+            ("AH_NODE_CONNECT_REDIRECT_DEBUG".into(), "1".into()),
+            (
+                "AH_NODE_CONNECT_REDIRECT_LOG".into(),
+                self.node.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
+
+    /// What the logs show; a log that was never written reads as empty.
+    fn evidence(&self) -> connect_redirect_log::ConnectEvidence {
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+        connect_redirect_log::connect_evidence(&read(&self.native), &read(&self.node))
+    }
+
+    /// Fail on any refused connect, and on any connect that left this host
+    /// without a redirect.
+    fn assert_no_violation(&self, what: &str) {
+        let evidence = self.evidence();
+        assert!(
+            evidence.violations.is_empty(),
+            "{what}: the capture shims refused, or did not redirect, a connect to a destination \
+             off this host (SRS-AREQ1); logs {} and {}:\n{}",
+            self.native.display(),
+            self.node.display(),
+            evidence.violations.join("\n")
+        );
+    }
+}
+
+/// Whether `agent` reaches the capture through the proxy variables the
+/// capture wrapper sets (`HTTPS_PROXY` naming the MITM) rather than through a
+/// shim's connect redirect: grok, a static executable neither shim loads into.
+/// Its connects go to the loopback MITM, so its cells log no redirect.
+fn reaches_capture_through_proxy_variables(agent: AgentType) -> bool {
+    agent == AgentType::Grok
 }
 
 /// Assert SRS-AREQ1's capture evidence for a real-agent cell: the capture log
@@ -2939,6 +3054,15 @@ fn assert_capture_holds_model_requests(agent: AgentType, outcome: &RealAgentOutc
          host ({hosts:?}), answered by the scripted backend {backend}; got:\n{}",
         outcome.capture_log
     );
+    // The requests reached the capture through a shim's connect redirect,
+    // seen in its log (refused and uncovered connects already failed the run).
+    if !reaches_capture_through_proxy_variables(agent) {
+        assert!(
+            outcome.connect_redirects >= 1,
+            "{agent:?}: the capture shims' connect logs must show the agent's provider connects \
+             redirected to the capture; none was logged"
+        );
+    }
 }
 
 /// The first variable in `env` that would point an agent at a provider
@@ -3826,6 +3950,8 @@ async fn run_real_agent_cell_inner(
     // is a function of the session id and this process).
     let capture_log = std::fs::read_to_string(capture_out_dir(&session_id).join("captures.ndjson"))
         .unwrap_or_default();
+    let connect_redirects =
+        ConnectLogPaths::in_dir(&capture_out_dir(&session_id)).evidence().redirected;
 
     Ok(RealAgentOutcome {
         recording_sig,
@@ -3835,6 +3961,7 @@ async fn run_real_agent_cell_inner(
         permission_request_observed,
         capture_log,
         backend_port: proxy_port,
+        connect_redirects,
     })
 }
 
@@ -4544,6 +4671,8 @@ async fn e2e_cursor_consent_round_trip() {
         outcome.permission_request_observed,
         "cursor: the AHR must contain a genuine session/request_permission offering allow-once"
     );
+    // SRS-AREQ1: the model turn went through the production capture.
+    assert_capture_holds_model_requests(AgentType::CursorCli, &outcome);
 }
 
 /// `e2e_goose_consent_round_trip` (Agent-Question-Automation RA-Goose): the REAL

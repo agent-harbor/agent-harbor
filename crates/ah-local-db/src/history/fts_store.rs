@@ -332,14 +332,20 @@ pub struct Fts5HistoryStore {
     max_candidates: usize,
     /// How many conversations a listing decodes at most ([`MAX_SCAN`]).
     max_scan: usize,
-    /// The chat history's sync state (accounts, aliases, sync rows) in
-    /// `daemon.sqlite`, which the chat-session seam reads and writes beside
-    /// the records here (`super::fts_sessions`); `None` until
+    /// The chat history's sync state (accounts, aliases, sync rows,
+    /// listings, throttles) in `daemon.sqlite`, the store of the FSA12
+    /// tenant-scoped tables, which the chat-session seam reads and writes
+    /// beside the records here (`super::fts_sessions`); `None` until
     /// [`Self::with_sync_state`].
-    pub(super) sync_state: Option<AnyPool>,
+    pub(super) sync: Option<crate::chat_history::EncryptedChatHistoryStore>,
     /// The tenant and member the sync-state statements name (FSA12): tenant
     /// zero's one member, the only one a `history.sqlite` holds.
     pub(super) scope: crate::chat_history::HistoryScope,
+    /// What the open-time merge, seeding and repair did
+    /// ([`Self::with_sync_state`]).
+    pub(super) open_report: Arc<crate::chat_history::OpenMaintenanceReport>,
+    /// What the open-time repair of the two-file commit window did.
+    pub(super) repair_report: Arc<super::fts_sessions::OpenRepairReport>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -402,8 +408,10 @@ impl Fts5HistoryStore {
             pool,
             max_candidates: MAX_SEARCH_CANDIDATES,
             max_scan: MAX_SCAN,
-            sync_state: None,
+            sync: None,
             scope: crate::chat_history::HistoryScope::single_user(),
+            open_report: Arc::default(),
+            repair_report: Arc::default(),
         };
         store.ensure_schema().await?;
         Ok(store)
@@ -441,7 +449,7 @@ impl Fts5HistoryStore {
     /// ([`Self::adopt_adapter_id_key`]), so migrated conversations keep their
     /// ids and later syncs still merge into them. The key is kept inside the
     /// page-encrypted file, which the history key already protects.
-    async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
+    pub(super) async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
         if let Some(key) = self.stored_adapter_id_key().await? {
             return Ok(key);
         }

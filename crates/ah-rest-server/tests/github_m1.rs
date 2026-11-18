@@ -35,6 +35,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SIGNING_SECRET: &str = "test-github-webhook-secret";
+/// The last segment of the App's webhook URL, fixed at App registration. The
+/// server does not read it: a delivery is verified with the App-level secret
+/// and resolved by its `installation.id`.
 const WEBHOOK_SECRET: &str = "wh-secret-github-m1";
 const ORG_LOGIN: &str = "acme";
 const REPO_NAME: &str = "demo";
@@ -86,8 +89,9 @@ async fn seed_github_install_and_binding(
             org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
-                "webhook_secret": WEBHOOK_SECRET,
-                "signing_secret": SIGNING_SECRET,
+                // No per-install routing or signing secret: deliveries are
+                // verified with the App-level secret and resolved by
+                // `installation_id` (operator decision 2026-11-18).
                 "installation_id": INSTALLATION_ID,
                 "bot_handle": "agent-harbor[bot]",
             })),
@@ -171,6 +175,8 @@ async fn github_m1_issue_comment_roundtrip() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // The App-level webhook secret every delivery is signed with.
+        github_webhook_secret: Some(SIGNING_SECRET.to_string()),
         ..ServerConfig::default()
     };
     let mut state =
@@ -296,6 +302,8 @@ async fn github_m1_delivery_idempotency() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // The App-level webhook secret every delivery is signed with.
+        github_webhook_secret: Some(SIGNING_SECRET.to_string()),
         ..ServerConfig::default()
     };
     let mut state =
@@ -395,6 +403,8 @@ async fn github_m1_pr_review_comment_roundtrip() {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: ":memory:".to_string(),
+        // The App-level webhook secret every delivery is signed with.
+        github_webhook_secret: Some(SIGNING_SECRET.to_string()),
         ..ServerConfig::default()
     };
     let mut state =

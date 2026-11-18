@@ -2903,6 +2903,15 @@ impl Server {
                         handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
                     )),
             )
+            // The per-install hook URL the server registers for a GitLab
+            // install (`{install_id}` and its routing secret); every other
+            // network 404s here. Same body cap as the one-segment route.
+            .route(
+                "/chat/:network/webhook/:install_id/:secret",
+                post(handlers::chat_webhook::handle_install_webhook).layer(DefaultBodyLimit::max(
+                    handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                )),
+            )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
             // row's RealTelegramApiClient.  Tenant-scoped: the row

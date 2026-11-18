@@ -35,6 +35,15 @@
 //! and the store as a whole have byte caps past which new items are refused
 //! rather than evicting anyone.
 //!
+//! **Re-posts.** A record whose request id the session's backlog already
+//! holds is the same request posted again: a proxy re-posting a batch it got
+//! no answer for, whether or not the hub took that batch. It is taken
+//! ([`Accepted::Duplicate`], which the proxy is told as accepted) but not
+//! queued or sent again, so a retried post never duplicates a record
+//! (LRC-AREQ1: records are de-duplicated by provider request id). A record
+//! already dropped off the backlog's front is no longer known; readers still
+//! count each request id once.
+//!
 //! **Delivery.** Each organization has its own live channel, so one
 //! organization's traffic cannot make another's subscribers fall behind. A
 //! subscriber that does fall behind, or that opens a session whose backlog
@@ -61,6 +70,7 @@
 //! replays the rows of the past day into a new bus when the server starts.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -162,6 +172,9 @@ pub enum Accepted {
     OtherOwner,
     /// The bus is at its total bound: not attached.
     NoRoom,
+    /// The session already holds a record of the item's request id: the item
+    /// is a re-post, taken without being queued or sent again.
+    Duplicate,
 }
 
 /// Why an item was refused.
@@ -291,6 +304,10 @@ struct Backlog {
     /// when it asks for a context breakdown (LRC-AREQ4). Not text of a request.
     capture_session_id: String,
     events: VecDeque<(SessionEvent, usize)>,
+    /// How many of `events` carry each request id hash (by the bus's
+    /// `ProxyUsageBus::hasher`): a hit is confirmed against the
+    /// records themselves, so a hash collision never drops a record.
+    request_ids: HashMap<u64, u32>,
     bytes: usize,
     /// How many records were dropped off the front (count or byte bound).
     cut: u64,
@@ -345,6 +362,37 @@ enum RowState {
 impl Backlog {
     fn cost(&self) -> usize {
         self.bytes + SESSION_OVERHEAD_BYTES
+    }
+
+    /// Whether the backlog holds a record of `request_id`, whose hash is
+    /// `hash`.
+    fn holds(&self, hash: u64, request_id: &[u8]) -> bool {
+        self.request_ids.contains_key(&hash)
+            && self.events.iter().any(|(event, _)| {
+                matches!(event, SessionEvent::LlmUsage(record) if record.request_id == request_id)
+            })
+    }
+
+    fn push(&mut self, hash: u64, event: SessionEvent, cost: usize) {
+        *self.request_ids.entry(hash).or_default() += 1;
+        self.events.push_back((event, cost));
+        self.bytes += cost;
+    }
+
+    /// Drop the oldest record; its cost.
+    fn pop_front(&mut self, hasher: &RandomState) -> Option<usize> {
+        let (event, cost) = self.events.pop_front()?;
+        if let SessionEvent::LlmUsage(record) = &event {
+            let hash = hasher.hash_one(&record.request_id);
+            if let Some(count) = self.request_ids.get_mut(&hash) {
+                *count -= 1;
+                if *count == 0 {
+                    self.request_ids.remove(&hash);
+                }
+            }
+        }
+        self.bytes -= cost;
+        Some(cost)
     }
 }
 
@@ -563,6 +611,8 @@ fn insert_binding(
 /// documentation).
 pub struct ProxyUsageBus {
     state: Mutex<State>,
+    /// Hashes the request ids each backlog indexes (randomly keyed per bus).
+    hasher: RandomState,
     /// The start of the bus's clock ([`Self::now`]).
     origin: Instant,
     /// Wakes the writer ([`run_binding_writer`]) when a row becomes pending.
@@ -575,6 +625,7 @@ impl Default for ProxyUsageBus {
             state: Mutex::default(),
             origin: Instant::now(),
             wake: tokio::sync::Notify::new(),
+            hasher: RandomState::new(),
         }
     }
 }
@@ -680,6 +731,7 @@ impl ProxyUsageBus {
                 owner: owner.clone(),
                 capture_session_id: capture_session_id.clone(),
                 events: VecDeque::new(),
+                request_ids: HashMap::new(),
                 bytes: 0,
                 cut: 0,
                 touched: now,
@@ -698,6 +750,17 @@ impl ProxyUsageBus {
             }
             return Accepted::Attached;
         };
+        // A re-post of a record the session holds (see the module
+        // documentation, "Re-posts"): taken, neither queued nor sent again.
+        let request_hash = self.hasher.hash_one(&record.request_id);
+        if let Some(backlog) = org.sessions.get_mut(&session_id) {
+            if backlog.holds(request_hash, &record.request_id) {
+                backlog.touched = now;
+                backlog.touched_wall_ms = now_wall;
+                backlog.capture_session_id = capture_session_id;
+                return Accepted::Duplicate;
+            }
+        }
         // Room within the owner's own byte quota, from the owner's own other
         // sessions first.
         // A record costs the owner its backlog copy and its live channel copy.
@@ -721,8 +784,7 @@ impl ProxyUsageBus {
                 || backlog.bytes + cost > SESSION_BYTES_MAX
                 || owner_bytes - freed + 2 * cost > OWNER_BYTES_MAX)
         {
-            if let Some((_, bytes)) = backlog.events.pop_front() {
-                backlog.bytes -= bytes;
+            if let Some(bytes) = backlog.pop_front(&self.hasher) {
                 freed += bytes;
                 backlog.cut += 1;
             }
@@ -743,8 +805,7 @@ impl ProxyUsageBus {
             return Accepted::NoRoom;
         }
         let event = SessionEvent::LlmUsage(record);
-        backlog.events.push_back((event.clone(), cost));
-        backlog.bytes += cost;
+        backlog.push(request_hash, event.clone(), cost);
         if let Some(usage) = org.owners.get_mut(&owner_key) {
             usage.bytes = usage.bytes - freed + cost;
         }
@@ -909,6 +970,7 @@ impl ProxyUsageBus {
             },
             capture_session_id: binding.capture_session_id.clone(),
             events: VecDeque::new(),
+            request_ids: HashMap::new(),
             bytes: 0,
             cut: 0,
             touched,
@@ -1522,6 +1584,69 @@ mod tests {
         );
     }
 
+    /// A record posted again (a proxy's re-post of a batch it got no answer
+    /// for) is taken as a duplicate: the backlog and the bytes are unchanged
+    /// and no live copy is sent. Another request id is still attached, and a
+    /// request id whose record was cut off the backlog's front is no longer
+    /// known, so it is attached again (readers count it once).
+    #[tokio::test]
+    async fn a_reposted_record_is_taken_once() {
+        let bus = Arc::new(ProxyUsageBus::default());
+        let alice = owner("alice");
+        assert_eq!(
+            bus.accept("org", &alice, item("s1", Some("r1"))),
+            Accepted::Attached
+        );
+        let bytes = bus.bytes();
+        let mut stream = bus.stream("org", "s1", Some("alice".into()), false);
+        assert_eq!(ids(&take(&mut stream, 1).await), vec!["r1"], "the backlog");
+        assert_eq!(
+            bus.accept("org", &alice, item("s1", Some("r1"))),
+            Accepted::Duplicate
+        );
+        assert_eq!(
+            bus.accept("org", &alice, item("s1", None)),
+            Accepted::Attached
+        );
+        assert_eq!(bus.bytes(), bytes, "a duplicate costs nothing");
+        assert_eq!(ids(&bus.backlog("org", "s1", Some("alice"))), vec!["r1"]);
+        assert_eq!(
+            bus.accept("org", &alice, item("s1", Some("r2"))),
+            Accepted::Attached
+        );
+        // The next live record is r2: the duplicate was not sent.
+        assert_eq!(ids(&take(&mut stream, 1).await), vec!["r2"], "live");
+        // The same request id in another session is that session's own.
+        assert_eq!(
+            bus.accept("org", &alice, item("s2", Some("r1"))),
+            Accepted::Attached
+        );
+        assert_eq!(
+            ids(&bus.backlog("org", "s1", Some("alice"))),
+            vec!["r1", "r2"]
+        );
+        // Fill the backlog past its bound: r1 is cut off its front, and its
+        // index entry with it.
+        for index in 0..SESSION_BACKLOG_MAX {
+            let id = format!("fill-{index}");
+            bus.accept("org", &alice, item("s1", Some(&id)));
+        }
+        let held = ids(&bus.backlog("org", "s1", Some("alice")));
+        assert!(!held.contains(&"r1".to_string()), "r1 was cut");
+        assert_eq!(
+            bus.accept("org", &alice, item("s1", Some("r1"))),
+            Accepted::Attached
+        );
+        let state = bus.lock();
+        let backlog = &state.orgs["org"].sessions["s1"];
+        let indexed: u32 = backlog.request_ids.values().sum();
+        assert_eq!(
+            indexed as usize,
+            backlog.events.len(),
+            "one index entry per record"
+        );
+    }
+
     /// A reader of an organization the bus has no room to track is told its
     /// figures are partial, and no organization entry is made for it.
     #[tokio::test]
@@ -1537,6 +1662,7 @@ mod tests {
                         owner: owner("alice"),
                         capture_session_id: "cs".into(),
                         events: VecDeque::new(),
+                        request_ids: HashMap::new(),
                         bytes: 0,
                         cut: 0,
                         touched: 0,
