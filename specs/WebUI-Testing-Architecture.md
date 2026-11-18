@@ -372,6 +372,76 @@ reads return), so a click or an edit behaves as it would in the product.
   fails when the page's first render reaches an unprovided call. Not yet
   checked for interactions.
 
+#### WTA-AREQ12: Stand-in services simulate network conditions, and pages are measured for how quickly they populate
+
+☐ Proposed (operator, 2026-11-18).
+
+The operator, verbatim: "The feature I'd like to have is the ability to
+simulate various latencies and bandwidth to measure how quickly the page will
+be populated with data. This may inform the design of the client-server
+protocols that the production code should aim to implement. Ideally, we would
+build something that provides useful data for agents as well (e.g. something
+that would measure when the various elements of the page get fully populated
+with data). Using placeholder content, designing the client-server protocols
+with appropriate batching, loading only what's necessary to load for the
+initial screen and then backfilling, are all appropriate techniques (among
+others) to improve the user experience and they can be implemented and
+measured while still prototyping the UI." And: "Some services can be designed
+to stream their responses. Both frameworks should support this."
+
+Perceived performance is designed and measured while the UI is prototyped,
+not after the production protocol exists. Four parts make that possible:
+
+1. _Network conditions on the preview surface._ The stand-in services of
+   WTA-AREQ10 run under a selectable network profile: a latency, a bandwidth
+   and, optionally, a jitter and a failure rate. The profile is chosen
+   globally in Storybook (the toolbar's "Network" item; the default, Instant,
+   adds no delay) and a story may fix its own with the `network` parameter. A
+   single wrapper around the injected services applies the profile uniformly:
+   every asynchronous operation waits the latency, plus jitter, plus the size
+   of its result over the bandwidth, and fails at the failure rate.
+   Synchronous operations and reactive accessors pass through unchanged. No
+   stand-in implements delays of its own.
+2. _Streaming operations._ A service operation may return a stream (an async
+   iterable of increments, or a subscription delivering chunks), not only a
+   single value. A ViewModel renders progressively from a stream: each chunk
+   shows as it arrives. The wrapper simulates streaming too: the first chunk
+   waits the latency, each later chunk the time its size takes over the
+   bandwidth, and cancelling the stream (the iterator's `return()`, or an
+   abort) reaches the stand-in. Stand-ins turn fixture arrays into streams
+   with a helper that sets the chunk size.
+3. _Readiness marks._ A page or component records a mark the first time each
+   of its elements shows real data: `ready:<name>:first` when the first
+   content of the element appears (a stream's first chunk, the first rows of
+   a backfilled list) and `ready:<name>` when the element is complete. The
+   marks are browser `performance` marks, recorded once per page load,
+   harmless in production and absent outside a browser. The ViewModel, which
+   knows when its data has arrived, records them.
+4. _A measurement harness for agents._ A script loads chosen stories under
+   chosen profiles and reports, as machine-readable JSON, the time from
+   navigation to each mark (first content and complete), and the first and
+   last of them. An agent compares designs by these numbers rather than by
+   eye.
+
+The numbers inform the client-server protocol the production code aims to
+implement. Among the techniques to evaluate are placeholder content, batching
+requests, loading only what the initial screen needs and backfilling the
+rest, and streaming responses; each can be built into the stand-ins and the
+ViewModel and measured before the server side exists.
+
+- _Rationale:_ the operator's words above. A page judged only under the
+  instant responses of a stand-in hides the waterfalls and oversized payloads
+  that the product will meet on a real network.
+- _Design:_ the profiles and the wrapper (`withNetwork`, `streamOf`) are in
+  `webui/app/src/stories/stand-in-network.ts`; the toolbar item and the
+  decorator that publishes the selected profile to it in
+  `webui/app/.storybook/preview.tsx`; the marks (`markFirst`, `markReady`,
+  `readinessReport`) in `webui/shared/src/lib/readiness.ts`; the harness in
+  `webui/app/scripts/measure-story-readiness.ts`, run with
+  `just webui-measure-readiness`.
+- _Observed:_ unit tests of the wrapper and of the marks. No page records
+  marks yet, so the harness reports none.
+
 ## Storybook Testing Layer
 
 ### Purpose
