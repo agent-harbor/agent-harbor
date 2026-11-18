@@ -1951,11 +1951,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
+        let mut per_host_database_path: Option<String> = None;
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The machine's own SQLite file keeps the per-host state: the
+            // notification inbox and the agent-notification queue
+            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
+            // mode"). The routing store is in PostgreSQL.
+            per_host_database_path = Some(lease_db_path.clone());
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -1969,11 +1975,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-            server_config.clone(),
-            cloud_vm_image_backend.clone(),
-        )
-        .await
+        let deps = match per_host_database_path {
+            Some(per_host_database_path) => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                    per_host_database_path,
+                )
+                .await
+            }
+            None => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                )
+                .await
+            }
+        }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
