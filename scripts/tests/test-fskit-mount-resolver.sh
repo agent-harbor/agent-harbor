@@ -12,6 +12,11 @@
 
 set -euo pipefail
 
+# Select this checkout's test snapshots daemon (and the worktree-isolated state
+# paths): a test selects it itself, the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+export AH_DEV_MODE=1
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../test-filesystems-config.sh
 source "$SCRIPT_DIR/../test-filesystems-config.sh"

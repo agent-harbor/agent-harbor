@@ -1247,12 +1247,12 @@ mod tests {
         assert!(unconfigured().storage_dir().is_err());
     }
 
-    /// CRED-AREQ10, scenario (b): a developer's ordinary interactive dev
-    /// shell sets `AH_DEV_MODE=1` (see this very workspace's own
-    /// `agent-harbor/AGENTS.md`), never `NEXTEST` or `AH_TEST_HARNESS`. Dev
-    /// mode and "running under an automated harness" are different facts, and
-    /// the guard must not conflate them -- otherwise every normal interactive
-    /// `ah` invocation in a dev shell would start failing.
+    /// CRED-AREQ10, scenario (b): a developer may run an interactive `ah` in
+    /// dev mode (`AH_DEV_MODE=1`, set by hand; the dev shell no longer sets
+    /// it), never with `NEXTEST` or `AH_TEST_HARNESS`. Dev mode and "running
+    /// under an automated harness" are different facts, and the guard must not
+    /// conflate them -- otherwise every interactive `ah` invocation in dev
+    /// mode would start failing.
     #[test]
     #[serial_test::serial(cred_areq10_guard_env)]
     fn interactive_dev_shell_without_test_harness_markers_is_not_refused() {

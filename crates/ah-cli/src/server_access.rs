@@ -29,6 +29,7 @@ use anyhow::{Context, Result};
 use crate::config::{Config, ConfigResult};
 use crate::login::renewal::StoredSessionRenewal;
 use crate::login::session::SessionStore;
+use crate::server_catalog::CatalogRead;
 
 /// Where servers and sessions are looked up: the user configuration that
 /// holds the `[servers.<name>]` catalog, and the credentials directory that
@@ -37,6 +38,11 @@ use crate::login::session::SessionStore;
 pub struct ServerAccessContext {
     pub user_config_path: PathBuf,
     pub credentials_dir: Option<PathBuf>,
+    /// Whether resolving a server first migrates an inline `api_key` of the
+    /// catalog into the key store (RMODE-AREQ1). The constructors choose the
+    /// migration, as a user-facing command does; the daemon's contexts are
+    /// [`Self::read_only`].
+    pub catalog_read: CatalogRead,
 }
 
 impl ServerAccessContext {
@@ -54,7 +60,16 @@ impl ServerAccessContext {
         Self {
             user_config_path: paths.user.clone(),
             credentials_dir,
+            catalog_read: CatalogRead::MigrateInlineKeys,
         }
+    }
+
+    /// This context, reading the catalog as it is: never migrating an inline
+    /// key, never writing the user configuration. For the daemon.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.catalog_read = CatalogRead::ReadOnly;
+        self
     }
 
     /// The context of a full configuration result.
@@ -172,17 +187,18 @@ fn is_http_url(value: &str) -> bool {
 /// (both logged), because a URL names its server by itself.
 pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<ServerAccess> {
     let target = if is_http_url(value) {
-        crate::login::resolve_named_server(value, &ctx.user_config_path).unwrap_or_else(|error| {
-            tracing::warn!("using {value} without its catalog entry: {error:#}");
-            crate::login::LoginTarget {
-                url: value.to_string(),
-                api_key: None,
-                catalog_name: None,
-                fallback_urls: Vec::new(),
-            }
-        })
+        crate::login::resolve_named_server(value, &ctx.user_config_path, ctx.catalog_read)
+            .unwrap_or_else(|error| {
+                tracing::warn!("using {value} without its catalog entry: {error:#}");
+                crate::login::LoginTarget {
+                    url: value.to_string(),
+                    api_key: None,
+                    catalog_name: None,
+                    fallback_urls: Vec::new(),
+                }
+            })
     } else {
-        crate::login::resolve_named_server(value, &ctx.user_config_path)?
+        crate::login::resolve_named_server(value, &ctx.user_config_path, ctx.catalog_read)?
     };
     let login_hint = target.catalog_name.clone().unwrap_or_else(|| target.url.clone());
 
@@ -242,6 +258,7 @@ mod tests {
             ctx: ServerAccessContext {
                 user_config_path: config,
                 credentials_dir: Some(credentials),
+                catalog_read: CatalogRead::MigrateInlineKeys,
             },
             _dir: dir,
         }

@@ -38,6 +38,22 @@
  * the tap falls back to a ScriptProcessorNode and says so (`recorder`), with
  * timestamps uncertain by up to one buffer.
  *
+ * The recorded samples are kept at their frames, not end to end, since the
+ * windows are dated by their position (`windowTime`): a message that starts
+ * after the previous one ended is preceded by silence for the frames the
+ * recorder did not see, and a message that overlaps the previous one loses
+ * the overlapping samples (`gaps` counts both). The worklet's first message
+ * is the exception: its frame reads as the context's first frame (0) even
+ * when the context had been rendering for a while. Observed on m4 under load
+ * (Chromium 147, Playwright's 1217): the first message arrived 0.01-0.36 s
+ * after the context started, about one message before the second, and the
+ * second carried the frame where the first should have ended (up to 16896
+ * frames, 0.35 s, past 1280). Laid end to end, every later window was dated
+ * early by that skew, up to 0.33 s; the fake microphone's speech onset, dated
+ * by the source's own clock (`MediaStreamTrack.stats.totalFramesDuration`),
+ * agreed with the samples only with the first message ending where the second
+ * starts. So the first message is placed there, and its offset taken again.
+ *
  * Nothing here reads cookies, storage, credentials or network traffic; it
  * observes only audio the page plays and the microphone it opens, which is
  * what a user hears and says (the spec's non-goals).
@@ -88,7 +104,10 @@ export interface TapTrack {
   windowRms: number[];
   /** Spread of the per-message clock offsets, in ms (diagnostic). */
   clockJitterMs: number | null;
-  /** Gaps in the frame sequence (a recorder that missed frames). */
+  /**
+   * Breaks in the frame sequence after the first message (frames the
+   * recorder missed, filled with silence, or overlapping frames, dropped).
+   */
   gaps: number;
   /** The recorded samples as little-endian int16, base64; only when asked. */
   pcmBase64?: string;
@@ -151,7 +170,7 @@ const PAGE_SOURCE = String.raw`
     // windows: RMS per 20 ms window, kept up to date as samples arrive
     // (winSum/winN: the window being filled), so a snapshot is cheap.
     return { sampleRate: 0, firstFrame: null, nextFrame: null, offset: Infinity, maxOffset: -Infinity,
-             chunks: [], gaps: 0, windows: [], winSum: 0, winN: 0 };
+             chunks: [], gaps: 0, windows: [], winSum: 0, winN: 0, firstArrived: 0, firstPlaced: false };
   }
   var state = {
     installedAt: nowMs(), recorder: null, microphones: [], devices: [], sources: [], errors: [],
@@ -163,29 +182,73 @@ const PAGE_SOURCE = String.raw`
     try { state.errors.push(String(err && err.message || err).slice(0, 300)); } catch (e) { /* ignore */ }
   }
 
-  function receive(track, frame, samples, sampleRate) {
-    var arrived = nowMs();
-    track.sampleRate = sampleRate;
-    var endMs = (frame + samples.length) / sampleRate * 1000;
-    var off = arrived - endMs;
+  function noteOffset(track, arrived, endFrame) {
+    var off = arrived - endFrame / track.sampleRate * 1000;
     if (off < track.offset) track.offset = off;
     if (off > track.maxOffset) track.maxOffset = off;
-    if (track.firstFrame === null) { track.firstFrame = frame; }
-    else if (frame !== track.nextFrame) { track.gaps++; }
-    track.nextFrame = frame + samples.length;
-    var win = Math.max(1, Math.round(sampleRate * WINDOW_S));
-    var pcm = new Int16Array(samples.length);
-    for (var i = 0; i < samples.length; i++) {
-      var v = Math.round(samples[i] * 32768);
-      v = v > 32767 ? 32767 : (v < -32768 ? -32768 : v);
-      pcm[i] = v;
-      track.winSum += v * v;
+  }
+
+  // Append int16 samples to the track's chunks and 20 ms windows.
+  function append(track, frame, pcm) {
+    var win = Math.max(1, Math.round(track.sampleRate * WINDOW_S));
+    for (var i = 0; i < pcm.length; i++) {
+      track.winSum += pcm[i] * pcm[i];
       if (++track.winN === win) {
         track.windows.push(Math.sqrt(track.winSum / win));
         track.winSum = 0; track.winN = 0;
       }
     }
     track.chunks.push({ frame: frame, pcm: pcm });
+    track.nextFrame = frame + pcm.length;
+  }
+
+  // Rebuild the windows from the chunks (after the first chunk moved).
+  function rewindow(track) {
+    var chunks = track.chunks;
+    track.chunks = []; track.windows = []; track.winSum = 0; track.winN = 0;
+    chunks.forEach(function (c) { append(track, c.frame, c.pcm); });
+  }
+
+  function receive(track, frame, samples, sampleRate) {
+    var arrived = nowMs();
+    track.sampleRate = sampleRate;
+    var pcm = new Int16Array(samples.length);
+    for (var i = 0; i < samples.length; i++) {
+      var v = Math.round(samples[i] * 32768);
+      pcm[i] = v > 32767 ? 32767 : (v < -32768 ? -32768 : v);
+    }
+    if (track.firstFrame === null) {
+      track.firstFrame = frame;
+      track.firstArrived = arrived;
+      noteOffset(track, arrived, frame + pcm.length);
+      append(track, frame, pcm);
+      return;
+    }
+    if (frame !== track.nextFrame && track.chunks.length === 1 && !track.firstPlaced) {
+      // The first message's frame is not reliable (module comment): place it
+      // to end where this one starts, and take its offset again there.
+      var first = track.chunks[0];
+      track.firstFrame = frame - first.pcm.length;
+      first.frame = track.firstFrame;
+      track.offset = Infinity; track.maxOffset = -Infinity;
+      noteOffset(track, track.firstArrived, frame);
+      rewindow(track);
+    }
+    track.firstPlaced = true;
+    noteOffset(track, arrived, frame + pcm.length);
+    if (frame > track.nextFrame) {
+      // Frames the recorder did not see: silence, so later windows keep their time.
+      track.gaps++;
+      var missing = frame - track.nextFrame;
+      if (missing > track.sampleRate * 60) { note('recorder skipped ' + missing + ' frames'); missing = 0; }
+      if (missing) append(track, track.nextFrame, new Int16Array(missing));
+    } else if (frame < track.nextFrame) {
+      track.gaps++;
+      pcm = pcm.subarray(Math.min(pcm.length, track.nextFrame - frame));
+      frame = track.nextFrame;
+      if (!pcm.length) return;
+    }
+    append(track, frame, pcm);
   }
 
   var WORKLET = 'class AhVoiceTap extends AudioWorkletProcessor {' +

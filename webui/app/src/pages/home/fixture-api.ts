@@ -1,0 +1,393 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * An in-memory home API in ux-ledger's proposal v1 shapes: the fixture the
+ * page falls back to while the server lacks the conversation and initiative
+ * routes, and what stories and tests render. Its Manager answers every message
+ * with a canned reply that says it is one, so a demo never passes a fixture off
+ * as the Manager. Like the server, settling a conversation with a proposed AREQ
+ * is refused with 409 `conversation-has-waiting`.
+ */
+
+import type { HomeApi, StartConversationRequest } from './services';
+import { HomeNotFoundError, HomeProblemError } from './types';
+import type {
+  Conversation,
+  ConversationSummary,
+  Initiative,
+  TreeSession,
+  Turn,
+  TurnAuthor,
+} from './types';
+
+const MINUTE = 60_000;
+const HIDE_SETTLED_AFTER_MS = 3 * 24 * 60 * MINUTE;
+
+type Seed = Omit<Conversation, 'turnCount' | 'lastTurn'> & { proposals?: string[] };
+
+function conversation(
+  over: Partial<Seed> & Pick<Seed, 'id' | 'title' | 'createdAt' | 'lastActivityAt'>,
+): Seed {
+  return {
+    origin: 'operator',
+    originReason: null,
+    splitFrom: null,
+    state: 'active',
+    settledAt: null,
+    settleNote: null,
+    hidesAt: null,
+    unread: false,
+    waiting: { proposedAreqs: 0 },
+    summary: null,
+    turns: [],
+    ...over,
+  };
+}
+
+function seed(now: number) {
+  const at = (minutesAgo: number) => new Date(now - minutesAgo * MINUTE).toISOString();
+  const turn = (
+    seq: number,
+    author: TurnAuthor,
+    text: string,
+    minutesAgo: number,
+    fork: string | null = null,
+  ): Turn => ({ seq, author, text, at: at(minutesAgo), forkSessionId: fork });
+
+  const conversations: Seed[] = [
+    conversation({
+      id: 'conv-areq-ledger',
+      title: 'AREQ ledger and the changes sidebar',
+      createdAt: at(180),
+      lastActivityAt: at(4),
+      unread: true,
+      waiting: { proposedAreqs: 2 },
+      proposals: ['proposal:areq-ledger-in-tui', 'proposal:undelivered-inventory-on-dashboard'],
+      turns: [
+        turn(
+          1,
+          'operator',
+          'I keep telling agents in different sessions about requirements and then I forget where I asked. I want a level-triggered ledger for AREQs.',
+          180,
+        ),
+        turn(
+          2,
+          'manager',
+          'Proposed **FM-AREQ39..FM-AREQ44** (the AREQ ledger and the undelivered inventory) in `specs/Manager-Agent.md`. Two are waiting for your approval in the changes sidebar.',
+          170,
+          'fork-a1',
+        ),
+        turn(
+          3,
+          'manager',
+          'FM15 (the ledger) is planned in `2026-10-28-Fleet-and-Campaign-Manager.milestones.org`; `ux-ledger` is implementing it.',
+          4,
+          'fork-b7',
+        ),
+      ],
+    }),
+    conversation({
+      id: 'conv-release-0617',
+      title: 'Release 0.6.17: failing macOS gate',
+      origin: 'event',
+      originReason: 'The release gate failed on the macOS leg.',
+      createdAt: at(60),
+      lastActivityAt: at(30),
+      waiting: { proposedAreqs: 0, feedbackRequests: 1 },
+      turns: [
+        turn(
+          1,
+          'manager',
+          'The release gate failed on the macOS leg (Keychain prompt). I started this conversation because the fix needs your decision on the signing identity.',
+          60,
+          'fork-c2',
+        ),
+      ],
+    }),
+    conversation({
+      id: 'conv-credentials',
+      title: 'Renew the fleet credentials',
+      origin: 'schedule',
+      originReason: 'The weekly credential check.',
+      state: 'settled',
+      createdAt: at(2000),
+      lastActivityAt: at(1500),
+      settledAt: at(1500),
+      hidesAt: new Date(now - 1500 * MINUTE + HIDE_SETTLED_AFTER_MS).toISOString(),
+      settleNote: 'Both renewed.',
+      turns: [
+        turn(
+          1,
+          'manager',
+          'The weekly credential check found two accounts expiring this week; both renewed.',
+          2000,
+        ),
+      ],
+    }),
+    conversation({
+      id: 'conv-old',
+      title: 'An old settled conversation',
+      state: 'hidden',
+      createdAt: at(9000),
+      lastActivityAt: at(9000),
+      settledAt: at(9000),
+    }),
+  ];
+
+  const initiatives: Initiative[] = [
+    {
+      id: 'init-manager-ux',
+      title: 'Manager UX',
+      state: 'active',
+      branch: 'agents',
+      campaigns: [
+        {
+          id: 'camp-fm',
+          title: 'Fleet and Campaign Manager',
+          planPath: 'milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+          state: 'running',
+          milestonesCompleted: 9,
+          milestonesTotal: 19,
+          currentMilestone: 'FM18: WebUI Home',
+          managerSessionId: 'sess-fm-mgr',
+          sessionIds: ['sess-fm-mgr'],
+        },
+        {
+          id: 'camp-inbox',
+          title: 'Inbox Prioritization',
+          planPath: 'milestones/2026-10-14-Inbox-Prioritization.milestones.org',
+          state: 'waiting',
+          milestonesCompleted: 12,
+          milestonesTotal: 16,
+          currentMilestone: 'M15: Feedback routing',
+          managerSessionId: null,
+          sessionIds: ['sess-inbox'],
+        },
+      ],
+    },
+    {
+      id: 'init-fleet',
+      title: 'Self-hosted fleet',
+      state: 'active',
+      branch: null,
+      campaigns: [
+        {
+          id: 'camp-fleet',
+          title: 'Fleet capacity',
+          planPath: 'milestones/2026-11-02-Fleet-Capacity.milestones.org',
+          state: 'stalled',
+          milestonesCompleted: 2,
+          milestonesTotal: 7,
+          currentMilestone: null,
+          managerSessionId: null,
+          sessionIds: ['sess-capacity'],
+        },
+      ],
+    },
+  ];
+
+  const sessions: TreeSession[] = [
+    {
+      id: 'sess-fm-mgr',
+      title: 'fm-mgr: drive the FM plan',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+    },
+    {
+      id: 'sess-ux-home',
+      title: 'ux-home: the WebUI home page',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+      parentId: 'sess-fm-mgr',
+    },
+    {
+      id: 'sess-ux-changes',
+      title: 'ux-changes: the changes sidebar',
+      status: 'running',
+      inbox: 1,
+      agent: 'codex',
+      parentId: 'sess-fm-mgr',
+    },
+    {
+      id: 'sess-ux-ledger',
+      title: 'ux-ledger: the AREQ ledger',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+      parentId: 'sess-fm-mgr',
+    },
+    {
+      id: 'sess-ux-ledger-explore',
+      title: 'Explore: ledger storage',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+      parentId: 'sess-ux-ledger',
+      kind: 'observed',
+    },
+    {
+      id: 'sess-inbox',
+      title: 'Inbox M15: feedback routing',
+      status: 'paused',
+      inbox: 1,
+      agent: 'codex',
+    },
+    {
+      id: 'sess-capacity',
+      title: 'Fleet capacity probe',
+      status: 'failed',
+      inbox: 0,
+      agent: 'claude',
+    },
+    {
+      id: 'sess-typeahead',
+      title: 'webui-typeahead: terminal typeahead',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+    },
+    {
+      id: 'sess-hub-https',
+      title: 'hub-https: HTTPS for the hub',
+      status: 'queued',
+      inbox: 0,
+      agent: 'codex',
+    },
+    {
+      id: 'sess-done',
+      title: 'Fix the login test principal',
+      status: 'completed',
+      inbox: 0,
+      agent: 'claude',
+    },
+  ];
+  return { conversations, initiatives, sessions };
+}
+
+export interface FixtureHomeApiOptions {
+  /** Delay before the canned Manager reply; 0 replies at once. */
+  replyDelayMs?: number;
+  now?: () => number;
+}
+
+export function createFixtureHomeApi(opts: FixtureHomeApiOptions = {}): HomeApi {
+  const now = opts.now ?? Date.now;
+  const replyDelayMs = opts.replyDelayMs ?? 1_500;
+  const data = seed(now());
+  let nextId = 1;
+
+  const find = (id: string) => {
+    const c = data.conversations.find(x => x.id === id);
+    if (!c) throw new HomeNotFoundError(`No conversation ${id}.`);
+    return c;
+  };
+  const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  const full = ({ proposals: _p, ...c }: Seed): Conversation => {
+    const last = c.turns.at(-1);
+    return {
+      ...c,
+      turnCount: c.turns.length,
+      lastTurn: last
+        ? { seq: last.seq, author: last.author, preview: last.text.slice(0, 200), at: last.at }
+        : null,
+    };
+  };
+  const summary = (c: Seed): ConversationSummary => {
+    const { turns: _t, ...rest } = full(c);
+    return rest;
+  };
+
+  const append = (c: Seed, author: TurnAuthor, text: string) => {
+    const t: Turn = {
+      seq: c.turns.length + 1,
+      author,
+      text,
+      at: new Date(now()).toISOString(),
+      forkSessionId: author === 'manager' ? `fork-fixture-${nextId++}` : null,
+    };
+    c.turns.push(t);
+    c.lastActivityAt = t.at;
+    if (author !== 'operator') c.unread = true;
+    // A turn in a settled or hidden conversation makes it active (FM-AREQ46).
+    if (c.state !== 'active') {
+      c.state = 'active';
+      c.settledAt = null;
+      c.hidesAt = null;
+    }
+    return t;
+  };
+
+  const reply = (c: Seed) => {
+    const answer = () =>
+      append(
+        c,
+        'manager',
+        '_Fixture reply._ The server has no Manager conversations route yet, so this page answers from its fixture. Your message is kept in this browser tab only.',
+      );
+    if (replyDelayMs === 0) answer();
+    else setTimeout(answer, replyDelayMs);
+  };
+
+  return {
+    listConversations: async () => {
+      const shown = data.conversations.filter(c => c.state !== 'hidden');
+      const active = shown
+        .filter(c => c.state === 'active')
+        .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+      const settled = shown
+        .filter(c => c.state === 'settled')
+        .sort((a, b) => (b.settledAt ?? '').localeCompare(a.settledAt ?? ''));
+      return clone([...active, ...settled].map(summary));
+    },
+    getConversation: async id => clone(full(find(id))),
+    startConversation: async (req: StartConversationRequest) => {
+      const firstLine = req.message.split('\n')[0]!.trim();
+      const c = conversation({
+        id: `conv-new-${nextId++}`,
+        title: req.title ?? (firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine),
+        createdAt: new Date(now()).toISOString(),
+        lastActivityAt: new Date(now()).toISOString(),
+      });
+      data.conversations.push(c);
+      append(c, 'operator', req.message);
+      reply(c);
+      return clone(full(c));
+    },
+    postTurn: async (id, text) => {
+      const c = find(id);
+      const t = append(c, 'operator', text);
+      reply(c);
+      return clone(t);
+    },
+    markRead: async id => {
+      find(id).unread = false;
+    },
+    settleConversation: async (id, note) => {
+      const c = find(id);
+      if (c.proposals?.length && c.waiting.proposedAreqs > 0) {
+        throw new HomeProblemError(
+          `Settle refused: proposed AREQs wait in this conversation (${c.proposals.join(', ')}).`,
+          409,
+          { type: 'conversation-has-waiting', proposedAreqs: c.proposals },
+        );
+      }
+      c.state = 'settled';
+      c.settledAt = new Date(now()).toISOString();
+      c.hidesAt = new Date(now() + HIDE_SETTLED_AFTER_MS).toISOString();
+      c.settleNote = note ?? null;
+      return clone(summary(c));
+    },
+    reopenConversation: async id => {
+      const c = find(id);
+      c.state = 'active';
+      c.settledAt = null;
+      c.hidesAt = null;
+      return clone(summary(c));
+    },
+    listInitiatives: async () => clone(data.initiatives),
+    listSessions: async () => clone(data.sessions),
+  };
+}

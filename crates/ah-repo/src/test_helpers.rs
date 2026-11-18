@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 pub mod git_http;
 pub mod multi_repo;
+pub mod reprobuild;
 
 fn git_runtime_config_args() -> [&'static str; 4] {
     ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]

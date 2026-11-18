@@ -398,6 +398,12 @@ pub enum TuiSubcommands {
         /// integration with LocalTaskManager or RestTaskManager
         #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
         task_manager_socket: Option<std::path::PathBuf>,
+
+        /// Hand the agent this process's stdin and stdout instead of driving
+        /// it as an ACP client: the caller speaks ACP to the agent directly.
+        /// Used by `ah agent start --acp-stdio`.
+        #[arg(long = "stdio-bridge", conflicts_with = "prompt")]
+        stdio_bridge: bool,
     },
 }
 
@@ -678,6 +684,7 @@ impl TuiArgs {
                 output_format,
                 session_home,
                 task_manager_socket,
+                stdio_bridge,
             }) => {
                 let acp_command =
                     ah_domain_types::AcpLaunchCommand::from_command_string(&acp_agent_cmd)
@@ -691,6 +698,7 @@ impl TuiArgs {
                     output_format,
                     session_home,
                     task_manager_socket,
+                    stdio_bridge,
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
@@ -2737,16 +2745,17 @@ controlling TTY is available for tmux.",
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            // SC2 (B): spawn via `ah server start --no-access-point-loop`
-            // (the unified server payload; same code as the legacy
-            // `ah daemon serve`, surfaced under the canonical SC2 name).
+            // The on-demand spawn's argv (`specs/Auto-Daemonization.md`
+            // AD-AREQ7): the hidden `ah daemon serve`, whose `--daemon-child`
+            // keeps the deprecation banner meant for a person out of the
+            // daemon's log.
             let spawn_args: Vec<std::ffi::OsString> = vec![
                 exe.clone().into(),
                 "--log-file".into(),
                 log_file.into(),
-                "server".into(),
-                "start".into(),
-                "--no-access-point-loop".into(),
+                "daemon".into(),
+                "serve".into(),
+                "--daemon-child".into(),
             ];
             let payload_version = crate::daemon::payload_version_for_executable(&exe);
             let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =

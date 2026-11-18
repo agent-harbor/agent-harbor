@@ -263,8 +263,11 @@ CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,a
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
-# (`ah` serves the same adapter itself as its built-in `plain-git`.)
-CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-project-materializer"
+# (`ah` serves the same adapter itself as its built-in `plain-git`.) The
+# Reprobuild materializer (WA2b) is a standalone executable only: the
+# ah-reprobuild-materializer tests spawn it, and the ah-rest-server workspace
+# feed test registers it as the server's materializer for a workspace.
+CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-reprobuild-materializer -p ah-project-materializer"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
@@ -4999,8 +5002,10 @@ test-git-hook-install:
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
 
-# What the landing queue did with your registered branch: its last landing
-# and recent bounces, read from the workspace record store.
+# The landing queue's own health (gate host, user unit, running since,
+# heartbeat, depth, last landing) and, per registered branch, its last landing
+# and recent bounces, read from the workspace record store. `--branch <b>`
+# shows that branch only, without the queue's health.
 land-status *args:
     cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 
@@ -8164,6 +8169,19 @@ build-portable-oq:
     {{nix}} build .#oq-portable -o result-oq-portable
     @echo "Portable oq binary built: result-oq-portable/bin/oq"
 
+# The built-in SaaS connector server (static musl, without the test-only
+# `test-hooks` feature) for the portable tarballs. The Connector Tool Gateway
+# starts it only from beside `ah` (decision S,
+# specs/Department-SaaS-Connectors.md § The connector server).
+build-portable-ah-mcp-connector:
+    {{nix}} build .#ah-mcp-connector-portable -o result-ah-mcp-connector-portable
+    @echo "Portable ah-mcp-connector binary built: result-ah-mcp-connector-portable/bin/ah-mcp-connector"
+
+# The shipped connector server is a production build: it refuses the test-only
+# `fixture` connector and lists no test connector (decision S).
+verify-portable-ah-mcp-connector binary_path="result-ah-mcp-connector-portable/bin/ah-mcp-connector":
+    ./scripts/verify-package-completeness.sh --connector-server "{{binary_path}}"
+
 # Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
     {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
@@ -8506,7 +8524,7 @@ build-cli-darwin-current-arch:
     fi; \
     set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
-    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector; \
     cargo build --release --target "$TRIPLE" --package ah-background; \
     python3 ./scripts/build-oq-from-cargo-lock.py --target "$TRIPLE"; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
@@ -8518,12 +8536,12 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     cargo build --release --target aarch64-apple-darwin --package ah-background
     python3 ./scripts/build-oq-from-cargo-lock.py --target aarch64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     cargo build --release --target x86_64-apple-darwin --package ah-background
     python3 ./scripts/build-oq-from-cargo-lock.py --target x86_64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
@@ -8534,7 +8552,7 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     cargo build --release --target aarch64-apple-darwin --package ah-background
     python3 ./scripts/build-oq-from-cargo-lock.py --target aarch64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
@@ -8545,7 +8563,7 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     cargo build --release --target x86_64-apple-darwin --package ah-background
     python3 ./scripts/build-oq-from-cargo-lock.py --target x86_64-apple-darwin
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
@@ -8619,19 +8637,20 @@ build-ai-agents-darwin:
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
-# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy,oq}
-# (oq at Cargo.lock's oq-core pin, scripts/build-oq-from-cargo-lock.py)
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,ah-mcp-connector,llm-api-proxy,oq}
+# (oq at Cargo.lock's oq-core pin, scripts/build-oq-from-cargo-lock.py;
+# ah-mcp-connector, the built-in SaaS connector server, beside ah: decision S)
 build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
@@ -8644,6 +8663,8 @@ build-cli-linux-arm64:
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 #   - oq.exe                           (Org query/schema CLI at Cargo.lock's oq-core
 #                                       pin; scripts/build-oq-from-cargo-lock.py)
+#   - ah-mcp-connector.exe             (built-in SaaS connector server; the Connector
+#                                       Tool Gateway starts it only from beside ah.exe)
 # The interpose DLL is required for sandbox sessions per
 # specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 #
@@ -8661,7 +8682,7 @@ build-cli-linux-arm64:
 # Stage Cargo outputs before provisioning: CARGO_TARGET_DIR may relocate the
 # build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
-    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
@@ -8674,8 +8695,9 @@ build-cli-windows-x64:
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 #   - oq.exe                           (Org query/schema CLI; see build-cli-windows-x64)
+#   - ah-mcp-connector.exe             (built-in SaaS connector server; see build-cli-windows-x64)
 build-cli-windows-arm64:
-    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"

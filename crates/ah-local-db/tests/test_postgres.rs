@@ -804,6 +804,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
                 status: Some("queued".to_string()),
                 project_id: None,
                 task_id: Some(task_id.0.clone()),
+                ..SessionListFilter::default()
             },
             Some(1),
         )

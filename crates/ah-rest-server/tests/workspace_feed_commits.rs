@@ -902,6 +902,7 @@ async fn e2e_feed_server_sweeps_declared_branches() {
             repository: Some(".".to_string()),
             path: Some(".agents/workspace.toml".to_string()),
             revision: Some(accepted.clone()),
+            materializer: None,
         };
         let mut tx = state.db.begin_tenant_tx(DEFAULT_TENANT_ID).await.expect("tx");
         WorkspaceCatalog::create(tx.as_mut(), DEFAULT_TENANT_ID, None, &workspace, "feed")

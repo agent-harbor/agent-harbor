@@ -26,14 +26,14 @@
 //!    missing and then drops. Because the drop is last, an interruption never
 //!    loses data.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
+use ah_domain_types::conversation::{ADAPTER_SOURCES, HISTORY_MODEL_SOURCES};
 use ah_vault_crypto::SymmetricKey;
-use sqlx::{ConnectOptions as _, Connection as _, Executor as _};
+use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
 use zeroize::Zeroizing;
-
-use ah_domain_types::conversation::HISTORY_MODEL_SOURCES;
 
 use super::fts_store::Fts5HistoryStore;
 use super::{EncryptedHistoryStore, HistoryError, HistoryFilter, HistoryResult, HistoryStore as _};
@@ -47,6 +47,33 @@ use crate::chat_history::EncryptedChatHistoryStore;
 pub const DAEMON_DB_KEYCHAIN_SERVICE: &str = "agent-harbor.daemon-db";
 /// The account under [`DAEMON_DB_KEYCHAIN_SERVICE`].
 pub const DAEMON_DB_KEYCHAIN_ACCOUNT: &str = "daemon-key-v1";
+
+/// The Linux key file of the daemon key, beside `daemon.sqlite`, used under
+/// the same conditions as the chat-history key file (`[history] key-storage =
+/// "file"`, or no Secret Service).
+pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+
+/// The loader of the daemon key for the database at `daemon_database`: the
+/// chat-history key's storage policy (SDS1: the OS store first, a `0600` file
+/// on Linux only when configured or when no Secret Service exists, no
+/// fallback key) applied to the daemon-key entry and its own key file.
+///
+/// Tests pass a loader with an injected credential store
+/// ([`crate::ChatHistoryMasterKeyLoader::with_store`]) or a key directly to
+/// [`crate::Database::open_sqlite_path_keyed`]; nothing here reads the real
+/// user's store until a caller asks it to load.
+pub fn daemon_database_key_loader(
+    storage: crate::ChatHistoryKeyStorage,
+    daemon_database: &Path,
+) -> crate::ChatHistoryMasterKeyLoader {
+    let key_file = daemon_database
+        .parent()
+        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf)
+        .join(DAEMON_DB_KEY_FILE_NAME);
+    crate::ChatHistoryMasterKeyLoader::new(storage)
+        .with_entry(DAEMON_DB_KEYCHAIN_SERVICE, DAEMON_DB_KEYCHAIN_ACCOUNT)
+        .with_key_file(Some(key_file))
+}
 
 /// The suffix of the pre-migration backup file.
 pub const BACKUP_SUFFIX: &str = ".pre-sds3.bak";
@@ -62,7 +89,20 @@ pub struct MigrationReport {
     pub backup_path: Option<PathBuf>,
     /// Whether the legacy tables were dropped and the file vacuumed.
     pub dropped: bool,
+    /// Sync cursors copied into the target by this run.
+    pub cursors_copied: u64,
+    /// Legacy sync cursors not copied: an adapter source's cursor whose
+    /// partition no migrated conversation names (the SDS8 store keys it by a
+    /// keyed tag only, so its account cannot be recovered). Its source syncs
+    /// again from the start, which rewrites nothing twice, because a
+    /// conversation written again merges into the stored one.
+    pub cursors_dropped: u64,
 }
+
+/// How many conversations [`copy_conversations`] reads from the legacy store
+/// per page: the SDS8 listing cap, so a page decrypts no more than one
+/// listing does.
+pub const COPY_PAGE: usize = super::MAX_SCAN;
 
 /// Copy `source` and any `-wal`/`-shm` to a `*.pre-sds3.bak` sibling, unless
 /// the backup already exists (so a resumed migration does not overwrite the
@@ -106,33 +146,108 @@ fn copy_file(from: &Path, to: &Path) -> HistoryResult<()> {
         .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))
 }
 
-/// Copy every conversation the legacy store holds into `target`.
+/// Copy every conversation the legacy store holds into `target`, then its sync
+/// cursors.
 ///
-/// Idempotent and resumable: a conversation already in `target` is skipped, and
-/// nothing is dropped here (see [`drop_legacy_history_tables`]).
+/// Idempotent and resumable: a conversation already in `target` is skipped, a
+/// cursor `target` already has is kept, and nothing is dropped here (see
+/// [`drop_legacy_history_tables`]).
+///
+/// The ids are read from the legacy store's plaintext columns in one pass
+/// ([`EncryptedHistoryStore::conversation_ids`], which has no cap), and the
+/// conversations are decrypted and copied [`COPY_PAGE`] at a time, so a store
+/// larger than the [`super::MAX_SCAN`] cap of a listing migrates whole.
+/// `target` first adopts the key the legacy store mints adapter conversation
+/// ids with, so a migrated conversation keeps its id and a later sync of it
+/// merges into it ([`Fts5HistoryStore::adopt_adapter_id_key`]).
 pub async fn copy_conversations(
     legacy: &EncryptedHistoryStore,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<MigrationReport> {
+    target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
     // Every source the conversation model serves (SDS8 + SDS9 adapters).
     let filter = HistoryFilter::of_sources(HISTORY_MODEL_SOURCES);
-    // The SDS8 store caps a listing at `MAX_SCAN`; for larger stores this must
-    // page. The fixtures and the current product stores are well within it;
-    // paging is a follow-up noted in the milestone.
-    let conversations = legacy.conversations(&filter, super::MAX_SCAN).await?;
+    let ids = legacy.conversation_ids(&filter).await?;
     let mut report = MigrationReport::default();
-    for conversation in conversations {
-        if target.has_conversation(&conversation.id).await? {
-            report.skipped += 1;
-            continue;
+    for page in ids.chunks(COPY_PAGE) {
+        for id in page {
+            if target.has_conversation(id).await? {
+                report.skipped += 1;
+                continue;
+            }
+            let Some(transcript) = legacy.transcript(id, &filter).await? else {
+                continue;
+            };
+            target.upsert_transcript(&transcript).await?;
+            report.copied += 1;
         }
-        let Some(transcript) = legacy.transcript(&conversation.id, &filter).await? else {
+    }
+    let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
+    report.cursors_copied = copied;
+    report.cursors_dropped = dropped;
+    Ok(report)
+}
+
+/// Copy the legacy store's sync cursors into `target`, keeping any cursor
+/// `target` already has. Returns how many were copied and how many could not
+/// be (see [`MigrationReport::cursors_dropped`]).
+///
+/// The SDS8 store keys an adapter source's cursor by the keyed tag of its
+/// partition, not by the partition. The partitions the migrated adapter
+/// conversations name are therefore tagged with the legacy keys, and each
+/// cursor is matched to its partition by the tag; its position is then opened
+/// through the legacy store and written in the clear inside `target`.
+async fn copy_sync_cursors(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<(u64, u64)> {
+    let rows = sqlx::query("SELECT source, partition_key FROM history_sync_cursors")
+        .fetch_all(legacy.inner().pool())
+        .await?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    // Legacy cursor key (source, partition_key) -> partition, for every
+    // partition the target's adapter conversations name.
+    let mut adapter_partitions: HashMap<(String, String), String> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT DISTINCT source, partition FROM conversations WHERE partition IS NOT NULL",
+    )
+    .fetch_all(target.pool())
+    .await?
+    {
+        let source: String = row.try_get("source")?;
+        let partition: String = row.try_get("partition")?;
+        if ADAPTER_SOURCES.contains(&source.as_str()) {
+            let key = legacy.cursor_partition_key(&source, Some(&partition));
+            adapter_partitions.insert((source, key), partition);
+        }
+    }
+    let (mut copied, mut dropped) = (0u64, 0u64);
+    for row in rows {
+        let source: String = row.try_get("source")?;
+        let partition_key: String = row.try_get("partition_key")?;
+        let partition = if partition_key.is_empty() {
+            None
+        } else if ADAPTER_SOURCES.contains(&source.as_str()) {
+            match adapter_partitions.get(&(source.clone(), partition_key)) {
+                Some(partition) => Some(partition.clone()),
+                None => {
+                    dropped += 1;
+                    continue;
+                }
+            }
+        } else {
+            Some(partition_key)
+        };
+        let Some(cursor) = legacy.sync_cursor(&source, partition.as_deref()).await? else {
             continue;
         };
-        target.upsert_transcript(&transcript).await?;
-        report.copied += 1;
+        if target.put_sync_cursor(&cursor, false).await? {
+            copied += 1;
+        }
     }
-    Ok(report)
+    Ok((copied, dropped))
 }
 
 /// Drop the SDS8 history tables from `daemon.sqlite` and `VACUUM`, reclaiming
@@ -167,6 +282,13 @@ pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> Hi
 ///
 /// Returns a report of what was copied. Safe to call repeatedly: a second call
 /// finds the legacy tables empty (recreated empty on open) and is a no-op.
+///
+/// Not yet called by the daemon. It drops `chat_sessions`, which the
+/// `/api/v1/chat-history/*` tree, the WebUI sidebar and `ah chat-history`
+/// still read through `EncryptedChatHistoryStore`; running it before those
+/// readers move to `history.sqlite` would empty them
+/// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
+/// the history database (SDS2, SDS3)", "What the live cutover still needs").
 pub async fn migrate_history(
     daemon_path: &Path,
     master_key: SymmetricKey,

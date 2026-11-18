@@ -438,6 +438,53 @@ def _is_counter(metric: str) -> bool:
     return metric.split("{", 1)[0].endswith("_total")
 
 
+def service_unit_of(cgroup: str) -> tuple[str, str] | None:
+    """The systemd unit a process runs in, and its level, from its ``/proc/<pid>/cgroup`` text.
+
+    The level is ``user`` for a unit of a user's service manager (its cgroup
+    lies under ``user@<uid>.service``) and ``system`` otherwise: the two are
+    queried differently (``systemctl --user`` against ``systemctl``), and
+    asking the wrong one says ``inactive`` for a unit that runs. ``None``
+    when the process is in no ``.service`` (a login session's scope).
+    Format: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
+    (``/proc/<pid>/cgroup``: ``0::<path>`` on the unified hierarchy).
+    """
+
+    # The unified hierarchy's line (``0::<path>``) first; on a cgroup-v1 host
+    # systemd's own named hierarchy (``<n>:name=systemd:<path>``).
+    paths: dict[str, str] = {}
+    for line in cgroup.splitlines():
+        hierarchy, _, rest = line.partition(":")
+        controllers, _, path = rest.partition(":")
+        if hierarchy == "0" and controllers == "":
+            paths.setdefault("unified", path)
+        elif controllers == "name=systemd":
+            paths.setdefault("systemd", path)
+    path = paths.get("unified") or paths.get("systemd")
+    if not path:
+        return None
+    parts = [part for part in path.split("/") if part]
+    # The innermost ``.service``: a unit that delegates its cgroup runs in a
+    # sub-cgroup of it (``…/agent-harbor-land-queue.service/payload``). A
+    # user's service manager is itself ``user@<uid>.service``, and is the
+    # unit only when nothing inside it is.
+    services = [index for index, part in enumerate(parts) if part.endswith(".service")]
+    if not services:
+        return None
+    unit = parts[services[-1]]
+    level = "user" if any(part.startswith("user@") and part.endswith(".service") for part in parts[: services[-1]]) else "system"
+    return unit, level
+
+
+def _own_service_unit() -> tuple[str, str] | None:
+    """:func:`service_unit_of` for this process; ``None`` where ``/proc`` cannot tell."""
+
+    try:
+        return service_unit_of(Path("/proc/self/cgroup").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
 def _died_on_this_host(holder: str | None) -> bool:
     """Whether a lease holder named ``<host>:<pid>`` ran on this host and is no longer running.
 
@@ -710,6 +757,10 @@ class Config:
     lease_renew_seconds: float = 5 * 60
     use_lease: bool = True
     instance: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
+    #: The systemd unit this instance runs as and its level (``user`` or
+    #: ``system``), published with the lease so ``land-status`` names the
+    #: level to query on the gate host. ``None`` outside a unit.
+    service_unit: tuple[str, str] | None = field(default_factory=_own_service_unit)
     state_dir: Path | None = None
     log_dir: Path | None = None
     metrics_path: Path | None = None
@@ -831,7 +882,13 @@ class Queue:
         self.suspect = 0
         self.suspect_until = 0.0
         self.lease_sha: str | None = None
+        self.lease_refusal = ""
         self.lease_renewed_at = float("-inf")
+        #: When this instance started, and the depth its lease last published
+        #: (``land-status`` reads both from the lease, §4).
+        self.started_at = self.c.clock()
+        self.published_depth: int | None = None
+        self.depth_measured_at: float | None = None
         self.app: GitHubApp | None = None
         self.log: Callable[[str], None] = lambda m: print(f"land-queue: {m}", file=sys.stderr, flush=True)
 
@@ -935,6 +992,9 @@ class Queue:
 
         if not self.c.use_lease:
             return True
+        # Why the last call returned False, for the caller's log line: another
+        # live holder and a failed push are different things to an operator.
+        self.lease_refusal = ""
         if self.lease_sha and self.c.clock() - self.lease_renewed_at < self.c.lease_renew_seconds:
             return True  # renewed recently; no round trip
         store = self.c.store
@@ -948,6 +1008,7 @@ class Queue:
             alive = self.c.clock() - beat < self.c.lease_stale_seconds
             gone_here = holder != self.c.instance and _died_on_this_host(holder)
             if holder != self.c.instance and alive and not gone_here:
+                self.lease_refusal = f"another queue instance ({holder}) holds the lease"
                 return False
             if holder != self.c.instance:
                 self.metrics["landing_lease_reclaims_total"] += 1
@@ -956,14 +1017,27 @@ class Queue:
         # The lease is a commit of the empty tree whose message carries the holder.
         tree = git(store, "mktree", input_text="").stdout.strip()
         message = f"landing queue lease\n\nholder={self.c.instance}\nheartbeat={self.c.clock():.0f}\n"
+        # The queue's own health, for ``land-status`` on any host (§4).
+        message += f"started={self.started_at:.0f}\ndepth={self.queue_depth}\n"
+        if self.depth_measured_at is not None:
+            message += f"depth_at={self.depth_measured_at:.0f}\n"
+        if self.c.service_unit:
+            message += f"unit={self.c.service_unit[0]}\nlevel={self.c.service_unit[1]}\n"
         new = git(store, "commit-tree", tree, "-m", message, env={**os.environ, **_bot_identity()}).stdout.strip()
         lease = f"--force-with-lease={self._lease_ref}:{current or ''}"
         pushed = git(store, "push", "-q", "--no-verify", lease, "origin", f"{new}:{self._lease_ref}", check=False, timeout=self.c.git_timeout)
         if pushed.returncode != 0:
             self.lease_sha = None
+            detail = (pushed.stderr or "").strip().splitlines()
+            self.lease_refusal = (
+                f"could not push the lease (git push exit {pushed.returncode}"
+                + (f": {detail[-1]}" if detail else "")
+                + "); another instance may have taken it"
+            )
             return False
         self.lease_sha = new
         self.lease_renewed_at = self.c.clock()
+        self.published_depth = self.queue_depth
         return True
 
     # -- collect (§3.1) and eligibility (§2) ---------------------------------
@@ -1011,6 +1085,7 @@ class Queue:
             eligible.append(cand)
         eligible.sort(key=lambda c: (c.first_seen, c.branch))
         self.queue_depth = len(eligible)
+        self.depth_measured_at = now
         self.deferred = deferred
         self.oldest_candidate_age = now - eligible[0].first_seen if eligible else 0.0
         self.adapt_interval()
@@ -1708,7 +1783,7 @@ class Queue:
 
         _watchdog_ping()
         if not self.acquire_lease():
-            self.log("another queue instance holds the lease; standing by")
+            self.log(f"{self.lease_refusal or 'the lease is not held'}; standing by")
             return False
         if not self.leftover_holds_checked:
             # Only the lease holder may delete holds of this host's name (§3.9):
@@ -1716,6 +1791,13 @@ class Queue:
             self.leftover_holds_checked = self.release_leftover_holds()
         base = self._fetch_target()
         candidates, bounces = self.collect(base)
+        if self.c.use_lease and self.queue_depth != self.published_depth:
+            # Publish the depth just measured with the lease now, not at the
+            # next renewal: ``land-status`` reads it from there (§4).
+            self.lease_renewed_at = float("-inf")
+            if not self.acquire_lease():
+                self.log(f"{self.lease_refusal or 'the lease is not held'}; standing by")
+                return False
         self.publish_bounces(bounces)
         self._save_state()
         if candidates and self.c.clock() < self.suspect_until:
@@ -1882,6 +1964,71 @@ def _default_store() -> Path:
     return found
 
 
+def _epoch(value: str | None) -> float | None:
+    """A lease field's Unix time, or ``None`` when it is missing or not a number."""
+
+    try:
+        epoch = float(value) if value else None
+    except ValueError:
+        return None
+    return epoch if epoch is not None and epoch == epoch and abs(epoch) < 1e11 else None
+
+
+def _utc(epoch: float) -> str:
+    return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_stale_seconds) -> list[str]:
+    """The queue's own health, as its lease publishes it in ``store``'s remote (§4).
+
+    Readable from any host, without reaching the gate host: which instance
+    holds the lease (the gate host and pid), the unit it runs as and the
+    ``systemctl`` level that shows it, since when, its last heartbeat, the
+    depth it last measured, and the last landing in the registry.
+    """
+
+    ref = f"refs/landing/{store.repo}/lease"
+    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    lines: list[str] = []
+    if not listed:
+        lines.append("landing queue: no queue instance holds the lease (none is running, or the last one stopped cleanly)")
+    else:
+        git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
+        body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
+        fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+        host, _, pid = fields.get("holder", "unknown").rpartition(":")
+        where = f"gate host {host} (pid {pid})" if host else f"holder {fields.get('holder', 'unknown')}"
+        unit, level = fields.get("unit"), fields.get("level")
+        if unit and level == "user":
+            how = f"user unit {unit} (systemctl --user status {unit})"
+        elif unit:
+            how = f"system unit {unit} (systemctl status {unit})"
+        else:
+            how = "not running under a systemd unit"
+        started = _epoch(fields.get("started"))
+        since = f", running since {_utc(started)}" if started is not None else ""
+        beat = _epoch(fields.get("heartbeat"))
+        if beat is None:
+            heartbeat = "heartbeat unknown"
+        else:
+            age = max(0.0, now - beat)
+            stale = ": STALE, the queue may be down" if age >= stale_seconds else ""
+            heartbeat = f"heartbeat {age / 60:.0f} min ago{stale}"
+        lines.append(f"landing queue: {where}, {how}{since}, {heartbeat}")
+        depth = fields.get("depth", "")
+        if depth.isascii() and depth.isdigit():
+            measured = _epoch(fields.get("depth_at"))
+            when = f" measured at {_utc(measured)}" if measured is not None else ""
+            lines.append(f"  depth {depth} ready candidate(s){when}")
+    landed = [reg for reg in store.registrations() if reg.last_landed_snapshot and reg.last_landed_at]
+    if landed:
+        last = max(landed, key=lambda reg: reg.last_landed_at)
+        lines.append(f"  last landing: {last.branch}@{last.last_landed_snapshot[:12]} as {last.last_landed_merge[:12]} at {last.last_landed_at}")
+    else:
+        lines.append("  last landing: none recorded")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1938,6 +2085,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"closed {args.repo} {args.branch}")
         elif args.command == "status":
             store.refresh()
+            if not args.branch:
+                for line in queue_health(store, time.time()):
+                    print(line)
             for reg in store.registrations():
                 if args.branch and reg.branch != args.branch:
                     continue

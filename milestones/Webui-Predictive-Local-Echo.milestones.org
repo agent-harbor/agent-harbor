@@ -83,28 +83,50 @@
   - =webui/shared/src/lib/terminal-local-echo.ts=
   - =webui/shared/src/lib/terminal-local-echo.test.ts=
 
-** M2: Panel wiring, configuration and per-viewer toggle
+** M2: Panel wiring and per-viewer toggle
   :PROPERTIES:
-  :status: planned
+  :status: wiring reviewed and fixed; on agents
   :END:
 
 *** Deliverables
-  - =TerminalPanel= creates a predictor only for a live, writable viewer (not read-only,
-    not =recordingUrl=). Keystrokes go through =input= before the =input= frame is sent;
-    every server =pty= chunk goes through =output= and is written as =prefix + chunk + suffix=.
-  - Per-viewer toggle in the panel header, stored in the browser only, not sent to the
-    agent or other viewers.
-  - =terminal-local-echo= read from the served settings (open question 1 in the spec). The
-    default is on when the key is absent.
+  - =TerminalPanel= builds a =LocalEchoPredictor= for the live path only. Keystrokes go
+    through =input= before the =input= frame is sent; each server =pty= chunk goes through
+    =output= and is written as =prefix + chunk + suffix= (the tracker writes the chunk
+    synchronously, so the suffix lands after it). A snapshot, a resize and a grid change
+    roll back any drawn prediction first; a 250 ms timer runs =expire=.
+  - Every live write goes through one queue wrapper, so the panel knows whether xterm is
+    still parsing. Predictions need no write pending and the cursor at the end of the
+    line's printed text; a mid-line cursor (for example a Claude Code input box with its
+    border after the cursor) gets no prediction.
+  - Per-viewer toggle above the grid, shown only where the viewer can type. Its choice is
+    stored under =ah.terminal.localEcho= in this browser's =localStorage=, and an absent or
+    blocked store means on.
+  - Recordings have no predictor and no toggle. Read-only and observer views register no
+    keystroke handler, so nothing is predicted or sent.
+  - The served =terminal-local-echo= setting is deferred (operator, 2026-11-17).
 
-*** Verification
-  - =config-default-on= — with no value supplied, the panel predicts (component test).
-  - =viewer-toggle-off= — with the toggle off, the panel writes no prediction and the
-    screen equals the server output (component test).
-  - =read-only-never-predicts= — the observer view writes no prediction.
+*** Verification (=webui/app/src/__tests__/terminal-local-echo-panel.test.tsx=)
+  - =config-default-on= → "a viewer with no stored choice has local echo on and predicts on a slow link"
+  - =viewer-toggle-off= → "a viewer who turns it off writes no prediction and keeps the choice in this browser"
+  - =read-only-never-predicts= → "an observer has no toggle and nothing typed is drawn or sent"
+  - also: "a stored off choice is respected when the panel next opens", "draws nothing on a
+    fast link, even with the choice on", "rolls a wrong prediction back when the agent draws
+    something else", "is absent for a recording, which never predicts".
+  - Result: 7 passing. The existing terminal panel suites pass with it (nine files, 32
+    tests). The panel test drives the real =TerminalPanel= over a fake socket, with a stand-in
+    xterm that keeps a screen model and a test clock.
 
-  Blocked on: the served-settings path (spec open question 1), and coordination with the
-  webui-term session on the two hook points.
+*** Review and revert-and-watch-fail
+  - A separate adversarial reviewer found three defects; all are fixed, each with a test:
+    the exit banner was written before the rollback and the predictor stayed on after the
+    agent exited ("rolls a drawn prediction back before the exit banner, then predicts
+    nothing"); an attach snapshot on the alternate screen was not detected ("predicts
+    nothing on a screen the attach snapshot shows is the alternate screen").
+  - Each fix was reverted in turn and its test failed; the restored file passes.
+  - The panel tests were written with the wiring rather than before it, so the failing-first
+    step was not followed for M2.
+  - Lint is not run: the repo's ESLint config needs =typescript-eslint=, which the focused
+    install did not provide.
 
 ** M3: Real-agent fixtures and the latency harness
   :PROPERTIES:
@@ -126,3 +148,14 @@
     the prediction rolls it back.
 
   Note: the unit-level =it.todo= in the test file is this milestone's placeholder.
+
+* Later: served fleet-wide setting (not scheduled)
+  :PROPERTIES:
+  :status: deferred
+  :END:
+
+  Operator decision, 2026-11-17: the served =terminal-local-echo= setting (an admin's
+  fleet-wide off switch) is a later milestone item, owner to be assigned, alongside the admin
+  settings surface. No work on it in this initiative until then. Until it lands, the key in
+  [[file:../specs/Configuration.md][Configuration.md]] is planned and read by no surface, and local echo is controlled only by
+  each viewer's toggle.
