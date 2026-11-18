@@ -186,7 +186,8 @@ test.describe('Complete REST M1 Task Details', () => {
       await expect(page.getByTestId('task-details-loading')).toBeHidden({ timeout: 10_000 });
       await expect(page.getByTestId('task-details')).toBeVisible();
       await expect(page.getByTestId(`breadcrumb-dropdown-${leafSessionId}`)).toHaveText(prompt);
-      await expect(page.getByTestId(`task-list-item-agent-${leafSessionId}`)).toHaveText('Codex');
+      // The left sidebar is the home page's own: the workspace tree.
+      await expect(page.locator('[data-testid="left-sidebar"]:visible')).toBeVisible();
     } finally {
       releaseSessionResponse?.();
       const logPath = writeE2eLog(testInfo, 'direct-task-url-hydrates-client-resources', [
