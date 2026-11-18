@@ -496,6 +496,12 @@ Only one updater may own a `(project, execution-environment, ref)` at a time.
 Concurrent task launches may wait for the in-flight build, use a previous valid
 artifact according to policy, or fall back to on-demand materialization.
 
+For a named starting point (a workspace or a subset of one) the same rule holds
+per `(workspace, starting point, execution-environment, ref)`, and every tracked
+ref of the definition moves the one starting point it keeps current; the previous
+publication is served until its replacement is published
+([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3)).
+
 ### Image Artifact Cleanup
 
 Image-backed starting points participate in the same logical GC policy as
