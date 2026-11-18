@@ -66,6 +66,8 @@ async function renderAtRoute(
   // ...and the right sidebar (the changes sidebar) read its scope and opened on what needs
   // the operator (RS-AREQ13).
   if (options.filesPanel) await screen.findAllByTestId('areqs-needs-approval');
+  // ...and the usage stream's frame reached the spend chip (no "$ —" left).
+  await waitFor(() => expect(screen.getByTestId('status-chip-cost').textContent).not.toBe('$ —'));
   return root;
 }
 

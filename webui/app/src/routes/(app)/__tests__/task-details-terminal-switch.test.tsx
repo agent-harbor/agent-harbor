@@ -15,6 +15,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { JSX } from 'solid-js';
 
 const navigateMock = vi.hoisted(() => vi.fn());
 const setBreadcrumbsMock = vi.hoisted(() => vi.fn());
@@ -156,8 +157,24 @@ vi.mock('../../../components/task-details/ModifiedFiles', () => ({
   ModifiedFiles: () => <div data-testid="modified-files" />,
 }));
 
+// The card's bottom row as the page fills it (the view switch, the spend and the
+// context), and its text area unless collapsed (the Terminal view).
 vi.mock('../../../components/task-details/InstructionsCard', () => ({
-  InstructionsCard: () => <div data-testid="instructions-card" />,
+  InstructionsCard: (props: {
+    collapsed?: boolean;
+    leading?: JSX.Element;
+    trailing?: JSX.Element;
+    composerControls?: JSX.Element;
+  }) => (
+    <div data-testid="instructions-card" data-collapsed={props.collapsed ? '' : undefined}>
+      {!props.collapsed ? <textarea data-testid="instructions-input" /> : null}
+      <div data-testid="instructions-bottom-row">
+        {props.leading}
+        {props.trailing}
+        {!props.collapsed ? props.composerControls : null}
+      </div>
+    </div>
+  ),
 }));
 
 vi.mock('../../../components/task-details/FileDiff', () => ({
@@ -431,10 +448,15 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     expect(header.contains(status)).toBe(false);
     // No agent chip: the chat's avatars say who runs it.
     expect(screen.queryByTestId('task-details-agent-badge')).toBeNull();
-    // The downloads are on the view switch's line, not in the header.
-    const bar = screen.getByTestId('center-view-bar');
-    expect(within(bar).getByTestId('conversation-export-actions')).toBeTruthy();
-    expect(within(header).queryByTestId('conversation-export-actions')).toBeNull();
+    // The view switch is the instructions card's bottom row's (no line of its
+    // own above the timeline); the downloads are in the Share popup.
+    expect(screen.queryByTestId('center-view-bar')).toBeNull();
+    const row = screen.getByTestId('instructions-bottom-row');
+    expect(within(row).getByTestId('center-view-tabs')).toBeTruthy();
+    expect(screen.queryByTestId('conversation-export-actions')).toBeNull();
+    fireEvent.click(await within(header).findByTestId('share-button'));
+    const menu = within(header).getByTestId('share-menu');
+    expect(within(menu).getByTestId('conversation-export-actions')).toBeTruthy();
     // The priority is the breadcrumb's light alone: no select in the status bar.
     expect(within(status).queryByTestId('priority-control')).toBeNull();
     expect(screen.queryByTestId('priority-chip')).toBeNull();
@@ -446,16 +468,19 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
-    const bar = screen.getByTestId('center-view-bar');
-    expect(within(bar).getByTestId('llm-traffic-link')).toBeTruthy();
-    expect(within(bar).getByTestId('export-markdown-button')).toBeTruthy();
-    expect(within(bar).getByTestId('export-html-button')).toBeTruthy();
-    expect(within(bar).queryByTestId('export-txt-button')).toBeNull();
+    const row = screen.getByTestId('instructions-bottom-row');
+    expect(within(row).getByTestId('llm-traffic-link')).toBeTruthy();
+    // The downloads: the Share popup's Download section.
+    fireEvent.click(await screen.findByTestId('share-button'));
+    const menu = screen.getByTestId('share-downloads');
+    expect(within(menu).getByTestId('export-markdown-button')).toBeTruthy();
+    expect(within(menu).getByTestId('export-html-button')).toBeTruthy();
+    expect(within(menu).queryByTestId('export-txt-button')).toBeNull();
 
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
-    await waitFor(() => expect(within(bar).queryByTestId('export-txt-button')).not.toBeNull());
-    expect(within(bar).queryByTestId('export-markdown-button')).toBeNull();
-    expect(within(bar).queryByTestId('export-html-button')).toBeNull();
+    await waitFor(() => expect(within(menu).queryByTestId('export-txt-button')).not.toBeNull());
+    expect(within(menu).queryByTestId('export-markdown-button')).toBeNull();
+    expect(within(menu).queryByTestId('export-html-button')).toBeNull();
   });
 
   it('tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header', async () => {
@@ -550,28 +575,32 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     await waitFor(() => expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull());
   });
 
-  // TDP-AREQ4: the third-party agent's native TUI has its own input box, so the
-  // Instructions Card is not shown under the terminal. It stays mounted (a
-  // half-typed instruction survives a tab switch) but hidden and inert.
-  it('tdp_areq4_instructions_card_is_hidden_in_terminal_view_and_back_in_activity', async () => {
+  // TDP-AREQ4 with the operator's bottom row (2026-11-19): the third-party agent's
+  // native TUI has its own input box, so in the Terminal view the Instructions Card
+  // collapses to its bottom row (the view switch, the spend, the context); the
+  // card stays mounted (a half-typed instruction survives a tab switch).
+  it('tdp_areq4_instructions_card_collapses_to_its_bottom_row_in_terminal_view', async () => {
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
 
     const host = () => screen.getByTestId('instructions-card-host');
-    expect(host().hasAttribute('inert')).toBe(true);
-    expect(host().getAttribute('aria-hidden')).toBe('true');
+    const card = within(host()).getByTestId('instructions-card');
+    expect(host().hasAttribute('data-collapsed')).toBe(true);
+    expect(card.hasAttribute('data-collapsed')).toBe(true);
+    expect(within(host()).queryByTestId('instructions-input')).toBeNull();
+    expect(within(host()).getByTestId('center-view-tabs')).toBeTruthy();
     // R26: the page root says which view is shown, so infinite animations can stop.
     expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('terminal');
 
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
-    expect(host().hasAttribute('inert')).toBe(false);
+    expect(host().hasAttribute('data-collapsed')).toBe(false);
     expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('activity');
-    expect(host().getAttribute('aria-hidden')).toBeNull();
+    expect(within(host()).getByTestId('instructions-input')).toBeTruthy();
     // The same card instance is still there: nothing was recreated.
-    expect(within(host()).getByTestId('instructions-card')).toBeTruthy();
+    expect(within(host()).getByTestId('instructions-card')).toBe(card);
 
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
-    await waitFor(() => expect(host().hasAttribute('inert')).toBe(true));
+    await waitFor(() => expect(host().hasAttribute('data-collapsed')).toBe(true));
   });
 });

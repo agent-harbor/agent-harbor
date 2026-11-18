@@ -41,9 +41,11 @@ import type {
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
 import { ApiClientError } from '@agent-harbor/rest-client';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
 import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
@@ -389,6 +391,8 @@ export function defaultTaskDetailsFixture(
     milestones: oauth2Milestones,
     terminalLines: terminalTranscript,
     feedback: oauth2FeedbackRequests(sessionId),
+    // The spend and context indicators of the instructions card's bottom row.
+    usageSummaries: [planSessionSummary()],
     ...overrides,
   };
 }
@@ -826,6 +830,8 @@ export function createMockTaskDetailsServices(
         navigated.push(path);
       },
     }),
+    // The composer's microphone: a clip as long as the recording lasted.
+    voice: createStandInVoiceRecorder(),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],
@@ -862,5 +868,28 @@ export function createMockTaskDetailsServices(
         fixture.changes ??
         createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
     }),
+  };
+}
+
+/**
+ * The composer's voice recorder stand-in: no microphone; a recording yields a
+ * clip as long as it lasted (at least a second), 16 kHz mono PCM16 sized.
+ */
+export function createStandInVoiceRecorder(now: () => number = Date.now): VoiceRecorder {
+  let clips = 0;
+  return {
+    start: async () => {
+      const started = now();
+      return {
+        stop: async () => {
+          const durationMs = Math.max(1000, now() - started);
+          return {
+            name: `voice-${++clips}.wav`,
+            sizeBytes: 44 + Math.round((durationMs / 1000) * 16_000) * 2,
+            durationMs,
+          };
+        },
+      };
+    },
   };
 }

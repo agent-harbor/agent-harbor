@@ -180,7 +180,8 @@ export const Footer = (props: FooterProps = {}) => {
           aria-label={`New draft task (${modKey()}+N)`}
         >
           <span class="hidden text-secondary font-bold sm:inline">{modKey()}+N </span>
-          <span>New task</span>
+          {/* "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task. */}
+          <span>New conversation</span>
         </button>
       </div>
 

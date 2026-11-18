@@ -14,6 +14,8 @@
 
 import type { Accessor } from 'solid-js';
 
+import type { VoiceRecorder } from './composer-attachments';
+
 import type { apiClient } from '../../lib/api.js';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { StepUpRequirement } from '../../lib/data-access';
@@ -88,6 +90,12 @@ export interface TaskDetailsServices {
    * milestones it changes. Production: the REST routes; Storybook: the stand-in.
    */
   changes: ChangesApi;
+  /**
+   * Records the composer's voice messages (the instructions card's microphone
+   * button). Production: the browser's microphone; Storybook: a stand-in clip.
+   * Absent: no microphone button.
+   */
+  voice?: VoiceRecorder;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

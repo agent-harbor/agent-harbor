@@ -246,6 +246,98 @@ describe('the task details top bar', () => {
   });
 });
 
+describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
+  it('leads with the view switch and the spend, ends with the context, the composer buttons and Go', async () => {
+    renderPage();
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const order = [
+      within(row).getByTestId('center-view-tabs'),
+      await within(row).findByTestId('status-chip-cost'),
+      await within(row).findByTestId('status-chip-context'),
+      within(row).getByTestId('composer-attach'),
+      within(row).getByTestId('composer-record'),
+      within(row).getByTestId('submit-button'),
+    ];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `element ${i} precedes element ${i + 1}`,
+      ).toBeTruthy();
+    }
+    expect(within(row).getByTestId('instructions-leading').contains(order[1]!)).toBe(true);
+    expect(within(row).getByTestId('instructions-trailing').contains(order[2]!)).toBe(true);
+    // No view-switch line above the timeline; no chips left in the status bar.
+    expect(screen.queryByTestId('center-view-bar')).toBeNull();
+    expect(
+      screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
+    ).toBeNull();
+  });
+
+  it('nests the choice of agents in the spend popup', async () => {
+    renderPage();
+    const card = await screen.findByTestId('instructions-card');
+    // No agents dropdown in the card itself.
+    expect(within(card).queryByText('Agents')).toBeNull();
+    // The session's usage has arrived: the chip shows its cost, not "$ —".
+    await waitFor(() =>
+      expect(within(card).getByTestId('status-chip-cost').textContent).not.toBe('$ —'),
+    );
+    fireEvent.click(within(card).getByTestId('status-chip-cost'));
+    const popup = await screen.findByTestId('cost-popup');
+    expect(within(popup).getByTestId('composer-agents')).toBeTruthy();
+    expect(within(popup).getByTestId('show-real-cost-checkbox')).toBeTruthy();
+  });
+
+  it('attaches picked files and recorded voice clips as chips, and sends them with the message', async () => {
+    const { vm } = renderPage();
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const input = screen.getByTestId('composer-file-input') as HTMLInputElement;
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => expect(screen.getAllByTestId('composer-attachment')).toHaveLength(1));
+    expect(screen.getByTestId('composer-attachment').textContent).toContain('notes.txt');
+    // Record, then stop: the clip is attached.
+    fireEvent.click(within(row).getByTestId('composer-record'));
+    await waitFor(() =>
+      expect(within(row).getByTestId('composer-record').getAttribute('aria-pressed')).toBe('true'),
+    );
+    fireEvent.click(within(row).getByTestId('composer-record'));
+    await waitFor(() => expect(screen.getAllByTestId('composer-attachment')).toHaveLength(2));
+    const voice = screen
+      .getAllByTestId('composer-attachment')
+      .find(chip => chip.getAttribute('data-kind') === 'voice')!;
+    expect(voice.textContent).toContain('voice-1.wav');
+    // A chip can be removed.
+    fireEvent.click(within(voice).getByTestId('composer-attachment-remove'));
+    expect(screen.getAllByTestId('composer-attachment')).toHaveLength(1);
+    expect(
+      vm()
+        .composer.attachments()
+        .map(a => a.name),
+    ).toEqual(['notes.txt']);
+  });
+
+  it('collapses to its bottom row in the Terminal view', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'terminal' });
+    const host = await screen.findByTestId('instructions-card-host');
+    await waitFor(() => expect(host.hasAttribute('data-collapsed')).toBe(true));
+    expect(within(host).queryByTestId('instructions-input')).toBeNull();
+    expect(within(host).queryByTestId('submit-button')).toBeNull();
+    expect(within(host).getByTestId('center-view-tabs')).toBeTruthy();
+    fireEvent.click(within(host).getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(within(host).getByTestId('instructions-input')).toBeTruthy());
+  });
+
+  it('puts the downloads in the Share popup', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    fireEvent.click(await within(header).findByTestId('share-button'));
+    const downloads = within(header).getByTestId('share-downloads');
+    expect(within(downloads).getByTestId('export-markdown-button')).toBeTruthy();
+    expect(within(downloads).getByTestId('export-html-button')).toBeTruthy();
+  });
+});
+
 describe("the task page's feedback requests (operator, 2026-11-19)", () => {
   it('lists the open requests as rows above the instructions card; a click opens the form, an answer removes the row', async () => {
     renderPage();

@@ -8,6 +8,8 @@
  * mechanically from the route component so behaviour is unchanged.
  */
 
+import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
+import { attachmentsNote, createComposerAttachments } from './composer-attachments';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -382,6 +384,14 @@ export function createTaskDetailsPageVM(
    * way to rows in the centre column); null: none.
    */
   const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(null);
+  /** The composer's attachments: picked files and recorded voice clips. */
+  const composer = createComposerAttachments(services.voice);
+  /**
+   * The agents the composer's messages go to, chosen in the spend popup (the
+   * operator, 2026-11-19: "The choice of agents is nested inside the popup menu
+   * for the money spend").
+   */
+  const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
@@ -1629,9 +1639,13 @@ export function createTaskDetailsPageVM(
     }
   };
 
-  const handleSubmitPrompt = async (text: string) => {
+  const handleSubmitPrompt = async (typed: string) => {
     const sessionId = focusedSessionId();
     if (!sessionId) return;
+    // The composer's attachments ride along as a named line (the prompt route
+    // takes text only), and leave the composer once the message is sent.
+    const note = attachmentsNote(composer.attachments());
+    const text = note ? `${typed}\n\n${note}` : typed;
 
     setPromptSubmissionState('submitting');
     try {
@@ -1653,6 +1667,7 @@ export function createTaskDetailsPageVM(
       }
 
       const response = await services.api.promptSession(sessionId, text);
+      if (response.accepted) composer.clear();
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
@@ -2276,6 +2291,9 @@ export function createTaskDetailsPageVM(
     setRecordingHadNoTerminal,
     setSearchQuery,
     setOpenFeedbackId,
+    composer,
+    composerModels,
+    setComposerModels,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStatusFilter,

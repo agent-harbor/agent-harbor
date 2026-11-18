@@ -96,6 +96,25 @@ export interface InstructionsCardProps {
   onPromptFocus?: () => void;
   /** Ref registration for textarea */
   registerPromptTextarea?: (el: HTMLTextAreaElement) => void;
+
+  // -- The bottom row (the task page, the operator 2026-11-19) --
+  /**
+   * The bottom row's left end: the task page's view switch (Rich Text |
+   * Terminal | LLM Traffic) and its spend indicator, whose popup holds the
+   * choice of agents.
+   */
+  leading?: JSX.Element;
+  /** Right-aligned just before the composer's buttons: the context indicator. */
+  trailing?: JSX.Element;
+  /** The composer's buttons before the options and Go: attach files, record a voice message. */
+  composerControls?: JSX.Element;
+  /** What is attached to the next message (chips), above the bottom row. */
+  attachments?: JSX.Element;
+  /**
+   * Only the bottom row: the text area, the composer's buttons and Go are
+   * gone (the Terminal view, whose own input box takes the operator's typing).
+   */
+  collapsed?: boolean;
 }
 
 // =============================================================================
@@ -251,52 +270,71 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </button>
       </Show>
 
-      {/* Text input area */}
-      <div class="relative px-3 pt-2 pb-3">
-        <textarea
-          ref={props.registerPromptTextarea}
-          value={text()}
-          onInput={e => handleInput(e.currentTarget.value)}
-          onFocus={() => {
-            setIsFocused(true);
-            props.onPromptFocus?.();
-          }}
-          onBlur={() => setIsFocused(false)}
-          onKeyDown={handleKeyDown}
-          placeholder={props.placeholder ?? 'Enter your instructions...'}
-          disabled={isDisabled()}
-          rows={3}
-          class={`
+      <Show when={!props.collapsed}>
+        {/* Text input area */}
+        <div class="relative px-3 pt-2 pb-3">
+          <textarea
+            ref={props.registerPromptTextarea}
+            value={text()}
+            onInput={e => handleInput(e.currentTarget.value)}
+            onFocus={() => {
+              setIsFocused(true);
+              props.onPromptFocus?.();
+            }}
+            onBlur={() => setIsFocused(false)}
+            onKeyDown={handleKeyDown}
+            placeholder={props.placeholder ?? 'Enter your instructions...'}
+            disabled={isDisabled()}
+            rows={3}
+            class={`
             w-full bg-transparent text-primary text-[11px] font-mono
             placeholder-muted resize-none outline-none
             ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
             ${props.onRemove ? 'pr-8' : ''}
           `}
-          data-testid="instructions-input"
-          aria-label="Instructions input"
-        />
-      </div>
-
-      {/* Spec suggestions panel */}
-      <Show when={props.specSuggestions?.isPanelVisible}>
-        <SpecSuggestionsPanel {...props.specSuggestions!} />
-      </Show>
-
-      {/* Validation errors */}
-      <Show when={props.validationErrors && props.validationErrors.length > 0}>
-        <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
-          <For each={props.validationErrors}>
-            {error => (
-              <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
-                {error}
-              </span>
-            )}
-          </For>
+            data-testid="instructions-input"
+            aria-label="Instructions input"
+          />
         </div>
+
+        {/* Spec suggestions panel */}
+        <Show when={props.specSuggestions?.isPanelVisible}>
+          <SpecSuggestionsPanel {...props.specSuggestions!} />
+        </Show>
+
+        {/* Validation errors */}
+        <Show when={props.validationErrors && props.validationErrors.length > 0}>
+          <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
+            <For each={props.validationErrors}>
+              {error => (
+                <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
+                  {error}
+                </span>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={props.attachments}>
+          <div class="flex flex-wrap gap-1 px-3 pb-1.5" data-testid="instructions-attachments">
+            {props.attachments}
+          </div>
+        </Show>
       </Show>
 
-      {/* Action bar — single row: model selector + controls */}
-      <div class="flex items-center gap-1.5 px-3 py-1.5 border-t border-white/[0.04] overflow-visible">
+      {/* Action bar — single row: [leading] [model selector] … [trailing] [composer] [GO] */}
+      <div
+        class={`flex items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-white/[0.04]'}`}
+        data-testid="instructions-bottom-row"
+      >
+        <Show when={props.leading}>
+          <div
+            class="flex min-w-0 flex-none items-center gap-1.5"
+            data-testid="instructions-leading"
+          >
+            {props.leading}
+          </div>
+        </Show>
         {/* Model selector (ModelsDropdown with arena modes) */}
         <Show when={props.showModelSelector !== false}>
           <div class="flex-1 min-w-0">
@@ -311,7 +349,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
 
         {/* Right controls: save + context + options + GO/STOP */}
-        <div class="flex items-center gap-1.5 flex-shrink-0">
+        <div class="ml-auto flex items-center gap-1.5 flex-shrink-0">
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
               class={`text-[9px] font-mono flex items-center gap-0.5 ${
@@ -335,60 +373,75 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
           </Show>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              if (props.onOptionsClick) {
-                props.onOptionsClick();
-              } else {
-                setShowOptions(true);
-              }
-            }}
-            class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
-            title="Advanced launch options"
-            aria-label="Launch options"
-            data-testid="options-button"
-          >
-            ≡
-          </button>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              if (props.isProcessing) {
-                props.onStop?.();
-              } else {
-                handleSubmit();
-              }
-            }}
-            disabled={!props.isProcessing && !canSubmit()}
-            class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
-            title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-            aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-            data-testid="submit-button"
-          >
-            <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
-              <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
-                <rect x="6" y="6" width="12" height="12" rx="1" />
-              </svg>
+          <Show when={props.trailing}>
+            <div class="flex flex-none items-center gap-1" data-testid="instructions-trailing">
+              {props.trailing}
+            </div>
+          </Show>
+          <Show when={!props.collapsed}>
+            <Show when={props.composerControls}>
+              <div
+                class="flex flex-none items-center gap-1"
+                data-testid="instructions-composer-controls"
+              >
+                {props.composerControls}
+              </div>
             </Show>
-            <Show
-              when={
-                props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
-              }
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                if (props.onOptionsClick) {
+                  props.onOptionsClick();
+                } else {
+                  setShowOptions(true);
+                }
+              }}
+              class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+              title="Advanced launch options"
+              aria-label="Launch options"
+              data-testid="options-button"
             >
-              <span class="animate-pulse">...</span>
-            </Show>
-            <Show
-              when={
-                !props.isProcessing &&
-                props.submissionState !== 'submitting' &&
-                props.submissionState !== 'unconfirmed'
-              }
+              ≡
+            </button>
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                if (props.isProcessing) {
+                  props.onStop?.();
+                } else {
+                  handleSubmit();
+                }
+              }}
+              disabled={!props.isProcessing && !canSubmit()}
+              class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
+              title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+              aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+              data-testid="submit-button"
             >
-              <span>⏎</span>
-            </Show>
-            <span>{getButtonLabel()}</span>
-          </button>
+              <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
+                <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                  <rect x="6" y="6" width="12" height="12" rx="1" />
+                </svg>
+              </Show>
+              <Show
+                when={
+                  props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
+                }
+              >
+                <span class="animate-pulse">...</span>
+              </Show>
+              <Show
+                when={
+                  !props.isProcessing &&
+                  props.submissionState !== 'submitting' &&
+                  props.submissionState !== 'unconfirmed'
+                }
+              >
+                <span>⏎</span>
+              </Show>
+              <span>{getButtonLabel()}</span>
+            </button>
+          </Show>
         </div>
       </div>
 

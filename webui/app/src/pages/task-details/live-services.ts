@@ -8,6 +8,7 @@
  * `useTaskDetailsServices`; Storybook and tests provide a fake instead.
  */
 
+import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
@@ -87,6 +88,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       ),
     ),
     terminalLinkDirectory,
+    voice: createBrowserVoiceRecorder(),
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),

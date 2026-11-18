@@ -8,10 +8,12 @@
  * route component.
  */
 
+import { ModelsDropdown } from '../../components/common/ModelsDropdown';
+import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '../../lib/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
-import { Show, For, createEffect, getOwner, runWithOwner, untrack, type JSX } from 'solid-js';
+import { Show, For, createEffect, getOwner, on, runWithOwner, untrack, type JSX } from 'solid-js';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
@@ -392,6 +394,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
     setOpenFeedbackId,
+    composer,
+    composerModels,
+    setComposerModels,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
@@ -566,6 +571,298 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     );
   };
 
+  // Choosing the Terminal view moves the focus into the terminal, whose own
+  // input box takes the operator's typing (the operator, 2026-11-19).
+  let terminalHost: HTMLDivElement | undefined;
+  createEffect(
+    on(
+      centerView,
+      view => {
+        if (view !== 'terminal' || !active()) return;
+        queueMicrotask(() =>
+          terminalHost
+            ?.querySelector<HTMLElement>('textarea, [contenteditable="true"], [tabindex]')
+            ?.focus(),
+        );
+      },
+      { defer: true },
+    ),
+  );
+
+  // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
+  // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
+  // end of the instructions card's bottom row (the operator, 2026-11-19), with
+  // Watch only in the Terminal view.
+  const viewSwitch = () => (
+    <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
+      <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
+        <div
+          class="flex items-center gap-0.5"
+          role="tablist"
+          aria-label="Center panel view"
+          data-testid="center-view-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView() === 'activity'}
+            data-testid="center-view-tab-activity"
+            title="Rich Text: the conversation and the agent's activity, rendered"
+            onClick={() => switchCenterView('activity')}
+            class={`${CENTER_TAB_CLASS} ${
+              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+            }`}
+          >
+            Rich Text
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView() === 'terminal'}
+            data-testid="center-view-tab-terminal"
+            onClick={() => switchCenterView('terminal')}
+            class={`${CENTER_TAB_CLASS} ${
+              centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+            }`}
+          >
+            Terminal
+          </button>
+        </div>
+        {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
+              with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
+        <Present when={focusedSessionId()}>
+          {sessionId => (
+            <LlmTrafficTab
+              sessionId={sessionId()}
+              loadAvailability={loadLlmTrafficAvailability}
+              class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
+            />
+          )}
+        </Present>
+      </div>
+      <Show when={centerView() === 'terminal' && !terminalEnded()}>
+        <button
+          type="button"
+          aria-pressed={terminalWatchOnly()}
+          data-testid="terminal-watch-only-toggle"
+          title="Watch the terminal without typing into it"
+          onClick={() => setTerminalWatchOnly(value => !value)}
+          class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+            terminalWatchOnly()
+              ? 'bg-amber-500/15 text-amber-300'
+              : 'text-secondary hover:text-primary'
+          }`}
+        >
+          Watch only
+        </button>
+      </Show>
+    </div>
+  );
+  // The downloads of what the centre shows, in the Share popup's Download
+  // section (the operator, 2026-11-19): the conversation as Markdown / HTML
+  // (/ PDF) in the Rich Text view, the terminal's text in the Terminal view.
+  const downloads = () => (
+    <div
+      class="flex min-w-0 flex-wrap items-center gap-0.5"
+      data-testid="conversation-export-actions"
+    >
+      <Show when={exportError()}>
+        <span
+          class="mr-1 min-w-0 truncate text-xs text-status-error"
+          title={exportError()!}
+          data-testid="conversation-export-error"
+        >
+          {exportError()}
+        </span>
+      </Show>
+      <Show
+        when={centerView() === 'terminal'}
+        fallback={
+          <>
+            <ExportButton
+              label="Markdown"
+              title="Download the conversation as Markdown"
+              testId="export-markdown-button"
+              busy={exportingFormat() === 'markdown'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('markdown')}
+            />
+            <ExportButton
+              label="HTML"
+              title="Download the conversation as HTML"
+              testId="export-html-button"
+              busy={exportingFormat() === 'html'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('html')}
+            />
+            <Show when={capabilities().pdfExport}>
+              <ExportButton
+                label="PDF"
+                title="Download the conversation as PDF"
+                testId="export-pdf-button"
+                busy={exportingFormat() === 'pdf'}
+                disabled={!focusedSessionId() || exportingFormat() != null}
+                onClick={() => void handleConversationExport('pdf')}
+              />
+            </Show>
+          </>
+        }
+      >
+        <ExportButton
+          label="Text"
+          title="Download the terminal's text (scrollback and screen) as .txt"
+          testId="export-txt-button"
+          busy={exportingFormat() === 'txt'}
+          disabled={!focusedSessionId() || exportingFormat() != null}
+          onClick={() => void handleTerminalTextExport()}
+        />
+      </Show>
+    </div>
+  );
+  // The spend (cost and rate) and context indicators of the bottom row, and their
+  // popups (upward), as the status bar had them; the spend popup holds the
+  // choice of agents (the operator, 2026-11-19).
+  const usageChips = (only: 'spend' | 'context') => (
+    <StatusRowChips
+      only={only}
+      chips={statusChips.chips()}
+      costPopup={statusChips.costPopup()}
+      contextPopup={statusChips.contextPopup()}
+      contextBreakdown={contextBreakdown.view()}
+      onContextOpen={contextBreakdown.open}
+      onContextRefresh={contextBreakdown.refresh}
+      onContextTick={contextBreakdown.tick}
+      onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
+      preferenceError={statusChips.state().preferenceError}
+      {...(only === 'spend'
+        ? {
+            costPopupExtra: (
+              <section aria-label="Agents" data-testid="composer-agents">
+                <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  Agents
+                </h3>
+                <ModelsDropdown
+                  compact
+                  selectedModels={composerModels()}
+                  onSelectionChange={setComposerModels}
+                  placeholder="Agents"
+                />
+              </section>
+            ),
+          }
+        : {})}
+    />
+  );
+  // Attach files and record a voice message (the composer's buttons, Rich Text only).
+  let filePicker: HTMLInputElement | undefined;
+  const composerControls = () => (
+    <>
+      <input
+        ref={filePicker}
+        type="file"
+        multiple
+        class="hidden"
+        data-testid="composer-file-input"
+        onChange={event => {
+          composer.addFiles([...(event.currentTarget.files ?? [])]);
+          event.currentTarget.value = '';
+        }}
+      />
+      <button
+        type="button"
+        class="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.1] text-muted transition-colors hover:border-white/[0.18] hover:text-primary focus-visible:ring-2 focus-visible:ring-cyan-400"
+        title="Attach files"
+        aria-label="Attach files"
+        data-testid="composer-attach"
+        onClick={() => filePicker?.click()}
+      >
+        <svg
+          class="h-3.5 w-3.5"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+          />
+        </svg>
+      </button>
+      <Show when={composer.canRecord}>
+        <button
+          type="button"
+          class={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+            composer.recording()
+              ? 'border-red-500/60 bg-red-500/15 text-red-400'
+              : 'border-white/[0.1] text-muted hover:border-white/[0.18] hover:text-primary'
+          }`}
+          title={
+            composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
+          }
+          aria-label={composer.recording() ? 'Stop recording' : 'Record a voice message'}
+          aria-pressed={composer.recording()}
+          data-testid="composer-record"
+          onClick={() => void composer.toggleRecording()}
+        >
+          <svg
+            class="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M12 15a3 3 0 003-3V6a3 3 0 10-6 0v6a3 3 0 003 3zm0 0v4m-4 0h8m-12-7a8 8 0 0016 0"
+            />
+          </svg>
+        </button>
+      </Show>
+    </>
+  );
+  const attachmentChips = () => (
+    <Show when={composer.attachments().length > 0 || composer.error()}>
+      <For each={composer.attachments()}>
+        {attachment => (
+          <span
+            class="inline-flex max-w-56 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[10px] text-secondary"
+            data-testid="composer-attachment"
+            data-kind={attachment.kind}
+          >
+            <span aria-hidden="true">{attachment.kind === 'voice' ? '🎙' : '📎'}</span>
+            <span class="min-w-0 truncate">{attachment.name}</span>
+            <span class="flex-none text-muted">
+              {attachment.kind === 'voice' && attachment.durationMs !== undefined
+                ? `${Math.round(attachment.durationMs / 1000)} s`
+                : formatAttachmentSize(attachment.sizeBytes)}
+            </span>
+            <button
+              type="button"
+              class="flex-none text-muted hover:text-red-400"
+              aria-label={`Remove ${attachment.name}`}
+              data-testid="composer-attachment-remove"
+              onClick={() => composer.remove(attachment.id)}
+            >
+              ×
+            </button>
+          </span>
+        )}
+      </For>
+      <Show when={composer.error()}>
+        {message => (
+          <span class="text-[10px] text-red-400" role="alert" data-testid="composer-error">
+            {message()}
+          </span>
+        )}
+      </Show>
+    </Show>
+  );
+
   return (
     <Show
       when={task() || activeChatSession()}
@@ -719,6 +1016,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     <ShareControl
                       compact
                       small
+                      downloads={downloads()}
                       sessionId={focusedSessionId()!}
                       sessionCompleted={isSessionCompleted(task()?.status)}
                       policy={sharingPolicy()}
@@ -852,135 +1150,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     focusedSessionStatus() !== undefined
                   }
                 >
-                  {/* M8 — the centre view switch (Rich Text | Terminal | LLM Traffic;
-                      the operator renamed Activity to Rich Text, 2026-11-18; the id
-                      stays `activity`) and, right-aligned on the same line, the
-                      downloads of what is shown: the conversation as Markdown / HTML
-                      (/ PDF) in the Rich Text view,
-                      the terminal's text in the Terminal view (operator, 2026-11-18). */}
-                  <div
-                    class="flex h-9 min-w-0 flex-none items-center gap-2 border-b border-bdr bg-surface-card px-2"
-                    data-testid="center-view-bar"
-                  >
-                    <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
-                      <div
-                        class="flex items-center gap-0.5"
-                        role="tablist"
-                        aria-label="Center panel view"
-                        data-testid="center-view-tabs"
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={centerView() === 'activity'}
-                          data-testid="center-view-tab-activity"
-                          title="Rich Text: the conversation and the agent's activity, rendered"
-                          onClick={() => switchCenterView('activity')}
-                          class={`${CENTER_TAB_CLASS} ${
-                            centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                          }`}
-                        >
-                          Rich Text
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={centerView() === 'terminal'}
-                          data-testid="center-view-tab-terminal"
-                          onClick={() => switchCenterView('terminal')}
-                          class={`${CENTER_TAB_CLASS} ${
-                            centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                          }`}
-                        >
-                          Terminal
-                        </button>
-                      </div>
-                      {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
-                          with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-                      <Present when={focusedSessionId()}>
-                        {sessionId => (
-                          <LlmTrafficTab
-                            sessionId={sessionId()}
-                            loadAvailability={loadLlmTrafficAvailability}
-                            class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
-                          />
-                        )}
-                      </Present>
-                    </div>
-                    <Show when={centerView() === 'terminal' && !terminalEnded()}>
-                      <button
-                        type="button"
-                        aria-pressed={terminalWatchOnly()}
-                        data-testid="terminal-watch-only-toggle"
-                        title="Watch the terminal without typing into it"
-                        onClick={() => setTerminalWatchOnly(value => !value)}
-                        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
-                          terminalWatchOnly()
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'text-secondary hover:text-primary'
-                        }`}
-                      >
-                        Watch only
-                      </button>
-                    </Show>
-                    <div
-                      class="ml-auto hidden min-w-0 items-center gap-0.5 sm:flex"
-                      data-testid="conversation-export-actions"
-                    >
-                      <Show when={exportError()}>
-                        <span
-                          class="mr-1 min-w-0 truncate text-xs text-status-error"
-                          title={exportError()!}
-                          data-testid="conversation-export-error"
-                        >
-                          {exportError()}
-                        </span>
-                      </Show>
-                      <span class="mr-0.5 flex-none text-[11px] text-muted">Download</span>
-                      <Show
-                        when={centerView() === 'terminal'}
-                        fallback={
-                          <>
-                            <ExportButton
-                              label="Markdown"
-                              title="Download the conversation as Markdown"
-                              testId="export-markdown-button"
-                              busy={exportingFormat() === 'markdown'}
-                              disabled={!focusedSessionId() || exportingFormat() != null}
-                              onClick={() => void handleConversationExport('markdown')}
-                            />
-                            <ExportButton
-                              label="HTML"
-                              title="Download the conversation as HTML"
-                              testId="export-html-button"
-                              busy={exportingFormat() === 'html'}
-                              disabled={!focusedSessionId() || exportingFormat() != null}
-                              onClick={() => void handleConversationExport('html')}
-                            />
-                            <Show when={capabilities().pdfExport}>
-                              <ExportButton
-                                label="PDF"
-                                title="Download the conversation as PDF"
-                                testId="export-pdf-button"
-                                busy={exportingFormat() === 'pdf'}
-                                disabled={!focusedSessionId() || exportingFormat() != null}
-                                onClick={() => void handleConversationExport('pdf')}
-                              />
-                            </Show>
-                          </>
-                        }
-                      >
-                        <ExportButton
-                          label="Text"
-                          title="Download the terminal's text (scrollback and screen) as .txt"
-                          testId="export-txt-button"
-                          busy={exportingFormat() === 'txt'}
-                          disabled={!focusedSessionId() || exportingFormat() != null}
-                          onClick={() => void handleTerminalTextExport()}
-                        />
-                      </Show>
-                    </div>
-                  </div>
                   {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
@@ -1035,7 +1204,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     <div
                       class="min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
-                      ref={hiddenWhen(() => centerView() !== 'terminal')}
+                      ref={element => {
+                        terminalHost = element;
+                        hiddenWhen(() => centerView() !== 'terminal')(element);
+                      }}
                       aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
                       data-testid="center-view-terminal"
                       data-terminal-grid-cols={terminalGrid().cols}
@@ -1189,20 +1361,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 {/*
-                  TDP-AREQ4: in the Terminal view the agent's native TUI has its own
-                  input box, so this card is hidden and inert (it stays mounted, so
-                  a half-typed instruction survives a tab switch) and gives its
-                  space to the terminal.
+                  TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
+                  view the agent's native TUI has its own input box, so the card
+                  collapses to its bottom row (the view switch, the spend and the
+                  context) and the text area stays mounted but hidden, so a
+                  half-typed instruction survives a switch.
                 */}
                 <div
                   class="border-t border-bdr"
-                  classList={{
-                    'hidden sm:block': centerView() !== 'terminal',
-                    hidden: centerView() === 'terminal',
-                  }}
                   data-testid="instructions-card-host"
-                  ref={hiddenWhen(() => centerView() === 'terminal')}
-                  aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                  data-collapsed={centerView() === 'terminal' ? '' : undefined}
                 >
                   <InstructionsCard
                     onSubmit={text => void handleSubmitPrompt(text)}
@@ -1213,6 +1381,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       ? { placeholder: 'Continue from selected timeline moment...' }
                       : {})}
                     submissionState={promptSubmissionState()}
+                    showModelSelector={false}
+                    collapsed={centerView() === 'terminal'}
+                    leading={
+                      <>
+                        {viewSwitch()}
+                        {usageChips('spend')}
+                      </>
+                    }
+                    trailing={usageChips('context')}
+                    composerControls={composerControls()}
+                    attachments={attachmentChips()}
                   />
                 </div>
               </>
@@ -1365,19 +1544,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context. Each opens
-                    its popup (upward, from here); none shows without a usage source. */}
-                <StatusRowChips
-                  chips={statusChips.chips()}
-                  costPopup={statusChips.costPopup()}
-                  contextPopup={statusChips.contextPopup()}
-                  contextBreakdown={contextBreakdown.view()}
-                  onContextOpen={contextBreakdown.open}
-                  onContextRefresh={contextBreakdown.refresh}
-                  onContextTick={contextBreakdown.tick}
-                  onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
-                  preferenceError={statusChips.state().preferenceError}
-                />
+                {/* Cost, spending rate and context (WPAR-AREQ1, WPAR-AREQ2) are the
+                    instructions card's bottom row's (the operator, 2026-11-19). */}
               </>
             }
           />
