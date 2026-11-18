@@ -545,8 +545,8 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
     );
 }
 
-/// EWS6 verification (SEL-T-522): with the shipped defaults (`N` 2 days, `τ`
-/// 1 day, the dominant `B`) the backtest meets the four measures of
+/// EWS6 verification (SEL-T-522): with the shipped defaults ([`shipped_label`]:
+/// `N` 2 days, `τ` half a day, the dominant `B`) the backtest meets the four measures of
 /// `MAS-AREQ7`, and with the boost neutral it does not meet (a) and (d) (the
 /// falsifying direction: the measures discriminate). Both runs are in the
 /// fleet's configuration ([`fleet`]: the cap of 25, the admission stage on,
@@ -556,7 +556,7 @@ fn test_expiry_backtest_meets_the_areq7_measures() {
     let backtest = load_backtest();
     let mut shipped = measure_with(
         &backtest,
-        "shipped (N 2 d, tau 1 d)",
+        &format!("shipped ({})", shipped_label()),
         &fleet(PolicyWeights::default(), LaunchClass::Interactive),
     );
     let mut neutral = measure_with(
