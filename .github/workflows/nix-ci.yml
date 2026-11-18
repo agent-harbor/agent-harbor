@@ -333,8 +333,15 @@ jobs:
           set -uo pipefail
           echo "cpus: $(nproc 2>/dev/null || echo 'nproc absent')"
           awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ { printf "%s %d MiB\n", $1, $2 / 1024 }' /proc/meminfo || true
+          # This job's own cgroup, not the root one: on the bare runners the
+          # root shows nothing, which is why the first run of this step
+          # printed no cgroup line at all.
+          own="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup 2>/dev/null || true)"
+          echo "cgroup path: ${own:-unknown}"
           for f in memory.max memory.high memory.current memory.peak; do
-            if [[ -r "/sys/fs/cgroup/$f" ]]; then echo "cgroup $f: $(cat "/sys/fs/cgroup/$f")"; fi
+            for base in "/sys/fs/cgroup${own}" /sys/fs/cgroup; do
+              if [[ -r "$base/$f" ]]; then echo "cgroup $f: $(cat "$base/$f") ($base)"; break; fi
+            done
           done
           nix show-config 2>/dev/null | grep -E '^(max-jobs|cores|substituters) ' || true
 
@@ -347,16 +354,27 @@ jobs:
       # 134539507178, garm-tuuew6ihn3cq) disproved the reason it was added:
       # bounded to a single derivation on a single core, a single rustc
       # compiling `ah-rest-server` was still killed by a deadly signal, 49
-      # minutes in. Nothing this build does to its own parallelism saves it,
-      # so the lever is the host's: incus runners here get no memory
-      # reservation (infra `services/garm-incus-runners.nix`), the bare hosts
-      # have 125 GiB with 32 of it in ZFS ARC, and the same job has been red
-      # on `dev` itself since 2026-10-11 across three host classes. Set the
-      # repository variable AH_NIX_BUILD_HOST_SHARE to a positive whole number
-      # to bound the build again without a commit (4 = a quarter of the
-      # host); unset, as it is now, nothing is bounded. The mechanism and
-      # its tests stay, and the script refuses a value that is not a positive
-      # whole number rather than guessing.
+      # minutes in -- so a bound on this job's own CPU share is not the lever,
+      # and that variable is left unset (set the repository variable of the
+      # same name to use it anyway, no commit needed).
+      #
+      # AH_NIX_BUILD_MEM_PER_JOB_MIB is the bound that *is* on, because the
+      # first draw ever to print this job's budget showed the arithmetic was
+      # never survivable (run 44281472794, job 134724680507 on
+      # gpu-server-001-agent-harbor-001): `cpus: 24`, `MemTotal: 128580 MiB`,
+      # `MemAvailable: 49241 MiB`, `max-jobs = 24`, `cores = 0`. Nix was
+      # planning twenty-four concurrent derivations into 48 GiB of available
+      # memory, on a workspace where one rustc peaks at 8.14 GiB (measured;
+      # `codegen-units = 1` is already the frugal setting, 8 and 16 cost ~20%
+      # more). Six at once -- the eighth draw's kill -- is 48 GiB, all of it.
+      #
+      # 10240 MiB is that measured peak plus about a quarter for headroom.
+      # The bound is available-memory / 10 GiB, capped by the CPU count and
+      # recomputed per run, so it follows the host it lands on rather than
+      # assuming one: four derivations x six cores on the host above, one at
+      # a time on a small ephemeral runner. Raise it when a crate grows; the
+      # script says what it decided and why, and refuses a value that is not
+      # a positive whole number rather than guessing.
       - name: Build, push to Attic, and collect metadata
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
@@ -365,6 +383,7 @@ jobs:
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
           AH_NIX_BUILD_HOST_SHARE: ${{ matrix.system == 'x86_64-linux' && vars.AH_NIX_BUILD_HOST_SHARE || '' }}
+          AH_NIX_BUILD_MEM_PER_JOB_MIB: ${{ matrix.system == 'x86_64-linux' && '10240' || '' }}
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
@@ -393,8 +412,12 @@ jobs:
         run: |
           set -uo pipefail
           awk '/^(MemTotal|MemAvailable|SwapFree):/ { printf "%s %d MiB\n", $1, $2 / 1024 }' /proc/meminfo || true
+          own="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup 2>/dev/null || true)"
+          echo "cgroup path: ${own:-unknown}"
           for f in memory.max memory.peak memory.current memory.events memory.events.local; do
-            if [[ -r "/sys/fs/cgroup/$f" ]]; then echo "--- cgroup $f"; cat "/sys/fs/cgroup/$f"; fi
+            for base in "/sys/fs/cgroup${own}" /sys/fs/cgroup; do
+              if [[ -r "$base/$f" ]]; then echo "--- $base/$f"; cat "$base/$f"; break; fi
+            done
           done
 
       - name: Upload build metadata

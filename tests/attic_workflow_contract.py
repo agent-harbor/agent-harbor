@@ -456,6 +456,24 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         # repository variable of the same name, which the operator can set
         # without a commit. The credential env itself must still match
         # exactly.
+        # The memory-derived bound, which is the one that is on. Its value is
+        # a measured peak plus headroom and is meant to be retuned, so only
+        # its shape is pinned: a whole number of MiB on the Linux leg alone.
+        per_job = env.pop("AH_NIX_BUILD_MEM_PER_JOB_MIB", None)
+        if per_job is not None:
+            require(
+                publisher_name == "Build, push to Attic, and collect metadata",
+                f"nix-ci.yml/{publisher_name}: only the package publisher may bound its build",
+            )
+            require(
+                re.fullmatch(
+                    r"\$\{\{ matrix\.system == 'x86_64-linux' && '[1-9][0-9]*' \|\| '' \}\}",
+                    per_job,
+                )
+                is not None,
+                f"nix-ci.yml/{publisher_name}: the memory bound must stay a whole "
+                f"number of MiB on the Linux leg alone, got {per_job!r}",
+            )
         bound = env.pop("AH_NIX_BUILD_HOST_SHARE", None)
         if bound is not None:
             require(
@@ -1005,6 +1023,8 @@ def run_helper(
         # inherited from the caller's shell would add `--max-jobs`/`--cores`
         # to all of them.
         "AH_NIX_BUILD_HOST_SHARE",
+        "AH_NIX_BUILD_MEM_PER_JOB_MIB",
+        "AH_NIX_BUILD_MEM_AVAILABLE_MIB",
         "AH_NIX_BUILD_MAX_JOBS",
         "AH_NIX_BUILD_CORES",
         "TEST_NIX_BUILD_EXIT",
@@ -1675,6 +1695,77 @@ exec "{REAL_MV}" "$@"
                 f"{label}: the bound must reach `nix build` as {expected}",
             )
             cases += 1
+
+        # The memory-derived bound, which is the one the workflow uses. The
+        # twelfth draw of `Build package | x86_64-linux` printed its budget
+        # for the first time -- 24 cpus, 49241 MiB available, `max-jobs = 24`
+        # -- against a workspace whose biggest rustc peaks at 8.14 GiB, so
+        # Nix was planning 24 derivations into 48 GiB. These cases pin the
+        # arithmetic that replaces it. `AH_NIX_BUILD_MEM_AVAILABLE_MIB` is
+        # the seam that lets them run on a host with no /proc/meminfo;
+        # `CORES` is pinned so the expected argv does not depend on how many
+        # CPUs the test host has (it needs at least four).
+        for label, env_updates, expected in (
+            (
+                # 48 GiB / 10 GiB buys four concurrent compilers, split two
+                # derivations by two cores -- NOT four derivations by six
+                # cores, which is 24 compilers and the failure itself.
+                "48 GiB at 10 GiB each buys four compilers",
+                {
+                    "AH_NIX_BUILD_MEM_PER_JOB_MIB": "10240",
+                    "AH_NIX_BUILD_MEM_AVAILABLE_MIB": "49152",
+                },
+                "--max-jobs 2 --cores 2",
+            ),
+            (
+                # Cores pinned by the caller: the derivation count is then
+                # what the budget divided by them allows.
+                "pinned cores set the derivation count",
+                {
+                    "AH_NIX_BUILD_MEM_PER_JOB_MIB": "10240",
+                    "AH_NIX_BUILD_MEM_AVAILABLE_MIB": "49152",
+                    "AH_NIX_BUILD_CORES": "3",
+                },
+                "--max-jobs 1 --cores 3",
+            ),
+            (
+                "less available than one compiler needs still builds one",
+                {
+                    "AH_NIX_BUILD_MEM_PER_JOB_MIB": "10240",
+                    "AH_NIX_BUILD_MEM_AVAILABLE_MIB": "4096",
+                    "AH_NIX_BUILD_CORES": "1",
+                },
+                "--max-jobs 1 --cores 1",
+            ),
+        ):
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin, nix_log, "build", "--no-push", ".#agent-harbor",
+                env_updates=env_updates,
+            )
+            require(result.returncode == 0, f"{label}: helper failed: {result.stderr}")
+            require(
+                event_log.read_text(encoding="utf-8").splitlines()
+                == ["nix:build -L .#agent-harbor --no-link --print-out-paths " + expected],
+                f"{label}: the bound must reach `nix build` as {expected}",
+            )
+            cases += 1
+
+        # A memory bound it cannot evaluate is refused rather than guessed.
+        for bad in ("0", "-1", "ten", "4.5"):
+            for name in ("AH_NIX_BUILD_MEM_PER_JOB_MIB", "AH_NIX_BUILD_MEM_AVAILABLE_MIB"):
+                reset_fake_logs()
+                env_updates = {"AH_NIX_BUILD_MEM_PER_JOB_MIB": "10240", name: bad}
+                result = run_helper(
+                    fake_bin, nix_log, "build", "--no-push", ".#agent-harbor",
+                    env_updates=env_updates,
+                )
+                require(result.returncode != 0, f"{name}={bad!r} was accepted")
+                require(
+                    nix_log.read_text(encoding="utf-8") == "",
+                    f"{name}={bad!r} reached a build before it was refused",
+                )
+                cases += 1
 
         # A host whose CPU count cannot be read is refused, not bounded to
         # one core: that is exactly what happened when `nproc` was missing
