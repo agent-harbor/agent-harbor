@@ -1,0 +1,95 @@
+#+TITLE: The recorder's hub usage feed reloads the native root certificates on every reconnect and retries a refused stream every 2 s
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress fixed by M2d of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (branch status-bar-m2d); awaits the agent-harbor pin and a recorder restart on m4
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 4af4d98a6a (the code); m4, agent-harbor-cli 0.6.17 recorder wrappers (the samples)
+  :area: crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs (=HubUsageSource=), crates/ah-rest-client/src/sse.rs (=SessionEventStream::connect_after=, =authenticated_source=)
+  :spec: specs/LLM-Request-Capture.md § LRC-AREQ1
+  :END:
+
+* Observed
+
+  On m4 on 2026-11-18, 52 of 57 =ah claude= and =ah codex= recorder wrappers
+  (agent-harbor-cli 0.6.17, mostly =--resume= relaunches in remote LLM proxy
+  mode) each used 12% to 31% of a core, about 6 to 7 cores in all, and
+  =trustd= was busy as well. The host opened 106 new TCP connections to the
+  hub in 10 s.
+
+  macOS =sample= of two wrappers (pids 23520 and 6420, 1 ms interval) shows
+  the busy thread in the same stack. Its count for pid 23520 is below; the
+  main thread has 3876 samples in the same run:
+
+  #+begin_example
+  1716 <HubUsageSource as RemoteUsageSource>::records::{{closure}}
+    1716 ah_rest_client::sse::SessionEventStream::connect_after::{{closure}}
+      1716 ah_rest_client::sse::authenticated_source
+        1716 eventsource_client::client::ClientBuilder::build
+          1716 hyper_rustls::connector::builder::ConnectorBuilder<WantsTlsConfig>::with_native_roots
+            1716 <ConfigBuilder<ClientConfig, WantsVerifier> as ConfigBuilderExt>::with_native_roots
+              1310 rustls_native_certs::load_native_certs
+                1310 security_framework::trust_settings::TrustSettings::tls_trust_settings_for_certificate
+                  1310 SecTrustSettingsCopyTrustSettings  (in Security)
+  #+end_example
+
+  Pid 6420 has 425 of its main thread's 2321 samples in that stack, 256 of
+  them in =load_native_certs=.
+
+* Expected
+
+  Not specified before M2d. LRC-AREQ1 said only that a recorded remote-mode
+  launch reads the hub's stream "reconnecting with a backoff". Proposed and
+  now written in LRC-AREQ1, "Reconnecting to the hub's stream": one TLS
+  connector per process; a wait from 250 ms doubling to 5 minutes, with
+  jitter, that resets only when a record the feed had not received arrives;
+  the first refusal, and each different one, logged at info with its status.
+
+* Evidence
+
+  The samples: =~/ah/fixes/status-bar/m2d-samples/s23520.txt= and
+  =s6420.txt= on nixos-ci-bare-003, taken on m4. They are outside the
+  repository and are quoted above.
+
+  The regression tests, each failing before its fix:
+  - =ah-rest-client= =sse::tests::a_stream_refused_many_times_loads_the_native_roots_once=:
+    twelve refused streams loaded the roots 12 times with a connector built
+    per connection, and once with the fix.
+  - =ah-cli= =usage_feed::tests::the_attempt_rate_against_a_refusing_hub_is_bounded=,
+    =the_backoff_resets_only_when_a_new_record_arrives= and
+    =the_first_refusal_is_logged_at_info_with_its_status=: 903 attempts in
+    30 minutes against a refusing hub; the wait reset to 250 ms on every
+    replayed record; no info line for a refusal.
+  - =ah-cli= =login::renewal::tests::refreshes_share_one_http_client=: three
+    renewals built six refresh clients, and one with the fix.
+
+* Related
+
+  - issues/2026-11-18-a-hub-restart-forgets-every-remote-proxy-usage-binding-so-idle-row-less-sessions-get-404-until-their-next-request.org:
+    the server half, which hub-launch owns. The hub never serves these
+    streams after its restart until the session's next LLM request, so the
+    refusals that drive this loop can last for hours.
+  - M2d in milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org.
+  - M2 of the same plan, which added the feed.
+
+* Cause
+
+  Two defects in the client compound each other. The hub refuses these
+  streams with =404=, which the hub's half explains (Related).
+
+  1. =authenticated_source= calls =eventsource_client::ClientBuilder::build=
+     for every connection. That function builds a new HTTPS connector with
+     =with_native_roots=, which loads the platform's root certificates again.
+     On macOS each load asks =trustd= for the trust settings of every keychain
+     certificate over XPC. The work runs synchronously on a tokio worker.
+  2. =HubUsageSource::records= retries =stream_session_events= for as long as
+     the recorder runs. It waits =FIRST_BACKOFF= (250 ms) doubled up to
+     =MAX_BACKOFF= (2 s), with no jitter, and resets the wait whenever a
+     record arrives, including a record the hub replays on every connection.
+     A refused session therefore costs one root load and one new TCP
+     connection every 2 s for as long as the recorder runs. The refusals are
+     logged only at debug, so the loop is invisible in the default log.
+  3. Found by reading, not in the samples: a stream the hub answers =401=
+     renews the stored session (=login::renewal::StoredSessionRenewal=),
+     and every refresh request built a new =reqwest::Client=, which loads
+     the roots again (=http_client=).

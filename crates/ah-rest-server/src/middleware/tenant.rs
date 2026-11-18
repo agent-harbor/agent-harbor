@@ -646,6 +646,15 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // design (an image in a README); the handler serves only what the
         // badge's owner opted into and answers every unavailable handle alike.
         || crate::handlers::badges::is_public_badge_path(path)
+        // Forge webhook deliveries carry no user credential and are
+        // authenticated by their handler (operator decision 2026-11-18;
+        // External-Conversation-Routing.md "Webhook receivers"): the GitHub
+        // App's route by the App-level signature before anything else is
+        // read, the GitLab per-install route by its install id and routing
+        // secret and then the hook's signature. Only these two shapes are
+        // exempt; every other chat webhook route still needs a tenant.
+        || crate::handlers::chat_webhook::is_github_app_webhook_path(path)
+        || crate::handlers::chat_webhook::is_gitlab_install_webhook_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
 }
@@ -2114,6 +2123,39 @@ mod tests {
         assert!(!is_tenant_exempt_path("/api/v1/tasks"));
         assert!(!is_tenant_exempt_path("/api/v1/sessions"));
         assert!(!is_tenant_exempt_path("/api/v1/executors/bootstrap-token"));
+    }
+
+    /// Only the two forge webhook shapes the operator decision of 2026-11-18
+    /// admits are exempt: the GitHub App's one-segment route and GitLab's
+    /// per-install `{install_id}/{secret}` route. Every other chat webhook
+    /// shape (another network, GitLab's legacy one-segment URL, a non-numeric
+    /// install id, an extra or empty segment) still needs a tenant.
+    #[test]
+    fn forge_webhook_exemption_admits_only_the_decided_shapes() {
+        assert!(is_tenant_exempt_path(
+            "/api/v1/chat/github/webhook/app-route"
+        ));
+        assert!(is_tenant_exempt_path(
+            "/api/v1/chat/gitlab/webhook/42/s3cret"
+        ));
+
+        for refused in [
+            "/api/v1/chat/github/webhook/",
+            "/api/v1/chat/github/webhook/a/b",
+            "/api/v1/chat/gitlab/webhook/s3cret",
+            "/api/v1/chat/gitlab/webhook/x42/s3cret",
+            "/api/v1/chat/gitlab/webhook/42/",
+            "/api/v1/chat/gitlab/webhook//s3cret",
+            "/api/v1/chat/gitlab/webhook/42/s3cret/extra",
+            "/api/v1/chat/slack/webhook/s3cret",
+            "/api/v1/chat/linear/webhook/42/s3cret",
+            "/api/v1/chat/gitlab/webhook-rescue/42",
+        ] {
+            assert!(
+                !is_tenant_exempt_path(refused),
+                "{refused} must need a tenant"
+            );
+        }
     }
 
     #[test]

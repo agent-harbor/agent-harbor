@@ -398,20 +398,11 @@ export function createTaskDetailsPageVM(
     if (key) sidebars.update(key, { filesVisible: value });
     else setUnkeyedFilesVisible(value);
   };
-  /** The task list (the left sidebar) at the full width, where it reflows into cards. */
-  const toggleTaskListFullWidth = () => {
-    if (expandedSidebar() !== 'left') setTaskListVisible(true);
-    setExpandedSidebar(side => (side === 'left' ? null : 'left'));
-  };
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
   const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
     options.expanded ?? null,
   );
-  const toggleFilesFullWidth = () => {
-    if (expandedSidebar() !== 'right') setFilesVisible(true);
-    setExpandedSidebar(side => (side === 'right' ? null : 'right'));
-  };
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
@@ -2178,7 +2169,6 @@ export function createTaskDetailsPageVM(
       return id ? { kind: 'session', id } : null;
     },
     fullWidth: () => expandedSidebar() === 'left',
-    toggleFullWidth: toggleTaskListFullWidth,
     active: () => active() && clientMounted(),
   });
 
@@ -2272,8 +2262,6 @@ export function createTaskDetailsPageVM(
     /** The sidebar at the full width, if one is; the right one is the Files view. */
     expandedSidebar,
     setExpandedSidebar,
-    toggleFilesFullWidth,
-    toggleTaskListFullWidth,
     /** The right sidebar's service (the changes sidebar, branch scope). */
     changesApi: services.changes,
     /** A file a milestone names (Key Source Files, a test): its diff, else read-only. */

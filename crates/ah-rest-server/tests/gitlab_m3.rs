@@ -938,6 +938,18 @@ async fn gitlab_webhook_rescue_endpoint() {
         new_hook_id != 42,
         "group_webhook_id updated to the freshly-created hook id; got {new_hook_id}"
     );
+    // The re-registered hook names the install and carries the rotated
+    // routing secret and token (External-Conversation-Routing.md "Webhook
+    // receivers": `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`).
+    let (_, _, registered_url, registered_token) =
+        creates.last().cloned().expect("a create_group_webhook call");
+    assert!(
+        registered_url.ends_with(&format!(
+            "/api/v1/chat/gitlab/webhook/{install_id}/{new_webhook_secret}"
+        )),
+        "the rescue registers the per-install hook URL; got {registered_url}"
+    );
+    assert_eq!(registered_token, new_signing_secret);
 
     serve.abort();
 }

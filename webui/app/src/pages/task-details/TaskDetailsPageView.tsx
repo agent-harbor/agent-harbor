@@ -32,19 +32,17 @@ import {
 import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
-  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   PageStatusBar,
-  STATUS_BAR_CHIP_CLASS,
   StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { LlmTrafficTab } from './LlmTrafficTab';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
@@ -321,7 +319,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     workspaceSwitcher,
     expandedSidebar,
     setExpandedSidebar,
-    toggleFilesFullWidth,
     filesListPinned,
     events,
     activeChatSession,
@@ -609,7 +606,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             menu; the priority light and the single breadcrumb (workspace › task,
             copy branch, milestone progress, live agents); the inbox, the search,
             share and open-in-IDE icons; the files toggle — and the session's
-            activity strip as its bottom edge. What is only informational lives in
+            activity strip as its top edge, flush with the top of the viewport. What is only informational lives in
             the status bar at the bottom of the page (operator, 2026-11-18). The
             bar is the shared `PageTopBar`, which the home page uses too. */}
         <PageTopBar
@@ -623,6 +620,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'left') setExpandedSidebar(null);
                   setTaskListVisible(visible => !visible);
                 }}
+                maximized={expandedSidebar() === 'left'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'left' : null)}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
             </>
@@ -802,7 +801,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              <InboxNavigation />
               {/* The "Search specs, tasks, sessions…" entry of the April design
                   (⌘K / Ctrl+K); it opens the semantic search panel. */}
               <TopBarSearch
@@ -816,29 +814,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           right={
             <>
-              {/* The Files view at the full width, as the home page's changes
-                  sidebar: the diff and the pinned list reflow to the page's width. */}
-              <TopBarIconButton
-                label="Files at the full width"
-                pressed={expandedSidebar() === 'right'}
-                testId="task-details-files-fullscreen"
-                onClick={() => toggleFilesFullWidth()}
-              >
-                <svg
-                  class="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                  />
-                </svg>
-              </TopBarIconButton>
               <TaskDetailsSidebarToggleButton
                 side="right"
                 active={taskDetailsLayout().isFilesVisible}
@@ -847,11 +822,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'right') setExpandedSidebar(null);
                   setFilesVisible(visible => !visible);
                 }}
+                // Double-click (or Shift+Enter) maximizes the Files view, as the
+                // home page's changes sidebar: the diff and the pinned list
+                // reflow to the page's width.
+                maximized={expandedSidebar() === 'right'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'right' : null)}
               />
             </>
           }
           edge={
-            /* TDP-AREQ7: the session timeline, the bottom edge of the top bar. */
+            /* TDP-AREQ7: the session timeline, the top edge of the top bar (flush
+               with the viewport's top); its popups open downward. */
             <Present when={activityStrip()}>
               {strip => (
                 <div class="hidden px-3 sm:block" data-testid="task-details-activity-strip">
@@ -862,6 +843,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     events={strip().events}
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
+                    placement="below"
                     {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
@@ -1269,10 +1251,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             feedback, cost and context. The agent is the chat's avatars, the
             priority the breadcrumb's light and the editor the Open in IDE
             icon's own choice; the starting point is not shown ("technical
-            information that's not that relevant"). */}
-        <Show when={task()}>
+            information that's not that relevant"). Last, at the right end, the
+            inbox's ‹ Prev, bell and Next › (operator, 2026-11-18), there while
+            the task loads too. */}
+        <Show
+          when={task()}
+          fallback={
+            <PageStatusBar
+              testId="task-details-status-bar"
+              label="Session status"
+              trailing={<StatusBarInbox />}
+            />
+          }
+        >
           <PageStatusBar
             testId="task-details-status-bar"
+            trailing={<StatusBarInbox />}
             label="Session status"
             start={
               <>
@@ -1325,6 +1319,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     value={selectedBranchId() ?? ''}
                     onInput={event => handleBranchSelection(event.currentTarget.value)}
                     onChange={event => handleBranchSelection(event.currentTarget.value)}
+                    // "Fork": a session-level branch ("branch" is the workspace's).
+                    aria-label="Fork"
+                    title="Fork: the session's diff, or one of its forks'"
                     data-testid="task-details-branch-selector"
                   >
                     <option value="">Session diff</option>
@@ -1357,11 +1354,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                <Show when={semanticIndexStatus()?.exists}>
-                  <span class={STATUS_BAR_CHIP_CLASS} data-testid="semantic-index-badge">
-                    {semanticIndexStatus()!.documentCount ?? 0} docs
-                  </span>
-                </Show>
                 {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context. Each opens
                     its popup (upward, from here); none shows without a usage source. */}
                 <StatusRowChips

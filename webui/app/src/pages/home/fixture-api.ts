@@ -184,7 +184,7 @@ function seed(now: number) {
           title: 'Fleet capacity',
           repo: 'agent-harbor',
           planPath: 'milestones/2026-11-02-Fleet-Capacity.milestones.org',
-          branch: 'agents',
+          branch: 'fleet-capacity',
           state: 'planned',
           milestonesCompleted: 2,
           milestonesTotal: 7,
@@ -199,6 +199,9 @@ function seed(now: number) {
   const sessions: TreeSession[] = [
     {
       id: 'sess-fm-mgr',
+      branch: 'agents',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-18T09:50:00Z',
       title: 'fm-mgr: drive the FM plan',
       status: 'running',
       inbox: 0,
@@ -258,6 +261,9 @@ function seed(now: number) {
     },
     {
       id: 'sess-inbox',
+      branch: 'agents',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-18T09:20:00Z',
       title: 'Inbox M15: feedback routing',
       status: 'paused',
       inbox: 1,
@@ -266,6 +272,9 @@ function seed(now: number) {
     },
     {
       id: 'sess-capacity',
+      branch: 'fleet-capacity',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-17T16:00:00Z',
       title: 'Fleet capacity probe',
       status: 'failed',
       inbox: 0,
@@ -273,6 +282,9 @@ function seed(now: number) {
     },
     {
       id: 'session-detail',
+      branch: 'oauth2-refresh',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-18T09:57:00Z',
       title: 'Implement OAuth2 authentication with refresh token rotation',
       status: 'running',
       inbox: 0,
@@ -298,6 +310,9 @@ function seed(now: number) {
     },
     {
       id: 'sess-typeahead',
+      branch: 'agents',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-18T09:36:00Z',
       title: 'webui-typeahead: terminal typeahead',
       status: 'running',
       inbox: 0,
@@ -305,10 +320,24 @@ function seed(now: number) {
     },
     {
       id: 'sess-hub-https',
+      branch: 'hub-https',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+      lastActivityAt: '2026-11-18T09:29:00Z',
       title: 'hub-https: HTTPS for the hub',
       status: 'queued',
       inbox: 0,
       agent: 'codex',
+    },
+    {
+      // An interactive `ah claude` session: no branch is known, so it goes
+      // under its working directory.
+      id: 'sess-ah-claude',
+      title: 'ah claude: interactive',
+      status: 'running',
+      inbox: 0,
+      agent: 'claude',
+      workdir: '/home/operator/ah',
+      lastActivityAt: '2026-11-18T09:10:00Z',
     },
     {
       id: 'sess-done',

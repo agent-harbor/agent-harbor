@@ -66,6 +66,50 @@ pub fn under_test_harness_with(env: impl Fn(&str) -> Option<std::ffi::OsString>)
     set(NEXTEST_ENV) || set(AH_TEST_HARNESS_ENV)
 }
 
+/// Whether `path` looks like a test executable cargo built: a file directly in
+/// a `deps` directory whose stem ends in cargo's `-<16 hex digits>` metadata
+/// hash (`target/debug/deps/onboard_modes_m6-0123456789abcdef`, with `.exe` on
+/// Windows).
+///
+/// This is the signal that survives a plain `cargo test`, which sets none of
+/// the environment markers [`under_test_harness_with`] reads. Production
+/// binaries never live there: `cargo build`/`cargo run` place them one level
+/// up (`target/debug/ah`) and an installed `ah` lives in a `bin` directory.
+/// Cargo's layout: <https://doc.rust-lang.org/cargo/reference/build-cache.html>.
+pub fn is_cargo_test_executable(path: &Path) -> bool {
+    let in_deps = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "deps");
+    let hashed_stem = path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+        stem.rsplit_once('-').is_some_and(|(name, hash)| {
+            !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    });
+    in_deps && hashed_stem
+}
+
+/// Whether this process is a test: it runs under a test harness
+/// ([`under_test_harness`]) or is itself a cargo test executable
+/// ([`is_cargo_test_executable`]).
+///
+/// Guards that must keep a test away from the developer's real per-user
+/// state (the login registration, the user configuration file) ask this
+/// rather than [`under_test_harness`] alone, so a test run through plain
+/// `cargo test` is caught too.
+pub fn under_test_process() -> bool {
+    under_test_process_with(
+        |name| std::env::var_os(name),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+/// [`under_test_process`] with an injected environment lookup and executable
+/// path.
+pub fn under_test_process_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    current_exe: Option<&Path>,
+) -> bool {
+    under_test_harness_with(env) || current_exe.is_some_and(is_cargo_test_executable)
+}
+
 /// Whether `name` (a dataset, `dataset@snapshot` or `dataset#bookmark`) is a
 /// dataset of the ZFS test pool, given the `AH_ZFS_TEST_DATASET` override.
 pub fn is_test_zfs_dataset(name: &str, test_dataset_override: Option<&str>) -> bool {
@@ -220,6 +264,57 @@ mod tests {
         assert!(under_test_harness_with(env(&[("AH_TEST_HARNESS", "1")])));
         assert!(!under_test_harness_with(env(&[("AH_TEST_HARNESS", "0")])));
         assert!(!under_test_harness_with(env(&[])));
+    }
+
+    /// A cargo-built test executable is recognised by its location and hash
+    /// suffix; the binaries a user runs are not.
+    #[test]
+    fn cargo_test_executables_are_recognised_by_layout() {
+        for test_binary in [
+            "/w/target/debug/deps/onboard_modes_m6-0123456789abcdef",
+            "/w/target/release/deps/ah_core-fedcba9876543210",
+            "C:/w/target/debug/deps/resident_autostart-0123456789abcdef.exe",
+        ] {
+            assert!(
+                is_cargo_test_executable(Path::new(test_binary)),
+                "{test_binary} is a cargo test executable"
+            );
+        }
+        for user_binary in [
+            "/w/target/debug/ah",
+            "/usr/bin/ah",
+            "/nix/store/abc-agent-harbor/bin/ah",
+            // A `deps` directory but no cargo hash.
+            "/opt/deps/ah",
+            // A hash-like suffix outside `deps`.
+            "/w/target/debug/ah-0123456789abcdef",
+            // Wrong hash length or alphabet.
+            "/w/target/debug/deps/ah-0123456789abcde",
+            "/w/target/debug/deps/ah-0123456789abcdeg",
+            "/w/target/debug/deps/-0123456789abcdef",
+        ] {
+            assert!(
+                !is_cargo_test_executable(Path::new(user_binary)),
+                "{user_binary} is not a cargo test executable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_process_is_one_under_the_harness_or_a_cargo_test_executable() {
+        let user_binary = Path::new("/usr/bin/ah");
+        let test_binary = Path::new("/w/target/debug/deps/x-0123456789abcdef");
+        assert!(!under_test_process_with(env(&[]), Some(user_binary)));
+        assert!(!under_test_process_with(env(&[]), None));
+        assert!(under_test_process_with(env(&[]), Some(test_binary)));
+        assert!(under_test_process_with(
+            env(&[("NEXTEST", "1")]),
+            Some(user_binary)
+        ));
+        assert!(under_test_process_with(
+            env(&[("AH_TEST_HARNESS", "1")]),
+            None
+        ));
     }
 
     /// A test daemon runs no host-wide ZFS pass unless its test asks for one;

@@ -190,6 +190,58 @@ const SCHEMA: &[&str] = &[
         updated_at           TEXT NOT NULL,
         PRIMARY KEY (source, partition_key)
     )",
+    // SDS3 cutover step 2: the chat-session records (`super::sessions`,
+    // `super::fts_sessions`), what a chat or coding session keeps beside its
+    // transcript. The columns are those of `daemon.sqlite`'s `chat_sessions`;
+    // the summary, payload and source capture are the same `AHZ1` zstd frames
+    // without the AEAD seal, which page encryption replaces. `content_hash`
+    // is the SHA-256 of the payload JSON (keyless: it is inside the file).
+    "CREATE TABLE IF NOT EXISTS chat_sessions (
+        session_id                TEXT PRIMARY KEY NOT NULL,
+        session_kind              TEXT NOT NULL DEFAULT 'chat',
+        provider                  TEXT NOT NULL,
+        profile_name              TEXT NOT NULL DEFAULT 'default',
+        account_email             TEXT,
+        account_key               TEXT,
+        task_id                   TEXT,
+        provider_conversation_id  TEXT,
+        origin_kind               TEXT NOT NULL,
+        surface                   TEXT NOT NULL,
+        in_agent_shell            INTEGER NOT NULL DEFAULT 0,
+        incognito                 INTEGER NOT NULL DEFAULT 0,
+        ahr_session_id            TEXT,
+        ahr_path                  TEXT,
+        turn_count                INTEGER NOT NULL DEFAULT 0,
+        uncompressed_bytes        INTEGER NOT NULL DEFAULT 0,
+        compressed_bytes          INTEGER NOT NULL DEFAULT 0,
+        aead_alg                  TEXT NOT NULL DEFAULT 'aes-256-gcm',
+        schema_version            INTEGER NOT NULL DEFAULT 1,
+        created_at                TEXT NOT NULL,
+        updated_at                TEXT NOT NULL,
+        last_synced_at            TEXT,
+        content_hash              BLOB NOT NULL,
+        index_source_seq          INTEGER,
+        summary_frame             BLOB NOT NULL,
+        payload_frame             BLOB NOT NULL,
+        source_frame              BLOB,
+        source_uncompressed_bytes INTEGER,
+        source_compressed_bytes   INTEGER
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
+        ON chat_sessions (updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_account_conv
+        ON chat_sessions (provider, account_key, provider_conversation_id)",
+    // The tokens the SDS8 blind index keys, in the clear inside the
+    // encrypted file, so a chat-history search finds exactly the candidates
+    // the blind index finds (`chat_history::for_each_session_token`).
+    "CREATE TABLE IF NOT EXISTS chat_session_tokens (
+        token       TEXT NOT NULL,
+        token_kind  INTEGER NOT NULL,
+        session_id  TEXT NOT NULL,
+        PRIMARY KEY (token, token_kind, session_id)
+    ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_session
+        ON chat_session_tokens (session_id)",
 ];
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`
@@ -274,12 +326,26 @@ fn scope_clause(filter: &HistoryFilter) -> Option<(String, Vec<String>)> {
 /// A history store backed by a page-encrypted `history.sqlite` (SDS3).
 #[derive(Clone)]
 pub struct Fts5HistoryStore {
-    pool: AnyPool,
+    pub(super) pool: AnyPool,
     /// How many conversations a search decodes at most
     /// ([`MAX_SEARCH_CANDIDATES`]).
     max_candidates: usize,
     /// How many conversations a listing decodes at most ([`MAX_SCAN`]).
     max_scan: usize,
+    /// The chat history's sync state (accounts, aliases, sync rows,
+    /// listings, throttles) in `daemon.sqlite`, the store of the FSA12
+    /// tenant-scoped tables, which the chat-session seam reads and writes
+    /// beside the records here (`super::fts_sessions`); `None` until
+    /// [`Self::with_sync_state`].
+    pub(super) sync: Option<crate::chat_history::EncryptedChatHistoryStore>,
+    /// The tenant and member the sync-state statements name (FSA12): tenant
+    /// zero's one member, the only one a `history.sqlite` holds.
+    pub(super) scope: crate::chat_history::HistoryScope,
+    /// What the open-time merge, seeding and repair did
+    /// ([`Self::with_sync_state`]).
+    pub(super) open_report: Arc<crate::chat_history::OpenMaintenanceReport>,
+    /// What the open-time repair of the two-file commit window did.
+    pub(super) repair_report: Arc<super::fts_sessions::OpenRepairReport>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -342,6 +408,10 @@ impl Fts5HistoryStore {
             pool,
             max_candidates: MAX_SEARCH_CANDIDATES,
             max_scan: MAX_SCAN,
+            sync: None,
+            scope: crate::chat_history::HistoryScope::single_user(),
+            open_report: Arc::default(),
+            repair_report: Arc::default(),
         };
         store.ensure_schema().await?;
         Ok(store)
@@ -379,7 +449,7 @@ impl Fts5HistoryStore {
     /// ([`Self::adopt_adapter_id_key`]), so migrated conversations keep their
     /// ids and later syncs still merge into them. The key is kept inside the
     /// page-encrypted file, which the history key already protects.
-    async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
+    pub(super) async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
         if let Some(key) = self.stored_adapter_id_key().await? {
             return Ok(key);
         }
@@ -532,7 +602,7 @@ impl Fts5HistoryStore {
     }
 
     /// The write of [`Self::upsert_transcript`] on an open transaction.
-    async fn upsert_in(
+    pub(super) async fn upsert_in(
         conn: &mut sqlx::AnyConnection,
         transcript: &ConversationTranscript,
     ) -> HistoryResult<()> {

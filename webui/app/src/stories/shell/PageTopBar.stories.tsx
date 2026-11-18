@@ -19,7 +19,6 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { SessionPriority } from '@agent-harbor/rest-client';
 import {
   PageTopBar,
-  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
@@ -29,13 +28,19 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { PriorityLight } from '../../components/task-details/PriorityLight';
-import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
+import {
+  ActiveAgentsPill,
+  SessionBreadcrumbs,
+} from '../../components/task-details/SessionBreadcrumbs';
+import type { ActiveAgent } from '../../components/task-details/agent-roles';
 import { TaskDetailsSidebarToggleButton } from '../../components/task-details/TaskDetailsShell';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 
@@ -107,6 +112,16 @@ function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JS
   );
 }
 
+/** The stand-in's live agents, the first `n` of which a story shows. */
+const LIVE_AGENTS: ActiveAgent[] = [
+  { id: 'impl-1', role: 'implementation', label: 'Implement OAuth2', status: 'running' },
+  { id: 'mgr-1', role: 'manager', label: 'Manager', status: 'running' },
+  { id: 'rev-sec', role: 'reviewer', label: 'Security review', status: 'running' },
+  { id: 'rev-perf', role: 'reviewer', label: 'Performance review', status: 'paused' },
+  { id: 'research-1', role: 'research', label: 'Token research', status: 'running' },
+  { id: 'plan-1', role: 'planning', label: 'Rollout plan', status: 'running' },
+];
+
 function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   return (
     <StorybookProviders>
@@ -118,14 +133,33 @@ function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   );
 }
 
-function Sides(props: { left: boolean; setLeft: (v: boolean) => void }): JSX.Element {
+/**
+ * The two sidebars' state behind the toggles, as the pages keep it: each one's
+ * visibility, and the one maximized (a toggle's double click or Shift+Enter).
+ */
+function createSidebars(initial: { left: boolean; right: boolean }) {
+  const [left, setLeft] = createSignal(initial.left);
+  const [right, setRight] = createSignal(initial.right);
+  const [maximized, setMaximized] = createSignal<'left' | 'right' | null>(null);
+  const toggle = (side: 'left' | 'right') => ({
+    side,
+    active: side === 'left' ? left() : right(),
+    onClick: () => (side === 'left' ? setLeft(v => !v) : setRight(v => !v)),
+    maximized: maximized() === side,
+    onMaximizedChange: (next: boolean) => setMaximized(next ? side : null),
+  });
+  const describe = () =>
+    `Left ${left() ? 'shown' : 'hidden'}, right ${right() ? 'shown' : 'hidden'}` +
+    (maximized() ? `; the ${maximized()} sidebar maximized.` : '.');
+  return { toggle, describe };
+}
+
+type Sidebars = ReturnType<typeof createSidebars>;
+
+function Sides(props: { sidebars: Sidebars }): JSX.Element {
   return (
     <>
-      <TaskDetailsSidebarToggleButton
-        side="left"
-        active={props.left}
-        onClick={() => props.setLeft(!props.left)}
-      />
+      <TaskDetailsSidebarToggleButton {...props.sidebars.toggle('left')} />
       <HamburgerMenu sections={getAppMenuSections(CAPABILITIES)} isActive={() => false} />
     </>
   );
@@ -135,17 +169,21 @@ function Sides(props: { left: boolean; setLeft: (v: boolean) => void }): JSX.Ele
  * The task details page: the workspace switcher › task, then copy branch, share,
  * IDE and priority as small icons, the progress; search on the right; the strip.
  */
-function TaskPageBar(): JSX.Element {
-  const [left, setLeft] = createSignal(true);
-  const [right, setRight] = createSignal(true);
+function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number }): JSX.Element {
+  const [focused, setFocused] = createSignal<string>(LIVE_AGENTS[0]!.id);
+  const [managerOpen, setManagerOpen] = createSignal(false);
+  const sidebars = createSidebars({ left: true, right: true });
   const [priority, setPriority] = createSignal<SessionPriority>('high');
   const [last, setLast] = createSignal('');
   const workspaces = createFakeWorkspaceSwitcher();
   return (
-    <Frame note={last() || 'Hover the strip, press Ctrl+K, or click the icons.'}>
+    <Frame
+      note={`${last() || 'Hover the strip, press Ctrl+K, or click the icons; double-click a sidebar toggle to maximize it.'} ${sidebars.describe()}`}
+    >
       <PageTopBar
         testId="story-top-bar"
-        left={<Sides left={left()} setLeft={setLeft} />}
+        {...(props.edgePlacement ? { edgePlacement: props.edgePlacement } : {})}
+        left={<Sides sidebars={sidebars} />}
         crumbs={
           <>
             <PageWorkspaceSwitcher services={workspaces} separator />
@@ -178,6 +216,20 @@ function TaskPageBar(): JSX.Element {
                       </span>
                       2/5
                     </span>
+                    <ActiveAgentsPill
+                      agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
+                      focusedAgentId={focused()}
+                      onFocusAgent={id => {
+                        setFocused(id);
+                        setLast(`Message target: ${id}`);
+                      }}
+                      isManagerPopupOpen={managerOpen()}
+                      onToggleManagerPopup={() => setManagerOpen(v => !v)}
+                      onCloseManagerPopup={() => setManagerOpen(false)}
+                      renderManagerPopup={() => (
+                        <p class="p-3 text-xs text-muted">The Manager's popup (a stand-in).</p>
+                      )}
+                    />
                   </>
                 }
               />
@@ -187,18 +239,9 @@ function TaskPageBar(): JSX.Element {
         actions={
           <>
             <TopBarSearch onOpen={() => setLast('Search opened')} />
-            <TopBarIconButton label="Files at the full width" onClick={() => setLast('Full width')}>
-              <Icon d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4" />
-            </TopBarIconButton>
           </>
         }
-        right={
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            active={right()}
-            onClick={() => setRight(!right())}
-          />
-        }
+        right={<TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} />}
         edge={
           <div class="px-3">
             <ActivityStrip
@@ -216,8 +259,9 @@ function TaskPageBar(): JSX.Element {
               events={events}
               nowMs={NOW}
               live
+              placement="below"
               onLink={(link, event) => setLast(`${link.label}: ${event.label}`)}
-              onCreateBranch={event => setLast(`Create Branch from ${event.label}`)}
+              onCreateBranch={event => setLast(`Fork here from ${event.label}`)}
             />
           </div>
         }
@@ -228,15 +272,16 @@ function TaskPageBar(): JSX.Element {
 
 /** A Manager conversation: no initiative in focus, so no priority, branch, share or strip. */
 function ConversationBar(): JSX.Element {
-  const [left, setLeft] = createSignal(true);
-  const [right, setRight] = createSignal(false);
+  const sidebars = createSidebars({ left: true, right: false });
   const [last, setLast] = createSignal('');
   const workspaces = createFakeWorkspaceSwitcher();
   return (
-    <Frame note={last() || 'The same bar with only the slots a conversation needs.'}>
+    <Frame
+      note={`${last() || 'The same bar with only the slots a conversation needs.'} ${sidebars.describe()}`}
+    >
       <PageTopBar
         testId="story-top-bar"
-        left={<Sides left={left()} setLeft={setLeft} />}
+        left={<Sides sidebars={sidebars} />}
         crumbs={
           <nav class="flex min-w-0 items-center gap-1 text-xs" aria-label="Breadcrumb">
             <PageWorkspaceSwitcher services={workspaces} separator />
@@ -245,12 +290,7 @@ function ConversationBar(): JSX.Element {
         }
         actions={<TopBarSearch onOpen={() => setLast('Search opened')} />}
         right={
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            active={right()}
-            onClick={() => setRight(!right())}
-            label="Toggle changes"
-          />
+          <TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} label="Toggle changes" />
         }
       />
     </Frame>
@@ -261,24 +301,29 @@ function ConversationBar(): JSX.Element {
 function StatusBar(): JSX.Element {
   return (
     <StorybookProviders>
-      <div class="flex h-40 flex-col justify-end bg-surface-page">
-        <PageStatusBar
-          start={
-            <>
-              <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
-            </>
-          }
-          end={
-            <>
-              <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-              <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
-              <StatusBarDivider />
-              <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
-              <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
-            </>
-          }
-        />
-      </div>
+      <FakeInboxProvider>
+        <div class="flex h-[30rem] flex-col justify-end bg-surface-page">
+          <PageStatusBar
+            start={
+              <>
+                <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
+              </>
+            }
+            end={
+              <>
+                <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
+                <StatusBarDivider />
+                <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
+              </>
+            }
+            // The inbox's ‹ Prev, bell and Next › at the right end, over the
+            // stand-in inbox: the bell's list opens upward.
+            trailing={<StatusBarInbox />}
+          />
+        </div>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
@@ -292,8 +337,19 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The task details page's configuration. */
+/**
+ * The task details page's configuration: the activity strip flush with the top
+ * edge (the default), its popup opening downward over the bar.
+ */
 export const TaskPage: Story = { render: () => <TaskPageBar /> };
+
+/** Six live agents in the pill: three avatars, "+2" and the Manager's chevron. */
+export const TaskPageSixAgents: Story = { render: () => <TaskPageBar agents={6} /> };
+
+/** The strip back under the row (`edgePlacement="bottom"`), the earlier layout. */
+export const TaskPageStripBelow: Story = {
+  render: () => <TaskPageBar edgePlacement="bottom" />,
+};
 
 /** A minimal configuration: a Manager conversation on the home page. */
 export const Conversation: Story = { render: () => <ConversationBar /> };

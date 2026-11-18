@@ -5,8 +5,8 @@
  * The left sidebar's ViewModel (specs/WebUI-PRD.md, WHOME-AREQ2/3): ONE
  * sidebar, which the home page and the task page both render (operator,
  * 2026-11-18: "There is only one sidebar, both pages should get the same").
- * It reads the workspace tree (conversations, initiatives with their
- * campaigns, other sessions, history) and polls it while its page is on
+ * It reads the workspace tree (conversations, the active branches with their
+ * plans and sessions, history) and polls it while its page is on
  * screen, keeps which rows show their nested sessions, the History group's
  * search, and the progress popup. The only per-page input is what is selected:
  * the open conversation on the home page, the current session on the task page.
@@ -15,8 +15,8 @@
  * sidebar turns it into a card grid similar to the current dashboard". The
  * View reports the sidebar's width; from {@link CARD_MIN_WIDTH} up its rows are
  * the dashboard's session cards (and initiative, conversation and history
- * cards in the same frame), in more columns as it grows. The full-width button
- * widens the sidebar in place: it never navigates.
+ * cards in the same frame), in more columns as it grows. Maximizing it (the
+ * page's sidebar toggle, double-clicked) widens it in place: it never navigates.
  */
 
 import {
@@ -85,8 +85,6 @@ export interface WorkspaceSidebarOptions {
    * layout. Absent (the sidebar alone), the ViewModel keeps it.
    */
   fullWidth?: Accessor<boolean>;
-  /** The header's full-width button. */
-  toggleFullWidth?: () => void;
   /** The sidebar's page is on screen: only then does it read (a warm task page does not). */
   active?: Accessor<boolean>;
 }
@@ -121,8 +119,7 @@ export function createWorkspaceSidebarVM(
   options: WorkspaceSidebarOptions,
 ) {
   const active = options.active ?? (() => true);
-  const [ownFullWidth, setOwnFullWidth] = createSignal(false);
-  const fullWidth = options.fullWidth ?? ownFullWidth;
+  const fullWidth = options.fullWidth ?? (() => false);
   /** The sidebar's width as the View measured it (0 until measured). */
   const [width, setWidth] = createSignal(0);
   /** A session card's notice (a refused Stop, a copied share link). */
@@ -284,11 +281,7 @@ export function createWorkspaceSidebarVM(
   /** Every session the tree holds, so the history list does not repeat one. */
   const treeSessionIds = createMemo(() => {
     const t = tree();
-    const forests = [
-      ...t.initiatives.flatMap(initiativeSessions),
-      ...t.otherSessions,
-      ...t.history,
-    ];
+    const forests = [...t.initiatives.flatMap(initiativeSessions), ...t.history];
     return new Set(flattenSessions(forests).map(entry => entry.node.id));
   });
 
@@ -410,8 +403,6 @@ export function createWorkspaceSidebarVM(
 
     /** The sidebar fills the page's width (widened in place; the URL stays). */
     fullWidth,
-    /** The header's full-width button: widen the sidebar in place, or narrow it back. */
-    toggleFullWidth: options.toggleFullWidth ?? (() => setOwnFullWidth(v => !v)),
     /** The sidebar's measured width (px). */
     width,
     setWidth,
