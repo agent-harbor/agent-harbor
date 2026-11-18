@@ -2276,25 +2276,39 @@ enum RealAgentLaunch {
 
 /// Whether `agent` launched as `launch` has been shown hermetic on this OS.
 ///
-/// Only macOS has evidence (m3, recorded in the issue). 2026-11-08: the grok
+/// The evidence is recorded in the issue. macOS (m3): 2026-11-08, the grok
 /// ACP cell and the cursor ACP consent cell made no non-loopback connection
 /// and read no developer agent directory under a Seatbelt profile that denied
 /// both. 2026-11-17 (SRS-AREQ4): the goose and codex ACP cells, with the
 /// fail-closed connect redirect on, redirected every connect they made to the
 /// capture (none refused, none outside it) and the socket watcher saw no
-/// non-loopback socket on their process trees. Nothing has been shown on Linux, where
-/// the capture redirect works differently (`LD_PRELOAD` connect redirect, and
-/// proxy variables for the static grok), so every cell skips there until it is.
+/// non-loopback socket on their process trees.
+///
+/// Linux (`nixos-ci-bare-001`, 2026-11-18): the cursor, goose, codex and
+/// claude ACP cells passed inside a network namespace with only loopback and
+/// with the developer's agent directories hidden, with every connect in the
+/// capture shims' logs redirected to the capture (none refused, none
+/// uncovered; cursor's `npx` language-server fetch, refused at first, is now
+/// kept offline by its npm settings) and a clean socket watcher, and again
+/// without that namespace. grok stays off on Linux: it is a static
+/// executable outside both shims, reaching the capture only through proxy
+/// variables, so nothing would refuse a connect it made around them. qwen
+/// stays off: its connects meet the bar, but inside that namespace its marker
+/// cell's routed command finds the remote command-exec socket refused (it
+/// passes outside it), see
+/// `issues/2026-11-18-qwens-routed-marker-command-finds-the-remote-command-exec-socket-refused-inside-a-network-namespace.org`.
+/// Every cell checks the shims' logs itself (`ConnectLogPaths`).
+///
 /// Extend this list only with the same kind of evidence, recorded in the issue.
 fn real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(
-            (agent, launch),
-            (AgentType::Grok, RealAgentLaunch::Acp)
-                | (AgentType::CursorCli, RealAgentLaunch::Acp)
-                | (AgentType::Goose, RealAgentLaunch::Acp)
-                | (AgentType::Codex, RealAgentLaunch::Acp)
-        )
+    match (agent, launch) {
+        (AgentType::CursorCli | AgentType::Goose | AgentType::Codex, RealAgentLaunch::Acp) => {
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        }
+        (AgentType::ClaudeCode, RealAgentLaunch::Acp) => cfg!(target_os = "linux"),
+        (AgentType::Grok, RealAgentLaunch::Acp) => cfg!(target_os = "macos"),
+        _ => false,
+    }
 }
 
 /// Gate a real-agent cell: `true` (after recording a tracked skip for the
@@ -2429,12 +2443,15 @@ fn hermetic_agent_home_env_points_every_home_under_the_root() {
 fn only_launches_shown_hermetic_run_real_agents() {
     for agent in AgentType::real_agents() {
         for launch in [RealAgentLaunch::Acp, RealAgentLaunch::NativeTui] {
-            let expected = cfg!(target_os = "macos")
-                && launch == RealAgentLaunch::Acp
-                && matches!(
-                    agent,
-                    AgentType::Grok | AgentType::CursorCli | AgentType::Goose | AgentType::Codex
-                );
+            let expected = launch == RealAgentLaunch::Acp
+                && match agent {
+                    AgentType::CursorCli | AgentType::Goose | AgentType::Codex => {
+                        cfg!(any(target_os = "macos", target_os = "linux"))
+                    }
+                    AgentType::ClaudeCode => cfg!(target_os = "linux"),
+                    AgentType::Grok => cfg!(target_os = "macos"),
+                    _ => false,
+                };
             assert_eq!(
                 real_agent_launch_is_hermetic(agent, launch),
                 expected,
