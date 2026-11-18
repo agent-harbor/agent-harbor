@@ -317,7 +317,11 @@ export function createHomePageVM(
       setSendToModel(options.sendToModel ?? '');
     },
 
-    openFullScreen: () => services.navigate(DASHBOARD_PATH),
+    /** The dashboard, told where to return to (WHOME-AREQ3). */
+    openFullScreen: () => {
+      const id = params.conversationId();
+      services.navigate(DASHBOARD_PATH, { fullScreenFrom: id ? conversationPath(id) : HOME_PATH });
+    },
     newConversation: () => services.navigate(HOME_PATH),
     openConversation: (id: string) => services.navigate(conversationPath(id)),
     openSession: (id: string) => services.navigate(`/tasks/${encodeURIComponent(id)}`),

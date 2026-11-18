@@ -48,6 +48,21 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByTestId('home-tree')).toBeVisible();
   });
 
+  test('Escape or the exit button leaves the full-screen dashboard for the page it came from', async ({
+    page,
+  }) => {
+    await page.goto(HOME);
+    await page.getByTestId('home-sidebar-fullscreen').click();
+    await expect(page).toHaveURL(/\/dashboard$/);
+    await page.keyboard.press('Escape');
+    await expect(page).toHaveURL(new RegExp(`${HOME}$`));
+    await page.getByTestId('home-sidebar-fullscreen').click();
+    await page.getByTestId('fullscreen-exit').click();
+    await expect(page.getByTestId('home-tree')).toBeVisible();
+    await page.goto('/');
+    await expect(page.getByTestId('fullscreen-exit')).toHaveCount(0);
+  });
+
   test('the first message starts a Manager conversation and opens it', async ({ page }) => {
     await page.goto(HOME);
     await page.getByTestId('instructions-input').fill('Plan the home page demo');

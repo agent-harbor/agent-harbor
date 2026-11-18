@@ -7,7 +7,16 @@
  * and delivery settings.
  */
 
-import { Show, For, createMemo, createResource, createSignal } from 'solid-js';
+import {
+  Show,
+  For,
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+} from 'solid-js';
 
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
@@ -411,6 +420,22 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     void unsubscribe;
   }
 
+  // A modal dialog: Escape closes it without applying. Listened for on the
+  // document (focus may be on the page behind), in the bubble phase so a
+  // picker opened inside it handles its own Escape first, and consumed so a
+  // page-level handler does not act on the same press.
+  const titleId = createUniqueId();
+  createEffect(() => {
+    if (!props.isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      props.onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+
   const handleApply = () => {
     // Fold the per-task Extras toggle state into the structured `extras` request
     // carried on the task-create request (EX13).
@@ -437,11 +462,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       >
         <div
           class="w-full max-w-2xl rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
           <div class="flex items-center justify-between border-b border-bdr px-6 py-4">
-            <h2 class="text-lg font-bold text-heading">
+            <h2 id={titleId} class="text-lg font-bold text-heading">
               {props.title ?? 'Advanced Launch Options'}
             </h2>
             <button
