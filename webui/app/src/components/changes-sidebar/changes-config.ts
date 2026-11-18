@@ -28,11 +28,12 @@ export const CHANGES_POLL_MS = 5000;
 export const SESSION_CHANGES_PATH = '/api/v1/sessions/{id}/changes';
 
 /**
- * Until `ux-ledger`'s REST routes land the sidebar runs on the in-memory mock.
- * `?mock=0` in the page URL forces the real client; `?mock=1` forces the mock.
- * Flip this to `false` when the routes are on `agents`.
+ * The ledger's REST routes (`/api/v1/areqs`) and the scope routes
+ * (`/api/v1/manager/changes`, `/api/v1/sessions/{id}/changes`) are on `agents`, so the
+ * sidebar reads real data by default. `?mock=1` in the page URL switches to the in-memory
+ * mock (scripted demos, Playwright); `?mock=0` forces the real client.
  */
-export const USE_MOCK_CHANGES_API_BY_DEFAULT = true;
+export const USE_MOCK_CHANGES_API_BY_DEFAULT = false;
 
 /** Which panel the task-details page's right sidebar opens on. */
 export const TASK_PAGE_DEFAULT_RIGHT_PANEL: 'files' | 'changes' = 'files';

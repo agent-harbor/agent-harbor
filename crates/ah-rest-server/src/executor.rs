@@ -1735,6 +1735,10 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
         AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
+        // `cursor-agent` reads `CURSOR_API_KEY` (specs/3rd-Party-Agents/Cursor-CLI.md
+        // "API key authentication"), the credential its recovery registry
+        // entry declares; `ah cursor-cli` passes it on in the environment.
+        AgentSoftware::CursorCli => &[llm_credentials::CURSOR_API_KEY_ROLE],
         // Keep the historical generic OpenAI fallback for agent families
         // without a dedicated REST-provider contract. The endpoint mapping is
         // likewise generic in `configure_llm_provider_env_vars` below.
@@ -1791,10 +1795,19 @@ fn rest_provider_credential_transport(
         // Muse reads `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`,
         // released by `configure_llm_provider_env_vars`) and `ah muse` applies
         // the same precedence to it before spawning `muse` (Muse campaign M4).
-        | AgentSoftware::Muse => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::CursorCli
-        | AgentSoftware::Cursor
-        | AgentSoftware::AntiGravity
+        | AgentSoftware::Muse
+        // Supported recovery entries (M2 P9b, Agent-Session-Supervision D2:
+        // no credential in a launch argv, where any local user can read it).
+        // Cursor CLI reads `CURSOR_API_KEY`, as its registry entry declares;
+        // `ah cursor-cli` leaves an exported key in place of its custom-endpoint
+        // placeholder and passes it to `cursor-agent` in the environment
+        // (`AgentStartArgs::exported_credential_reaches_custom_endpoint`).
+        | AgentSoftware::CursorCli
+        // `agy` has no API-key surface at all: it authenticates with its own
+        // stored login (specs/3rd-Party-Agents/AntiGravity.md), and its
+        // launcher never read the `--llm-api-key` it was handed.
+        | AgentSoftware::AntiGravity => RestProviderCredentialTransport::EnvironmentComplete,
+        AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
@@ -2047,9 +2060,10 @@ fn configure_llm_provider_env_vars_with(
 /// credential) is refused, as is one whose configured key is not in hand
 /// (read back after a restart; the caller fills it from the session's vault
 /// first). An agent whose provider contract needs the command line
-/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
-/// VM session launch carries environment variables to the agent, not
-/// arguments. Each error names what cannot be carried, so the caller can
+/// (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI) is
+/// refused too: a cloud VM session launch carries environment variables to
+/// the agent, not arguments. So is `agy`, which reads no provider endpoint or
+/// key at all. Each error names what cannot be carried, so the caller can
 /// refuse the launch before anything is booted.
 pub fn cloud_guest_llm_provider_env(
     agent_software: &AgentSoftware,
@@ -2077,10 +2091,21 @@ pub fn cloud_guest_llm_provider_env(
              (`--llm-api-key`), which a cloud VM session launch does not carry"
         );
     }
-    if *agent_software == AgentSoftware::Muse {
+    // Muse and Cursor CLI read no endpoint variable: the launcher's `--llm-api`
+    // becomes their `--base-url` / `--endpoint`.
+    if matches!(
+        agent_software,
+        AgentSoftware::Muse | AgentSoftware::CursorCli
+    ) {
         anyhow::bail!(
             "agent `{agent}` takes its LLM provider endpoint only on the command line \
              (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::AntiGravity {
+        anyhow::bail!(
+            "agent `{agent}` reads no LLM provider endpoint or key; it authenticates with its \
+             own stored login, so a cloud VM session launch cannot pin it to the session's provider"
         );
     }
     let mut env_vars = Vec::new();

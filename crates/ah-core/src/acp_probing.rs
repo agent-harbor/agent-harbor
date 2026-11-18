@@ -135,13 +135,17 @@ async fn probe_agent_models_inner(
     const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 
     let mut child = Command::new(&cmd.binary);
+    // Run by a server (the access point's model discovery at start-up), the
+    // probed agent is the server's child: it gets none of the server's secrets
+    // (`crate::server_secrets`) and inherits the rest. (It used to copy the
+    // whole environment explicitly, which no scrub could then remove from.)
+    crate::server_secrets::scrub_tokio(&mut child);
     child
         .args(&cmd.args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .envs(std::env::vars());
+        .kill_on_drop(true);
 
     let mut child = match child.spawn() {
         Ok(c) => c,
@@ -321,6 +325,47 @@ async fn shutdown_probe_child(child: &mut tokio::process::Child) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The access point's model probe starts each ACP agent as a real child:
+    /// an agent that reports its environment and exits gets none of the
+    /// server's secrets planted here, and a name that is not one.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_probed_agent_inherits_no_server_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("env.txt");
+        let agent = dir.path().join("reporting-acp-agent");
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\nenv > '{}'\nexit 0\n", report.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let command = AcpLaunchCommand {
+            binary: agent.clone(),
+            args: Vec::new(),
+        };
+        let _ = probe_agent_models_inner(&command, "probe").await;
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        let seen = std::fs::read_to_string(&report).expect("the agent ran and reported");
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

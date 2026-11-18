@@ -2051,6 +2051,21 @@ impl RestClient {
         self.get("/api/v1/extensions?category=department-preset").await
     }
 
+    /// The state of each credential an Extension declares in the server's
+    /// device vault (`GET /api/v1/extensions/{name}/credential-status`):
+    /// sealed, missing, ambiguous or unknown, with the OAuth expiry and the
+    /// intersected egress hosts. Never carries a secret or token.
+    pub async fn extension_credential_status(
+        &self,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExtensionCredentialStatusResponse> {
+        self.get(&format!(
+            "/api/v1/extensions/{}/credential-status",
+            encode_path_segment(name)
+        ))
+        .await
+    }
+
     /// Hold a write-gated connector tool call as an approval proposal
     /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
     pub async fn create_proposal(
@@ -3115,6 +3130,44 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// The named starting-point definitions of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/starting-points`).
+    pub async fn list_named_starting_points(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points"
+        ))
+        .await
+    }
+
+    /// One named starting-point definition of workspace `workspace_id`.
+    pub async fn get_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
+        ))
+        .await
+    }
+
+    /// Resolve a named starting point of workspace `workspace_id` to its
+    /// descriptor (`GET .../starting-points/{name}/resolution`). Pure: the
+    /// server plans from a recorded snapshot and never fetches.
+    pub async fn resolve_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
+        ))
+        .await
     }
 
     /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`

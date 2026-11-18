@@ -1097,6 +1097,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "ah-auth"
 version = "0.0.1"
 dependencies = [
@@ -1246,6 +1262,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
@@ -1392,6 +1409,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1451,6 +1469,7 @@ dependencies = [
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-native-root",
  "ah-notification-routing",
  "ah-org-context",
@@ -1494,6 +1513,7 @@ dependencies = [
  "ah-static-inject",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -2666,6 +2686,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-execution-profiles",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
@@ -3334,6 +3355,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-named-starting-points"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-process-output",
+ "ah-project-materializer",
+ "hex",
+ "jsonschema 0.29.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-native-root"
 version = "0.6.17"
 dependencies = [
@@ -3995,6 +4032,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",
@@ -4035,6 +4073,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-migrate",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-org-context",
  "ah-otel",
@@ -4806,6 +4845,7 @@ dependencies = [
  "ah-server",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",

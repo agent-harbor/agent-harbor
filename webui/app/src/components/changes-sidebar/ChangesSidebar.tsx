@@ -478,7 +478,8 @@ function ProposedAreqCard(props: {
         <div class="min-w-0 flex-1">
           <div class="truncate text-xs font-medium text-heading">{props.areq.title}</div>
           <div class="truncate font-mono text-[11px] text-muted">
-            {props.areq.repo} · {props.areq.specPath}
+            {props.areq.repo}
+            {props.areq.specPath ? ` · ${props.areq.specPath}` : ''}
           </div>
         </div>
         <Show when={props.areq.conversationId}>

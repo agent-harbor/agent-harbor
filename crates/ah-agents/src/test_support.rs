@@ -4,6 +4,10 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 
+/// Seatbelt confinement of the real `muse` in tests (macOS): Muse keeps a
+/// store under the password-database home that a synthetic `HOME` does not move.
+pub mod muse_seatbelt;
+
 /// RAII guard for temporarily setting an environment variable.
 /// On drop, restores the previous value (or removes the var if it didn't exist).
 pub struct EnvVarGuard {

@@ -209,6 +209,10 @@ fn conformance_fixture(ws: &Workspace, work: &Path) -> ConformanceFixture {
             .collect(),
         watched_roots: vec![ws.fixture.base.clone()],
         work_dir: work.to_path_buf(),
+        // A directory of `app` (`src/`, committed above), so that the
+        // path-prefix check does not depend on what a broken `materialize`
+        // published.
+        path_prefix: Some(("app".to_string(), "src".to_string())),
     }
 }
 
@@ -337,7 +341,7 @@ async fn e2e_wa2_materializer_conformance_git_adapter() {
     };
     let (code, stdout) = run_runner("adapter", &git_adapter().argv);
     assert_eq!(code, Some(0), "the runner fails the adapter:\n{stdout}");
-    assert!(stdout.contains("all 12 checks passed"), "{stdout}");
+    assert!(stdout.contains("all 13 checks passed"), "{stdout}");
     let broken = fixture_materializer(&["--fault", "write-during-plan"]).argv;
     let (code, stdout) = run_runner("broken", &broken);
     assert_eq!(
