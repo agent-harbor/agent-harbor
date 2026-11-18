@@ -80,47 +80,17 @@ describe('Task details live wiring', () => {
 
     expect(source, `log: ${logPath}`).toContain('import { useModifiedFiles }');
     expect(source, `log: ${logPath}`).toContain('buildStandaloneSessionDagFromSessionList');
-    expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointSummary',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-summary-vm',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointMaintenanceStatus',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-maintenance-vm',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointImageGcStatus',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-image-gc-vm',
-    );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      'services.api.getStartingPointBranchMaintenanceStatus()',
-    );
-    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
-    expect(source, `log: ${logPath}`).toContain('catch {\n      return null;\n    }');
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointMaintenanceStatus = createMemo(() =>',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointImageGcStatus = createMemo(() =>',
-    );
-    expect(source, `log: ${logPath}`).toContain('session: task(),');
-    expect(source, `log: ${logPath}`).toContain(
-      '<StartingPointSummary summary={startingPointSummary()}',
-    );
-    expect(source, `log: ${logPath}`).toContain('<StartingPointMaintenanceStatus');
-    expect(source, `log: ${logPath}`).toContain('<StartingPointImageGcStatus');
+    // The starting-point chips left the status bar (operator, 2026-11-18:
+    // "technical information that's not that relevant"); the page draws none
+    // and no longer fetches the branch-maintenance and image-GC statuses.
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus');
+    expect(source, `log: ${logPath}`).not.toContain('getStartingPointBranchMaintenanceStatus');
+    expect(source, `log: ${logPath}`).not.toContain('getStartingPointImageGcStatus');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
     expect(source, `log: ${logPath}`).toContain(
@@ -164,8 +134,9 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain(
       'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())',
     );
-    expect(source, `log: ${logPath}`).toContain('emptyMessage={modifiedFilesEmptyState().message}');
-    expect(source, `log: ${logPath}`).toContain('emptyTone={modifiedFilesEmptyState().tone}');
+    // The Files view's ChangedFilesPanel says why the list is empty (an error stays an error).
+    expect(source, `log: ${logPath}`).toContain('modifiedFilesEmptyState().message');
+    expect(source, `log: ${logPath}`).toContain('modifiedFilesEmptyState().tone');
   });
 
   it('constrains the live session selector so long VM ids cannot overlap breadcrumbs', () => {
@@ -178,17 +149,14 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `has_selector=${source.includes('data-testid="task-details-session-selector"')}`,
-        `uses_mobile_flex=${source.includes('min-w-0 flex-1 truncate rounded border border-bdr')}`,
-        `uses_desktop_fixed_width=${source.includes('sm:w-56 sm:flex-none')}`,
+        `uses_bounded_width=${source.includes('h-5 max-w-56 truncate rounded border border-bdr')}`,
         `uses_growing_selector=${source.includes('flex-[1_1_14rem]')}`,
       ].join('\n'),
     );
 
+    // The selector lives in the page status bar, away from the breadcrumb, at a bounded width.
     expect(source, `log: ${logPath}`).toContain('data-testid="task-details-session-selector"');
-    expect(source, `log: ${logPath}`).toContain(
-      'min-w-0 flex-1 truncate rounded border border-bdr',
-    );
-    expect(source, `log: ${logPath}`).toContain('sm:w-56 sm:flex-none');
+    expect(source, `log: ${logPath}`).toContain('h-5 max-w-56 truncate rounded border border-bdr');
     expect(source, `log: ${logPath}`).not.toContain('flex-[1_1_14rem]');
   });
 
@@ -225,13 +193,13 @@ describe('Task details live wiring', () => {
       'task-details-mobile-activity-priority',
       [
         `route=${routePath}`,
-        `strip_secondary=${source.includes('class="hidden px-0 sm:block"')}`,
+        `strip_secondary=${source.includes('class="hidden px-3 sm:block"')}`,
         `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain('class="hidden px-0 sm:block"');
+    expect(source, `log: ${logPath}`).toContain('class="hidden px-3 sm:block"');
     expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });

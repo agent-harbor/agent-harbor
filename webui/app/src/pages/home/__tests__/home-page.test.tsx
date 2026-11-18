@@ -80,7 +80,10 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
     expect(groups.slice(0, 2)).toEqual(['conversations', 'initiatives']);
     await waitFor(() =>
-      expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
+      expect(
+        tree.querySelectorAll('[data-node="initiative"] [data-testid="initiative-progress-dot"]')
+          .length,
+      ).toBe(2),
     );
   });
 
@@ -109,21 +112,48 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     setup({ api: { listInitiatives: async () => many } });
     const tree = await screen.findByTestId('home-tree');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
-    expect(tree.querySelector('[data-testid="campaign-progress"]')?.textContent).not.toContain(
-      'Plan 0',
-    );
+    // A lone plan is one row: its title once, its progress as the row's pie dot.
+    const first = tree.querySelector('[data-node="initiative"]')!;
+    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
     fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
     expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
   });
 
-  it("renders sessions with the task page's TaskListItem and campaigns with its MilestoneProgressBar", async () => {
+  it("renders sessions with the task page's TaskListItem", async () => {
     setup();
     const tree = await screen.findByTestId('home-tree');
     await waitFor(() =>
       expect(tree.querySelector('[data-testid="task-list-item-sess-typeahead"]')).toBeTruthy(),
     );
-    const bar = tree.querySelector('[data-testid="campaign-progress"] .milestone-progress-bar');
-    expect(bar?.textContent).toContain('9/19 milestones');
+  });
+
+  it('draws progress as a pie in the status dot, with no fill or bar', async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    const pct = (e: Element) => Math.round(Number(e.getAttribute('data-fraction')) * 100);
+    const dot = await waitFor(() => {
+      const d = tree.querySelector(
+        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
+      );
+      if (!d) throw new Error('no dot yet');
+      return d;
+    });
+    // Manager UX: 9/19 + 12/16 = 21/35 milestones.
+    expect(pct(dot)).toBe(60);
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
+    expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
+    expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
+    fireEvent.click(
+      tree.querySelector(
+        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="tree-toggle"]',
+      )!,
+    );
+    const campaignDots = [
+      ...tree.querySelectorAll('[data-node="campaign"] [data-testid="campaign-progress-dot"]'),
+    ];
+    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
   });
 
   it('expands an initiative down to its campaigns and sessions', async () => {
@@ -139,10 +169,29 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
   });
 
-  it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
-    const { navigate } = setup();
-    fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
+  it('widens the tree to the full width from its full-screen button, and back (WHOME-AREQ3)', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(screen.getByTestId('home-sidebar-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('widens the changes sidebar from its header button', async () => {
+    setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+  });
+
+  it('has resize handles between the columns', async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-left-resize-handle')).toBeTruthy();
+    expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {

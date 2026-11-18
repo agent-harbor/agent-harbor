@@ -104,6 +104,10 @@ export interface ShareControlProps {
   branchShare?: BranchShareTarget;
   /** Clipboard seam (defaults to `navigator.clipboard.writeText`). */
   writeClipboard?: (text: string) => Promise<void>;
+  /** Draw the trigger as a 28 px icon button (the page top bar); the label goes to its tooltip. */
+  compact?: boolean;
+  /** With `compact`: 24 px, as the breadcrumb's small icons (the copy-branch button). */
+  small?: boolean;
 }
 
 // =============================================================================
@@ -455,18 +459,27 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
       <button
         type="button"
         onClick={toggleMenu}
-        class={`flex flex-shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors ${
-          hasActiveShare()
-            ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/15'
-            : 'border-bdr bg-surface-hover text-secondary hover:text-heading hover:bg-surface-card'
-        }`}
+        class={
+          props.compact
+            ? `relative inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
+                hasActiveShare() || menuOpen()
+                  ? 'bg-brand/10 text-brand hover:bg-brand/15'
+                  : 'text-secondary hover:bg-surface-hover hover:text-heading'
+              }`
+            : `flex flex-shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                hasActiveShare()
+                  ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/15'
+                  : 'border-bdr bg-surface-hover text-secondary hover:text-heading hover:bg-surface-card'
+              }`
+        }
+        aria-label={props.compact ? 'Share this session' : undefined}
         aria-haspopup="dialog"
         aria-expanded={menuOpen() ? 'true' : 'false'}
         title="Share this session"
         data-testid="share-button"
       >
         <svg
-          class="h-3.5 w-3.5"
+          class={props.compact && !props.small ? 'h-4 w-4' : 'h-3.5 w-3.5'}
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -479,10 +492,12 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"
           />
         </svg>
-        <span>Share</span>
+        <Show when={!props.compact}>
+          <span>Share</span>
+        </Show>
         <Show when={hasActiveShare()}>
           <span
-            class="ml-0.5 inline-flex min-w-[1.1rem] items-center justify-center rounded-full bg-cyan-400/30 px-1 text-[9px] font-semibold text-cyan-100"
+            class={`${props.compact ? 'absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 text-[8px]' : 'ml-0.5 min-w-[1.1rem] text-[9px]'} inline-flex items-center justify-center rounded-full bg-cyan-400/30 px-1 font-semibold text-cyan-100`}
             data-testid="share-badge"
             aria-label={`${activeViewerCount()} active viewers`}
           >
@@ -493,7 +508,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
       <Show when={menuOpen()}>
         <div
-          class="absolute right-0 top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40"
+          // The breadcrumb's small trigger sits mid-bar: on a phone the menu spans
+          // the viewport under the bar instead of running off its right edge.
+          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40`}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"

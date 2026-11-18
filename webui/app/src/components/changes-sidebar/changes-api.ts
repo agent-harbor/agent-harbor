@@ -176,6 +176,28 @@ export interface ChangesApi {
   managerChanges(conversationId?: string): Promise<BranchChanges[]>;
   sessionChanges(sessionId: string): Promise<BranchChanges>;
   needsYou(scope: ChangesScope): Promise<NeedsYouItem[]>;
+  /**
+   * Sends an operator turn to the Manager (a range comment on an AREQ or a diff):
+   * `POST /api/v1/manager/conversations/{id}/turns {text}` into the conversation the
+   * AREQ came from, or `POST /api/v1/manager/conversations {message}` to start one
+   * when there is none. Optional so a wrapper client that predates it still types;
+   * the sidebar then uses the REST route directly (`sendToManagerOverHttp`).
+   */
+  sendToManager?(input: ManagerCommentInput): Promise<ManagerCommentResult>;
+}
+
+export interface ManagerCommentInput {
+  /** The conversation to post into; absent or `null` starts a new conversation. */
+  conversationId?: string | null;
+  /** The operator turn, Markdown (`managerCommentText`). */
+  text: string;
+}
+
+export interface ManagerCommentResult {
+  /** The conversation the turn landed in (the new one, when one was started). */
+  conversationId: string;
+  /** The posted turn's `seq`, when the server answered with it. */
+  seq?: number;
 }
 
 export function emptyReviewRecord(): ReviewRecord {
@@ -200,6 +222,28 @@ export class ChangesApiError extends Error {
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+/** The two Manager-conversation routes a range comment uses (ux-ledger API v1.1 §2). */
+export async function sendToManagerOverHttp(
+  input: ManagerCommentInput,
+  call: <T>(method: string, path: string, body?: unknown) => Promise<T>,
+): Promise<ManagerCommentResult> {
+  if (input.conversationId) {
+    const turn = await call<{ seq?: number }>(
+      'POST',
+      `/api/v1/manager/conversations/${encodeURIComponent(input.conversationId)}/turns`,
+      { text: input.text },
+    );
+    return {
+      conversationId: input.conversationId,
+      ...(typeof turn?.seq === 'number' ? { seq: turn.seq } : {}),
+    };
+  }
+  const conversation = await call<{ id: string }>('POST', '/api/v1/manager/conversations', {
+    message: input.text,
+  });
+  return { conversationId: conversation.id };
+}
 
 /** The real client: plain `fetch` against the REST server. */
 export function createHttpChangesApi(options?: {
@@ -261,5 +305,6 @@ export function createHttpChangesApi(options?: {
           )}`,
         )
       ).items,
+    sendToManager: input => sendToManagerOverHttp(input, call),
   };
 }
