@@ -290,16 +290,20 @@ session's estimate stays unknown.
 
 ✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
 and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
-`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`;
+`the_daemon_client_route_spawns_daemon_serve_not_a_bare_ah` in
+`crates/ah-tui/src/acp_client.rs` for the ACP client's forwarders, which
+until 2026-11-18 spawned a bare `ah`: the interactive dashboard).
 
 Decision of the operator, 2026-11-17, settling the two argv this spec and
 [CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
 the spawn: CLI/server.md, the later decision, is followed. Every on-demand
 spawner of the per-user daemon — an `ah` command that finds no daemon
 (`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
---execution server`), the recorder, the background service, the daemon port
-helper, the footprint measurement — runs the hidden
-`ah daemon serve --daemon-child`, never `ah server start
+--execution server`), the recorder, the ACP client's session-event and
+command-trace forwarders (which take the recorder's discovery), the
+background service, the daemon port helper, the footprint measurement — runs
+the hidden `ah daemon serve --daemon-child`, never `ah server start
 --no-access-point-loop`. The deprecation banner of `ah daemon serve` is
 addressed to a person who runs it; a spawn writes none, to its stderr or to
 the daemon's log. The spawner marks itself with `--daemon-child`
