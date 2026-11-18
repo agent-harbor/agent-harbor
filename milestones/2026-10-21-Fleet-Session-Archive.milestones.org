@@ -6974,16 +6974,15 @@ phase's questions:
 - *The database lift between commercial deployments* belongs to the
   platform repo's =specs/Platform-On-Prem-Migration.md=;
   Tenant-Data-Moves.md covers only moves between OSS and commercial
-  deployments and points to it. That spec does not yet specify a lift (read
-  at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
-  is an amendment made in the platform repo.
+  deployments and points to it.
 - *Exports to OSS wait for per-tenant databases too* (operator decision,
   2026-11-17, relayed by the fleet manager): no export path is built from
   today's shared tables, so a commercial tenant's data moves to OSS only
   from its own database (Tenant-Data-Moves.md).
 - *The lift amendment* is drafted in the platform repo's
-  =specs/Platform-On-Prem-Migration.md= (operator instruction, 2026-11-17),
-  as a draft awaiting approval.
+  =specs/Platform-On-Prem-Migration.md= § "Tenant database lift" (operator
+  instruction, 2026-11-17; drafted 2026-11-18 at platform =7ca1f49e=), as a
+  draft awaiting approval, with CPO.M8 widened to every tenant.
 
 *Manager decisions (2026-11-17, fsa-mgr; reversible)*:
 - *Membership re-check: yes.* The member transaction
