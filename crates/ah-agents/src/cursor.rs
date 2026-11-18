@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
+/// The `ah foreign-helper` operation that reads `cursorAuth/*` from a Cursor
+/// state database ([`CursorAgent::extract_all_cursor_auth_data`]).
+pub const CURSOR_AUTH_READ_OPERATION: &str = "cursor-auth-read";
+
+/// The `ah foreign-helper` operation that writes `cursorAuth/*` into a copied
+/// Cursor state database.
+pub const CURSOR_AUTH_WRITE_OPERATION: &str = "cursor-auth-write";
+
 /// Cursor CLI agent executor
 pub struct CursorAgent {
     binary_path: String,
@@ -1288,8 +1296,24 @@ impl CursorAgent {
         }
     }
 
-    /// Extract all cursorAuth data from a Cursor database
+    /// Extract all cursorAuth data from a Cursor database.
+    ///
+    /// Cursor's state database is a foreign file, so in a process that must
+    /// not parse one (the daemon, SDS3) the read runs in a helper process
+    /// ([`CURSOR_AUTH_READ_OPERATION`], `ah_foreign_helper`).
     pub fn extract_all_cursor_auth_data(
+        db_path: &Path,
+    ) -> AgentResult<std::collections::HashMap<String, String>> {
+        ah_foreign_helper::run_or_inline(
+            CURSOR_AUTH_READ_OPERATION,
+            db_path.to_path_buf(),
+            |db_path| Self::extract_all_cursor_auth_data_in_process(&db_path),
+        )
+    }
+
+    /// [`Self::extract_all_cursor_auth_data`] in this process: what the helper
+    /// runs.
+    pub fn extract_all_cursor_auth_data_in_process(
         db_path: &Path,
     ) -> AgentResult<std::collections::HashMap<String, String>> {
         // Cursor's state database is a foreign file: open it read-only with
@@ -1338,8 +1362,26 @@ impl CursorAgent {
         Ok(cursor_auth_data)
     }
 
-    /// Populate a database with cursorAuth credentials
+    /// Populate a database with cursorAuth credentials.
+    ///
+    /// The target is a foreign file, so in a process that must not parse one
+    /// the write runs in a helper process ([`CURSOR_AUTH_WRITE_OPERATION`]).
     fn populate_database_with_credentials(
+        db_path: &Path,
+        credentials: &std::collections::HashMap<String, String>,
+    ) -> AgentResult<()> {
+        ah_foreign_helper::run_or_inline(
+            CURSOR_AUTH_WRITE_OPERATION,
+            (db_path.to_path_buf(), credentials.clone()),
+            |(db_path, credentials)| {
+                Self::populate_database_with_credentials_in_process(&db_path, &credentials)
+            },
+        )
+    }
+
+    /// [`Self::populate_database_with_credentials`] in this process: what the
+    /// helper runs.
+    pub fn populate_database_with_credentials_in_process(
         db_path: &Path,
         credentials: &std::collections::HashMap<String, String>,
     ) -> AgentResult<()> {
@@ -1999,6 +2041,50 @@ mod tests {
         let xdg_cli_config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(xdg_cli_config_path).unwrap()).unwrap();
         assert_eq!(xdg_cli_config["network"]["useHttp1ForAgent"], true);
+    }
+
+    /// Agent Session Supervision M2 P9b: a REST launch hands Cursor CLI its
+    /// provider key as `CURSOR_API_KEY` and its endpoint as `--llm-api`
+    /// (`config.api_server`), with no key in the launch config. The key then
+    /// reaches `cursor-agent` in its environment and on no command line,
+    /// while the endpoint flags still point it at the provider.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_session_supervision_cursor_exported_key_stays_out_of_argv() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        const KEY: &str = "sk-canary-cursor-exported-key-6d1e";
+        let temp_dir = TempDir::new().expect("temp dir");
+        let endpoint = "http://127.0.0.1:18081";
+        let _api_guard = EnvVarGuard::set("CURSOR_API_KEY", KEY);
+        let _auth_guard = EnvVarGuard::remove("CURSOR_AUTH_TOKEN");
+        let _endpoint_guard = EnvVarGuard::remove("CURSOR_API_ENDPOINT");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .api_server(endpoint.to_string())
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        assert!(
+            !args.iter().any(|arg| arg.contains(KEY)),
+            "the key must not be in argv: {args:?}"
+        );
+        for flag in ["--api-key", "--auth-token"] {
+            assert!(!args.iter().any(|arg| arg == flag), "{flag} in {args:?}");
+        }
+        assert!(args.windows(2).any(|pair| pair[0] == "--endpoint" && pair[1] == endpoint));
+        let key_env = cmd
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == "CURSOR_API_KEY")
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()));
+        assert_eq!(key_env.as_deref(), Some(KEY));
     }
 
     /// Verifies host-home launches can force Cursor file credentials without

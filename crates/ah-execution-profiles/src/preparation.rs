@@ -437,6 +437,7 @@ mod tests {
             build_inputs: Vec::new(),
             required_credentials: Vec::new(),
             required_capabilities: Vec::new(),
+            path_selection: None,
         };
         let grants = release.grants_for_plan(&plan);
         assert_eq!(grants.len(), 1, "{grants:?}");
@@ -570,6 +571,7 @@ mod tests {
             build_inputs: Vec::new(),
             required_credentials: Vec::new(),
             required_capabilities: Vec::new(),
+            path_selection: None,
         };
         check_plan_matches(closure, &plan(vec![repository("secret", PIN)])).expect("the closure");
         for (case, repositories) in [

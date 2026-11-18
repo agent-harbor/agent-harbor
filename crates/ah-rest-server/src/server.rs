@@ -1688,6 +1688,13 @@ impl Server {
             .route("/branches", get(handlers::branches::list_branches))
             .route("/branches", post(handlers::branches::create_branch))
             .route("/branches/:id/diff", get(handlers::branches::diff_branch))
+            // Changes sidebar scopes (RS-AREQ10, RS-AREQ12, RS-AREQ14)
+            .route("/manager/changes", get(handlers::changes::manager_changes))
+            .route(
+                "/sessions/:id/changes",
+                get(handlers::changes::session_changes),
+            )
+            .route("/changes/needs-you", get(handlers::changes::needs_you))
             .route(
                 "/branches/:id/files/*path",
                 get(handlers::branches::read_branch_file)
@@ -2466,6 +2473,8 @@ impl Server {
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
             )
+            // Named starting-point definitions (NSP1): team-scoped reads
+            .merge(named_starting_point_routes())
             .route(
                 "/workspaces/:id/org-chart",
                 get(handlers::workspaces::get_workspace_org_chart),
@@ -4677,6 +4686,30 @@ fn start_imap_inbound_source(
     )
     .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The named starting-point read routes, relative to `/api/v1`
+/// (`specs/Named-Starting-Points.md` § "Command line and REST"). Built here,
+/// not in `build_app`'s route chain, like [`budget_approval_routes`]: chained
+/// inline, they pushed a server test that starts a server from its body
+/// (`feedback_channel_symmetry`'s
+/// `test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice`) past a
+/// 2 MiB debug test-thread stack.
+#[inline(never)]
+fn named_starting_point_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/workspaces/:id/starting-points",
+            get(handlers::named_starting_points::list_named_starting_points),
+        )
+        .route(
+            "/workspaces/:id/starting-points/:name",
+            get(handlers::named_starting_points::get_named_starting_point),
+        )
+        .route(
+            "/workspaces/:id/starting-points/:name/resolution",
+            get(handlers::named_starting_points::resolve_named_starting_point),
+        )
 }
 
 /// The routes a person's terminal command registers its handoff view

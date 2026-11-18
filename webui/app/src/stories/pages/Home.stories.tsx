@@ -4,16 +4,24 @@
  *
  * The home page (specs/WebUI-PRD.md § Home: the Conversation Page) over the
  * home fixture: the very View and ViewModel the `/home` and `/c/:id` routes
- * render (WTA-AREQ3/4), with navigation kept inside the story.
+ * render (WTA-AREQ3/4), with navigation kept inside the story. One story per
+ * state the operator reviews: a new and an open conversation, loading,
+ * empty, a server error, a missing conversation, the mock banner, the
+ * deployment note, a real workspace's number of initiatives, and the changes
+ * sidebar mounted.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import { AppFrame } from '../../components/layout/AppFrame';
+import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
+import { resolveChangesApi } from '../../components/changes-sidebar/changes-client';
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
+import type { HomeApi, HomeServices } from '../../pages/home/services';
+import type { Initiative } from '../../pages/home/types';
 import { StorybookProviders } from '../MockProviders';
 
 const meta = {
@@ -25,9 +33,17 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+interface PageOptions {
+  conversationId?: string;
+  api?: Partial<HomeApi>;
+  mocked?: string[];
+  notice?: string;
+  changesSidebar?: HomeServices['changesSidebar'];
+}
+
 /** The page over the fixture; following a conversation link stays in the story. */
-function page(initialConversation?: string) {
-  const [conversationId, setConversationId] = createSignal(initialConversation);
+function page(opts: PageOptions = {}) {
+  const [conversationId, setConversationId] = createSignal(opts.conversationId);
   const navigate = (path: string) => {
     const match = /^\/c\/(.+)$/.exec(path);
     if (match) setConversationId(decodeURIComponent(match[1]!));
@@ -35,11 +51,13 @@ function page(initialConversation?: string) {
   };
   const vm = createHomePageVM(
     {
-      api: createFixtureHomeApi(),
-      mocked: () => [],
+      api: { ...createFixtureHomeApi(), ...opts.api },
+      mocked: () => opts.mocked ?? [],
       navigate,
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
+      ...(opts.notice ? { notice: opts.notice } : {}),
+      ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
     },
     { conversationId },
   );
@@ -52,8 +70,111 @@ function page(initialConversation?: string) {
   );
 }
 
+const never = <T,>() => new Promise<T>(() => {});
+const failing = (status: number) => () =>
+  Promise.reject(new Error(`GET /api/v1/manager/conversations: ${status}`));
+
+/** `n` lone-plan initiatives, as a workspace whose plans name no `:initiative:` has. */
+function manyInitiatives(n: number): Initiative[] {
+  return Array.from({ length: n }, (_, i) => {
+    const id = `agent-harbor:milestones/plan-${i}.milestones.org`;
+    const total = 5 + (i % 15);
+    return {
+      id,
+      title: `Plan ${i + 1}`,
+      state: 'running',
+      undeliveredAreqs: i % 4,
+      campaigns: [
+        {
+          id,
+          title: `Plan ${i + 1}`,
+          repo: 'agent-harbor',
+          planPath: `milestones/plan-${i}.milestones.org`,
+          branch: 'agents',
+          state: 'running',
+          milestonesCompleted: i % total,
+          milestonesTotal: total,
+          currentMilestone: null,
+          manager: null,
+          sessionIds: [],
+        },
+      ],
+    };
+  });
+}
+
 /** The app's start page: a new conversation (WHOME-AREQ1). */
 export const NewConversation: Story = { render: () => page() };
 
 /** A Manager conversation with turns from two forks (TDP-AREQ17). */
-export const Conversation: Story = { render: () => page('conv-areq-ledger') };
+export const Conversation: Story = { render: () => page({ conversationId: 'conv-areq-ledger' }) };
+
+/** A conversation the Manager started on an event, with a feedback request waiting. */
+export const ConversationStartedByAnEvent: Story = {
+  render: () => page({ conversationId: 'conv-release-0617' }),
+};
+
+/** Nothing read yet: every read is still pending. */
+export const Loading: Story = {
+  render: () =>
+    page({
+      api: {
+        listConversations: never,
+        listInitiatives: never,
+        listSessions: never,
+        getConversation: never,
+      },
+    }),
+};
+
+/** A new workspace: no conversations, initiatives or sessions. */
+export const Empty: Story = {
+  render: () =>
+    page({
+      api: {
+        listConversations: async () => [],
+        listInitiatives: async () => [],
+        listSessions: async () => [],
+      },
+    }),
+};
+
+/** The server refuses the conversation list: the error shows, nothing is made up. */
+export const ServerError: Story = {
+  render: () => page({ api: { listConversations: failing(500) } }),
+};
+
+/** A link to a conversation that does not exist (any more). */
+export const ConversationNotFound: Story = { render: () => page({ conversationId: 'conv-gone' }) };
+
+/** Reads served by a fixture because the server lacks their route: the banner names them. */
+export const MockBanner: Story = {
+  render: () => page({ mocked: ['conversations', 'initiatives'] }),
+};
+
+/** A deployment's note, as the demo on ux-ledger's demo daemon shows it. */
+export const DeploymentNote: Story = {
+  render: () =>
+    page({
+      notice:
+        "Demo ledger: ux-ledger's demo daemon. Approve, Reword and Reject write only that daemon's local records; nothing is pushed.",
+    }),
+};
+
+/** A real workspace's number of initiatives (286 on the demo daemon): 12 show, then "Show all". */
+export const ManyInitiatives: Story = {
+  render: () => page({ api: { listInitiatives: async () => manyInitiatives(286) } }),
+};
+
+/** ux-changes' changes sidebar in the right column, over its own mock (WHOME-AREQ6). */
+export const WithChangesSidebar: Story = {
+  render: () => {
+    const api = resolveChangesApi('?mock=1');
+    return page({
+      conversationId: 'conv-areq-ledger',
+      changesSidebar: props => (
+        <ChangesSidebar api={api} scope={props.scope} class="min-h-0 flex-1" />
+      ),
+    });
+  },
+};
