@@ -403,24 +403,44 @@ pub struct NeedsYouResponse {
     pub items: Vec<NeedsYouItem>,
 }
 
-/// The distinct changed paths of several commits, the last change of a path winning.
+/// The net status of a path changed first as `first` and last as `last` across commits
+/// (`None`: it was created and removed again, so nothing changed).
+fn net_status(first: ChangeStatus, last: ChangeStatus) -> Option<ChangeStatus> {
+    use ChangeStatus::{Added, Deleted, Modified};
+    match (first, last) {
+        (Added, Deleted) => None,
+        (Added, _) => Some(Added),
+        (Deleted, Added) => Some(Modified),
+        (_, Deleted) => Some(Deleted),
+        _ => Some(Modified),
+    }
+}
+
+/// The distinct changed paths of several commits (oldest first), each with its net status.
 pub fn build_changed_union(commits: &[CommitChange]) -> Vec<ChangedFile> {
-    let mut by_path: BTreeMap<&str, ChangeStatus> = BTreeMap::new();
+    let mut by_path: BTreeMap<&str, (ChangeStatus, ChangeStatus)> = BTreeMap::new();
     for commit in commits {
         for item in &commit.changed {
-            by_path.insert(item.path.as_str(), item.status);
+            by_path
+                .entry(item.path.as_str())
+                .and_modify(|(_, last)| *last = item.status)
+                .or_insert((item.status, item.status));
         }
     }
     by_path
         .into_iter()
-        .map(|(path, status)| ChangedFile {
-            path: path.to_string(),
-            status,
+        .filter_map(|(path, (first, last))| {
+            net_status(first, last).map(|status| ChangedFile {
+                path: path.to_string(),
+                status,
+            })
         })
         .collect()
 }
 
-/// Spec snapshots across commits: the first `before` and the last `after` of each path.
+/// Spec snapshots across commits (oldest first): the first `before` and the last `after` of
+/// each path. For a milestone group whose commits are not adjacent this also folds in edits
+/// of the commits between them; the per-commit groups are exact.
 fn merge_snapshots(commits: &[&CommitChange]) -> Vec<SpecSnapshot> {
     let mut merged: BTreeMap<&str, SpecSnapshot> = BTreeMap::new();
     for commit in commits {
@@ -442,7 +462,11 @@ fn record_of(commits: &[&CommitChange]) -> ReviewRecord {
 /// Whether `subject` cites the milestone `id` as a whole token (`FM16:`, `(FM16)`,
 /// `FM15 and FM16`), so `FM1` never matches `FM16`.
 fn cites_milestone(subject: &str, id: &str) -> bool {
-    subject.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| token == id)
+    // Ids may carry a workflow prefix and a dot (`RS-M2`, `FM.16`), so only characters
+    // outside `[A-Za-z0-9.-]` separate tokens; a sentence-ending `.` or `-` is trimmed.
+    subject
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        .any(|token| token.trim_end_matches(['.', '-']) == id)
 }
 
 /// Group one branch's changes per commit and per milestone (RS-AREQ10).
@@ -468,8 +492,12 @@ pub fn group_branch_changes(
         })
         .collect();
 
+    // Ids are unique within one milestones file only; the first of a duplicate wins.
+    let mut seen_ids = BTreeSet::new();
+    let milestones: Vec<&MilestoneRef> =
+        milestones.iter().filter(|m| seen_ids.insert(m.id.as_str())).collect();
     let mut by_milestone = Vec::new();
-    for milestone in milestones {
+    for milestone in &milestones {
         let cited: Vec<&CommitChange> =
             commits.iter().filter(|c| cites_milestone(&c.subject, &milestone.id)).collect();
         if !cited.is_empty() {
@@ -893,5 +921,59 @@ mod tests {
     fn needs_you_is_an_empty_list_until_the_wait_state_lands() {
         let json = serde_json::to_value(NeedsYouResponse::default()).unwrap();
         assert_eq!(json, serde_json::json!({ "items": [] }));
+    }
+
+    #[test]
+    fn milestone_ids_with_prefixes_and_dots_match_whole_tokens_only() {
+        assert!(cites_milestone("RS-M2: wire parser", "RS-M2"));
+        assert!(cites_milestone("fix (FM.16): x", "FM.16"));
+        assert!(cites_milestone("FM16.", "FM16"), "a sentence-ending dot");
+        assert!(
+            !cites_milestone("RS-M2: wire parser", "M2"),
+            "a prefix is not the id"
+        );
+        assert!(!cites_milestone("FM16: x", "FM1"));
+        assert!(!cites_milestone("FM16-ish", "FM16"), "a longer id");
+    }
+
+    #[test]
+    fn duplicate_milestone_ids_make_one_group() {
+        let commits = vec![commit("a1", "FM5: x", &[("a.rs", ChangeStatus::Added)])];
+        let dup = vec![
+            MilestoneRef {
+                id: "FM5".into(),
+                title: "first".into(),
+            },
+            MilestoneRef {
+                id: "FM5".into(),
+                title: "second".into(),
+            },
+        ];
+        let net = build_changed_union(&commits);
+        let branch = group_branch_changes(branch_meta(), &net, &[], &commits, &dup);
+        assert_eq!(branch.by_milestone.len(), 1);
+        assert_eq!(branch.by_milestone[0].label, "first");
+    }
+
+    #[test]
+    fn a_group_shows_the_net_status_of_a_path_changed_by_several_commits() {
+        let status_of = |steps: &[ChangeStatus]| {
+            let commits: Vec<CommitChange> = steps
+                .iter()
+                .enumerate()
+                .map(|(n, st)| commit(&format!("c{n}"), "x", &[("f.rs", *st)]))
+                .collect();
+            build_changed_union(&commits).first().map(|f| f.status)
+        };
+        use ChangeStatus::{Added, Deleted, Modified};
+        assert_eq!(status_of(&[Added, Modified]), Some(Added));
+        assert_eq!(
+            status_of(&[Added, Deleted]),
+            None,
+            "created then removed: no net change"
+        );
+        assert_eq!(status_of(&[Deleted, Added]), Some(Modified));
+        assert_eq!(status_of(&[Modified, Modified]), Some(Modified));
+        assert_eq!(status_of(&[Modified, Deleted]), Some(Deleted));
     }
 }

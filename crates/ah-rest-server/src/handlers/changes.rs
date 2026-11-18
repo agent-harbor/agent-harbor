@@ -11,34 +11,56 @@
 //!   Prioritization M16 (`session_wait_state`) is on `agents`.
 //!
 //! The record derivation is `review_record`; what is *active* and *created by the
-//! Manager* comes from a [`ChangesSource`] (the session registry plus git),
-//! installed once at start-up with [`install_changes_source`]. Until one is
-//! installed the source is empty: no branches, no session.
+//! Manager* comes from a [`ChangesSource`]: per request, the session registry of the
+//! caller's tenant and team ([`StoreDirectory`]) plus git ([`GitCli`]), so the
+//! scoping is structural and no process-wide state is involved.
 
 use crate::{
+    branch_git::GitCli,
+    changes_source::{RegistryChangesSource, SessionDirectory, SessionRecord},
     error::{ServerError, ServerResult},
-    review_record::{BranchChanges, ManagerChanges, NeedsYouResponse},
+    handlers::{agentharborfs::tenant_id_string, sessions::allow_unscoped_sessions},
+    review_record::{BranchChanges, BranchStage, ManagerChanges, NeedsYouResponse},
+    session_handles,
+    state::AppState,
 };
+use ah_local_db::TenantContext;
+use ah_rest_api_contract::{FilterQuery, SessionStatus};
 use async_trait::async_trait;
 use axum::{
-    Json,
-    extract::{Path, Query},
+    Extension, Json,
+    extract::{Path, Query, State},
 };
 use serde::Deserialize;
-use std::sync::{Arc, OnceLock};
 
-/// Where the scope routes read branches from.
+/// What the registry says about the branch of one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionBranch {
+    /// No such session in the tenant.
+    Unknown,
+    /// The session exists but works on no branch (the root Manager session).
+    NoBranch,
+    Branch(Box<BranchChanges>),
+}
+
+/// Where the scope routes read branches from. Every read is scoped to the caller's
+/// tenant: the source is process-wide, the data it returns is not.
 #[async_trait]
 pub trait ChangesSource: Send + Sync {
-    /// Every active branch the Manager created, directly or through its conversations,
-    /// sessions and campaigns; `conversation` narrows to those one conversation led to.
+    /// Every active branch the tenant's Manager created, directly or through its
+    /// conversations, sessions and campaigns; `conversation` narrows to those one
+    /// conversation led to.
     async fn manager_branches(
         &self,
+        tenant: &TenantContext,
         conversation: Option<&str>,
     ) -> anyhow::Result<Vec<BranchChanges>>;
 
-    /// The branch a session works in, `None` when the session is unknown or has no branch.
-    async fn session_branch(&self, session_id: &str) -> anyhow::Result<Option<BranchChanges>>;
+    async fn session_branch(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+    ) -> anyhow::Result<SessionBranch>;
 }
 
 /// The source used before a real one is installed.
@@ -46,24 +68,17 @@ pub struct EmptyChangesSource;
 
 #[async_trait]
 impl ChangesSource for EmptyChangesSource {
-    async fn manager_branches(&self, _: Option<&str>) -> anyhow::Result<Vec<BranchChanges>> {
+    async fn manager_branches(
+        &self,
+        _: &TenantContext,
+        _: Option<&str>,
+    ) -> anyhow::Result<Vec<BranchChanges>> {
         Ok(Vec::new())
     }
 
-    async fn session_branch(&self, _: &str) -> anyhow::Result<Option<BranchChanges>> {
-        Ok(None)
+    async fn session_branch(&self, _: &TenantContext, _: &str) -> anyhow::Result<SessionBranch> {
+        Ok(SessionBranch::Unknown)
     }
-}
-
-static SOURCE: OnceLock<Arc<dyn ChangesSource>> = OnceLock::new();
-
-/// Installs the process's source; false when one was already installed.
-pub fn install_changes_source(source: Arc<dyn ChangesSource>) -> bool {
-    SOURCE.set(source).is_ok()
-}
-
-fn source() -> Arc<dyn ChangesSource> {
-    SOURCE.get().cloned().unwrap_or_else(|| Arc::new(EmptyChangesSource))
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,13 +87,100 @@ pub struct ManagerChangesQuery {
 }
 
 pub async fn manager_changes(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(team): Extension<ah_local_db::TeamContext>,
+    State(state): State<AppState>,
     Query(query): Query<ManagerChangesQuery>,
 ) -> ServerResult<Json<ManagerChanges>> {
-    manager_changes_from(&*source(), query.conversation.as_deref()).await.map(Json)
+    let source = registry_source(&state, &team);
+    manager_changes_from(&source, &tenant, query.conversation.as_deref())
+        .await
+        .map(Json)
 }
 
-pub async fn session_changes(Path(id): Path<String>) -> ServerResult<Json<BranchChanges>> {
-    session_changes_from(&*source(), &id).await.map(Json)
+pub async fn session_changes(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(team): Extension<ah_local_db::TeamContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<BranchChanges>> {
+    let source = registry_source(&state, &team);
+    session_changes_from(&source, &tenant, &id).await.map(Json)
+}
+
+fn registry_source(
+    state: &AppState,
+    team: &ah_local_db::TeamContext,
+) -> RegistryChangesSource<StoreDirectory, GitCli> {
+    RegistryChangesSource::new(
+        StoreDirectory {
+            state: state.clone(),
+            team: team.team().map(|t| t.as_str().to_string()),
+        },
+        GitCli,
+    )
+}
+
+/// Whether a handle names a Manager role's session: `fleet-manager`, or a campaign
+/// manager's `<plan>-manager` / `manager-<plan>` alias (Manager-Agent.md § Manager Roles).
+/// ☐ Open for agent-upgrades: the registry has no explicit role mark yet; this one
+/// function is the place to change when it does.
+pub fn is_manager_handle(handle: &str) -> bool {
+    let name = handle.rsplit_once(':').map_or(handle, |(_, n)| n);
+    let name = name.split('@').next().unwrap_or(name);
+    name == "fleet-manager" || name.ends_with("-manager") || name.starts_with("manager-")
+}
+
+fn stage_of(status: &SessionStatus) -> (BranchStage, bool) {
+    match status {
+        SessionStatus::Failed | SessionStatus::Cancelled | SessionStatus::Stopped => {
+            (BranchStage::Working, false)
+        }
+        SessionStatus::Completed => (BranchStage::WaitingForReview, true),
+        _ => (BranchStage::Working, true),
+    }
+}
+
+/// The tenant's and team's session registry as a [`SessionDirectory`].
+pub struct StoreDirectory {
+    state: AppState,
+    team: Option<String>,
+}
+
+#[async_trait]
+impl SessionDirectory for StoreDirectory {
+    async fn sessions(&self, tenant: &TenantContext) -> anyhow::Result<Vec<SessionRecord>> {
+        let sessions = self
+            .state
+            .session_store
+            .list_sessions_for_team(
+                &FilterQuery::default(),
+                &tenant_id_string(tenant),
+                self.team.as_deref(),
+                allow_unscoped_sessions(&self.state),
+            )
+            .await?;
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let handles = session_handles::handle_views(&self.state.db, tenant, &ids).await?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| {
+                let handle = handles.get(&s.id).map(|h| h.display.clone());
+                let (stage, active) = stage_of(&s.status);
+                SessionRecord {
+                    is_manager: handle.as_deref().is_some_and(is_manager_handle),
+                    handle,
+                    parent_session_ids: s.parent_session_ids.clone(),
+                    workspace: (!s.workspace.mount_path.is_empty())
+                        .then(|| std::path::PathBuf::from(&s.workspace.mount_path)),
+                    branch: s.vcs.branch.clone(),
+                    stage,
+                    active,
+                    id: s.id,
+                }
+            })
+            .collect())
+    }
 }
 
 /// `{ "items": [] }` until the persisted wait state exists.
@@ -95,37 +197,60 @@ pub async fn needs_you() -> Json<NeedsYouResponse> {
 /// sessions. Its branch is the one its workspace has checked out.
 pub fn created_by_manager(handle: Option<&str>, parent_chain_reaches_manager: bool) -> bool {
     parent_chain_reaches_manager
-        || handle
-            .and_then(|h| h.rsplit_once('@'))
-            .is_some_and(|(prefix, manager)| !prefix.is_empty() && !manager.trim().is_empty())
+        || handle.and_then(|h| h.rsplit_once('@')).is_some_and(|(prefix, manager)| {
+            // `host:window@manager`: a ':' after the '@' means the '@' belongs to something else.
+            !prefix.is_empty() && !manager.trim().is_empty() && !manager.contains(':')
+        })
 }
 
 pub(crate) async fn manager_changes_from(
     source: &dyn ChangesSource,
+    tenant: &TenantContext,
     conversation: Option<&str>,
 ) -> ServerResult<ManagerChanges> {
     let branches = source
-        .manager_branches(conversation)
+        .manager_branches(tenant, conversation)
         .await
         .map_err(|err| ServerError::Internal(format!("reading the Manager's branches: {err}")))?;
     Ok(ManagerChanges { branches })
 }
 
+/// The branch of one session. A session that exists but works on no branch answers an
+/// empty record with no branch name, so a client can tell it from a mistyped id (404).
 pub(crate) async fn session_changes_from(
     source: &dyn ChangesSource,
+    tenant: &TenantContext,
     session_id: &str,
 ) -> ServerResult<BranchChanges> {
-    source
-        .session_branch(session_id)
+    match source
+        .session_branch(tenant, session_id)
         .await
         .map_err(|err| ServerError::Internal(format!("reading the session's branch: {err}")))?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))
+    {
+        SessionBranch::Branch(branch) => Ok(*branch),
+        SessionBranch::NoBranch => Ok(BranchChanges {
+            repo: String::new(),
+            branch: String::new(),
+            session_id: Some(session_id.to_string()),
+            session_alias: None,
+            stage: crate::review_record::BranchStage::Working,
+            record: crate::review_record::ReviewRecord::default(),
+            by_milestone: Vec::new(),
+            by_commit: Vec::new(),
+        }),
+        SessionBranch::Unknown => Err(ServerError::SessionNotFound(session_id.to_string())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::review_record::{BranchStage, ReviewRecord};
+    use ah_local_db::TenantId;
+
+    fn tenant() -> TenantContext {
+        TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap())
+    }
 
     struct Fixed(Vec<BranchChanges>);
 
@@ -133,6 +258,7 @@ mod tests {
     impl ChangesSource for Fixed {
         async fn manager_branches(
             &self,
+            _: &TenantContext,
             conversation: Option<&str>,
         ) -> anyhow::Result<Vec<BranchChanges>> {
             // a conversation filter narrows; the default shows every branch
@@ -144,8 +270,22 @@ mod tests {
                 .collect())
         }
 
-        async fn session_branch(&self, id: &str) -> anyhow::Result<Option<BranchChanges>> {
-            Ok(self.0.iter().find(|b| b.session_id.as_deref() == Some(id)).cloned())
+        async fn session_branch(
+            &self,
+            _: &TenantContext,
+            id: &str,
+        ) -> anyhow::Result<SessionBranch> {
+            if id == "root" {
+                return Ok(SessionBranch::NoBranch);
+            }
+            Ok(self
+                .0
+                .iter()
+                .find(|b| b.session_id.as_deref() == Some(id))
+                .cloned()
+                .map_or(SessionBranch::Unknown, |b| {
+                    SessionBranch::Branch(Box::new(b))
+                }))
         }
     }
 
@@ -182,14 +322,36 @@ mod tests {
         );
         assert!(!created_by_manager(Some("@mgr"), false), "no session part");
         assert!(!created_by_manager(None, false));
+        assert!(
+            !created_by_manager(Some("user@host:window"), false),
+            "an '@' that is not a launcher"
+        );
+    }
+
+    #[test]
+    fn manager_handles_are_the_fleet_manager_and_campaign_manager_aliases() {
+        assert!(is_manager_handle("host:fleet-manager"));
+        assert!(is_manager_handle("fleet-manager"));
+        assert!(is_manager_handle("host:fm16-manager@boss"));
+        assert!(is_manager_handle("host:manager-fm16"));
+        assert!(!is_manager_handle("host:ux-ledger@agent-upgrades"));
+        assert!(!is_manager_handle("host:managerial"));
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_branch_is_an_empty_record_not_a_404() {
+        let src = Fixed(vec![]);
+        let got = session_changes_from(&src, &tenant(), "root").await.unwrap();
+        assert!(got.branch.is_empty() && got.by_commit.is_empty());
+        assert_eq!(got.session_id.as_deref(), Some("root"));
     }
 
     #[tokio::test]
     async fn manager_scope_lists_every_branch_unless_a_conversation_filters() {
         let src = Fixed(vec![branch("a-one", "s1"), branch("b-two", "s2")]);
-        let all = manager_changes_from(&src, None).await.unwrap();
+        let all = manager_changes_from(&src, &tenant(), None).await.unwrap();
         assert_eq!(all.branches.len(), 2, "both branches by default");
-        let one = manager_changes_from(&src, Some("a")).await.unwrap();
+        let one = manager_changes_from(&src, &tenant(), Some("a")).await.unwrap();
         assert_eq!(one.branches.len(), 1);
     }
 
@@ -197,11 +359,11 @@ mod tests {
     async fn an_unknown_session_is_not_found_and_a_known_one_returns_its_branch() {
         let src = Fixed(vec![branch("a-one", "s1")]);
         assert!(matches!(
-            session_changes_from(&src, "nope").await,
+            session_changes_from(&src, &tenant(), "nope").await,
             Err(ServerError::SessionNotFound(_))
         ));
         assert_eq!(
-            session_changes_from(&src, "s1").await.unwrap().branch,
+            session_changes_from(&src, &tenant(), "s1").await.unwrap().branch,
             "a-one"
         );
     }
@@ -209,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn the_empty_source_and_the_needs_you_stub_answer_empty_lists() {
         assert!(
-            manager_changes_from(&EmptyChangesSource, None)
+            manager_changes_from(&EmptyChangesSource, &tenant(), None)
                 .await
                 .unwrap()
                 .branches
