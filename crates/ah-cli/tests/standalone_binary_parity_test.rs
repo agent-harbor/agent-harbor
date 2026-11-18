@@ -60,7 +60,7 @@ fn bin(name: &str) -> std::path::PathBuf {
 fn extract_access_point_args(cli: Cli) -> AccessPointArgs {
     match cli.command {
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
-            AgentCommands::AccessPoint(args) => (**args).clone(),
+            AgentCommands::AccessPoint(args) => args.access_point.clone(),
             _ => panic!("Expected AccessPoint subcommand"),
         },
         _ => panic!("Expected Agent command"),

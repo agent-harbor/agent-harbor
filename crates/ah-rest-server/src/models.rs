@@ -1984,7 +1984,7 @@ impl SessionStore for InMemorySessionStore {
                         return false;
                     }
                 }
-                true
+                crate::session_list_filters::passes_identity_filters(&session.session, filters)
             })
             .map(|s| s.session.clone())
             .collect();
@@ -3537,6 +3537,11 @@ impl DatabaseSessionStore {
         if let Some(agent) = &filters.agent {
             sessions.retain(|session| {
                 session.agent.agent.software.to_string().eq_ignore_ascii_case(agent)
+            });
+        }
+        if filters.has_identity_filter() {
+            sessions.retain(|session| {
+                crate::session_list_filters::passes_identity_filters(session, filters)
             });
         }
     }
@@ -5440,11 +5445,15 @@ impl SessionStore for DatabaseSessionStore {
         // Agent software lives in serialized agent_config, so that uncommon
         // filter retains full decoding. Status/project/task are native columns
         // and remain eligible for the bounded production path.
-        let db_filter = SessionListFilter {
+        let mut db_filter = SessionListFilter {
             status: filters.status.clone(),
             project_id: filters.project_id.clone(),
             task_id: filters.task_id.clone(),
+            ..SessionListFilter::default()
         };
+        // Handle, manager and parent are evaluated in SQL too, so a filtered
+        // page costs its matches, not the table.
+        crate::session_list_filters::store_filter(filters, &mut db_filter);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
         let mut persisted_agent_config_states = page

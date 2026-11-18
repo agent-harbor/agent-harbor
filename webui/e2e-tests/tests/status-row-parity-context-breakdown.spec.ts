@@ -252,7 +252,7 @@ test.describe('The context popup breakdown rows (WPAR-AREQ2)', () => {
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 30_000,
     });
-    await expect(page.getByTestId('task-details-header-info')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
   }
 
   const chip = (page: Page) => page.getByTestId('status-chip-context');

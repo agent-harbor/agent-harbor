@@ -101,11 +101,30 @@ class CheckTestDaemonSelection(unittest.TestCase):
 
     def test_cargo_test_shim_without_selection_fails(self) -> None:
         self._edit("dev-bin/cargo", "      export AH_DEV_MODE=1\n", "")
-        self._assert_flagged("dev-bin/cargo: an admitted `cargo test`")
+        self._assert_flagged("dev-bin/cargo: an admitted `cargo test -p x`")
 
     def test_cargo_shim_selecting_for_every_command_fails(self) -> None:
         self._edit("dev-bin/cargo", 'REAL_CARGO="$(real_cargo)"\n', 'REAL_CARGO="$(real_cargo)"\nexport AH_DEV_MODE=1\n')
         self._assert_flagged("`cargo build` runs with")
+
+    def test_cargo_shim_reading_only_the_first_word_fails(self) -> None:
+        # The shape before 2026-11-17: `cargo +nightly test` and `cargo -q
+        # test` were not intercepted, so they ran without the test daemon.
+        self._edit("dev-bin/cargo", 'case "$(cargo_subcommand "$@")" in', 'case "${1:-}" in')
+        self._assert_flagged("`cargo +nightly test` runs with")
+        self._assert_flagged("`cargo -q test` without AH_TEST_RESOURCE_GUARD=1 was not refused")
+
+    def test_cargo_shim_that_does_not_skip_option_values_fails(self) -> None:
+        self._edit("dev-bin/cargo", "      --color | --config | -C | -Z | --explain) skip_value=1 ;;\n", "")
+        self._assert_flagged("`cargo --color always test`")
+
+    def test_windows_cargo_shim_reading_only_the_first_word_fails(self) -> None:
+        path = self.root / "dev-bin/cargo.cmd"
+        text = path.read_bytes().decode("utf-8")
+        mutated = text.replace('if /I "%AH_CARGO_SUBCOMMAND%"=="test"', 'if /I "%~1"=="test"', 1)
+        self.assertNotEqual(text, mutated)
+        path.write_bytes(mutated.encode("utf-8"))
+        self._assert_flagged("dev-bin/cargo.cmd: `cargo test` is intercepted only as the first word")
 
     def test_windows_cargo_shim_without_selection_fails(self) -> None:
         self._edit("dev-bin/cargo.cmd", 'set "AH_DEV_MODE=1"', "rem")

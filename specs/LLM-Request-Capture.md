@@ -131,7 +131,12 @@ Codex's unattended real-provider refusal. The registry does not confer trusted
 REST task provenance. Complete REST agent contracts carry resolved credentials
 in environment variables and keep them out of argv; only explicitly classified
 legacy agent families retain the `--llm-api-key` compatibility handoff until
-their nested launcher has a complete endpoint/credential contract.
+their nested launcher has a complete endpoint/credential contract. No agent
+with a Supported recovery entry
+([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §6) is among
+them: Cursor CLI gets its key as `CURSOR_API_KEY`, which `ah cursor-cli`
+passes on to `cursor-agent` in the environment, and `agy`, which reads no
+provider key, gets none on its command line.
 
 Note what the REST server's stand-in means: a deployment that declares a default
 **endpoint** (`execution.default-llm-provider-url`) has not thereby declared a
@@ -558,6 +563,14 @@ Supported mechanisms are runtime- and agent-specific:
 | Go/Rust/curl-like paths | `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, or client-specific env |
 | Python clients          | `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, or client settings |
 | Agent-specific clients  | Documented enterprise/proxy CA settings where available   |
+
+Codex and Goose verify with their platform verifier, which ignores
+`SSL_CERT_FILE` on macOS, so each also gets its own variable naming the CA:
+`CODEX_CA_CERTIFICATE` and `GOOSE_CA_CERT_PATH` (`raw-tls-mitm-launch
+--inject-codex-ca` / `--inject-goose-ca`, chosen by
+`llm_api_proxy::trust_env::TrustEnvFlags::for_agent`). An `--agent acp`
+launch adds the variables of the agent its `--acp-agent-cmd` names to its
+own ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ4).
 
 Trust injection must be scoped to the launched agent process tree. Agent
 Harbor should not install a global root CA as part of normal monitoring setup.
@@ -1889,7 +1902,7 @@ provider traffic goes.
         --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
         --remote-proxy-credential-shim-version VERSION] \
-       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
+       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] [--inject-goose-ca] \
        [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
    ```
 

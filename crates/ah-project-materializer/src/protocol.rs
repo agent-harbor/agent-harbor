@@ -22,6 +22,57 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// `unsupported-protocol-version` refusal.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[PROTOCOL_VERSION];
 
+/// The revision of the version-1 schema this crate speaks: 2 adds path-prefix
+/// selections (`PlanParams::paths`, `Plan::path_selection`, the
+/// `unknown-path` error). `describe` reports it as `schema_version`; absent
+/// means 1 (`specs/Workspace-Repositories.md` § "Path-prefix selections").
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The schema version that introduced path-prefix selections.
+pub const PATH_SELECTION_SCHEMA_VERSION: u32 = 2;
+
+/// Path prefixes of one repository of a plan's selection (schema version 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathSelection {
+    /// The repository.
+    pub repository: String,
+    /// Prefixes relative to its root, `/`-separated.
+    pub prefixes: Vec<String>,
+}
+
+/// How a path-prefix selection separates the selected paths from the rest of
+/// the repository. Version 1 has only focus (Named Starting Points,
+/// NSP-AREQ11): the whole repository is present and the other paths stay
+/// readable; enforced isolation applies to whole repositories only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathIsolation {
+    /// The agents are focused on the prefixes; nothing is hidden.
+    FocusOnly,
+}
+
+impl PathIsolation {
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PathIsolation::FocusOnly => "focus-only",
+        }
+    }
+}
+
+/// The path selection a plan answers (schema version 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedPathSelection {
+    /// The repository.
+    pub repository: String,
+    /// The prefixes, as requested.
+    pub prefixes: Vec<String>,
+    /// Always [`PathIsolation::FocusOnly`].
+    pub isolation: PathIsolation,
+}
+
 /// One protocol operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +157,18 @@ pub struct DescribeResult {
     pub capabilities: Vec<String>,
     /// JSON Schema of its configuration object.
     pub config_schema: Value,
+    /// The revision of the version-1 schema it speaks ([`SCHEMA_VERSION`]);
+    /// absent means 1. Path-prefix selections need
+    /// [`PATH_SELECTION_SCHEMA_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+}
+
+impl DescribeResult {
+    /// The schema version it reports (1 when absent).
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version.unwrap_or(1)
+    }
 }
 
 /// A workspace source: a repository and a revision of it.
@@ -175,6 +238,9 @@ pub struct PlanParams {
     /// An optional subset of the projects' repositories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repositories: Option<Vec<String>>,
+    /// Path prefixes of one repository of the selection (schema version 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<PathSelection>,
 }
 
 /// Why a repository is in the closure.
@@ -287,6 +353,10 @@ pub struct Plan {
     pub required_credentials: Vec<RequiredCredential>,
     /// Capabilities the materialization needs.
     pub required_capabilities: Vec<String>,
+    /// The path selection the request carried, answered focus-only (schema
+    /// version 2); absent when it carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_selection: Option<PlannedPathSelection>,
 }
 
 impl Plan {
@@ -375,6 +445,8 @@ pub enum ErrorCode {
     UnknownProject,
     /// A requested repository is not a member of the selected projects.
     UnknownRepository,
+    /// A path prefix names no directory of its repository (schema version 2).
+    UnknownPath,
     /// The membership metadata is invalid.
     InvalidMembership,
     /// The selection needs a capability the materializer lacks.
@@ -399,6 +471,7 @@ impl ErrorCode {
             ErrorCode::InvalidConfiguration => "invalid-configuration",
             ErrorCode::UnknownProject => "unknown-project",
             ErrorCode::UnknownRepository => "unknown-repository",
+            ErrorCode::UnknownPath => "unknown-path",
             ErrorCode::InvalidMembership => "invalid-membership",
             ErrorCode::UnsupportedCapability => "unsupported-capability",
             ErrorCode::ResolveFailed => "resolve-failed",

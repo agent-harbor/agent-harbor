@@ -133,3 +133,14 @@
     written down where the command is documented is not an open defect.
 
   Two things survive, and they are what this file is now about.
+
+* Update (2026-11-17)
+
+  The server side of item 1 exists now: =GET /api/v1/sessions?parentSessionId=<id>=
+  lists the direct children in SQL
+  ([[file:../specs/REST-Service/API.md][API.md]] § List Sessions), and
+  =ah session show= counts children with it
+  ([[file:2026-10-29-ah-session-show-fetches-the-whole-session-table-to-count-one-sessions-children.org]]).
+  =ah session children= and =tree= still list every session and filter on
+  the client; moving them to the filter (one request per level for =tree=)
+  is what remains of item 1.

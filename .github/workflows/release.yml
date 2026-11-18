@@ -390,6 +390,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -404,6 +407,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       # Prove the shipped portable `ah` actually SERVES the WebUI from its
       # embedded CSR bundle (not the "WebUI not available" fallback). This runs
@@ -428,6 +432,7 @@ jobs:
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
       #     bin/oq
+      #     bin/ah-mcp-connector
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
@@ -667,6 +672,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -681,6 +689,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
@@ -701,10 +710,15 @@ jobs:
   #   - .deb: Debian/Ubuntu package
   #   - .rpm: Fedora/RHEL package
   #
-  # Output naming (electron-builder conventions):
-  #   agent-harbor-gui-<version>-<arch>.AppImage
-  #   agent-harbor-gui_<version>_<arch>.deb
-  #   agent-harbor-gui-<version>.<arch>.rpm
+  # Output naming (electron-builder 26.18.1; the AppImage carries the
+  # productName, and only the arm64 one an architecture):
+  #   Agent Harbor-<version>.AppImage, Agent Harbor-<version>-arm64.AppImage
+  #   agent-harbor-gui_<version>_<amd64|arm64>.deb
+  #   agent-harbor-gui-<version>.<x86_64|aarch64>.rpm
+  # GitHub publishes the AppImage as `Agent.Harbor-<version>[-arm64].AppImage`
+  # (it replaces the space). `just collect-electron-artifacts <arch>` copies
+  # exactly one of each format into dist/, or fails
+  # (tests/collect_electron_artifacts_test.py).
   #
   # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
   # --------------------------------------------------------------------------
@@ -904,6 +918,22 @@ jobs:
 
       - name: List artifacts
         run: ls -la dist/
+
+      # verify-electron-linux.sh skips a format it cannot find, so on its own
+      # it passed v0.6.17's artifact, which had no AppImage
+      # (issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org).
+      # Run by tests/collect_electron_artifacts_test.py.
+      - name: Require the x64 AppImage, deb and rpm
+        run: |
+          missing=0
+          for pattern in '*.AppImage' '*_amd64.deb' '*.x86_64.rpm'; do
+            count="$(find dist -maxdepth 1 -type f -name "$pattern" | wc -l)"
+            if [[ "$count" -ne 1 ]]; then
+              echo "Error: expected one ${pattern} in the electron-linux-x64 artifact, found ${count}" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Verify Electron packages
         run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/

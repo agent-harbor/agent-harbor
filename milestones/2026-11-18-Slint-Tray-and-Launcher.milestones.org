@@ -1,0 +1,784 @@
+#+TITLE: Slint Tray and Launcher Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Awaiting the manager's confirmation. Then STL-M0 (the operator answers Q1 to Q6 and Q19 in tray-audit-questions.md and approves the spec changes), after which STL-M1, STL-M2 and STL-M18 can start in parallel on m3 and a Linux host.
+  :last_updated: 2026-11-18
+  :current_milestone: STL-M0
+  :executive_summary: The Slint Background Process (crates/ah-background) already has the launcher, tray icon, fleet menu, voice dictation and autostart; this plan closes the audited gaps: web chat sends nothing, the Fleet popup and its balance feed do not exist, hotkey failure kills the tray, always-on voice predates the Manager-name design.
+  :status: planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The tray, global shortcuts, launcher and residential mode owned by ah-background do what their specs say, and each requirement is held by an automated test that failed first. Gaps found by the 2026-11-18 audit (~/ah/tray-audit.md, 266 rows across four tables) are closed in an order that keeps the resident process small and never starts the daemon just to feed the tray.
+  :related_specs: [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:../specs/Design-System/Slint-Tier1-Launcher-Design-Brief.md][Slint-Tier1-Launcher-Design-Brief.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Fleet-Balance/Fleet-Popup.md][Fleet-Popup.md]], [[file:../specs/Fleet-Balance/Fleet-Balance.md][Fleet-Balance.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Input-Commands.md][Input-Commands.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background-Process-Packaging]]
+  :END:
+
+  Starting point (2026-11-18), from the audit, which read each spec against
+  the code and ran the app:
+  - The app exists. =crates/ah-background= (21.7k lines, renamed from
+    =ah-tier1= on 2026-10-12) has the composer launcher in both modes, the
+    animated tray icon with eight activity states, the daemon-fed tooltip and
+    fleet menu, feedback requests, hold-to-talk dictation, the always-on switch
+    and autostart. Feature work stopped on 2026-10-12; since then the crate
+    has only received packaging work and fixes.
+  - Measured against the specs: 128 of 266 audit rows are implemented and
+    tested, 34 implemented without a test, 45 partial, 50 missing and 9
+    contradicted. The audit file lists each with file and line.
+  - Several specs and plans are stale against the code and are corrected in
+    STL-M0 (tooltip wording, the context-menu description, the 50 ms dismissal,
+    the design-first plan's "no implementing crate", the status file's
+    =ah-tier1= names).
+  - This session could not see the tray, menu, shortcuts or window on screen
+    (SSH, no window server). Everything about visible behaviour that only a
+    live session shows is in STL-M17.
+
+  Method for every milestone: the first deliverable is the failing test; it is
+  run on =origin/agents= and shown red before the fix. A test that passes with
+  the fix reverted is not accepted. Mocks follow the shared instructions: a
+  test file's header says what is faked and why, and real boundaries (sockets,
+  files, child processes) are used wherever they are cheap.
+
+  Executors:
+  | Host              | Milestones                                       | Why                                                                                       |
+  |-------------------+--------------------------------------------------+-------------------------------------------------------------------------------------------|
+  | m4                | STL-M0, plan upkeep, reviews                     | spec and plan edits, =just lint-specs=, =ah lint=; m4's disk is too full for Rust builds  |
+  | m3                | STL-M1 to STL-M5, STL-M9, STL-M11 to STL-M13, STL-M16 | aarch64-darwin builds and cargo tests; =just background-app=; macOS-only assertions       |
+  | m1 (not m1-mini)  | second macOS builder for STL-M6 to STL-M8, STL-M10, STL-M14 | keeps m3 free; never the operator's desktop (m1-mini)                                     |
+  | Linux host        | the Linux half of STL-M1, STL-M2, STL-M13, STL-M16, STL-M17 | tray and D-Bus: needs Xvfb, a session bus and a StatusNotifierWatcher test host           |
+  | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
+  | GUI-session host  | STL-M17                                          | a host with a real login session (see Q16); no host is assigned yet                       |
+
+  Rules for executors: =just= recipes must run through the dev shell. Unset
+  =IN_NIX_SHELL= (=env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'just <recipe>'=),
+  and after =repro branch= run =git submodule update --init --reference
+  ../platform platform=. A run of the app on a machine whose saved
+  configuration enables always-on listening starts the microphone listener, so
+  runs for evidence set =AH_BACKGROUND_ALWAYS_ON_AUDIO=0= and redirect
+  =AH_DAEMON_PID_FILE=, =AH_DAEMON_CONTROL_SOCK= and =AH_BACKGROUND_INSTANCE_LOCK=
+  to a scratch directory. Never signal a process the session did not start.
+
+  Relationship to the Background Process Packaging plan (BPP, driven elsewhere
+  and not edited here): BPP ships and starts the binary; this plan changes what
+  the binary does. No STL milestone edits packaging files, the release
+  workflow, =electron-app/build-resources= or the Nix app.
+  - BPP-M0, BPP-M1 and BPP-M3 are completed and are inputs: STL-M15 builds on
+    BPP-M3's problem record, and the macOS bundle STL-M17 runs is BPP-M0's.
+  - BPP-M2b (a live runtime for Linux D-Bus work, completed) gives the pattern
+    STL-M1, STL-M2 and STL-M13 reuse for their Linux tests. Those tests run the
+    unpackaged binary and do not wait for BPP-M2.
+  - BPP-M2 and BPP-M2i (Linux packaging and AppImage login registration, both
+    partially completed) gate only the packaged Linux pass in STL-M17.
+  - STL-M4 changes login-unit semantics. =crates/ah-background/tests/appimage_login_registration.rs=
+    is BPP-M2i's test file and must stay green; STL-M4 lands after BPP-M2i
+    completes, or merges =origin/agents= and keeps those tests passing.
+
+* Milestones
+
+** STL-M0: Reconcile the specs with the code and record the decisions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :requires: os.macos
+   :END:
+
+   Spec text first, as the repository's spec-driven rule requires. No code
+   changes. An agent cannot approve a spec: every Spec Changes entry below
+   carries a named human's approval or stays unticked. Open questions are in
+   =~/ah/tray-audit-questions.md=; Q1 to Q6 and Q19 gate the next milestones.
+
+*** Deliverables
+    - [ ] The operator answers Q1 to Q6 and Q19, and the answers are recorded in this file's Implementation Details with date and name.
+    - [ ] Correct the stale spec text: fleet tooltip and =degraded= wording (Agent-Harbor-GUI.md L476-479) to match =tray_activity.rs=; the context-menu description (L412) to the Tier 1 menu; the 50 ms dismissal (Auto-Daemonization.md L2068-2071) per Q7; hold-to-talk wording per Q8; Regime A versus B per Q19; the "Health page is unimplemented" claim (L1041 area) now that the Health window exists.
+    - [ ] Refresh =milestones/Auto-Daemonization.status.md= M12 with the real names (=ah-background=, =com.agent-harbor.background=) and reopen the items the audit found unsupported: L1d, L6b, L9b to L9f, L7b, L7d.
+    - [ ] Correct =milestones/2026-10-01-design-first-product-development.milestones.org= lines 45 and 71-72: the launcher PRD does have an implementing crate and the tray is Rust.
+    - [ ] Put the Fleet Popup spec to the operator for approval (it is Draft) together with Q2 and Q3, and record the outcome.
+    - [ ] Propose, for approval, the spec text each later milestone needs: Q5 (Background Process setting), Q6 (quick-launch semantics), Q10 (origin in the RPC), Q11 (last-used keys), Q13 (tray states), Q14 (shortcut ownership).
+
+*** Verification
+    - test_name: just lint-specs
+      file: Justfile
+      description: The spec and plan edits pass Markdown, link, spell and prose linting.
+      status: pending
+
+    - test_name: ah lint milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org
+      description: This plan stays lint-clean as it is updated.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Agent-Harbor-GUI.md= sections "Animated Tray Icon" and "Tooltip + context menu".
+    - =crates/ah-background/src/tray_activity.rs= =fleet_suffix= (the wording the spec must match).
+    - =milestones/Auto-Daemonization.status.md= M12 rows L1 to L9.
+
+** STL-M1: Hold the tray and launcher behaviour that has no test
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: large
+   :requires: os.macos os.linux
+   :END:
+
+   Closes the 34 implemented-untested rows that matter and the dead menu
+   action. Each test is written first, shown to pass or fail against
+   =origin/agents= as the audit predicts, and the ones that should be red are
+   fixed. No new features.
+
+*** Deliverables
+    - [ ] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass.
+    - [ ] Remove the =TRAY_MENU_SHOW_ID= action or add the menu item, per the STL-M0 outcome, so no mapped action is unreachable.
+    - [ ] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
+    - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend.
+    - [ ] =submit_task_to_daemon= tested through the real =ensure_daemon_running= with a stub =ah= that records its arguments, proving the hidden =daemon serve --daemon-child= spawn and the RPC call.
+    - [ ] Per Q18: announced feedback request ids survive a daemon or Tier 1 restart, so a request is not announced twice.
+    - [ ] A Linux test that a StatusNotifierItem appears with its menu under a session bus and Xvfb (the pattern BPP-M2b established).
+
+*** Verification
+    - test_name: test_tray_menu_ids_all_map_to_reachable_actions
+      description: Every id in the built tray menu model maps to an action and every mapped id appears in the menu; fails today on the dead Show Window id.
+      status: pending
+
+    - test_name: test_tray_click_mapping_per_platform
+      description: Left and right clicks map to the documented action on macOS, Windows and Linux, asserted per cfg.
+      status: pending
+
+    - test_name: test_tray_state_colours_and_periods_match_spec_table
+      description: Each of the eight activity states has the body colour, period and depth in Agent-Harbor-GUI.md.
+      status: pending
+
+    - test_name: test_tray_audio_overlay_states_are_pairwise_distinct
+      description: All eight overlay states render non-empty and no two renderings are equal.
+      status: pending
+      vacuity_guard: Asserts all 28 pairs were compared and that each image has at least one non-transparent overlay pixel.
+
+    - test_name: test_launcher_options_shortcut_opens_panel
+      description: Ctrl+, opens the options panel in a testing-backend window, and the macOS key mapping is asserted.
+      status: pending
+
+    - test_name: test_escape_closes_autocomplete_then_picker_then_panel_then_launcher
+      description: Four Esc presses close the four layers in the PRD's order.
+      status: pending
+
+    - test_name: test_launcher_position_survives_hide_show
+      description: After a move, hide and show, the window position is unchanged.
+      status: pending
+
+    - test_name: test_launcher_prompt_survives_mode_switch
+      description: Text typed in task mode is intact after switching to chat and back, with coding selections restored.
+      status: pending
+
+    - test_name: test_submit_task_to_daemon_spawns_hidden_serve_when_absent
+      description: With no daemon, the real ensure path launches the stub with the hidden serve arguments and then calls the RPC.
+      status: pending
+      allowed_mocks: The spawned ah is a stub script that records its argv; the socket and PID file are real.
+
+    - test_name: test_tray_does_not_renotify_seen_requests_after_restart
+      description: A request announced before a feed restart is not announced again.
+      status: pending
+
+    - test_name: e2e_linux_status_notifier_item_appears_with_menu
+      description: Under Xvfb and a session bus with a test StatusNotifierWatcher, the tray registers an item and its menu lists the expected entries.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/tray.rs= =action_for_tray_input=, =TrayModel=, =build_tray_components=.
+    - =crates/ah-background/src/lib.rs= =submit_task_to_daemon=, =place_launcher_window=.
+    - =crates/ah-background/tests/linux_dbus_runtime.rs= (the BPP-M2b pattern) and =tests/hotkey_smoke.rs= (the testing-backend pattern).
+
+** STL-M2: A failed shortcut registration degrades instead of ending the process
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Contradiction C1: the PRD requires registration failures, conflicts and
+   permission problems to be explained "without crashing the launcher"; the code
+   exits before installing the tray (=lib.rs:2348-2359=). Per Q1.
+
+*** Deliverables
+    - [ ] Tests first: a registrar that fails for one shortcut, for all, and for a permission error.
+    - [ ] Registration failures become a typed diagnostic per shortcut; the tray installs regardless.
+    - [ ] The tray menu shows each failed shortcut with its reason, and the launcher stays reachable from the menu.
+    - [ ] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
+
+*** Verification
+    - test_name: test_hotkey_registration_failure_keeps_tray_and_reports
+      description: With a registrar that fails, the run loop continues, the tray model is installed and the failure is reported per shortcut.
+      status: pending
+      falsifying_mutation: Restoring the =?= on the registration call makes it fail.
+
+    - test_name: test_hotkey_conflict_diagnostic_names_the_shortcut
+      description: The diagnostic names the shortcut and the reason for a conflict and for a permission error.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/lib.rs= =RegisteredLauncherShortcuts::new=, =run_until_quit=, the tray install timer.
+    - =crates/ah-background/tests/hotkey_smoke.rs= for how activation is driven.
+
+** STL-M3: The tray does not keep the daemon awake
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Contradiction C2 (Q4): an open SSE stream counts as activity, so with a
+   resident Tier 1 the daemon never idles out; the "static icon while the
+   daemon is asleep" state and the popup's Wake button cannot occur.
+
+*** Deliverables
+    - [ ] Tests first: a daemon with a short idle window and one tray-class client; it must idle out.
+    - [ ] The daemon distinguishes the tray's feed and polling requests from user activity, by the means the Q4 answer allows.
+    - [ ] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
+    - [ ] Whether the default idle window changes from 24 h is the operator's decision under Q4 and is not changed here.
+
+*** Verification
+    - test_name: test_tray_feed_requests_do_not_hold_the_daemon_awake
+      description: A request tagged as the tray feed does not count in the daemon's activity observer, while an ordinary request does.
+      status: pending
+
+    - test_name: e2e_daemon_idles_out_with_a_resident_tray_client
+      description: A real daemon with a one-second idle window and a connected tray client stops, and the client stays quiet without restarting it.
+      status: pending
+      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/daemon/idle.rs= (=DaemonActivity=, =hold_while_connected=).
+    - =crates/ah-background/src/activity_feed.rs= (the stream and the 5 s polls).
+    - =crates/ah-rest-server/src/tray_metrics.rs=.
+
+** STL-M4: Quick-launch mode, show-launcher, and how the tray starts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Rows AD-RM-01, AD-RM-02, AD-GNOME-01, AD-AS-18 (Q5, Q6, Q20). Coordinate
+   with BPP-M2i as described in the Introduction.
+
+*** Deliverables
+    - [ ] Tests first for each item below.
+    - [ ] =background.quick-launch-shortcuts= is read at startup; off means the global shortcuts are not registered and the launcher stays reachable from the tray and the CLI.
+    - [ ] =ah server show-launcher= shows the resident launcher through the control socket; the GNOME keybinding fallback is documented.
+    - [ ] The Background Process setting from Q5, if approved, makes the login item and the tray honour one switch.
+    - [ ] Tier 1 relaunch after a crash with a throttle, on all platforms, if Q20 is answered A.
+
+*** Verification
+    - test_name: test_quick_launch_off_registers_no_global_shortcuts
+      description: With the key false, no shortcut is registered and the tray menu still opens the launcher.
+      status: pending
+
+    - test_name: e2e_show_launcher_command_shows_the_resident_launcher
+      description: A running ah-background shows its window when =ah server show-launcher= is run, and the command fails clearly when none is running.
+      status: pending
+
+    - test_name: test_background_process_setting_off_exits_cleanly_at_login
+      description: With the Q5 setting off, the login launch exits 0 without a tray and without error output.
+      status: pending
+
+    - test_name: test_macos_login_item_relaunches_after_crash_with_throttle
+      description: The rendered LaunchAgent for Tier 1 has the keep-alive and throttle the daemon's has.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-core/src/resident/mod.rs= =ResidentMode::QuickLaunchShortcuts= and =autostart.rs= =background_spec=.
+    - =crates/ah-background/src/autostart.rs=, =tests/m12g_autostart_tray.rs=, =tests/appimage_login_registration.rs= (must stay green).
+    - =crates/ah-cli/src/server= for where =show-launcher= belongs.
+
+** STL-M5: The launcher declares its origin and remembers its selections
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Rows CC-LAUNCH-01, AD-T1-16 and PRD "last-used selections are remembered
+   separately" (Q10, Q11).
+
+*** Deliverables
+    - [ ] Tests first.
+    - [ ] A task the launcher submits records =origin: launcher= through the transport chosen in Q10.
+    - [ ] Feedback requests from such a task arrive on the launcher channel (=channel=launcher=) and reach the app's notification.
+    - [ ] Last-used coding and chat selections persist separately (Q11), and the coding prefill reads the TUI keys when the launcher has none.
+
+*** Verification
+    - test_name: test_launcher_task_declares_origin_launcher
+      description: The RPC call the launcher makes carries the launcher origin, and the daemon stores it on the task.
+      status: pending
+
+    - test_name: e2e_launcher_feedback_request_is_delivered_on_launcher_channel
+      description: A request raised by a launcher-originated task appears on the launcher feed and not on the tray feed.
+      status: pending
+
+    - test_name: test_last_used_selections_persist_per_mode
+      description: Coding and chat selections survive a restart independently of each other.
+      status: pending
+
+    - test_name: test_coding_prefill_reads_tui_last_keys_when_launcher_has_none
+      description: With only the TUI keys set, the coding selectors prefill from them.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/lib.rs= =submit_task_via_session_launcher=; =crates/ah-core/src/task_manager.rs= =TaskLaunchParams=.
+    - =crates/ah-rest-server/tests/feedback_channel_symmetry.rs= (how launcher origin is set by hand today).
+    - =crates/ah-background/src/view_model.rs= selection state.
+
+** STL-M6: Web chat shows real services and profile state
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Row PRD-26, PRD-27 (Q9). Today services and profiles are static metadata
+   (=view_model.rs:738=, =:3338-3347=), so "unauthenticated" cannot occur.
+
+*** Deliverables
+    - [ ] Find out whether the daemon already has a chat-submit and adapter-listing endpoint; record the finding and the Q9 choice in Implementation Details.
+    - [ ] Tests first against an adapter double.
+    - [ ] The service list and each service's availability, capabilities and the browser profiles with their auth state come from the adapter path, never from constants.
+    - [ ] The capability row and the toolbar chips reflect them, and unsupported controls are hidden or disabled with a reason.
+
+*** Verification
+    - test_name: test_chat_services_come_from_the_adapter_registry
+      description: Adding a service to the adapter double adds it to the launcher, and removing one removes it.
+      status: pending
+
+    - test_name: test_unauthenticated_profile_marks_the_service
+      description: A profile without a session makes the service unauthenticated and blocks submit with the right message.
+      status: pending
+      allowed_mocks: The adapter registry is a test double; live accounts are never used.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/view_model.rs= =default_browser_profiles=, =ChatServiceAvailability=.
+    - =docs/Ask-Expert-Command.md=, =docs/Extending-Chat-Adapters.md=.
+
+** STL-M7: Web chat submits to one service
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M6
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Replaces the placeholder at =lib.rs:945=.
+
+*** Deliverables
+    - [ ] Tests first, including the failing one that shows today's placeholder.
+    - [ ] Single-service submission maps to ask-expert semantics: prompt, service, profile, timeout, streaming.
+    - [ ] Errors are distinguished: service unavailable, profile unauthenticated, capability unsupported, timeout, streaming failure, final failure.
+    - [ ] Success hides the launcher and clears the draft; failure keeps the prompt and offers Retry only when retrying can help.
+
+*** Verification
+    - test_name: e2e_chat_single_service_submit_reaches_the_adapter_double
+      description: Submitting in chat mode sends the prompt, service, profile and timeout to the double and reports success.
+      status: pending
+      falsifying_mutation: Restoring the placeholder message makes it fail.
+
+    - test_name: test_chat_error_mapping_distinguishes_every_failure_kind
+      description: Each of the six failure kinds produces its own message and the right Retry offer.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/lib.rs= the =on_request_submit= handler.
+    - =crates/ah-background/src/view_model.rs= =validate_web_chat_submit=, =mark_submission_failed=.
+
+** STL-M8: Web chat fans out and keeps partial results
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M7
+   :complexity: large
+   :requires: os.macos os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Tests first with a double that fails one of three services.
+    - [ ] Multi-service submission fans out; the UI never implies simultaneous execution the implementation does not do.
+    - [ ] Per-service result and error state; partial success keeps the successful results and marks the failed services.
+    - [ ] Responses stay available until copied, opened, saved or dismissed by an explicit action.
+    - [ ] The capture matrix gains success and a real (not fixture) partial-fanout scenario.
+
+*** Verification
+    - test_name: e2e_chat_fanout_reports_each_service_and_keeps_partial_success
+      description: With one of three services failing, the two successful results remain and the failed one is marked individually.
+      status: pending
+
+    - test_name: test_chat_results_survive_until_dismissed
+      description: Hiding and showing the launcher does not drop a result that was neither copied nor dismissed.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/view_model.rs= =LaunchState=, the partial-result statuses.
+    - =crates/ah-background/tests/visual_capture.rs= for the scenario list.
+
+** STL-M9: Always-on listens only once the Manager has a name
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :external_prereqs: Voice-Channel.md
+   :END:
+
+   Rows PRD-09, PRD-10, PRD-07 (Q12). The interim guard from the approved
+   Manager-naming decisions (MN-Q14, 2026-11-04); the spotter is STL-M10.
+
+*** Deliverables
+    - [ ] Tests first, including a test that a default launch with an empty configuration does not listen (the audit saw a default launch listening on a machine with a saved choice; evidence runs must be isolated from the user's configuration).
+    - [ ] =ModeUnavailable::NoManagerName=, rendered "Name your Manager first"; the menu item reads "Listen for your Manager's name", is disabled, and opens the naming step.
+    - [ ] The built-in =Harbor= leader is removed and never offered.
+    - [ ] Hold-to-talk is inactive under secure-input states, with a diagnostic (macOS =IsSecureEventInputEnabled=, the Linux equivalents).
+
+*** Verification
+    - test_name: test_default_launch_with_empty_config_does_not_listen
+      description: With an empty configuration directory and no flags, the always-on thread is not started and the overlay state is idle.
+      status: pending
+      negative_control: With =background.always-on-voice= true and a name set, it starts.
+
+    - test_name: test_always_on_without_a_manager_name_reports_no_manager_name
+      description: The mode reports NoManagerName and nothing is captured.
+      status: pending
+
+    - test_name: test_listen_item_reads_name_your_manager_first_and_opens_voice_settings
+      description: The menu item text, disabled state and click action match PRD.
+      status: pending
+
+    - test_name: test_hold_to_talk_inactive_under_secure_input
+      description: With a secure-input probe returning true, the press is refused with a diagnostic and no capture starts.
+      status: pending
+      allowed_mocks: The secure-input probe is injected; the OS call is covered by STL-M17.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/always_on.rs=, =audio.rs= (=AlwaysOnAudioConfig=, the leader default at line 65), =tray.rs= =ListeningMenu=.
+    - =specs/Voice-Channel.md= "Before a name is chosen".
+
+** STL-M10: A keyword spotter and the voice-profile cue
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M9
+   :complexity: large
+   :requires: os.macos os.linux
+   :external_prereqs: Voice-Channel.md
+   :END:
+
+   Rows PRD-11 to PRD-14. It follows =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
+   whose prototypes measured the spotter; this milestone does not repeat them and
+   does not start until the operator confirms the spotter choice in the voice plan.
+
+*** Deliverables
+    - [ ] Tests first for the onset rule and for the memory delta with the spotter loaded.
+    - [ ] The spotter runs in the background process or a separate worker, not the launcher window; the resident process loads no ASR model.
+    - [ ] Per-workspace Manager names (all listened for at once); two workspaces may not share a name.
+    - [ ] With an enrolled voice, a rejected wake shows the "heard, not acting" cue and sends nothing.
+    - [ ] Always-on reports its own RSS, idle CPU, thread and device deltas from a real microphone-free fixture stream, not a zero-filled buffer.
+
+*** Verification
+    - test_name: test_keyword_spotter_enforces_the_half_second_onset_rule
+      description: A name starting within 0.5 s of speech onset passes and one starting later does not.
+      status: pending
+
+    - test_name: test_rejected_wake_shows_heard_not_acting_cue
+      description: A wake from a non-enrolled voice sends nothing and sets the cue state.
+      status: pending
+
+    - test_name: test_resident_process_has_no_asr_model_with_spotter_loaded
+      description: With the spotter loaded, no ASR or TTS model is mapped and the measured delta is within the Voice-Channel budget.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =PoC/voice-mode/wake-and-voice-id/README.md= (the measured prototype).
+    - =crates/ah-voice= and =crates/ah-background/src/audio.rs= =record_vad_segment_until_stopped=.
+
+** STL-M11: Input commands in the launcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :external_prereqs: Input-Commands.md
+   :END:
+
+   Row PRD-24 (FES-AREQ1). How the commands share =/= with workflows is open
+   decision D1 of Input-Commands.md, which is the operator's; this milestone
+   starts only when D1 is settled.
+
+*** Deliverables
+    - [ ] Tests first.
+    - [ ] =/search= (=/s=) and =/search-chats= (=/sc=) results replace the autocomplete list as the user types.
+
+*** Verification
+    - test_name: test_input_command_search_results_replace_autocomplete
+      description: Typing =/search term= shows search results in place of workflow rows, and accepting one inserts the documented text.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/view_model.rs= autocomplete.
+    - =specs/Input-Commands.md= decision D1.
+
+** STL-M12: The Fleet popup window, built from fixtures
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: large
+   :requires: os.macos os.linux
+   :external_prereqs: Fleet-Balance.md
+   :END:
+
+   Rows FPOP-13 to FPOP-16, FPOP-36 to FPOP-41. It needs the operator's
+   approval of Fleet-Popup.md (STL-M0, Q2). The window and its states are built
+   from fixture snapshots so that nothing here waits for the daemon.
+
+*** Deliverables
+    - [ ] Tests first: screenshot tests from fixture snapshots covering each binding state, two binding, balanced, unknown, perishable surplus, no remedies, stale snapshot and daemon asleep, in both themes.
+    - [ ] A 360 px wide borderless window, height following content up to 560 px, remedies scrolling beyond.
+    - [ ] The layout: header, balance bars with the throughput rule, fleet rows, up to two remedies, footer. No dollar figure anywhere.
+    - [ ] Created on first open and destroyed after =AH_BACKGROUND_POPUP_KEEP_SECS= (default 300) hidden.
+    - [ ] Bars and headline exposed in the accessibility tree; Tab, Enter and Esc.
+
+*** Verification
+    - test_name: test_fleet_popup_renders_each_fixture_state_in_both_themes
+      description: Every fixture state renders a non-blank capture in light and dark, and the captures differ pairwise.
+      status: pending
+
+    - test_name: test_fleet_popup_has_no_dollar_figure
+      description: No rendered text in any fixture state contains a currency symbol or amount.
+      status: pending
+
+    - test_name: test_fleet_popup_window_is_destroyed_after_keep_secs
+      description: With the keep time set to one second, the window is gone after it elapses and its memory is released.
+      status: pending
+
+    - test_name: test_fleet_popup_bars_expose_values_in_the_accessibility_tree
+      description: The tree carries "Inference: 22 sessions; Compute: 14; Backlog: 6, limiting" for the matching fixture.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/ui/launcher.slint= (theme tokens), =tests/visual_capture.rs= (capture harness), =src/lib.rs= =configure_ns_window=.
+    - =specs/Fleet-Balance/Fleet-Popup.md=.
+
+** STL-M13: The tray opens the popup; Fleet overview and platform clicks
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M1 STL-M12
+   :complexity: large
+   :requires: os.macos os.linux
+   :END:
+
+   Rows FPOP-3 to FPOP-12 (Q2, staged as C if approved). Linux needs a real
+   StatusNotifierItem host that sends =Activate= and =ContextMenu=; whether the
+   current =tray-icon= GTK backend delivers them is unknown and is the first
+   thing this milestone finds out.
+
+*** Deliverables
+    - [ ] Find out whether the =tray-icon= GTK backend delivers =Activate= and =ContextMenu=, and whether it reports the icon position; if not, record the finding and choose between a patch upstream and direct StatusNotifierItem.
+    - [ ] Tests first.
+    - [ ] "Fleet overview..." is the first menu item and opens the popup.
+    - [ ] Per platform: primary click opens the popup and the menu is the secondary click (macOS right or Control click; Windows right click; Linux =ContextMenu=), once the Q2 stage allows it.
+    - [ ] The popup closes on Esc, a second click on the icon and focus loss, and after an action has started.
+    - [ ] Anchoring: below the icon on a top bar, above on a bottom taskbar, inside the icon's monitor work area, at the pointer when the position is unreported.
+    - [ ] The optional =AH_BACKGROUND_POPUP_HOTKEY= toggles it.
+
+*** Verification
+    - test_name: e2e_linux_sni_activate_opens_popup_and_contextmenu_opens_menu
+      description: A test StatusNotifierItem host sends Activate and then ContextMenu and the popup and the menu appear respectively.
+      status: pending
+
+    - test_name: test_tray_menu_first_item_is_fleet_overview
+      description: The built menu's first item is "Fleet overview..." and its action opens the popup.
+      status: pending
+
+    - test_name: test_popup_closes_on_esc_second_click_and_focus_loss
+      description: Each of the three events closes an open popup.
+      status: pending
+
+    - test_name: test_popup_anchors_inside_the_icon_monitor_work_area
+      description: For icon positions at each screen edge the popup rectangle stays inside the work area and is below or above the icon as the bar position says.
+      status: pending
+
+    - test_name: test_popup_hotkey_toggles_the_popup
+      description: With the hotkey set, activation opens and then closes the popup; unset, nothing is registered.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/tray.rs= (the Linux and non-Linux =install=, =menu_on_left_click=, =TrayInput=).
+    - =tray-icon= and =global-hotkey= crate sources in the cargo registry.
+    - =crates/ah-background/tests/linux_dbus_runtime.rs=.
+
+** STL-M14: The popup reads the live balance and sleeps with the daemon
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M13 STL-M3
+   :complexity: large
+   :requires: os.macos os.linux
+   :external_prereqs: Fleet-Balance.md
+   :END:
+
+   Rows FPOP-17 to FPOP-35 (live parts). It cannot start until the daemon serves
+   =GET /api/v1/fleet/balance= and its =balance= SSE event, which no crate
+   implements and no plan covers (Q3). Everything the Background Process does
+   here is against that contract.
+
+*** Deliverables
+    - [ ] Confirm the endpoint and event exist and are specified; otherwise stop and report it, as the shared rules require.
+    - [ ] Tests first against a daemon serving scripted =balance= events.
+    - [ ] Subscribe only while the popup is open; keep the last snapshot in memory; render at once from it and then live; show the age when older than one sample interval.
+    - [ ] With the daemon asleep: the last snapshot with "as of ... ago" and a Wake Agent Harbor button; with no snapshot, the button and the footer. The Background Process never starts the daemon for the popup.
+    - [ ] Header numbers and the =degraded= suffix identical to the tooltip.
+
+*** Verification
+    - test_name: e2e_popup_updates_from_scripted_balance_events
+      description: An open popup changes when the scripted daemon sends a new balance event, without reopening.
+      status: pending
+
+    - test_name: test_popup_subscribes_only_while_open
+      description: Closing the popup ends the subscription; the daemon sees no connection afterwards.
+      status: pending
+
+    - test_name: test_popup_never_starts_the_daemon_when_asleep
+      description: With the daemon stopped, opening the popup observes no process start and shows the asleep state.
+      status: pending
+      negative_control: Pressing Wake does start it.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/activity_feed.rs= (the PID-file discovery and "never starts" rule to reuse).
+    - =specs/Fleet-Balance/Balance-Model.md= Interfaces.
+
+** STL-M15: Tray health: the Health entry and Background Process problems
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Rows GUI health-page#1, bpp-diagnostics#2, layered-display#2 (Q13). Builds on
+   BPP-M3's problem record, which is completed and not edited here.
+
+*** Deliverables
+    - [ ] Tests first.
+    - [ ] A Health item in the Tier 1 menu opening the Health window through a deep link.
+    - [ ] The Health page lists =background.missing=, =background.failed-to-start= and =background.exited= from the BPP-M3 record, and the interim "Background Process Status..." dialog is removed once it does.
+    - [ ] Tray status states exactly as Q13 decides.
+
+*** Verification
+    - test_name: test_tray_menu_has_a_health_entry
+      description: The built menu contains a Health item whose action opens the Health deep link.
+      status: pending
+
+    - test_name: Health page lists background.missing, background.failed-to-start and background.exited
+      file: electron-app/src/main/__tests__/health-background-issues.test.ts
+      description: The three issue ids appear on the Health page from a fixture record.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =electron-app/src/main/background-process-status.ts= (the record), =electron-app/src/main/health/=, =menu.ts=.
+    - =crates/ah-background/src/tray.rs= menu construction.
+
+** STL-M16: Residency measured on the real process
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M2 STL-M3
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Rows AD-T1-22, AD-T1-25, AD-RES-01 (Q17). The current gate samples a bare
+   process before the window and tray exist (=lib.rs:3489=).
+
+*** Deliverables
+    - [ ] Tests first for the measurement harness against a fake resident process.
+    - [ ] Measure the release build with the launcher hidden, the tray installed, the feeds running and always-on off, after a settle period; report RSS, idle CPU, threads and open descriptors.
+    - [ ] Always-on reported as a separate delta using a fixture audio stream.
+    - [ ] Run on macOS and Linux and record the numbers against 50 MiB; if over, report and ask, do not change the budget.
+    - [ ] Automated in a =just= recipe that the status file's L1d, L9f items point at.
+
+*** Verification
+    - test_name: test_residency_report_measures_the_installed_tray_process
+      description: The harness measures a process with the Slint window and tray present, and fails the build when RSS exceeds the budget.
+      status: pending
+      negative_control: A bare process passes under the old gate but is rejected as not resident.
+
+    - test_name: just measure-background-residency
+      file: Justfile
+      description: Runs the harness against the release binary and prints only the report path and the summary.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/lib.rs= =measure_idle_cpu=, =measure_audio_footprint=.
+    - =docs/research/Linux-Desktop-Audio-Entry.md=.
+
+** STL-M17: Live verification in a real GUI session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M1 STL-M2 STL-M4 STL-M13
+   :complexity: medium
+   :requires: os.macos os.linux desktop.automation
+   :END:
+
+   Everything the audit could not observe from an SSH session: the tray icon
+   in the menu bar or panel, its menu, the global shortcuts, the launcher
+   window over a full-screen app, notifications. It needs a host with a real
+   login session that no one is using (Q16). It follows BPP-M0's bundle on
+   macOS and, for the packaged Linux pass, BPP-M2 and BPP-M2i.
+
+*** Deliverables
+    - [ ] A host for the live pass is named and recorded (Q16).
+    - [ ] A scripted checklist driven by the desktop automation harness, with screenshots, for macOS: icon visible and animating, menu entries, click behaviour, the shortcuts opening each mode, the window over a full-screen app without stealing focus (resolves AD-ENTRY-01), notifications.
+    - [ ] The same for a Linux desktop session, including the StatusNotifierItem click and the shortcut portal path.
+    - [ ] Findings are filed as issues; none is fixed in this milestone.
+
+*** Verification
+    - test_name: verify_live_tray_and_shortcuts_macos
+      description: Runs the checklist in a GUI session on the named macOS host and stores screenshots, printing only paths.
+      status: pending
+
+    - test_name: verify_live_tray_and_shortcuts_linux
+      description: Runs the checklist in a Linux desktop session and stores screenshots.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Computer-Use/Computer-Use.md= and the desktop-automation skill under =ah-lib/skills=.
+    - =crates/ah-background/macos/make-app-bundle.sh=, =just background-app=.
+
+** STL-M18: One owner for the tray and global shortcuts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M0
+   :complexity: small
+   :requires: os.macos
+   :END:
+
+   Row GUI animated-tray-icon#2 (Q14). Independent of the Rust work.
+
+*** Deliverables
+    - [ ] Tests first: a test that the Electron main process creates no tray and registers no global shortcut the Q14 answer retires.
+    - [ ] Remove =electron-app/src/main/tray.ts=, =tray-activity.ts=, =tray-metrics-feed.ts= and their tests, which have no production caller.
+    - [ ] Resolve the Electron global shortcuts as Q14 decides.
+    - [ ] Spec text for who owns what (Agent-Harbor-GUI.md L302-313).
+
+*** Verification
+    - test_name: the Electron main process creates no tray
+      file: electron-app/src/main/__tests__/no-electron-tray.test.ts
+      description: Starting the main process module graph never constructs a Tray.
+      status: pending
+
+    - test_name: just electron-test-unit
+      file: Justfile
+      description: The Electron unit project still passes after the removals.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =electron-app/src/main/index.ts= (the comment at lines 312-316), =shortcuts.ts=.
+
+* References
+  - =~/ah/tray-audit.md=: the audit tables this plan is derived from.
+  - =~/ah/tray-audit-questions.md=: Q1 to Q20, with options and recommendations.
+  - [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: packaging only; not edited by this plan.

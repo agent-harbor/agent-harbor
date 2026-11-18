@@ -5,8 +5,13 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 
-import { TaskDetailsShell, TaskDetailsSidebarToggleButton } from '../TaskDetailsShell';
+import {
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+  fitSidebarWidths,
+} from '../TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 
 describe('TaskDetailsShell', () => {
@@ -82,5 +87,193 @@ describe('TaskDetailsShell', () => {
     await fireEvent.click(toggle);
 
     expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  describe('resizable', () => {
+    function renderResizable(
+      initial: 'left' | 'right' | null = null,
+      always: { taskList?: boolean; files?: boolean } = {},
+    ) {
+      const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(initial);
+      const onExpandedChange = vi.fn((side: 'left' | 'right' | null) => setExpanded(side));
+      render(() => (
+        <TaskDetailsShell
+          resizable
+          taskListAlwaysVisible={always.taskList === true}
+          filesAlwaysVisible={always.files === true}
+          layout={new TaskDetailsLayoutVM()}
+          expanded={expanded()}
+          onExpandedChange={onExpandedChange}
+          taskList={<input data-testid="tree-search" />}
+          center={<div>Agent activity</div>}
+          files={<div>Changed files</div>}
+        />
+      ));
+      // jsdom lays nothing out: give the shell a desktop width.
+      Object.defineProperty(screen.getByTestId('task-details-shell'), 'clientWidth', {
+        configurable: true,
+        value: 1440,
+      });
+      return { expanded, onExpandedChange };
+    }
+
+    it('makes each separator focusable and resizes it by 24px with the arrow keys', () => {
+      renderResizable();
+      const left = screen.getByTestId('task-details-left-resize-handle');
+      const panel = screen.getByTestId('task-details-task-list-panel');
+      expect(left.getAttribute('tabindex')).toBe('0');
+      expect(left.getAttribute('aria-valuenow')).toBe('288');
+      expect(left.getAttribute('aria-valuemin')).toBe('220');
+      expect(panel.style.width).toBe('288px');
+
+      fireEvent.keyDown(left, { key: 'ArrowRight' });
+      expect(panel.style.width).toBe('312px');
+      expect(left.getAttribute('aria-valuenow')).toBe('312');
+      fireEvent.keyDown(left, { key: 'ArrowLeft' });
+      fireEvent.keyDown(left, { key: 'ArrowLeft' });
+      expect(panel.style.width).toBe('264px');
+
+      // The right sidebar grows as its separator moves left.
+      const right = screen.getByTestId('task-details-right-resize-handle');
+      const files = screen.getByTestId('task-details-files-panel');
+      fireEvent.keyDown(right, { key: 'ArrowLeft' });
+      expect(files.style.width).toBe('408px');
+    });
+
+    it('toggles the full width with Enter on a separator', () => {
+      const { onExpandedChange } = renderResizable();
+      fireEvent.keyDown(screen.getByTestId('task-details-right-resize-handle'), { key: 'Enter' });
+      expect(onExpandedChange).toHaveBeenLastCalledWith('right');
+    });
+
+    it('collapses the full width on Escape, but not on an Escape typed in a field', () => {
+      const { expanded, onExpandedChange } = renderResizable('left');
+      fireEvent.keyDown(screen.getByTestId('tree-search'), { key: 'Escape' });
+      expect(onExpandedChange).not.toHaveBeenCalled();
+      expect(expanded()).toBe('left');
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(onExpandedChange).toHaveBeenLastCalledWith(null);
+    });
+
+    it('hides the sidebars only on a phone-sized window (below md), never at 1280 or 1440', () => {
+      const { onExpandedChange } = renderResizable();
+      const list = screen.getByTestId('task-details-task-list-panel');
+      const files = screen.getByTestId('task-details-files-panel');
+      expect(list.className).toContain('hidden md:flex');
+      expect(files.className).toContain('hidden md:flex');
+      // No breakpoint above md hides a sidebar the viewer turned on.
+      for (const el of [list, files]) {
+        expect(el.className).not.toMatch(/\b(lg|xl):flex/);
+      }
+      expect(screen.getByTestId('task-details-left-resize-handle').className).toContain(
+        'hidden md:block',
+      );
+      expect(screen.getByTestId('task-details-right-resize-handle').className).toContain(
+        'hidden md:block',
+      );
+      // Widened to the full width (the Files full-width icon), the files show at any width.
+      fireEvent.keyDown(screen.getByTestId('task-details-right-resize-handle'), { key: 'Enter' });
+      expect(onExpandedChange).toHaveBeenLastCalledWith('right');
+      expect(files.classList.contains('hidden')).toBe(false);
+      expect(files.style.width).toBe('100%');
+    });
+
+    it('the right sidebar toggle shows and hides the right column (operator, 2026-11-18)', () => {
+      // The task page's case: the toggle flips the layout's files visibility. At the
+      // operator's widths (a 1280 or 1440 window, or the Storybook canvas inside one,
+      // 980 or 1140 px) the column must then appear: before the fix it stayed
+      // `hidden xl:flex`, so the toggle changed nothing on screen below 1280 px.
+      const [filesVisible, setFilesVisible] = createSignal(false);
+      render(() => (
+        <>
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            active={filesVisible()}
+            onClick={() => setFilesVisible(v => !v)}
+          />
+          <TaskDetailsShell
+            resizable
+            layout={new TaskDetailsLayoutVM({ initialFilesVisible: filesVisible() })}
+            taskList={<div>Task history</div>}
+            center={<div>Agent activity</div>}
+            files={<div>Changed files</div>}
+          />
+        </>
+      ));
+      expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+      fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+      const files = screen.getByTestId('task-details-files-panel');
+      expect(files.className).not.toMatch(/\bxl:flex/);
+      expect(Number.parseFloat(files.style.width)).toBeGreaterThanOrEqual(220);
+      fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+      expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    });
+
+    it('narrows the sidebars to fit, the right one first, so the centre keeps 360 px', () => {
+      // A 1140 px canvas: 288 + 384 + 360 = 1032 fits.
+      expect(
+        fitSidebarWidths({
+          width: 1140,
+          left: 288,
+          right: 384,
+          leftVisible: true,
+          rightVisible: true,
+        }),
+      ).toEqual({ left: 288, right: 384 });
+      // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives 52 px.
+      expect(
+        fitSidebarWidths({
+          width: 980,
+          left: 288,
+          right: 384,
+          leftVisible: true,
+          rightVisible: true,
+        }),
+      ).toEqual({ left: 288, right: 332 });
+      // Narrower still: both stop at 220.
+      expect(
+        fitSidebarWidths({
+          width: 700,
+          left: 288,
+          right: 384,
+          leftVisible: true,
+          rightVisible: true,
+        }),
+      ).toEqual({ left: 220, right: 220 });
+      // A hidden sidebar takes nothing.
+      expect(
+        fitSidebarWidths({
+          width: 980,
+          left: 288,
+          right: 384,
+          leftVisible: false,
+          rightVisible: true,
+        }),
+      ).toEqual({ left: 0, right: 384 });
+    });
+
+    it('keeps a sidebar the page shows at every width (the home tree and changes)', () => {
+      renderResizable(null, { taskList: true, files: true });
+      for (const id of [
+        'task-details-task-list-panel',
+        'task-details-files-panel',
+        'task-details-left-resize-handle',
+        'task-details-right-resize-handle',
+      ]) {
+        expect(screen.getByTestId(id).classList.contains('hidden')).toBe(false);
+      }
+    });
+
+    it('ends a drag when the pointer is cancelled', () => {
+      renderResizable();
+      const left = screen.getByTestId('task-details-left-resize-handle');
+      const panel = screen.getByTestId('task-details-task-list-panel');
+      fireEvent.pointerDown(left, { button: 0, clientX: 300, pointerId: 1 });
+      fireEvent.pointerMove(window, { clientX: 340, pointerId: 1 });
+      expect(panel.style.width).toBe('328px');
+      fireEvent.pointerCancel(window, { pointerId: 1 });
+      fireEvent.pointerMove(window, { clientX: 400, pointerId: 1 });
+      expect(panel.style.width).toBe('328px');
+    });
   });
 });

@@ -231,6 +231,7 @@ impl LocalWorkspaces {
                     revision: "HEAD".to_string(),
                     commit: head_commit(&root),
                 }),
+                materializer: None,
             });
         }
         if let Ok(records) = crate::workspace_enrollment::local_records().await {
@@ -253,6 +254,8 @@ impl LocalWorkspaces {
                     id: record.uid.clone(),
                     name: record.name.clone(),
                     source,
+                    // A local preview plans with the one `--materializer`.
+                    materializer: None,
                 });
             }
         }

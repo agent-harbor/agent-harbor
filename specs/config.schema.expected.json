@@ -2225,6 +2225,167 @@
         "null"
       ]
     },
+    "starting-points": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "One `[starting-points.<name>]` table.",
+        "properties": {
+          "cache": {
+            "additionalProperties": false,
+            "description": "The cache algebra declaration; absent means whole-workspace.",
+            "properties": {
+              "mode": {
+                "description": "`composable` or `whole-workspace`; kept as written so that another value is refused with its own reason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "Free text. Not part of the definition's content digest.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "materializer": {
+            "description": "The registered materializer id (default `plain-git`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipe": {
+            "additionalProperties": false,
+            "description": "The build recipe; absent means a clean clone.",
+            "properties": {
+              "commands": {
+                "default": [],
+                "description": "Commands, each an argv, run in order.",
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "environment": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Environment the recipe sets.",
+                "type": "object"
+              },
+              "toolchain": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Toolchain identities the recipe's outputs depend on.",
+                "type": "object"
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source": {
+            "additionalProperties": false,
+            "description": "The workspace and the selection.",
+            "properties": {
+              "paths": {
+                "additionalProperties": false,
+                "description": "Path prefixes of one repository (a monorepo subset).",
+                "properties": {
+                  "isolation": {
+                    "description": "Only `focus-only` is accepted (NSP-AREQ11); kept as written so that `enforced` is refused with its own reason.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefixes": {
+                    "description": "Prefixes relative to the repository root.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "repository": {
+                    "description": "The repository id.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "prefixes",
+                  "repository"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "repositories": {
+                "description": "Repository ids of the workspace.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "subset": {
+                "description": "The name of an externally defined subset (a plain-Git project).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "description": "The workspace's `ws_<ULID>` identity.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace"
+            ],
+            "type": "object"
+          },
+          "track": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": "Repository id to the branches kept warm. Absent: the branches the materializer's plan reports as each closure repository's `track`.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "default": null,
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "step-up": {
       "additionalProperties": false,
       "description": "Minimal step-up section for schema generation (mirrors `ah_config_types::data_sources::StepUpConfig`).",

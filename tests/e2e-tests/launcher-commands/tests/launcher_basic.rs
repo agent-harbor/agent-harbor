@@ -10,8 +10,11 @@
 //! - `ah` binary (cargo build -p ah-cli)
 //! - `llm-api-proxy` binary (cargo build -p llm-api-proxy)
 //! - `codex` binary (agent must be installed)
-//! - `fake_agent_cli` binary (cargo build -p ah-agents), for
-//!   `launcher_forwards_passthrough_args_verbatim`
+//! - `fake_agent_cli` binary, for `launcher_forwards_passthrough_args_verbatim`:
+//!   another package's binary, which `-p launcher-commands-e2e` does not
+//!   build, so nextest's `build-workspace-bin-fake-agent-cli` setup script
+//!   (`.config/nextest.toml`) builds it and the test takes it only from there
+//!   (`ah_test_paths::require_workspace_binary`), never a stale copy
 //!
 //! `launcher_forwards_passthrough_args_verbatim` (Host-Home Launch
 //! Composition HL2) replaces each agent CLI with `ah-agents`'
@@ -563,12 +566,9 @@ async fn run_passthrough_launch(
 #[tokio::test]
 async fn launcher_forwards_passthrough_args_verbatim() -> Result<()> {
     let ah_bin = require_ah_bin();
-    let fake_agent_cli = ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
-        panic!(
-            "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
-             (`just test-rust-package launcher-commands-e2e` pre-builds it)"
-        )
-    });
+    // Built by the nextest setup script, so every recipe (the focused one
+    // included) runs the current `fake_agent_cli`.
+    let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
     for agent in PASSTHROUGH_AGENTS {
         for record in [true, false] {
             run_passthrough_launch(&ah_bin, &fake_agent_cli, agent, record).await?;

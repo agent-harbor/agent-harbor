@@ -1362,6 +1362,38 @@ Response `404 Not Found` when the task does not exist.
 
 Response `200 OK` includes array of sessions and pagination metadata. Each session represents one agent-software/model pair working on a task.
 
+Filters by who a session is `[status:proposed]`
+([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),
+each combinable with the others and with paging, the total counting only the
+matching sessions:
+
+- `handle=<handle>`: the sessions shown with that handle (`handle` below,
+  [Session-Handles.md](../Session-Handles.md) SH-AREQ6). A full handle
+  `<qualifier>:<name>` matches that scope's sessions; a name, written `@<name>`
+  or bare, matches it in every scope. The session holding it now and those that
+  held it last (`"superseded": true`) all match, so a tmux window's sessions are
+  listed together. A child session, shown with its parent's handle and
+  `.<suffix>`, holds no handle of its own and is matched by no `handle` or
+  `manager` filter, its shown form included; `parentSessionId` lists it. A
+  full handle's qualifier compares case-insensitively, as the resolver
+  compares it. A value that is not a
+  handle or a name (SH-AREQ2) is refused with `400`.
+- `manager=<manager>`: the sessions whose handle's name ends in `@<manager>`,
+  the manager that launched them on a home fleet (Session-Handles.md D4:
+  `<window>@<manager>`). The value is the part after `@`, a name of SH-AREQ2
+  without `@`; any other is refused with `400`.
+- `parentSessionId=<id>`: the sessions that name `<id>` among their
+  `parentSessionIds`: its direct children (the session DAG of
+  [CLI/session.md § ah session children](../CLI/session.md#ah-session-children--ah-session-tree)).
+  The id is matched exactly.
+
+A server that stores no handles (a PostgreSQL store, until
+[Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org))
+matches no session by `handle` or `manager`. A server older than these
+filters ignores them and answers the unfiltered list, so a client checks each
+returned item against the filter it sent (every item carries `handle` and
+`parentSessionIds`).
+
 **Session Object Structure:**
 
 Each session object includes:
@@ -1538,7 +1570,7 @@ the machine and its last-seen time).
 
 - `GET /api/v1/sessions/{id}` → session details including current status, workspace summary, recent events, and change statistics.
 
-  **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
+  **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A reference the server could not read because its store failed (a busy or unavailable database) still reaches the route as sent, which may serve it or refuse the caller, but the route's `404` is then answered `503 Service Unavailable`: a store that cannot answer has not shown that the reference names nothing `[status:proposed]` ([issue](../../issues/2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org)). A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
 
 - `GET /api/v1/sessions/resolve?ref=<reference>` → the session a reference names ([Session-Handles.md](../Session-Handles.md) SH-AREQ7), tried in this order:
   1. an exact session id;
@@ -2418,7 +2450,12 @@ Idempotent: a task that is already terminal keeps the status it reached and repo
 Every session object in `GET /api/v1/sessions` and `GET /api/v1/sessions/{id}`
 carries `cacheWarmth` once the server has observed anything to estimate it from
 (a captured LLM request or an agent activity event): its prompt-cache warmth
-estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)).
+estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)). A
+list item omits it as well while the server is still reading the session's
+history to estimate it: the list does not wait for that read, and a later read
+or the session's `cache_warmth` frame (below) brings the estimate
+([Inbox-Prioritization.md § Where it lives](../Inbox-Prioritization.md#where-it-lives),
+`[status:proposed]`).
 
 ```json
 "cacheWarmth": {
@@ -5071,6 +5108,324 @@ Response `200 OK`:
 }
 ```
 
+<a id="areq-ledger-and-manager-conversations"></a>
+
+☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
+[Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
+(`FM-AREQ39`..`FM-AREQ44`),
+[Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
+The links to those sections resolve once the `manager-ux-spec` branch, which
+adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
+`--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
+Problem+JSON.
+
+##### AREQ Ledger
+
+The ledger is computed (level-triggered) from the spec files of every workspace
+repository at its branch roles, the `.ah/areqs/` records in the workspace root
+repository, milestones files and release tags. The server recomputes it on
+start, every `areq-ledger.refresh-interval` (5 min) and after every write
+through this API. Clients poll (suggested 15 s) and compare `revision`.
+
+###### Stage values
+
+`proposed`, `approved`, `planned`, `implemented`, `reviewed`,
+`merged_into_agents`, `landed_on_mainline`, `shipped` (the path, in this order),
+and the terminal `rejected`, `superseded`, `withdrawn`.
+"Undelivered" = every stage from `approved` up to but excluding `shipped`.
+
+###### The AREQ key
+
+Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
+
+- committed AREQ: `<repo>:<ID>`, e.g. `agent-harbor:FM-AREQ39`;
+- proposal (no spec file yet): `proposal:<slug>`, e.g. `proposal:areq-ledger-in-tui`.
+
+###### `AreqEntry`
+
+```text
+{
+  "key": "agent-harbor:FM-AREQ39",
+  "id": "FM-AREQ39",                     // null for a proposal
+  "namespace": "FM",
+  "repo": "agent-harbor",
+  "specPath": "specs/Manager-Agent.md",  // governing spec file (a proposal: its target file)
+  "title": "Every operator requirement can be found and followed to delivery",
+  "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
+  "stage": "approved",
+  "stageSince": "2026-11-18T01:12:00Z",   // null when unknown
+  "stuck": false,
+  "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
+  "global": true,                        // shown in every session's changes sidebar
+  "branches": ["agents"],                // the role branches whose spec files hold the heading
+  "milestones": [
+    { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+      "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
+  ],
+  "sessions": ["ux-ledger"],             // record :SESSIONS: (aliases or ids)
+  "initiative": "Manager UX",            // record :INITIATIVE:, or null
+  "conversationId": "conv_01JD...",      // the conversation it was proposed in, or null
+  "origin": "the operator's words ...",  // record :ORIGIN:, or null
+  "proposedBy": "manager",               // proposals only, else null
+  "proposedAt": "2026-11-18T01:10:00Z",  // proposals only, else null
+  "approval": null,                      // see below
+  "rejection": null                      // { "reason": "...", "at": "..." } when rejected
+}
+```
+
+`approval`, once the operator approved:
+
+```text
+{
+  "at": "2026-11-18T09:00:00Z",
+  "assignedId": "FM-AREQ50",             // the number approval assigned (proposals)
+  "landing": {
+    "state": "pending" | "queued" | "landed" | "pr_open" | "merged" | "failed",
+    "repo": "agent-harbor",
+    "branch": "areq/approve-fm-areq50",  // the branch carrying the spec edit
+    "via": "land_queue" | "pull_request",
+    "url": null,                         // the PR, for pull_request
+    "message": null                      // why, for failed
+  }
+}
+```
+
+The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
+then prepares the spec edit at once: one commit adding the card
+(`### <ID>: <Title> [status:approved]`) after the last card of its namespace, on a
+branch `areq/approve-<id>` on top of the repo's integration branch, built without
+touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
+lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
+registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
+it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
+branch the ledger reports `landed`. A failure at any step is `failed` with its reason;
+the approval stands. The server never commits to a mainline.
+
+###### `GET /api/v1/areqs`
+
+Query (all optional, combinable):
+
+- `stage=<stage>` repeatable, or comma-separated;
+- `repo=<repo>`; `conversation=<conversationId>`;
+- `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
+- `stuck=true`;
+- `global=true` (only what the sidebar shows from every session);
+- `q=<text>` substring over id, title and text.
+- `refresh=true` recomputes before answering (the CLI uses it after a write; the
+  UI should not: it would recompute on every poll).
+
+`200`:
+
+```text
+{
+  "revision": "b3a1c9...",              // changes whenever any entry changes
+  "computedAt": "2026-11-18T09:00:03Z",
+  "complete": true,                     // false when a repo could not be read
+  "errors": [ { "repo": "infra", "message": "git ls-tree failed: ..." } ],
+  "counts": { "proposed": 3, "approved": 12, "planned": 40, ... , "undelivered": 61, "stuck": 2 },
+  "items": [ AreqEntry, ... ]           // proposed first (newest first), then by repo, id
+}
+```
+
+`counts` are over the whole ledger, not the filtered `items`.
+
+###### `GET /api/v1/areqs/{key}` → `200 AreqEntry`, `404`
+
+###### `PATCH /api/v1/areqs/{key}` (reword)
+
+Body: `{ "title"?: string, "text"?: string }` (at least one).
+`200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
+stage (its `detail` names the stage). For a proposal it rewrites the proposal
+record, which the Manager's next fork reads. For a committed heading tagged
+`[status:proposed]` the reworded text is a spec edit and lands the way approval's
+does, through the landing queue or a pull request to `latest`
+([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
+☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
+is, the server answers it with `409`.
+
+###### `POST /api/v1/areqs/{key}/approve`
+
+Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
+in one click. `200 AreqEntry` with `stage: "approved"` and `approval.landing`.
+`409 Conflict` when it is not proposed, or when the workspace could not be read
+completely (no number can be assigned safely; `detail` names what failed). The Manager may not call it
+(`403`): approval is the operator's.
+
+**Who may decide, and the session listener** (agent-upgrades P3, 2026-11-18;
+☐ sign-off by the SDS5 owner pending, `specs/Sensitive-Data-Sources.md` § Daemon
+authentication as implemented). Approve, reject and reword are the operator's: they
+need an organization `owner` or `operator`, and a request carrying an agent session's
+credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
+deployment grants. The conversation routes and the AREQ and initiative reads
+are allowlisted on the daemon's token-only session listener for a live session's
+capability token, so a sandboxed Manager can use them. A conversation turn's author,
+and whether a caller may start or post as the Manager, derive from that token (its
+session's `ah.manager.role` label), never from the request body: a request without an
+agent credential is the operator's and may not claim `author: manager` or a non-operator
+`origin` (`403`), and a session that is not the Manager's is refused (`403`).
+
+###### `POST /api/v1/areqs/{key}/reject`
+
+Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
+`stage: "rejected"`. `409` when not proposed.
+
+##### Manager Conversations
+
+###### `ConversationSummary`
+
+```text
+{
+  "id": "conv_01JD2X...",
+  "title": "AREQ ledger in the TUI",
+  "origin": "operator" | "event" | "schedule" | "split",
+  "originReason": null,                 // free text from the Manager for event/schedule
+  "splitFrom": null,                    // conversation id when origin = split
+  "state": "active" | "settled" | "hidden",
+  "createdAt": "...",
+  "lastActivityAt": "...",
+  "settledAt": null,
+  "settleNote": null,
+  "hidesAt": null,                      // settledAt + hide delay, when settled
+  "unread": true,                       // a Manager/system turn after the operator's last read
+  "turnCount": 4,
+  "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
+  "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
+  "summary": null,                      // written on expiry (FM-AREQ48), Markdown
+  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+}
+```
+
+###### `Turn`
+
+```text
+{
+  "seq": 3,                              // 1-based, dense per conversation
+  "author": "operator" | "manager" | "system",
+  "text": "Markdown",
+  "at": "...",
+  "forkSessionId": null                  // the event fork that served a manager turn
+}
+```
+
+###### `GET /api/v1/manager/conversations`
+
+Query: `state=active|settled|hidden|all` (default: what the tree shows =
+active + settled that are not yet hidden). `200`:
+
+```text
+{
+  "items": [ ConversationSummary, ... ], // active (newest activity first), then settled (newest settle first)
+  "hideSettledAfterSecs": 259200
+}
+```
+
+###### `POST /api/v1/manager/conversations`
+
+Body: `{ "message": string, "title"?: string, "origin"?: "operator"|"event"|"schedule"|"split",
+"splitFrom"?: string, "originReason"?: string }`. From the WebUI, `origin` is
+omitted (operator), and `title` defaults to the message's first line (≤ 80
+chars). The Manager (`ah agent conversation start`) sends `origin` and its
+first message becomes a `manager` turn. `201` `Conversation` (=
+`ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
+`splitFrom`, or `splitFrom` unknown.
+
+###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
+
+###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
+
+`200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
+live conversation.
+
+###### `POST /api/v1/manager/conversations/{id}/turns`
+
+Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
+The WebUI sends only `text` (an operator turn). The Manager's
+`ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
+makes it `active` again (FM-AREQ46). Where an operator turn goes
+(FM-AREQ27, FM-AREQ47): while the conversation is live, within
+`conversation-stickiness-secs`, to the conversation's own session (stickiness,
+independent of the event-fork knobs); once it has gone quiet, to a fresh fork
+from the latest journal whose kick-off prompt names the conversation and its
+history. Implemented: the fresh-fork path, for every operator turn (the
+kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
+(ux-ledger): the sticky path. When the server runs no Manager, or the fork
+fails, a `system` turn says so. In every case the answer arrives as a later turn,
+so poll `turns?afterSeq=`.
+
+###### `POST /api/v1/manager/conversations/{id}/settle`
+
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
+conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
+forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
+
+###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
+
+###### `POST /api/v1/manager/conversations/{id}/read`
+
+Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
+`unread` flag. `204`.
+
+###### `PATCH /api/v1/manager/conversations/{id}`
+
+Body: `{ "title": string }`. `200 ConversationSummary`.
+
+##### Initiatives
+
+No spec declares where an initiative lives yet (open question). Until it does: a
+**campaign** is a `.milestones.org` plan of any workspace repository, read at its
+unstable branch (or mainline); an **initiative** is the plans whose `* Document`
+carries the same `:initiative:`, or one plan alone. State is computed from the
+milestones (most plans keep no document `:status:`).
+
+###### `GET /api/v1/initiatives?state=active|all`
+
+Default `active`: initiatives with a running or planned campaign. `200`:
+
+```text
+{
+  "computedAt": "...",
+  "items": [
+    {
+      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
+      "title": "Manager UX",
+      "state": "planned" | "running" | "completed",   // running first, then planned, then completed
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "campaigns": [
+        {
+          "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "title": "Fleet and Campaign Manager Architecture, ...",
+          "repo": "agent-harbor",
+          "planPath": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "branch": "agents",
+          "state": "running",
+          "milestonesCompleted": 7,
+          "milestonesTotal": 19,
+          "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
+          "manager": "@fm-mgr",                 // the plan's :manager:, or null
+          "sessionIds": []                      // sessions the AREQ records name for its milestones
+        }
+      ]
+    }
+  ]
+}
+```
+
+Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
+ux-home planned. Sessions in no initiative go under **Other sessions**.
+
+##### Changes (owned by ux-changes)
+
+`GET /api/v1/manager/changes` and `GET /api/v1/sessions/{id}/changes`, the changes
+sidebar's data in the Manager-conversation and branch-session scopes, are owned by
+ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
+Their shapes are specified with the sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
+not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
+
 #### TaskOrchestrationSDK
 
 Manager agents use raw HTTP with `Authorization: AhSdkToken <token>` or the
@@ -6213,6 +6568,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
@@ -6682,9 +7038,90 @@ by an admin removal), surfaced here from the merged configuration.
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
   any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is not part of it.
+  connector's credentials are sealed, expired or missing is the
+  credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
+
+- `GET /api/v1/extensions/{name}/credential-status` → the state of each
+  credential the Extension's manifest declares (`[[credentials]]`) in the
+  daemon's device vault, for the vault credential health badges of the WebUI
+  **Department Connectors** tab. (M6, operator decision R, approved
+  2026-11-15; this wording agent-proposed, pending human approval.) Any
+  authenticated caller, as for the catalog. Response `200 OK`,
+  `ExtensionCredentialStatusResponse`:
+
+  ```json
+  {
+    "name": "google-workspace-docs",
+    "vault": "readable",
+    "credentials": [
+      {
+        "name": "google-workspace-oauth",
+        "kind": "oauth_subscription",
+        "state": "sealed",
+        "service": "google-workspace",
+        "oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true },
+        "intersectedHosts": ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com"]
+      }
+    ]
+  }
+  ```
+
+  - **It never returns a secret.** No access token, refresh token, API key,
+    bearer token or OAuth client secret is part of the response, nor anything
+    derived from one; only the facts listed here are. The vault is read with
+    the passphrase or OS keystore the daemon's other vault stores use
+    (`AH_VAULT_PASSPHRASE`, `AH_VAULT_PASSPHRASE_FILE`, else the OS keystore)
+    and locked again before the answer is built.
+  - **Which Extension.** `{name}` resolves in the same layered store as the
+    catalog and `--with` (an installed Extension shadows a built-in of its
+    name). A name that is not an Extension name (empty, longer than 128
+    bytes, or holding anything but ASCII letters, digits, `.`, `_` and `-`,
+    or starting with `.`) is `400`; a name no Extension has is `404`; an
+    installed Extension whose manifest cannot be read is `422`, with the
+    reason.
+  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
+    a `service`, a declared credential is matched as a launch matches it
+    (`ah-extra-credential:<name>`): the vault's service credentials whose
+    sealed `name` equals the declared `name`, whatever their service.
+    `state` is `sealed` for exactly one match, `missing` for none and
+    `ambiguous` for several (a launch refuses both); it is `unknown` when
+    `vault` is not `readable`. `service` is the matched entry's vault
+    service, present only when `sealed`.
+  - **`oauth`** is present when the matched entry is an OAuth bundle (the
+    sealed `oauth` object, [Department-SaaS-Connectors.md → Vault Sealing &
+    OAuth2 Flows](../Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials)):
+    `expiresAt` is the access token's expiry in Unix seconds (absent when the
+    bundle records none), `expired` is true when `expiresAt` is at or before
+    the server's clock, and `refreshTokenStored` says whether a refresh token
+    is sealed beside it (whether, not which).
+  - **`intersectedHosts`** is present for a sealed credential of a
+    `saas-connector`: the hosts the egress broker would release it to,
+    computed by the broker's own rule — the hosts both the sealed list (the
+    bundle's `oauth.allowed_egress_hosts`, or a static credential's
+    `allowed_egress_hosts`) and the manifest's `[connector_policy]
+allowed_egress_hosts` name, in the sealed list's order; a static
+    credential sealed with no list takes the manifest's. An empty list means
+    the broker would bind the credential to no host.
+  - **`vault`** is `readable`; `absent` when no vault is enrolled on the
+    daemon's device (every credential is then `missing`); `locked` when the
+    daemon cannot unlock it; `unreadable` when a sealed service credential
+    does not open or parse (a launch fails on the same vault). For `locked`
+    and `unreadable`, `vaultProblem` says why, never with a secret. The
+    vault is not read for an Extension that declares no credentials
+    (`credentials` is empty and `vault` is `readable`).
+  - **Freshness.** Unlocking is a deliberately slow key derivation, and the
+    WebUI asks once per connector, so the server keeps the secret-free facts
+    of one vault read for up to 15 seconds and every request in that window
+    is answered from them; a credential sealed or removed meanwhile shows on
+    the next read.
+  - **Scope.** The vault is the daemon operator's own, as are the credentials
+    a single-user launch injects. A multi-tenant server answers `404`, as
+    does a server that keeps no device vault (no credential registry).
+  - The endpoint reads; it changes nothing in the vault or the configuration.
+    Which badge a client shows is the client's: see
+    [Department-SaaS-Connectors.md → WebUI Surface](../Department-SaaS-Connectors.md#webui-surface).
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
@@ -7596,11 +8033,334 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
     closed serde enum. That is the intended failure mode — loud, at the
     boundary — and it is what the URL version exists to let a deployment
     schedule.
+    Amended 2026-11-18 (operator, adopting the recommendation of
+    § Hub/client version compatibility): within the supported window, a
+    client reads an unknown value as unknown for that item instead
+    (HCC-AREQ3 rule 2).
 - **No row migration accompanies an added status.** Every session recorded
   before `finished` and `reclaimed` existed used the outcome statuses, and those
   keep exactly their previous meaning; the new values describe states those rows
   were never in. Nothing in the ledger needs rewriting, and the `sessions.status`
   column carries no `CHECK` constraint to widen.
+
+#### Hub/client version compatibility
+
+The rules below cover every protocol that crosses between a server (the
+fleet hub, `ah server`, the hosted control plane) and the processes that talk
+to it: the CLI, the per-user daemon and its upstream links
+([Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream)),
+session recorders and followers, the remote LLM proxy, the WebUI and the
+executors ([Executor-Enrollment.md](../Executor-Enrollment.md)). They cover the
+REST routes in this file, their SSE streams, the SSZ session-event uploads
+([Session-Events.md § Wire compatibility of the SSZ union](../Session-Events.md#wire-compatibility-of-the-ssz-union))
+and the executors' fleet protocol. "Client" below means any of those
+processes; "server" means the side that answers it.
+
+**Operator decision, 2026-11-18**, after the fleet hub moved to pin 22 while
+its clients still ran pin 21:
+
+> we need to be smart about hub/client compatibility anyway because we cannot
+> guarantees that agent harbor users in the wild will use the latest agent
+> harbor version
+
+_Observed 2026-11-18:_ with the hub on pin 22 and the clients on pin 21, the
+remote LLM proxy's usage posts timed out (about 10 s for each session lookup
+on the hub), and session recorder wrappers on m4 kept reconnecting to the
+hub's event stream with no pause, using 6 to 7 cores. Nothing told either side
+that the other was a different build, and no test had run one build against
+the other.
+
+The decision is that a server and a client of different builds work together,
+for the fleet and for users who do not run the latest release. HCC-AREQ1 to
+HCC-AREQ6 turn it into requirements.
+
+**Operator's answers, 2026-11-18** (relayed by agent-upgrades), on the
+parameters this section first proposed:
+
+> I think we need to go for at least 3 months of supporting users in the
+> wild. We can drop the support for internal pins as soon as the entire fleet
+> is upgraded and demonstrated to run stable for 3 days. […] Happy to take
+> your recommendation on everything else.
+
+So the window's length is the operator's own rule (HCC-AREQ1), and every other
+parameter below was the recommendation of agent-upgrades (pin-canary-spec),
+adopted by the operator in the same answer; each is marked "Decided
+(operator, 2026-11-18, adopting the recommendation)". The same answer makes
+breaking-change tracking part of the release notes
+([Versioning-Strategy.md § Release Manager](../Versioning-Strategy.md#release-manager))
+and has the release channels publish what this section needs
+([Packaging.md § Release Metadata](../Packaging.md#release-metadata)).
+
+##### HCC-AREQ1: A supported version window, in both directions
+
+☐ Not met. Decided: servers and clients of different builds interoperate.
+
+A server serves every client whose build is inside the supported window, and
+a client works against every server inside the same window, whichever of the
+two is newer. Outside the window each side refuses the other with a clear
+message (HCC-AREQ4); it never misbehaves silently.
+
+**The window**, decided by the operator on 2026-11-18 (quoted above):
+
+- **Users in the wild:** every release published in the previous 3 months,
+  and never fewer than every patch release of the previous minor line. That
+  is the minimum: a floor may stay further back, and advances only as
+  HCC-AREQ6 says.
+- **Internal pins:** every fleet pin until the entire fleet runs a newer pin
+  and has run stable on it for 3 days. "The entire fleet" is every host in a
+  ring of [Live-Upgrades.md § Canary Rollout](../Live-Upgrades.md#canary-rollout),
+  the hub among them, so a host that lags (eli-pc, a Mac awaiting automatic
+  deployment) holds the older pin's support. "Stable for 3 days" is the
+  promotion gate of that section holding on every fleet host and the hub
+  for 72 consecutive hours (LU-AREQ16). Once it has, support for the older
+  pins may be dropped; it is not dropped by itself.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the window is
+counted in **API revisions**, not in product versions, so that fleet pins
+(a patch bump each, [Versioning-Strategy.md § Fleet Builds](../Versioning-Strategy.md#fleet-builds))
+and releases share one measure:
+
+- Every build declares `apiRevision`, an integer that grows by one whenever a
+  build adds anything another build could observe on these protocols (a
+  route, a field, an enum value, an SSE event type, an SSZ variant, a
+  capability). A build that changes nothing visible keeps its predecessor's
+  revision.
+- Every build declares its window as two floors and a list:
+  `minPinRevision`, the fleet floor; `minReleaseRevision`, the release floor;
+  and `releasedRevisions`, the revisions of the releases at or above the
+  release floor, generated at build time from the release tags. A peer is
+  inside the window when its revision is at or above the fleet floor, or is
+  one of `releasedRevisions`. The same window applies to a peer whether it is
+  the build's client or its server.
+- Because internal pins are newer than the latest release, the fleet floor is
+  normally above the release floor: dropping internal pins refuses a build
+  whose revision only internal pins carried, while every release in its
+  3 months stays served.
+- A build raises `minPinRevision` to the revision of pin N only when, at the
+  build's cut, the rollout record shows the entire fleet on N or newer and
+  the 3 days of LU-AREQ16 passed; the actions repository's CI checks it from
+  the record (Live-Upgrades.md § Pin files).
+
+_Rationale:_ the operator's decision; pins are cut faster than every host can
+follow, a release cannot be withdrawn from users who installed it, and an
+internal pin needs support only while the fleet still runs it.
+
+_Observed by:_ the compatibility matrix (HCC-AREQ5) passes for the window's
+edges on every pin and every release.
+
+##### HCC-AREQ2: Each side learns the other's version and capabilities
+
+☐ Not met. Decided: be smart about compatibility, which needs each side to
+know what the other is.
+
+A client learns the server's build, revision and capabilities before it uses a
+feature that not every server in the window has, and again after it
+reconnects. A server learns each client's component, build and revision from
+every request and every long-lived connection, and keeps them, so the operator
+can see which builds are connected.
+
+Decided (operator, 2026-11-18, adopting the recommendation), building on
+what exists:
+
+- **Server to client.** `GET /api/v1/version` (unauthenticated, § Health and
+  Version) gains an additive `api` object:
+  `{"revision": 23, "window": {"minPinRevision": 22, "minReleaseRevision": 17, "releasedRevisions": [17, 19, 21]}, "capabilities": ["sessions.direct.upgrade-marks", "proxy.usage.batch", ...]}`.
+  Every response of a server also carries the header
+  `AH-Api-Revision: <revision>`, so a client notices a server upgraded under
+  it (the header changes) and reads `GET /api/v1/version` again without
+  polling it. The executors' fleet handshake answers its `Hello` with the
+  same object.
+- **Client to server.** Every request carries
+  `User-Agent: agent-harbor/<version> (<component>)`, where `<component>` is
+  one of `cli`, `daemon`, `recorder`, `follower`, `llm-proxy`, `executor`,
+  `webui`, and the header `AH-Api-Revision: <revision>`. The session
+  registration's daemon identity
+  ([Fleet-Observability.md FOBS-AREQ5](../Fleet-Observability.md#fobs-areq5-the-hub-knows-which-daemon-records-each-session))
+  and the executor's `Hello{ executor_id, version, … }` gain the revision.
+- **Capabilities** are names `<area>.<feature>`, as the executors' capability
+  names are. A client uses a feature that not every server in the window has
+  only when the server lists its capability. A capability is never removed
+  while a client inside the window could rely on it.
+- **What the server keeps.** The hub keeps, per connected client, its
+  component, version, revision, address of origin (device id or credential
+  prefix, never a secret, FOBS-AREQ4) and last-seen time. It shows them in
+  `GET /api/v1/direct-origins` and `ah hubs origins <NAME>`
+  (Fleet-Observability.md § 4.3), extended from the machines that registered
+  a session to every client component, and in a metric by component and
+  revision. The canary gate (Live-Upgrades.md § Canary Rollout) and the
+  floor decision (HCC-AREQ6) read them.
+
+_Rationale:_ today `GET /api/v1/version` and the registration's daemon
+version are informational: no client reads the server's version to decide
+anything, and the server's view of client versions covers the daemons of
+registered sessions only.
+
+_Observed by:_ a client against a server without a capability does not call
+the routes behind it; `ah hubs origins <NAME>` lists every connected client
+with its build.
+
+##### HCC-AREQ3: Additive changes within the window, breaking changes only across it
+
+☐ Not met. Decided: be smart about compatibility.
+
+Within the window a change to these protocols is **additive**: an older peer
+keeps working, unchanged, against the newer one. A change that is not
+additive ships only as a new, additive alternative beside the old form, and
+the old form is removed only once every floor inside the window is past it
+(HCC-AREQ6).
+
+Decided (operator, 2026-11-18, adopting the recommendation): the
+classification, per protocol.
+
+| Change                                                                           | Additive?                                                                                                           |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| New route, new SSE event type, new SSZ variant appended last                     | yes                                                                                                                 |
+| New optional response field                                                      | yes; clients ignore fields they do not know                                                                         |
+| New optional request field                                                       | yes, but a client sends it only to a server that lists the capability, because several routes refuse unknown fields |
+| New enum value in a response                                                     | yes, given the client rule below                                                                                    |
+| New required request field, or a field made required                             | no                                                                                                                  |
+| Removing or renaming a route, field, enum value, SSE event type or capability    | no                                                                                                                  |
+| Changing a field's type, unit or meaning; reusing a status code for another case | no                                                                                                                  |
+| Changing a shipped SSZ variant's layout or index                                 | no (Session-Events.md rules 1 to 3 already forbid it)                                                               |
+| A route answering an older client slower than that client's timeout              | no: the latency an older client relies on is part of the contract                                                   |
+| A server answering a request with a refusal the older client does not handle     | no                                                                                                                  |
+
+Clients follow three rules so that additive changes stay additive:
+
+1. A client ignores response fields, SSE event types and capabilities it does
+   not know.
+2. A client reads an enum value it does not know as "unknown" for that one
+   item, and keeps the rest of the response or stream. For a session status
+   that is the existing rule (an unknown status is non-terminal). This
+   replaces, for the window, the "fail to deserialize" consequence above:
+   a closed enum that fails a whole list or stream on one new value breaks
+   every older client in the wild at once. This amends the paragraph
+   "Enum variants may be added within a version" above (operator,
+   2026-11-18, adopting the recommendation).
+3. A client treats a timeout or a `5xx` from a server as a failure to back off
+   from (HCC-AREQ4), never as a reason to retry at once.
+
+_Rationale:_ the usage-post timeouts of 2026-11-18 broke an older client
+without any change to a schema; a rule that covers only schemas would not have
+caught them.
+
+_Observed by:_ the matrix (HCC-AREQ5), and a contract check that compares the
+generated OpenAPI document of a candidate with the one of the window's oldest
+build and fails on any non-additive difference.
+
+##### HCC-AREQ4: Against a peer it cannot fully serve, a side degrades or refuses clearly, and never spins
+
+☐ Not met. Decided: be smart about compatibility; and, from the same message,
+"ah in general should note have high CPU usage" (the alerts that watch it are
+Fleet-Observability's, owned by observability-mgr).
+
+- **Inside the window,** a client against an older server hides or disables
+  each feature the server lacks and says why where the user would have used
+  it (`the hub at <url> runs <version>; this needs <capability>`). Nothing
+  else changes.
+- **Outside the window,** the newer side refuses with one clear message
+  naming both versions and what to upgrade. A server refuses a client below
+  its floor with `426 Upgrade Required`, Problem+JSON type
+  `…/errors/client-too-old`, carrying the server's `window` and its
+  version. A client refuses a server below its own floor the same way on its
+  side, before it sends anything else. Either refusal is logged once at WARN
+  per connection and shown by `ah hubs status` as `incompatible`.
+- **Never spin.** Every loop that reconnects to a server or repeats a request
+  (SSE followers and recorder streams, the daemon's reverse stream and event
+  uploads, the proxy's usage posts, account-limit sync, the executors'
+  fleet link) waits between attempts with capped exponential back-off and
+  jitter. A refusal, a decode failure, a timeout and a `5xx` all count as
+  failures for the back-off; an `incompatible` peer is retried no more than
+  every 10 minutes and at once only when either side's revision changes.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the back-off
+starts at 1 s and caps at 60 s, the existing executor reconnect range
+(dotfiles `docs/agent-harbor-deployment.md` § 7); a client process that is
+only reconnecting uses on average under 2 % of one core over any minute.
+
+_Rationale:_ the 6 to 7 cores of 2026-11-18 were reconnects with no pause; a
+clear refusal is the only outcome a user in the wild can act on.
+
+_Observed by:_ a client against a server that refuses it, one that answers
+`5xx`, one that times out and one that closes every stream at once: each
+logs the cause, backs off as above, and stays under the CPU bound (a test
+that measures the client's CPU time over one minute).
+
+##### HCC-AREQ5: Every pin and every release is tested against the window's edges
+
+☐ Not met. Decided: be smart about compatibility.
+
+Before a pin is cut, and before a release, CI runs the previous build's
+clients against the candidate's server and the candidate's clients against
+the previous build's server, on the fleet end-to-end harness
+(`tests/fleet-e2e/`), with real binaries of both builds.
+
+Decided (operator, 2026-11-18, adopting the recommendation):
+
+- **Builds.** The candidate C; P, the current stable pin (or, for a release,
+  the previous release); F, the oldest release inside the window
+  (HCC-AREQ1); and, when the fleet floor is below P, the oldest pin the
+  fleet window still covers.
+  The old builds come from the binary cache at their pin's revision, so the
+  matrix builds nothing old.
+- **Pairs.** Server C with clients P and F; server P and server F with
+  clients C. Four pairs per run, six with the oldest supported pin.
+- **Scenario,** on each pair, against the scenario mock agent: a direct
+  session launched, registered and followed over SSE; its events uploaded
+  across a server restart; a session attached from another host; the remote
+  LLM proxy posting usage for it; an executor enrolled and a session placed on
+  it; account-limit sync. Each step's outcome is the newer side's expected
+  degradation, never an error the user cannot act on.
+- **Bounds checked on every pair:** no request slower than the older client's
+  own timeout; reconnects per minute and client CPU under HCC-AREQ4's bound;
+  no `5xx` from the server.
+- **Where it runs.** A `just test-hub-client-skew` recipe, run by
+  `just test-pin-compatibility` (so it is part of cutting every pin, LU-AREQ7)
+  and by the release workflow. A failure blocks the pin or the release.
+
+_Rationale:_ pin 22's breakage of pin 21's clients was visible only on the
+live fleet; the existing per-pin check covers the daemon and its runners, not
+the hub and its clients.
+
+_Observed by:_ the recipe's report attached to each pin's lock message and
+each release.
+
+##### HCC-AREQ6: Users in the wild are told before support for their version ends
+
+☐ Not met. Decided: "we cannot guarantee that agent harbor users in the wild
+will use the latest agent harbor version", and "at least 3 months of
+supporting users in the wild".
+
+A release floor moves only by a release that says so, after a notice period,
+and a user whose client or server will fall outside the window learns it from
+Agent Harbor itself before it happens. (The fleet floor follows the fleet's
+own rule in HCC-AREQ1 and needs no notice: only the fleet runs internal pins.)
+
+Decided (operator, 2026-11-18, adopting the recommendation):
+
+- The release floor advances only at a minor release, never at a patch
+  release or a fleet pin, and only to a revision that every release
+  published in the previous 3 months has reached (HCC-AREQ1).
+- The release that will advance it, and the one before it, say so in their
+  release notes under "Breaking changes", with the revision and the release
+  that the new floor equals. The release manager (Versioning-Strategy.md
+  § Release Manager) writes those entries from the tracked breaking changes.
+- The release channels publish the window of every release in its metadata
+  (Packaging.md § Release Metadata), so a user's update tooling, and a user
+  fleet's own canary rollout, see before installing that a release will
+  refuse their other builds.
+- A server lists, per client build, the clients it saw in the previous 30
+  days (HCC-AREQ2), so the operator of a server sees who a planned floor
+  would refuse before releasing it.
+- A client whose server announces (in `GET /api/v1/version`) a floor that
+  will exclude it at the next minor release prints, at most once a day, one
+  line naming the version to upgrade to.
+
+_Rationale:_ a refusal the user learns of only when it happens leaves them
+with a broken installation and no notice.
+
+_Observed by:_ a release check that refuses a floor change without the notes
+and the age condition.
 
 ### Deployment Topologies
 

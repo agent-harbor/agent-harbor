@@ -292,6 +292,19 @@ pub struct SchemaRoot {
             ah_config_types::execution_profiles::ExecutionProfileBody,
         >,
     >,
+    /// Named starting-point definitions (`[starting-points.<name>]`): a
+    /// workspace or a subset of one, its materializer, recipe, cache algebra
+    /// and tracked refs. Read only from the workspace file and the DB
+    /// workspace layer, and validated field by field (each refusal with its
+    /// own reason) by `ah-named-starting-points`. See
+    /// `specs/Named-Starting-Points.md` § "Definition".
+    #[serde(default, rename = "starting-points")]
+    pub starting_points: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::starting_point_definitions::StartingPointDefinitionBody,
+        >,
+    >,
     /// Deprecated: the legacy `[[sandbox-profile]]` list (`name`, `type`), read
     /// by the catalog as `[sandbox-profiles.<name>] kind = <type>` with a
     /// deprecation warning naming the file.

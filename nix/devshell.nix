@@ -263,6 +263,14 @@
           inputs'.guiassert.packages.guiassert
           inputs'.guiassert.packages.guiassert-fixture
 
+          # `repro` — Reprobuild, at the revision the `repro-pin` flake input
+          # pins (see the comment there). The Reprobuild project materializer
+          # (`crates/ah-reprobuild-materializer`, WA2b) runs it, and its tests
+          # use this one: `ws projects resolve --at`, `ws restore` and the
+          # clone-object policies need 0.2.13 or newer, and the `repro` on a
+          # developer's PATH is whatever they installed.
+          inputs.repro-pin.inputs.reprobuild.packages.${system}.default
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
@@ -349,7 +357,7 @@
           # (`js-libs/milestones-file`) and the Manager Journal helpers
           # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
           # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
-          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          # the revision Cargo.lock pins for `org-query` (nix/packages.nix).
           self'.packages.oq
 
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)

@@ -469,8 +469,9 @@ The viewer is the agent's terminal first
   the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
   leader followed by `h` (or `?`) opens a command palette listing every Agent
   Harbor command; the mnemonic followers `c`, `$`, `a` and `v` open the
-  context breakdown, the cost, account and Agent Harbor versions popups, and
-  `t` switches to the AH TUI; the leader twice writes one leader (0x1E) to the
+  context breakdown, the cost, account and Agent Harbor versions popups,
+  `Tab` switches to the AH TUI, and `t`, `g` and `e` open a terminal, the
+  changes viewer and the editor in the task's workspace; the leader twice writes one leader (0x1E) to the
   agent. The `.ahr` replay viewer (`ah agent replay --viewer`) of a finished
   launch has the leader too: there it opens only the context, cost and
   versions popups, and the replay viewer's own keys stay bare

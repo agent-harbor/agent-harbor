@@ -1844,8 +1844,17 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
     let mut log = FailureLog::new(SUITE, "cli-local-daemon");
     let env = CliEnv::in_short_dir();
     let daemon = private_daemon::PrivateDaemon::new(&env.ah_home);
-    let key_file = env.home.join("history.key");
-    // 32 raw bytes: a key file the loader reads as is.
+    // The namespace injects its keys (`PrivateDaemon::injected_keys_dir`);
+    // the history key is seeded there as 32 raw bytes, which the loader
+    // reads as is.
+    let key_file =
+        daemon
+            .injected_keys_dir()
+            .join(ah_local_db::chat_history_keys::injected_key_file_name(
+                "agent-harbor.chat-history",
+                "master-key-v1",
+            ));
+    std::fs::create_dir_all(daemon.injected_keys_dir()).expect("the key directory");
     std::fs::write(&key_file, [0x6b_u8; 32]).expect("write the history key");
 
     // The first search starts the daemon; nothing is recorded yet.
@@ -1855,7 +1864,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "search-before",
             &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1904,7 +1912,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "search-json",
             &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1919,7 +1926,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "show-around",
             &["session", "show", recorded, "--around", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1990,7 +1996,7 @@ impl CliEnv {
     }
 
     /// Run `ah args` against the daemon of `daemon`'s namespace, whose
-    /// history key is in `key_file`.
+    /// history key is injected in its key directory.
     #[cfg(target_os = "linux")]
     async fn ah_with_daemon(
         &self,
@@ -1998,11 +2004,9 @@ impl CliEnv {
         label: &str,
         args: &[&str],
         daemon: &private_daemon::PrivateDaemon,
-        key_file: &Path,
     ) -> Output {
         let mut command = self.command(args);
         daemon.configure(&mut command);
-        command.env("AH_CHAT_HISTORY_KEY_FILE", key_file);
         self.run(log, label, args, command).await
     }
 

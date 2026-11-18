@@ -130,8 +130,11 @@ The WebUI follows the same pattern:
         ▼                                  ▼
   Unit tests (Vitest)              Storybook stories
   State transition tests           Visual snapshot tests
-  (with TestClock for async)       (hardcoded VM state)
+  (with TestClock for async)       (VM over stand-in services)
 ```
+
+The ViewModel reaches the world only through services it is given, sync or
+async; the four places that give them are fixed by WTA-AREQ10 below.
 
 ### WebUI ViewModel Guidelines
 
@@ -286,6 +289,159 @@ refactored to extract the state management and business logic into a ViewModel t
 | `TaskFeed`      | Context-heavy orchestration | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
 | `DiffViewer`    | Inline file diff logic      | `DiffViewerVM` — hunk parsing, line classification               |
 
+### Injected Services
+
+`[status:proposed]`: the operator's clarification of 2026-11-18. Not approved:
+a human must approve it before implementation starts.
+
+The operator, verbatim: "The logic in the ViewModels should be written to
+interact with async or sync dependency injected services. In the production
+code, we inject the real services. In unit tests we can inject mocks. In
+headless integration tests, we typically inject real services, but we may mock
+downstream components such as the LLM provider. In StoryBook, we inject
+stand-in services that provide the necessary data for the UI to behave
+realistically as it would in the real product. We never have any other
+StoryBook-specific code besides the setup and the data services implementation
+(which typically have a single implementation that's parametric with regard to
+the displayed data or the prescribed behavior, so it can be tuned for each
+story)." And: "In general, the StoryBook pages should always aim to support
+every possible user interaction by developing sufficiently advanced stand-in
+services."
+
+#### WTA-AREQ10: A ViewModel gets its services by injection, and only Storybook's setup and stand-in services are Storybook-specific
+
+☐ Proposed (operator, 2026-11-18).
+
+A ViewModel's logic calls sync or async services it is given and nothing else.
+The same ViewModel and View run in four contexts, which differ only in the
+services injected:
+
+- _Production:_ the real services.
+- _Unit tests:_ mocks.
+- _Headless integration tests:_ the real services, as a rule; a downstream
+  component outside the WebUI, such as the LLM provider, may be mocked, as
+  [Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md)
+  § Mocking Third-Party External Services prescribes.
+- _Storybook:_ stand-in services that supply the data and behaviour the UI
+  needs to act as it does in the product.
+
+Storybook contains no code of its own besides its setup (configuration,
+providers, the story declarations) and the stand-in services. A page or
+component has one stand-in implementation of its services, parametric in the
+data it shows and the behaviour it prescribes (latency, a failure, a stream of
+events), and each story tunes it with parameters. A story never hand-writes a
+ViewModel object, a layout or a variant of a component.
+
+- _Rationale:_ the operator's clarification above. A story that supplies its
+  own ViewModel state or layout is a second implementation of the UI, the drift
+  WTA-AREQ3 to WTA-AREQ7 exist to prevent.
+- _Design:_ for a page, the stand-in is the page's `mock-services.ts`
+  (WTA-AREQ3, WTA-AREQ5; today `stories/pages/task-details-mock-services.ts`
+  and `stories/pages/dashboard-mock-services.ts`), its parameters the page
+  fixture. For a component with a ViewModel, the story builds the production
+  ViewModel over the component's stand-in services. The component stories that
+  pass a ViewModel literal as `args.vm` (§ Writing Storybook Stories) predate
+  this requirement and migrate to it.
+- _Observed:_ for pages, `webui/app/src/architecture/page-architecture.test.ts`
+  (WTA-AREQ6 rule 3: a page story renders the production page View and defines
+  no component of its own) and the parity tests of WTA-AREQ7. Component
+  stories are not checked yet.
+
+#### WTA-AREQ11: Every interaction on a story works as it does in the product
+
+☐ Proposed (operator, 2026-11-18).
+
+Every control of a page or component shown in Storybook works there. Its
+stand-in services implement every operation its ViewModel calls, and keep
+state wherever the product keeps it (approving an item changes what later
+reads return), so a click or an edit behaves as it would in the product.
+
+- _Rationale:_ the operator: "the StoryBook pages should always aim to support
+  every possible user interaction by developing sufficiently advanced stand-in
+  services." The operator designs and reviews pages in Storybook (§
+  Operator-Reviewable Storybook); a control that does nothing there cannot be
+  reviewed.
+- _Design:_ a stand-in that rejects an operation as not provided is a defect to
+  fix by implementing the operation, not an accepted gap. The rejection that
+  `stories/pages/task-details-mock-services.ts` raises for an unanswered call
+  ("is not provided by this fixture") stays as the detector that makes such a
+  defect loud.
+- _Observed:_ today only on load:
+  `webui/app/src/pages/__tests__/task-details-mock-services.test.tsx`
+  (`wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made`)
+  fails when the page's first render reaches an unprovided call. Not yet
+  checked for interactions.
+
+#### WTA-AREQ12: Stand-in services simulate network conditions, and pages are measured for how quickly they populate
+
+☐ Proposed (operator, 2026-11-18).
+
+The operator, verbatim: "The feature I'd like to have is the ability to
+simulate various latencies and bandwidth to measure how quickly the page will
+be populated with data. This may inform the design of the client-server
+protocols that the production code should aim to implement. Ideally, we would
+build something that provides useful data for agents as well (e.g. something
+that would measure when the various elements of the page get fully populated
+with data). Using placeholder content, designing the client-server protocols
+with appropriate batching, loading only what's necessary to load for the
+initial screen and then backfilling, are all appropriate techniques (among
+others) to improve the user experience and they can be implemented and
+measured while still prototyping the UI." And: "Some services can be designed
+to stream their responses. Both frameworks should support this."
+
+Perceived performance is designed and measured while the UI is prototyped,
+not after the production protocol exists. Four parts make that possible:
+
+1. _Network conditions on the preview surface._ The stand-in services of
+   WTA-AREQ10 run under a selectable network profile: a latency, a bandwidth
+   and, optionally, a jitter and a failure rate. The profile is chosen
+   globally in Storybook (the toolbar's "Network" item; the default, Instant,
+   adds no delay) and a story may fix its own with the `network` parameter. A
+   single wrapper around the injected services applies the profile uniformly:
+   every asynchronous operation waits the latency, plus jitter, plus the size
+   of its result over the bandwidth, and fails at the failure rate.
+   Synchronous operations and reactive accessors pass through unchanged. No
+   stand-in implements delays of its own.
+2. _Streaming operations._ A service operation may return a stream (an async
+   iterable of increments, or a subscription delivering chunks), not only a
+   single value. A ViewModel renders progressively from a stream: each chunk
+   shows as it arrives. The wrapper simulates streaming too: the first chunk
+   waits the latency, each later chunk the time its size takes over the
+   bandwidth, and cancelling the stream (the iterator's `return()`, or an
+   abort) reaches the stand-in. Stand-ins turn fixture arrays into streams
+   with a helper that sets the chunk size.
+3. _Readiness marks._ A page or component records a mark the first time each
+   of its elements shows real data: `ready:<name>:first` when the first
+   content of the element appears (a stream's first chunk, the first rows of
+   a backfilled list) and `ready:<name>` when the element is complete. The
+   marks are browser `performance` marks, recorded once per page load,
+   harmless in production and absent outside a browser. The ViewModel, which
+   knows when its data has arrived, records them.
+4. _A measurement harness for agents._ A script loads chosen stories under
+   chosen profiles and reports, as machine-readable JSON, the time from
+   navigation to each mark (first content and complete), and the first and
+   last of them. An agent compares designs by these numbers rather than by
+   eye.
+
+The numbers inform the client-server protocol the production code aims to
+implement. Among the techniques to evaluate are placeholder content, batching
+requests, loading only what the initial screen needs and backfilling the
+rest, and streaming responses; each can be built into the stand-ins and the
+ViewModel and measured before the server side exists.
+
+- _Rationale:_ the operator's words above. A page judged only under the
+  instant responses of a stand-in hides the waterfalls and oversized payloads
+  that the product will meet on a real network.
+- _Design:_ the profiles and the wrapper (`withNetwork`, `streamOf`) are in
+  `webui/app/src/stories/stand-in-network.ts`; the toolbar item and the
+  decorator that publishes the selected profile to it in
+  `webui/app/.storybook/preview.tsx`; the marks (`markFirst`, `markReady`,
+  `readinessReport`) in `webui/shared/src/lib/readiness.ts`; the harness in
+  `webui/app/scripts/measure-story-readiness.ts`, run with
+  `just webui-measure-readiness`.
+- _Observed:_ unit tests of the wrapper and of the marks. No page records
+  marks yet, so the harness reports none.
+
 ## Storybook Testing Layer
 
 ### Purpose
@@ -297,7 +453,8 @@ snapshot tests.
 
 Each Storybook story:
 
-1. Creates a ViewModel (or props equivalent) with hardcoded state
+1. Builds the production ViewModel over stand-in services, tuned by the
+   story's parameters (WTA-AREQ10)
 2. Renders the View component in isolation
 3. Produces a deterministic visual output that can be snapshot-tested
 
@@ -318,7 +475,9 @@ Two story files exist as reference implementations:
 ### Writing Storybook Stories
 
 Stories should be written for the **View** layer, not the Connected wrapper.
-Each story provides hardcoded ViewModel state via props:
+The example below, a ViewModel literal passed as props, is the older form;
+WTA-AREQ10 supersedes it, and a new story builds the production ViewModel over
+stand-in services instead:
 
 ```typescript
 // Example: SessionCard with 3 activity rows (active state)
@@ -409,7 +568,8 @@ The migration path:
 
 1. Extract the ViewModel logic into a dedicated ViewModel class/module with reactive stores
 2. Create a View component that binds to the ViewModel's reactive state
-3. Write Storybook stories that instantiate the ViewModel with hardcoded state
+3. Write Storybook stories that instantiate the ViewModel over stand-in services
+   parameterized by the story (WTA-AREQ10)
 4. In tests, the ViewModel can be tested with fake time for async operations
 5. E2E tests exercise the full stack with real services
 
@@ -1105,6 +1265,7 @@ ViewModel tests verify _state enum values_. View/Storybook tests verify _visual 
 
 ## References
 
+- [Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md) - Which layer a test belongs to, and what it may mock
 - [Mock Server Design](Mock-Server-Design.md) - Detailed API documentation
 - [E2E Test Migration Report](E2E-Test-Migration-Report.md) - Migration analysis
 - [Playwright Documentation](https://playwright.dev/docs/intro) - E2E testing framework

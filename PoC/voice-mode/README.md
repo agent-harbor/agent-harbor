@@ -49,7 +49,7 @@ audible.
 | -------------------- | ----------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | local                | LFM2.5-Audio-1.5B on the Mac (MLX)                                      | m1-mini everyday (one run)        | not measured: one run, smalltalk 1.46 (n 1), then the run stopped under the operator's terms (below)   | not measured                                                                                                    | [latency/README.md, "Local talker on m1-mini (Q-local)"](latency/README.md#local-talker-on-m1-mini-q-local-not-measured-2026-11-17)                         |
 | gpu                  | MiniCPM-o 4.5 on gpu-server-002, VMP-M3 talker                          | m1-mini everyday                  | **1.45** median over 36 cases (IQR 1.28-1.65)                                                          | pre-fetched facts: **7.58** branch, **13.66** repos; late: 30.18, 34.92; early: 52.40, 89.52 (median of 3 each) | [m3 export](latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md); [brain export](latency/results/2026-11-14-m1-mini-brain.json)                         |
-| cloud                | Gemini Live, `gemini-2.5-flash-native-audio-preview-09-2025`, free tier | m1-mini everyday                  | **2.28** median, p90 3.68, n 12 (2.06 over the 9 single-turn runs)                                     | not measured                                                                                                    | [Gemini Live export](latency/results/2026-11-16-m1-mini-gemini-live.md)                                                                                     |
+| cloud                | Gemini Live, `gemini-2.5-flash-native-audio-preview-09-2025`, free tier | m1-mini everyday                  | **2.28** median, p90 3.68, n 12 (2.06 over the 9 single-turn runs)                                     | pre-fetched facts: **6.16** branch, **7.04** repos (median of 3; account-B pinned)                              | [Gemini Live export](latency/results/2026-11-16-m1-mini-gemini-live.md); [brain export](latency/results/2026-11-18-m1-mini-gemini-brain.md)                 |
 | cloud                | OpenAI Realtime                                                         | –                                 | not tested                                                                                             | not tested                                                                                                      | no key was provided (VMP-M8)                                                                                                                                |
 | browser subscription | Grok, grok.com in the installed Chrome 157                              | m1-mini everyday, load at most 16 | smalltalk **1.08**, question **1.32**, long **1.64** (median of 3 each)                                | not measured                                                                                                    | [Grok export](latency/results/2026-11-17-m1-mini-browser-grok.md)                                                                                           |
 | browser subscription | ChatGPT, chatgpt.com in the installed Chrome 157                        | m1-mini everyday, load at most 16 | smalltalk **1.58**, question **2.96**, long **2.58** (median of 3 each)                                | not measured                                                                                                    | [ChatGPT export](latency/results/2026-11-17-m1-mini-browser-chatgpt.md)                                                                                     |
@@ -91,9 +91,9 @@ Notes on the table:
   that the finding, with no workaround. Desktop Gemini Live is started from
   Chrome's own UI, which page automation cannot reach; it is measured
   through its API instead (the cloud row).
-- **cloud and browser, the brain's answer spoken: not measured.** The Gemini
-  Live bench ran with `--brain none`. The browser bench feeds one utterance
-  per run and has no brain. It cannot be earlier than the brain's own answer:
+- **browser, the brain's answer spoken: not measured.** The browser bench
+  feeds one utterance per run and has no brain; no decision accepts that gap
+  yet. It cannot be earlier than the brain's own answer:
   2.61 s (branch) and 3.81 s (repos) median with pre-fetched facts on
   m1-mini (brain export). On Grok, a message typed into voice mode joined the
   conversation and was answered aloud within 4.0 s (one check, 2026-11-17,
@@ -103,12 +103,22 @@ Notes on the table:
   second check, 2026-11-17, m1-mini; the first had looked only at a hidden
   copy of the box); the page shows no transcript during voice mode, so
   whether the message joined the conversation cannot be read from it.
-- **cloud, the brain's answer spoken: attempted, not measured.** The brain
-  bench with the Gemini Live talker (`brain_bench.py --cloud gemini`,
-  2026-11-17, m1-mini) stopped after its first of six runs: Agent Harbor's
-  account selection gave the brain an account whose organization refuses
-  Claude Code (`oauth_org_not_allowed`), so no valid run was made and
-  nothing was exported. How to finish it is the operator's decision.
+- **cloud, the brain's answer spoken** is measured (Q2 (a), decided
+  2026-11-17 by Zahary Karadjov). The VMP-M5 brain bench ran with the Gemini
+  Live talker (`brain_bench.py --cloud gemini`, 2026-11-18, m1-mini
+  everyday, pre-fetched facts, branch and repos × 3; gpu STT). The brain ran
+  through `ah agent access-point` pinned to one stored account, account-B
+  (Q5 (b), decided 2026-11-17 by Zahary Karadjov; `ah` built from agents
+  `f54f288fe2`), after the 2026-11-17 attempt was stopped because account
+  selection gave the brain an account its organization refuses. As for the
+  gpu path, the medians are taken from each run's `note_audible` in the
+  JSON. Ranges: 4.38-7.46 s (branch) and 6.87-24.64 s (repos); in one repos
+  run Gemini held the injected note for about 19 s, in the others it spoke
+  it 1-2 s after injection. The brain had its answer at 2.64 and 3.88 s, and
+  the first audible reply came at 2.54 and 2.72 s (medians). The answer is
+  spoken sooner than on the gpu path (7.58 and 13.66 s) because Gemini's
+  holding reply ends sooner, so the note waits less behind it
+  (`latency/README.md`, "Brain: first useful event").
 - **Where "first audible" is taken.** The conductor paths (gpu, cloud) time
   it at the input of the conductor's playback and run our own turn detection
   (Silero VAD and Smart Turn). The browser paths time it where the page
@@ -142,6 +152,9 @@ Notes on the table:
    talker is idle and 0.6 s have passed (`conductor/README.md`, step 5). In
    five of those six runs the note waited 1.81-13.73 s for the talker's own
    reply to end (brain export, `note_injected − brain_first_note`).
+   With the Gemini Live talker, whose holding reply ends sooner, the answer
+   was spoken at 6.16 and 7.04 s (medians, brain at 2.64 and 3.88 s; one
+   run's note held about 19 s by Gemini; 2026-11-18 brain export).
 
 4. **The talker stated workspace facts it had been told to check.** In 6 of
    the 18 brain-bench runs the talker's first reply gave an answer of its
@@ -231,9 +244,9 @@ What the evidence does not decide:
   in the browser (1.08-1.64 s) and ChatGPT in the browser (1.58-2.96 s) are
   close, and their figures are taken at different points (above). Only the
   conductor paths can take the brain's findings today: on the browser paths
-  a typed message reached the conversation on Grok once and failed on
-  ChatGPT. The local talker is not measured, and OpenAI Realtime is not
-  tested.
+  a typed message reached the conversation on Grok once, and on ChatGPT
+  was answered aloud with no transcript to show that it joined. The local
+  talker is not measured, and OpenAI Realtime is not tested.
 - **Whether to send the brain the stable partial.** Early partials gave
   no gain without facts, and no run measured them against late with facts.
 - **How a finding should reach the user while the talker is still

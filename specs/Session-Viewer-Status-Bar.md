@@ -115,7 +115,7 @@ same popup from its row's `N% ctx` cells and as its leader followed by `c`
 outside.
 `ah session attach` draws its own one-line
 chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
-row; its leader followed by `t` or `F4` opens the AH TUI, and followed by `v`
+row; its leader followed by `Tab` or `F4` opens the AH TUI, and followed by `v`
 the [version popup](#the-version-popup-in-the-attach-viewer).
 
 The follower is `c` (`keys:show-context-breakdown`, ah-agent-record.md
@@ -277,23 +277,46 @@ connected hub's version as the hub's `GET /api/v1/version` answers it, and
 the agent CLI's version as the session recorded it; in a replay the agent
 row reads the version the recording holds.
 
+<a id="svsb-areq13"></a>
+
+### SVSB-AREQ13: The workspace tools are listed in the row
+
+☐ Proposed (2026-10-23; the operator's request is quoted in
+[TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
+The `tools` widget shows one chip per configured workspace tool (terminal,
+changes viewer, editor), each with its follower from the live keymap after the
+resolved leader (`Ctrl+6: t Shell  g Changes  e Editor`; ah-agent-record.md
+§6.0.5 LRK-AREQ2), and a click on a chip does what its key does: it opens the tool in the task's workspace, or
+focuses it when it is already open (TWT-AREQ2). A tool with no command
+configured has no chip. The post-record viewer has no leader, and the `.ahr`
+replay viewer's leader opens only its popups (ah-agent-record.md LRK-AREQ9):
+there the chips carry no keys (`Shell  Changes  Editor`) and are clicked. This widget is the one place shortcut keys appear in the
+ordinary row ([Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)
+keeps the others in the `?` modal): a task's window runs only the session TUI
+(TWT-AREQ1), so the row is where these tools are discovered. _Why_: the
+operator asked for the shortcuts to be listed in the session's status bar.
+_Observed_: with `terminal` and `editor` configured, the Agent Activity view's
+row reads `Ctrl+6: t Shell  e Editor` before `N% ctx`; a click on `e Editor`
+opens the editor pane, and a second click focuses it.
+
 ## Segments
 
-| Segment           | Full label                          | Compact label                           | Shown when                                                                     | Click / key                                                          | Meaning                                                                                                       |
-| ----------------- | ----------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Relay notice      | `⚠ <notice>`                       | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                                 | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
-| Inbox             | `‹ N ›`                             | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader    | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
-| Halts             | `⛨ N halts prevented`               | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
-| Changes           | `◳ N changes recorded · S MB`       | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`       | [Session-Analytics.md](Session-Analytics.md)                                                                  |
-| Cost              | `$12.34` / `~$12.34`                | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Spending rate     | `$4.20/h` / `~$4.20/h`              | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Runway            | `⟳ 1h40m` / `⟳ resets 2h`           | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                            | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
-| Shared            | `shared · N`                        | same                                    | a share of the session is active                                               | opens the Share popup                                                | [Session-Sharing.md](Session-Sharing.md)                                                                      |
-| Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                    | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
-| Switch affordance | `<key> Switch to <destination> TUI` | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                          | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| ACP label         | `<agent> (ACP)`                     | same                                    | a structured-only ACP session                                                  | none (passive)                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9)             | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
-| Version           | `Agent Harbor <version>`            | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
+| Segment           | Full label                               | Compact label                           | Shown when                                                                     | Click / key                                                          | Meaning                                                                                                       |
+| ----------------- | ---------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Relay notice      | `⚠ <notice>`                            | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                                 | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
+| Inbox             | `‹ N ›`                                  | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader    | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
+| Halts             | `⛨ N halts prevented`                    | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
+| Changes           | `◳ N changes recorded · S MB`            | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`       | [Session-Analytics.md](Session-Analytics.md)                                                                  |
+| Cost              | `$12.34` / `~$12.34`                     | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Spending rate     | `$4.20/h` / `~$4.20/h`                   | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Runway            | `⟳ 1h40m` / `⟳ resets 2h`                | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                            | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
+| Shared            | `shared · N`                             | same                                    | a share of the session is active                                               | opens the Share popup                                                | [Session-Sharing.md](Session-Sharing.md)                                                                      |
+| Tools             | `<leader>: t Shell  g Changes  e Editor` | `<leader>: t g e`                       | at least one workspace tool is configured (SVSB-AREQ13)                        | a chip opens or focuses its tool; `keys:open-workspace-*`            | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                        |
+| Context           | `N% ctx`                                 | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                    | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
+| Switch affordance | `<key> Switch to <destination> TUI`      | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                          | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| ACP label         | `<agent> (ACP)`                          | same                                    | a structured-only ACP session                                                  | none (passive)                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| Leader caption    | `<leader> to execute AH commands`        | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9)             | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
+| Version           | `Agent Harbor <version>`                 | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
 
 Label details:
 
@@ -333,11 +356,11 @@ notice is not a template widget: it always takes the left edge.
 
 The default templates:
 
-| View                      | Default template                                                                                   |
-| ------------------------- | -------------------------------------------------------------------------------------------------- |
-| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {leader}`       |
-| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch} {leader}`               |
-| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {switch} {acp}` |
+| View                      | Default template                                                                                           |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {leader}`       |
+| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {tools} {context} {switch} {leader}`               |
+| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {switch} {acp}` |
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
 template (`template-post-record`): it shows the leader caption where the
@@ -432,20 +455,22 @@ up whole segments, in this order:
 3. the halts and changes labels take their compact forms;
 4. the changes segment drops its disk size;
 5. the leader caption shortens to `<leader>`;
-6. contributed widgets take their shorter forms, then drop, the rightmost
+6. the tools widget takes its compact form (keys only);
+7. contributed widgets take their shorter forms, then drop, the rightmost
    first;
-7. the spending rate;
-8. the runway;
-9. the shared badge;
-10. the changes segment, then the halts segment;
-11. the cost;
-12. `N% ctx`, last of all.
+8. the tools widget;
+9. the spending rate;
+10. the runway;
+11. the shared badge;
+12. the changes segment, then the halts segment;
+13. the cost;
+14. `N% ctx`, last of all.
 
 `tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
-6 to 12 with the user's own order of widget names; a widget it does not list
-drops before every listed one. The unlisted widgets of steps 6 to 12 drop in
+7 to 14 with the user's own order of widget names; a widget it does not list
+drops before every listed one. The unlisted widgets of steps 7 to 14 drop in
 the default order; a listed contributed widget takes its shorter forms before
-it drops, like in step 6; and a listed widget outside steps 6 to 12 (the
+it drops, like in step 7; and a listed widget outside steps 7 to 14 (the
 leader caption, say) drops at its place in the list.
 
 A row too narrow for the short forms with no indicator at all gives up the
@@ -461,9 +486,10 @@ its own rule ([The version item](#the-version-item)).
 While leader mode is active (LRK-AREQ3) the native live recorder's row is the
 **leader-mode row**: it lists the most prominent followers instead of its
 segments, from the left gutter, in this order, each with its resolved key:
-`h All commands`, `t Switch to AH TUI`, `c Context`, `$ Cost`, `a Account`
+`h All commands`, `Tab Switch to AH TUI`, `c Context`, `$ Cost`, `a Account`
 (while the account popup is offered), `<close> Close session`,
-`<view-switcher> Views`, `PgUp/PgDn Scroll`, `Esc Cancel`, separated by three
+`<view-switcher> Views`, `t Shell`, `g Changes` and `e Editor` (each while its
+workspace tool is configured), `PgUp/PgDn Scroll`, `Esc Cancel`, separated by three
 blank columns. At its right end is the [version item](#the-version-item)
 (SVSB-AREQ12). A command is named by its mnemonic follower where it has one
 (ah-agent-record.md §6.0.5 LRK-AREQ2), by its own key otherwise. Leaving
@@ -475,7 +501,7 @@ followers, `v` among them, act there all the same.
 Native live recorder of a Claude Code session in leader mode, 120 columns:
 
 ```text
-  h All commands   t Switch to AH TUI   c Context   $ Cost   F10 Close session   F6 Views          Agent Harbor 0.6.17
+  h All commands   Tab Switch to AH TUI   c Context   $ Cost   F10 Close session   F6 Views        Agent Harbor 0.6.17
 ```
 
 The `.ahr` replay viewer has a leader-mode row of its own
@@ -520,7 +546,7 @@ Serves: SVSB-AREQ12.
 
   The version itself is never cut: the item drops its `Agent Harbor` prefix,
   then drops whole. At 80 columns with a gutter of 2 the row reads
-  `h All commands   t Switch to AH TUI   c Context` and, at the right end,
+  `h All commands   Tab Switch to AH TUI   c Context` and, at the right end,
   `Agent Harbor 0.6.17`; the short form is used only on a row narrower than
   the full form with its gutters (23 columns for `0.6.17`).
 

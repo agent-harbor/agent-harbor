@@ -39,6 +39,27 @@
       "minLength": 1,
       "maxLength": 4096
     },
+    "path_prefix": {
+      "description": "Schema version 2: a path inside a repository, relative to its root and '/'-separated, with no empty, '.', '..' or '.git' component (one trailing '/' is allowed).",
+      "type": "string",
+      "pattern": "^[^/\\\\\\u0000]+(/[^/\\\\\\u0000]+)*/?$",
+      "not": { "pattern": "(^|/)(\\.|\\.\\.|\\.git)(/|$)" }
+    },
+    "path_selection_request": {
+      "description": "Schema version 2: path prefixes of one repository of the selection (the repositories subset when given, else a member of a selected project). Sent only to a materializer whose describe reports schema_version 2 or later.",
+      "type": "object",
+      "properties": {
+        "repository": { "$ref": "#/$defs/repository_id" },
+        "prefixes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/path_prefix" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": ["repository", "prefixes"],
+      "additionalProperties": false
+    },
     "tracked_branch": {
       "description": "A branch name as git check-ref-format --branch accepts it, written without refs/heads/ and without glob characters. The full rules are checked where the branches are declared and where they are consumed; the schema refuses what is never one.",
       "type": "string",
@@ -230,6 +251,22 @@
           "type": "array",
           "items": { "$ref": "#/$defs/capability" },
           "uniqueItems": true
+        },
+        "path_selection": {
+          "description": "Schema version 2: the path selection the request carried, answered. Focus-only: the closure is unchanged and the whole repository is materialized (Named Starting Points, NSP-AREQ11). Absent when the request carried none.",
+          "type": "object",
+          "properties": {
+            "repository": { "$ref": "#/$defs/repository_id" },
+            "prefixes": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/path_prefix" },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "isolation": { "const": "focus-only" }
+          },
+          "required": ["repository", "prefixes", "isolation"],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -285,6 +322,7 @@
             "invalid-configuration",
             "unknown-project",
             "unknown-repository",
+            "unknown-path",
             "invalid-membership",
             "unsupported-capability",
             "resolve-failed",
@@ -345,6 +383,11 @@
             "config_schema": {
               "description": "JSON Schema (draft 2020-12) of the configuration object.",
               "type": "object"
+            },
+            "schema_version": {
+              "description": "The revision of this version-1 schema the materializer speaks; absent means 1. Version 2 adds path-prefix selections (plan params.paths, plan.path_selection, the unknown-path error).",
+              "type": "integer",
+              "minimum": 1
             }
           },
           "required": ["name", "version", "protocol_versions", "platforms", "capabilities", "config_schema"],
@@ -415,7 +458,8 @@
               "type": "array",
               "items": { "$ref": "#/$defs/repository_id" },
               "uniqueItems": true
-            }
+            },
+            "paths": { "$ref": "#/$defs/path_selection_request" }
           },
           "required": ["snapshot", "projects"],
           "additionalProperties": false

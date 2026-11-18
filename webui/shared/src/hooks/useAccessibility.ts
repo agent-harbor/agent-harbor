@@ -379,6 +379,9 @@ export function useKeyboardNavigation(
   const keyConfig = { ...DEFAULT_KEY_CONFIG, ...config };
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    // A chord is a shortcut of the page or the browser (Cmd/Ctrl+K opens the
+    // search), not a step through the list.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const key = e.key;
 
     // Check for next action

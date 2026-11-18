@@ -45,6 +45,16 @@
   not exit. A test must not depend on, or start, a real agent binary from
   the runner's environment.
 
+** Linux (2026-11-18)
+
+  On =nixos-ci-bare-001= (=a997a163b39=, the repository's dev shell, through
+  =scripts/run-test-suite.sh=), =test_every_launching_command_resolves_detach_through_one_helper=
+  fails the same way ("24 of 108 … pairs disagreed", the same prompt-file
+  error). =a_detached_child_settles_the_session_its_launcher_printed= passed
+  there, but the fixture still leaves the child to whatever =claude= the dev
+  shell puts on =PATH=, so the dependency on an ambient agent described
+  above remains.
+
 * Expected
 
   =specs/Auto-Daemonization.md= § "Choosing foreground or detached" (the

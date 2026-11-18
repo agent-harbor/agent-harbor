@@ -346,10 +346,10 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 *** Deliverables
 
-- [-] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD. — The store is implemented and tested on Linux as =ah_local_db::history::Fts5HistoryStore= (=crates/ah-local-db/src/history/fts_store.rs=): a SQLCipher-keyed =history.sqlite= (keyed per-connection in =after_connect= via =sqlcipher::key_connection= plus =SQLITE_RUNTIME_CONNECTION_PRAGMAS=), a =conversations= table carrying the zstd-framed transcript payload and the searchable columns, and two external-content FTS5 indexes (=conversations_words= =unicode61=, =conversations_subs= =trigram=) kept in step with explicit inserts and ='delete'= commands (no =contentless_delete= on SQLite 3.39.4). Ranking reuses the SDS8 =bm25(table, 3.0, 1.0)= title weight and recency. NOT YET WIRED: the daemon/REST/CLI still read through the SDS8 =EncryptedHistoryStore=; swapping the live seam is the remaining step (see Outstanding Tasks). macOS/Windows pending.
-- [-] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable. — Implemented and tested on Linux in =crates/ah-local-db/src/history/migration.rs= (=migrate_history=, =copy_conversations=, =drop_legacy_history_tables=, =backup_before_migration=). It reads every conversation through the SDS8 =HistoryStore= (chat sessions and SDS9 adapter sources alike), copies each not already present into =history.sqlite=, and drops the legacy tables and =VACUUM=s only after the copy completes. Idempotent (skip-by-id, upsert-by-id) and resumable (copy one at a time, drop last); a =*.pre-sds3.bak= snapshot of =daemon.sqlite= (and its =-wal=/=-shm=) is taken before any mutation. NOT YET WIRED: nothing invokes the migration at daemon startup/upgrade yet; the =MAX_SCAN= listing cap means stores larger than 2000 conversations need paging (noted). macOS/Windows pending.
-- [-] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=. — The plaintext→encrypted conversion is implemented and tested on Linux (=migration::encrypt_sqlite_in_place=, using =ATTACH ... KEY= + =sqlcipher_export=), and the daemon-key OS-store entry is declared (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=, same storage policy as the SDS1 chat-history key). NOT YET WIRED: =connection::Database::open= does not yet key =daemon.sqlite= in =after_connect= nor run =encrypt_sqlite_in_place= on first encrypted open; the daemon still opens =daemon.sqlite= unkeyed (see Outstanding Tasks). macOS/Windows pending.
-- [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5. — NOT STARTED. The live seam still uses the SDS8 blind-index store. Because =Fts5HistoryStore= implements the same search contract (verified equivalent for word/prefix/substring queries), swapping it behind =EncryptedHistoryStore='s callers is expected to be observably transparent, but that wiring and its REST/CLI/WebUI regression runs are not done.
+- [-] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD. — The store is implemented and tested on Linux as =ah_local_db::history::Fts5HistoryStore= (=crates/ah-local-db/src/history/fts_store.rs=): a SQLCipher-keyed =history.sqlite= (keyed per-connection in =after_connect= via =sqlcipher::key_connection= plus =SQLITE_RUNTIME_CONNECTION_PRAGMAS=), a =conversations= table carrying the zstd-framed transcript payload and the searchable columns, and two external-content FTS5 indexes (=conversations_words= =unicode61=, =conversations_subs= =trigram=) kept in step with explicit inserts and ='delete'= commands (no =contentless_delete= on SQLite 3.39.4). Ranking reuses the SDS8 =bm25(table, 3.0, 1.0)= title weight and recency. NOT YET WIRED: the daemon/REST/CLI still read through the SDS8 =EncryptedHistoryStore=; swapping the live seam is the remaining step (see Outstanding Tasks). macOS/Windows pending. 2026-11-17 (gpu-server-002): =Fts5HistoryStore= now implements the whole =HistoryStore= seam (sources, conversations, search, transcript, thread, sync cursors, write_sync_page with the shared page checks and the SDS9 adapter merge under the carried-over id key, reopen), and the SQLCipher key of =history.sqlite= is settled: HKDF-SHA-256 of the history master key under =AH/chat-history/history-sqlite-key/v1= (=history_database_key=); the file sits beside =daemon.sqlite= (=history_database_path_beside=). Still not wired: see the 2026-11-17 Implementation Details.
+- [-] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable. — Implemented and tested on Linux in =crates/ah-local-db/src/history/migration.rs= (=migrate_history=, =copy_conversations=, =drop_legacy_history_tables=, =backup_before_migration=). It reads every conversation through the SDS8 =HistoryStore= (chat sessions and SDS9 adapter sources alike), copies each not already present into =history.sqlite=, and drops the legacy tables and =VACUUM=s only after the copy completes. Idempotent (skip-by-id, upsert-by-id) and resumable (copy one at a time, drop last); a =*.pre-sds3.bak= snapshot of =daemon.sqlite= (and its =-wal=/=-shm=) is taken before any mutation. NOT YET WIRED: nothing invokes the migration at daemon startup/upgrade yet. macOS/Windows pending. 2026-11-17: the copy now reads every id without the =MAX_SCAN= cap and copies =MAX_SCAN= at a time (tested with 2,050 conversations), copies the sync cursors (an adapter cursor is matched to its partition by the legacy keyed tag; an unnameable one is reported as =cursors_dropped=), and adopts the SDS8 adapter-id key so migrated conversations keep their ids and later syncs merge into them.
+- [-] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=. — The plaintext→encrypted conversion is implemented and tested on Linux (=migration::encrypt_sqlite_in_place=, using =ATTACH ... KEY= + =sqlcipher_export=), and the daemon-key OS-store entry is declared (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=, same storage policy as the SDS1 chat-history key). 2026-11-17: the keyed open is built: =Database::open_sqlite_path_keyed= keys every pool of the open path (currency probe, migration pool, runtime pool, read pool) with =sqlcipher::key_daemon_connection=, creates a new file encrypted, and converts a still-plaintext file once with =encrypt_sqlite_in_place= under the migration lock; the daemon key does not declare the history-key holder (spec amendment); =daemon_database_key_loader= loads the =agent-harbor.daemon-db= key with the SDS1 storage policy and its own =daemon-db.key= file. NOT SWITCHED ON: no production opener passes a key, because converting a file other processes hold open loses their writes, about fifty openers would each need the key, and test daemons would touch the real OS store (open questions in the spec, § "Encrypting =daemon.sqlite= (SDS3)"). macOS/Windows pending.
+- [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5. — NOT STARTED (blocked 2026-11-17; see Outstanding Tasks: the chat-history tree reads =chat_sessions= through =EncryptedChatHistoryStore=, not the seam, and the daemon process opens foreign databases). The live seam still uses the SDS8 blind-index store. Because =Fts5HistoryStore= implements the same search contract (verified equivalent for word/prefix/substring queries), swapping it behind =EncryptedHistoryStore='s callers is expected to be observably transparent, but that wiring and its REST/CLI/WebUI regression runs are not done.
 - [x] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions). — =specs/Federated-Session-Search.md= (the Local Node Provider search and the "Unified Encrypted Session & Chat History Index" section) and =specs/Local-Mode.md= (the =daemon.sqlite= table list) are rewritten to the FTS5-in-SQLCipher design. The other four were audited and contain no blind-index or in-memory-snapshot description: =specs/WebUI-PRD.md= already names only a generic "unified encrypted session & chat history index", and =AHR-Event-Fusion.md=, =Agent-Session-Supervision.md= and =Native-Session-Migration.md= do not describe the history index at all.
 
 *** Verification
@@ -395,6 +395,51 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   description: With a ContentFilter that redacts an invented secret, a search for the secret finds nothing and a matching search never quotes it; unmasked, the same secret search does match, proving the mask (not an indexing gap) hid it.
   status: passing 2026-10-29 (Linux)
 
+- test_name: every_read_of_the_seam_matches_the_sds8_store
+  file: crates/ah-local-db/tests/sds3_history_store_seam.rs
+  description: The same Slack, Gmail and coding pages written to the SDS8 store and to Fts5HistoryStore through write_sync_page; the sources summary, the listing under eight filters, the hits and snippets of seven queries under each filter, the adapter transcripts and threads, and the cursors are identical.
+  status: passing 2026-11-17 (Linux)
+- test_name: a_rewritten_adapter_conversation_merges_alike
+  file: crates/ah-local-db/tests/sds3_history_store_seam.rs
+  description: A later page adding a reply to a Slack day merges into the stored conversation under the same id in both stores, the reply is searchable, the cursor counts both pages, and a reopened cursor keeps its position.
+  status: passing 2026-11-17 (Linux)
+- test_name: both_stores_refuse_the_same_pages
+  file: crates/ah-local-db/tests/sds3_history_store_seam.rs
+  description: Six malformed pages (foreign platform, missing account, wrong partition, coding page with an account, unknown source, missing platform id) are refused by both stores with the same error kind, and nothing is written.
+  status: passing 2026-11-17 (Linux)
+- test_name: the_decode_caps_bound_reads
+  file: crates/ah-local-db/tests/sds3_history_store_seam.rs
+  description: The candidate cap keeps the most recently active matches and the scan cap bounds a listing, as in the SDS8 store.
+  status: passing 2026-11-17 (Linux)
+- test_name: migration_copies_a_store_larger_than_the_listing_cap
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: 2,050 conversations (MAX_SCAN + 50) are all copied, although the SDS8 listing stops at 2,000; the 60 oldest arrive byte-identical; a second copy is a no-op.
+  status: passing 2026-11-17 (Linux)
+- test_name: migration_carries_the_cursors_and_the_adapter_ids
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: The adapter cursor arrives under its partition with its position; a later sync of a migrated conversation merges into it; an empty account's cursor is reported dropped; a second copy keeps the cursor the new store advanced.
+  status: passing 2026-11-17 (Linux)
+- test_name: a_target_minting_with_another_key_refuses_the_migration
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: A history.sqlite that already holds adapter conversations under another id key refuses the takeover and copies nothing.
+  status: passing 2026-11-17 (Linux)
+- test_name: a_keyed_open_converts_a_plaintext_daemon_database_once
+  file: crates/ah-local-db/tests/sds3_daemon_keyed_open.rs
+  description: A migrated plaintext daemon.sqlite is converted by the first keyed open; the sentinel row reads back through the runtime and read pools and is nowhere on disk; a second keyed open succeeds; an unkeyed or wrong-key open fails.
+  status: passing 2026-11-17 (Linux)
+- test_name: a_keyed_open_creates_a_new_database_encrypted
+  file: crates/ah-local-db/tests/sds3_daemon_keyed_open.rs
+  description: A keyed open of a missing file creates it encrypted with the migration set applied.
+  status: passing 2026-11-17 (Linux)
+- test_name: the_daemon_key_does_not_make_the_process_a_history_key_holder
+  file: crates/ah-local-db/tests/sds3_daemon_keyed_open.rs
+  description: After a keyed daemon.sqlite open the process is not the history-key holder and a hardened foreign open still succeeds.
+  status: passing 2026-11-17 (Linux)
+- test_name: the_daemon_key_loader_uses_its_own_entry
+  file: crates/ah-local-db/tests/sds3_daemon_keyed_open.rs
+  description: Against keyring_core's mock store, the daemon-key loader provisions one key under agent-harbor.daemon-db/daemon-key-v1, returns it again, and writes no key file.
+  status: passing 2026-11-17 (Linux)
+
 *** Implementation Details
 
 - SDS3's core library is implemented and tested on Linux; the wiring into the running daemon (making the live history reads go through =history.sqlite=, keying =daemon.sqlite= at startup, and invoking the migration on upgrade) and the CLI/REST/WebUI regression runs are NOT done, and macOS/Windows are untouched. The milestone therefore stays =in_progress=.
@@ -403,6 +448,15 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - SQL stays within SQLite 3.39.4: the FTS5 indexes are external-content tables over =conversations=, maintained by explicit inserts and ='delete'= commands (no =contentless_delete=). Payloads are zstd-framed (=AHZ1= + little-endian length, the SDS8 framing) with the SDS8 64 MiB decompression-bomb guard; page encryption, not AEAD, protects them at rest.
 - The migration reuses the SDS8 decrypt path: it enumerates and reads conversations through =EncryptedHistoryStore= (so chat sessions and the SDS9 adapter sources migrate uniformly) and upserts them into =Fts5HistoryStore=. Backups are =<db>.pre-sds3.bak= (plus =-wal=/=-shm=); idempotency is skip-by-id + upsert-by-id; resumability is copy-one-at-a-time with the legacy drop and VACUUM performed last.
 - Linux verification, 2026-10-29: the 10 SDS3 tests above pass (=scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E "binary(/sds3_/)"=: 10 run, 10 passed). =cargo check -p ah-local-db --lib= and =--tests= clean; =cargo clippy -p ah-local-db --tests= clean (one needless-deref warning fixed). The disk gate (df > 60 GiB) and this worktree's snapshot daemon held before each run, and the host-leak check (=daemon.sqlite= mtime, ZFS snapshots) was unchanged before and after every run — the test wrapper uses its own temp =AH_DAEMON_DB_PATH=, never the real daemon database. No =Cargo.lock= change (zstd, hex, tracing-subscriber, tempfile already present).
+
+- 2026-11-17 (gpu-server-002, reassigned by the operator): what this session built, and why the live cutover is still not done.
+  - Built: =Fts5HistoryStore= implements the whole =HistoryStore= seam with the SDS8 semantics (=validate_sync_page= is now one function both stores call; =adapter_store= exposes =mint_conversation_id=, =adapter_identity=, =activity_key=, =merge= and =normalize= to it); the =history.sqlite= key is =history_database_key= (HKDF of the master key); the migration pages past =MAX_SCAN=, carries cursors and the adapter-id key; =Database::open_sqlite_path_keyed= opens =daemon.sqlite= under a key with a one-time plaintext conversion; =sqlcipher::key_daemon_connection= keys without declaring the history-key holder; =daemon_database_key_loader=.
+  - Not wired, for reasons found while wiring (recorded in specs/Encrypted-Chat-History-Database.md § "Page-level encryption of the history database (SDS2, SDS3)", "What the live cutover still needs", and § "Encrypting =daemon.sqlite= (SDS3)", "Open questions"): (1) =/api/v1/chat-history/*=, the WebUI sidebar, =ah chat-history=, the backfill, =ah ask= capture, the coding-session index and bundles read and write =chat_sessions= through =EncryptedChatHistoryStore= (about 10,000 lines), not through =HistoryStore=; =/api/v1/history/*= reads the two own sources from the same table, and =migrate_history= drops it, so running the migration or swapping the seam before that store moves would empty those readers. The conversation model lacks what =chat_sessions= keeps beside the transcript (origin, surface, profile, account key, source capture, summary): a design decision. (2) Keying =history.sqlite= makes the process the history-key holder, and the daemon opens foreign databases (the OpenCode/Goose session writers and forker it registers, the resumed-session sources); those must move to a child process first, as the spec already requires. (3) Switching on the keyed =daemon.sqlite= open needs a safe conversion rule while other processes (session recorders that survive a daemon restart) hold the file open, a decision on which of the ~50 openers load the daemon key, and a key injection for test harnesses so test daemons never touch the real OS store.
+  - The parent task named =ah chat-history= and =/api/v1/chat-history/*= as callers of =EncryptedHistoryStore=; they are not (they use =EncryptedChatHistoryStore= directly). The only production callers of =EncryptedHistoryStore= are =handlers/history.rs= (=/api/v1/history/*=, which =ah history= and =ah mcp history= call) and =history_sync=.
+  - Item 4 of the parent task (the SDS8 =history_sync_cursors= sealing path): the spec settles it, since page encryption drops the per-row AEAD envelope and a sealed position is one; =history.sqlite= keeps positions in the clear inside the file, and the sealing path stays only in the SDS8 store until that store is retired. Recorded in the spec.
+  - Linux verification, 2026-11-17: =just test-rust-package-focused ah-local-db --lib --test sds3_history_store_seam --test sds3_migration --test sds3_history_fts5 --test sds3_key_logging --test sds3_daemon_encrypt --test sds3_daemon_keyed_open --test sds4_lock_spool --test chat_history_sync_state --test sqlcipher_compat --test sqlcipher_key_holder_isolation --test sqlcipher_foreign_first_isolation -E 'not kind(lib) | test(/history|sqlcipher|connection/)'=: 189 run, 188 passed, 1 failed (a wrong assumption in the new test about the migration table's name; fixed); rerun of =sds3_daemon_keyed_open= with the open-path regressions (=legacy_database_recreation=, =newer_build_database=, =bounded_open_bounds_writes=, =migration_policy=): 21 run, 21 passed. The FSA12 =chat_history_sync_state= suite is in the first run and passed.
+  - Regression runs for the changes this session made to shared code (the shared page checks in =EncryptedHistoryStore::write_sync_page=, the =adapter_store= refactor, the open path in =connection.rs=), 2026-11-17, Linux: =ah-rest-server= =history_delivery=, =data_access_step_up=, =data_source_governance=, =data_endpoint_auth= (SDS8, SDS6, SDS7, SDS5): 28 run, 28 passed. =ah-cli= =history_cli_e2e=, =session_search_server= (FSA12, =search_is_scoped_to_the_callers_tenant= included), =history_adapters_e2e=: 15 run, 15 passed. =ah-history-adapters= =slack_adapter=, =email_adapters=, =export_adapters=, =github_adapter=, =gitlab_adapter=: 30 run, 30 passed. =cargo clippy -p ah-local-db --lib --tests -- -D warnings=: clean. These confirm the SDS8 path is unchanged; they do not exercise =history.sqlite= in the daemon, which is not wired.
+  - Review run, 2026-11-17 (Linux, gpu-server-002): =just test-rust-package-focused ah-local-db --test sds3_migration --test sds3_history_store_seam --test sds3_daemon_keyed_open --test chat_history_sync_state --test migration_policy=: 23 run, 23 passed; ah-local-db lib tests filtered to =history|sqlcipher|connection=: 152 run, 152 passed; =cargo clippy -p ah-local-db --lib --tests -- -D warnings=: clean. The review moved a doc comment the change had detached from =sqlite_file_is_current= and stated the condition the daemon-key isolation amendment depends on in the spec.
 
 *** Key Source Files
 
@@ -414,15 +468,59 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - crates/ah-local-db/tests/sds3_migration.rs - idempotent, resumable, backup
 - crates/ah-local-db/tests/sds3_daemon_encrypt.rs - plaintext→encrypted via sqlcipher_export
 - crates/ah-local-db/tests/sds3_key_logging.rs - key-never-logged
+- crates/ah-local-db/tests/sds3_history_store_seam.rs - the SDS3 store against the SDS8 store through every method of the seam
+- crates/ah-local-db/tests/sds3_daemon_keyed_open.rs - keyed daemon.sqlite open, conversion, isolation, daemon-key loader
+- crates/ah-local-db/src/connection.rs - =Database::open_sqlite_path_keyed=, =sqlite_file_is_plaintext=, keyed pools
 - specs/Federated-Session-Search.md, specs/Local-Mode.md - brought up to the FTS5-in-SQLCipher design
+
+*** Decisions (2026-11-17)
+
+Answers to the blockers found while wiring, relayed by the fleet manager
+(fsa-mgr).
+
+Derived from the specs:
+- *(1) The chat-history fields move into =history.sqlite=.*
+  Sensitive-Data-Sources.md requires SDS3 to leave the query language, the
+  model and every caller unchanged, with =ah chat-history=, REST and the
+  WebUI going through the FTS5 store, and account and partition data on
+  disk only as a keyed tag or sealed. So origin, surface, profile, account
+  key, source capture and summary go into the page-encrypted
+  =history.sqlite=, and the legacy =chat_sessions= readers move onto the
+  store seam before the migration drops that table. Each step keeps
+  today's behaviour; the drop comes last.
+- *(2) SDS3 moves the daemon's foreign SQLite opens into helper
+  processes* (the OpenCode and Goose writers and forker, the
+  resumed-session sources), as =ah history read-apple-messages= works: the
+  history key must not share a process with the parse of a foreign
+  database (the SDS2 isolation condition, Sensitive-Data-Sources.md).
+- *(3a) Test harnesses inject keys.* No test reads or creates the real OS
+  keychain entry.
+
+Manager decisions (fsa-mgr; reversible by the operator):
+- *(3b) =daemon.sqlite= is converted only when no other process has it
+  open*, checked with an exclusive lock at daemon start. If a recorder
+  still holds it, the file stays plaintext, the daemon logs why, and it
+  retries at the next start. It is never converted under a live writer.
+- *(3c) Only the daemon loads the daemon key.* A process that opens
+  =daemon.sqlite= directly today reaches it through the daemon or is
+  passed the key by it. The open sites (about 50) are listed and migrated
+  step by step.
+- *(4) The history migration runs on the first history open*, not at
+  daemon start, so a keychain prompt never blocks startup.
 
 *** Outstanding Tasks
 
-- [ ] Wire the live seam: make the daemon construct =Fts5HistoryStore= over =history.sqlite= and have =EncryptedHistoryStore='s callers (=/api/v1/history/*=, =/api/v1/chat-history/*=, =ah history=, =ah mcp history=, the WebUI sidebar) read through it, then run the SDS6/SDS7/SDS8 REST and CLI regression suites to confirm observable behaviour is unchanged.
-- [ ] Key =daemon.sqlite= at startup: load the daemon key (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=) and key the runtime and migration pools in =connection::Database::open=; detect a still-plaintext =daemon.sqlite= (a keyed open fails) and run =encrypt_sqlite_in_place= once before keying.
-- [ ] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations.
+- [ ] Wire the live seam: make the daemon construct =Fts5HistoryStore= over =history.sqlite= and have =EncryptedHistoryStore='s callers (=/api/v1/history/*=, =ah history=, =ah mcp history=, the history sync) read through it, then run the SDS6/SDS7/SDS8 REST and CLI regression suites to confirm observable behaviour is unchanged. — 2026-11-17: the store side is done (the whole seam, parity-tested); blocked by (a) and (b) below.
+  - [ ] (a) Decide how the chat-history store (=EncryptedChatHistoryStore=, =chat_sessions=: the =/api/v1/chat-history/*= tree, the WebUI sidebar, =ah chat-history=, backfill, =ah ask= capture, coding-session index, bundles) moves to =history.sqlite=: the fields the conversation model lacks either join =conversations= or stay in =daemon.sqlite= by session id. Needs a spec decision by a human.
+  - [x] (b) Move the daemon's foreign SQLite opens (OpenCode/Goose session writers and forker, resumed-session sources) to a child process, so the daemon can hold the history key (SDS2 isolation rule).
+    - [x] The goose and opencode session writers and the forker: their foreign-database operations (=trim_session_file=, =inject_message=) run in =ah session-file writer-helper= in the daemon (2026-11-17; see the Implementation Details).
+    - [x] The resumed-session sources: audited, they run in the agent launch process (=ah agent start=), not in the daemon; nothing to move (2026-11-17).
+    - [x] The other daemon paths the audit found (the =/ask= cookie check, login acquisition and Cursor discovery; the =/onboard= cookie detection and migration; the in-VM native-session uploader of the daemon's own enrollment pool; the semantic index): =issues/2026-11-17-the-daemon-still-opens-foreign-sqlite-databases.org=. — Done 2026-11-18: every one runs in a helper (the generic =ah foreign-helper <operation>= of =ah_foreign_helper=, or the native-session child for the watchers); the daemon and the standalone =ah-rest-server= declare =require_isolation=, so a routed operation without a helper fails and the hardened open refuses (=IsolatedProcess=). Tests: =ah-cli= =sds3_foreign_helper= and =sds3_session_writer_helper=, =ah-foreign-helper= =helper_fail_closed=; the changed crates' own suites pass (49, 2, 11, 65 Cursor tests).
+- [ ] Key =daemon.sqlite= at startup: load the daemon key (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=) and key the runtime and migration pools in =connection::Database::open=; detect a still-plaintext =daemon.sqlite= (a keyed open fails) and run =encrypt_sqlite_in_place= once before keying. — 2026-11-17: the mechanism is built and tested (=Database::open_sqlite_path_keyed=, =daemon_database_key_loader=); switching it on waits for the three open questions in the spec (§ "Encrypting =daemon.sqlite= (SDS3)"): a safe conversion while other processes hold the file, which openers load the key, and a key injection for test harnesses.
+  - [x] (3a) Test harnesses inject keys: =AH_TEST_INJECTED_KEYS_DIR= (debug builds only), and a test run without injected keys never reaches the OS store; guard =crates/ah-local-db/tests/sds3_test_key_custody_guard.rs= (2026-11-17).
+- [ ] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations. — 2026-11-17: paging done and tested with 2,050 conversations, cursors and adapter ids carried; invoking it waits for (a) above, because it drops =chat_sessions=, which the chat-history readers still use.
 - [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
-- [ ] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file).
+- [x] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file). — 2026-11-17: settled by the spec (page encryption drops the per-row AEAD envelope, and a sealed position is one): =history.sqlite= keeps positions in the clear; the sealing path stays only in the SDS8 store, which the migration reads, and is retired with it. Recorded in specs/Encrypted-Chat-History-Database.md.
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing
 :PROPERTIES:
@@ -1277,47 +1375,97 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS11: Background history backfill in the daemon
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once.
-- [ ] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint.
-- [ ] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed.
+- [-] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once. — *Scheduler decision core done + tested on Linux.* =crates/ah-local-db/src/chat_history/backfill_scheduler.rs=: =BackfillScheduler= drives the whole decision — a [[file:../crates/ah-local-db/src/chat_history/backfill_scheduler.rs][=SchedulerConfig=]] built from =[ask]= (=backfill-history=, =backfill-interval-secs=, =backfill-batch-limit=; the keys and their defaults already live in =crates/ah-config-types/src/ask.rs=), an injected clock (every entry point takes =now=, never the wall clock), and an injected per-profile =ProfileSnapshot= the daemon gathers. =poll= recomputes the due set per profile once each profile's interval has elapsed since its last sweep; while =enabled= is false it empties the pending set, so the product default (off) schedules nothing and a later disable cancels queued sweeps at once. The sweep itself is the caller's: =next_to_run= hands back the next runnable target and =record_result= feeds the outcome back — the daemon seam binds the real =chat_history_sync::run_sweep= as the runner. *Outstanding (daemon live seam, as SDS3/SDS4 deferred their cutovers):* spawning the scheduler on a =tokio= interval in the device daemon (the =daemon/account_limits_scheduler.rs= + =daemon/runtime.rs= pattern), building each tick's =ProfileSnapshot= from browser-profile discovery, and binding =run_sweep=.
+- [-] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint. — *Scheduler core done + tested on Linux; WebUI outstanding.* =next_to_run= never returns two profiles of the same account while a sweep of that account is in flight (the account lane); a throttled result (or an open =throttled_until= window in the snapshot, the store's §6.6 backoff) holds the profile until the window passes; and =record_result= yields the [[file:../crates/ah-local-db/src/chat_history/status.rs][=BackfillOutcomeRecord=]] the daemon writes through the existing =EncryptedChatHistoryStore::record_backfill_sweep_report=, so the outcome shows in =ah chat-history status= (=list_backfill_profile_statuses=) — proven in =test_daemon_backfill_skips_not_authenticated_profiles= against a real keyed =daemon.sqlite=. *Outstanding:* the WebUI status endpoint (=GET /api/v1/chat-history/status=, =crates/ah-rest-server/src/handlers/chat_history.rs=) still reads the older per-=default=-profile =get_backfill_cursor= columns; surfacing the per-(provider, profile) scheduler outcomes there needs the REST server and has no automated test runnable on this host, so it is left honestly outstanding.
+- [-] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed. — *Scheduler core done + tested on Linux.* =is_eligible= rejects a snapshot that is =blocked_by_lock= (SDS4: history locked and sealed spooling unavailable) or whose =auth= is =NotAuthenticated=/=Stale= (the SDS9 staleness probe's verdict), and holds a profile whose last recorded sweep ended =not-authenticated= until its credential fingerprint changes (a refreshed session), even if a later snapshot optimistically reports it authenticated. *Outstanding (daemon live seam):* the daemon computing =blocked_by_lock= from the SDS4 lock state and =auth=/=credential_fingerprint= from the staleness probe (=ah-cli= =chat_history_staleness=) when it builds each snapshot.
 
 *** Verification
 
 - test_name: test_daemon_backfill_schedules_only_when_enabled
-  description: With the setting off, no sweep runs over several intervals; turning it on schedules a sweep per profile; turning it off cancels pending sweeps.
-  status: pending
-  falsifying_mutation: Ignoring the setting makes the disabled case run a sweep.
+  file: crates/ah-local-db/tests/sds11_backfill_scheduler.rs
+  description: With =[ask] backfill-history= off, no sweep runs over several intervals (a fake runner that panics if consulted is never reached); turning it on schedules one sweep per profile and runs each once; within the interval neither is due again and after it both are; turning it off after a poll has queued both cancels the pending sweeps before any run. The scheduler decision core is real; only the clock and the provider sweep are injected, and outcomes are written to a real keyed =daemon.sqlite=.
+  status: passing 2026-11-17 (Linux, real EncryptedChatHistoryStore over a temp SQLite daemon.sqlite, no mocks beyond the injected clock and the provider/network sweep closure)
+  falsifying_mutation: 2026-11-17: commenting out =poll='s =if !self.config.enabled= early return (ignoring the setting) failed it — the disabled scheduler ran a sweep for =chatgpt/work= (the runner's panic fired). Reverted.
 - test_name: test_daemon_backfill_skips_not_authenticated_profiles
-  description: A profile whose last outcome was not-authenticated is not swept again until its credentials change.
-  status: pending
+  file: crates/ah-local-db/tests/sds11_backfill_scheduler.rs
+  description: A profile whose first sweep reports =not-authenticated= records that outcome (found via =list_backfill_profile_statuses='s =effective_outcome= == =not-authenticated=, the =ah chat-history status= surface) and is not swept again over several intervals while its credential fingerprint is unchanged; once the fingerprint changes (a refreshed session) it is eligible again and the next sweep runs and records =ok=. Real keyed store; the sweep outcome and the clock are injected.
+  status: passing 2026-11-17 (Linux, real EncryptedChatHistoryStore over a temp SQLite daemon.sqlite, no mocks beyond the injected clock and the provider/network sweep closure)
+  falsifying_mutation: 2026-11-17: commenting out the =last_was_not_authenticated= hold in =is_eligible= failed it — the not-authenticated profile was swept again with unchanged credentials (the runner's panic fired). Reverted.
+
+*** Implementation Details
+
+- SDS11 is implemented as library core + tests, like SDS3/SDS4/SDS12: the scheduler's decision logic is a pure, injectable component and the live-daemon seam (spawning it on a =tokio= interval, building each =ProfileSnapshot=, binding the real =run_sweep= engine, and surfacing the outcomes in the WebUI) is left Outstanding, matching SDS3/SDS4's deferral of their live cutovers.
+- The scheduler lives in =ah-local-db= beside the status and throttle code it reuses (=status::SweepReason=/=BackfillOutcomeRecord=/=record_backfill_sweep_report=/=list_backfill_profile_statuses=, =profile_throttle=), so it adds no dependency edge: the =[ask]= config is passed in as a plain =SchedulerConfig= and the real sweep engine (=chat_history_sync::run_sweep=, which lives in =ah-cli= and drives an Electron automation host) is bound at the daemon seam as the runner rather than called from the store crate. This keeps the decision core free of the browser/network boundary and so testable with a fake clock and a fake sweep.
+- "Same backfill engine": one =BackfillScheduler= tick is one iteration of =ah chat-history backfill='s per-(provider, profile) loop (=crates/ah-cli/src/chat_history_cmd.rs= =execute_backfill=), whose smallest reusable unit is =chat_history_sync::run_sweep=. The scheduler does not reimplement sweeping; it decides *when* a sweep runs and records its outcome, and the daemon seam supplies the engine as the =next_to_run= → run → =record_result= callback.
+- "Stale" is not a =SweepReason=: a stale or signed-out session surfaces as outcome =not-authenticated= (reason =SignedOut=) plus a =SessionStaleness= block (SDS9, =ah-cli= =chat_history_staleness=). The scheduler models this as =SessionAuth::{NotAuthenticated, Stale}= in the injected snapshot (the daemon's pre-sweep verdict) and, independently, as the =not-authenticated=-until-credentials-change hold on the last recorded outcome, so a session the pre-sweep probe misjudged is still caught by the recorded outcome.
+- Linux verification, 2026-11-17: the two SDS11 integration tests 2/2 and the three =backfill_scheduler::tests= unit tests (lock skip, throttle backoff, one-sweep-per-account) 3/3, via =just test-rust-package-focused ah-local-db -E 'binary(/sds11_backfill_scheduler/) | test(/backfill_scheduler::tests/)'= (5/5). =cargo clippy -p ah-local-db --all-targets= clean of any =backfill_scheduler= warning. The tests use their own temp =daemon.sqlite= under =tempfile::tempdir()= and never touch the real daemon database, key store, HOME, display or =XDG_RUNTIME_DIR=; no sweep sleeps on a real interval (the clock is injected). The disk gate (>60 GiB) and zero-snapshot checks held around every run. Invented fixtures only (invented providers/profiles and credential fingerprints =fp-1=/=fp-2=); no account names, tokens or secrets, and nothing prints key or secret bytes.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/chat_history/backfill_scheduler.rs - =BackfillScheduler=, =SchedulerConfig=, =ProfileSnapshot=/=SessionAuth=, =SweepResult=; =poll=/=next_to_run=/=record_result= and the three eligibility rules
+- crates/ah-local-db/src/chat_history/status.rs - the reused outcome store: =BackfillOutcomeRecord=, =SweepReason=, =record_backfill_sweep_report=, =list_backfill_profile_statuses= (=ah chat-history status=)
+- crates/ah-config-types/src/ask.rs - =[ask] backfill-history= and the interval/batch keys the daemon builds =SchedulerConfig= from (off by default; pre-existing)
+- crates/ah-local-db/tests/sds11_backfill_scheduler.rs - the two verification tests, with their negative controls
+
+*** Outstanding Tasks
+
+- [ ] Live daemon seam (the SDS3/SDS4-deferred cutover): spawn =BackfillScheduler= on a =tokio= interval in the device daemon following =crates/ah-cli/src/daemon/account_limits_scheduler.rs= + =crates/ah-cli/src/daemon/runtime.rs=, reconfigure it when =[ask] backfill-history= changes, and bind =chat_history_sync::run_sweep= as the runner (both =run_sweep= and =SweepSettings= are =pub(crate)= in =ah-cli= today and need a seam).
+- [ ] Build each tick's =ProfileSnapshot= in the daemon: the authenticated browser profiles and their accounts, =blocked_by_lock= from the SDS4 lock/spool state, =auth=/=credential_fingerprint= from the SDS9 staleness probe and the session cookies, and =throttled_until= from the store's §6.6 window.
+- [ ] WebUI: surface the per-(provider, profile) scheduler outcomes in =GET /api/v1/chat-history/status= (it reads the older per-=default= =get_backfill_cursor= columns today). No automated WebUI/REST test was runnable on this host; the =ah chat-history status= store side is done and tested.
+- [ ] macOS and Windows: build and run the SDS11 suites on the fleet; the code is platform-neutral but unproven there.
 
 ** SDS12: Coding sessions in the unified history
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings.
-- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view.
+- [-] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings. — *Library core done + tested on Linux.* The pure extractor =ah_recorder::coding_transcript= turns a recording into the SDS8 conversation model: it reads the recording's =AgentEvent= records (through the SDS4 =recording_seal::open_recording= dispatch, so a sealed =AHRE= recording and a legacy =AHRC= one are read the same way), renders each text-carrying =SessionEvent= (user input, thought, tool call and result, log, error, file edit — the same reading as the server's =session_index::render_event=) into a =HistoryMessage=, and produces a =ConversationTranscript= whose =source= is =session-history= (the real store discriminator; a coding session carries no account partition, exactly as =ah_local_db::history::classify_index_row= classifies one). Title, agent (the conversation's =platform=), workspace and timestamps come from the caller's =CodingSessionMeta= when known and are otherwise derived from the recording (an embedded session-information frame's agent/cwd, the first user message, the first/last event time). The store-aware half =ah_rest_server::coding_history= writes the transcript into the SDS3 page-encrypted unified store (=Fts5HistoryStore=): =index_coding_session= is the session-end path; =import_recordings= walks =<session_id>/events.ahr= under a recordings directory and imports each once, skip-by-id so a second run adds nothing (idempotency is both the skip and =upsert_transcript='s keying by conversation id). *Outstanding (daemon/recorder live seam, as SDS3/SDS4 deferred their cutovers):* wiring =index_coding_session= into the running daemon's recording finalize/append path and running =import_recordings= once on upgrade.
+- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view. — NOT STARTED. No automated WebUI test is runnable on this host; left honestly outstanding (the unified store now holds coding sessions as =session-history= conversations beside =llm-chat-history= chats, which the WebUI sidebar reads once SDS3's live-seam cutover lands).
 
 *** Verification
 
 - test_name: test_coding_session_indexed_at_session_end
-  description: A recorded test session appears in the history store with kind coding and is found by a word from its transcript.
-  status: pending
+  file: crates/ah-rest-server/tests/sds12_coding_history.rs
+  description: A real =.ahr= recording (built with the real =ah_recorder= writer: a user prompt, an agent thought and a tool call) is indexed at session end by the production =coding_history::index_coding_session= into a real SQLCipher =history.sqlite= (=Fts5HistoryStore=); the stored conversation's =source= is =session-history= (not a cosmetic string) with the recorded turns, and it is found by a word from its transcript. A chat (=llm-chat-history=) coexists in the same store: both are searchable, and a =session-history=-filtered search returns the coding session only while a chat-filtered search returns the chat only. Real recorder, real recording file, real keyed store in a temp dir; nothing mocked, no hand-faked rows.
+  status: passing 2026-11-13 (Linux, 2/2 with test_existing_recordings_imported_once via =just test-rust-package-focused ah-rest-server -E 'binary(/sds12_coding_history/)'=)
+  falsifying_mutation: 2026-11-13: forcing =index_coding_session= to store the transcript with =source = "llm-chat-history"= failed it (=left: "llm-chat-history", right: "session-history"=) — the =session-history= discriminator and the source-filtered search are load-bearing. Reverted.
 - test_name: test_existing_recordings_imported_once
-  description: The import of a directory of recordings adds each session once and is idempotent.
-  status: pending
+  file: crates/ah-rest-server/tests/sds12_coding_history.rs
+  description: A directory of three real =.ahr= recordings (plus a stray directory with no =events.ahr=, which is ignored) is imported by the production =coding_history::import_recordings=: the first pass adds each session once (=added: 3, skipped: 0=) and each is a =session-history= conversation found by its own transcript word; the second pass adds nothing and skips every session (=added: 0, skipped: 3=), the store keeps exactly one copy of each (count stays 3) and the ids are unchanged. Real recordings, real keyed store, no mocks.
+  status: passing 2026-11-13 (Linux, 2/2)
+  falsifying_mutation: 2026-11-13: removing the skip-by-id in =import_recordings= failed it: the second import reported =added: 3, skipped: 0= instead of =added: 0, skipped: 3=, so the idempotency is not vacuous. Reverted.
+
+*** Implementation Details
+
+- SDS12 is implemented as library core + tests, like SDS3/SDS4/SDS13: the pure extraction and the store-indexing functions are reusable library code, and the live-daemon seam (finalize/append writing through the unified store, the one-time import on upgrade) and the WebUI are left Outstanding, matching SDS3's deferral of the live =Fts5HistoryStore= cutover.
+- The extractor lives in =ah-recorder= (beside =llm_traffic.rs=, "reassembled from its AHR file") because it needs only the recorder, the conversation model (=ah-domain-types=) and the event contract (=ah-rest-api-contract=) — all already dependencies — and no store. =ah-recorder= re-exports =RecipientKeypair= so the daemon crate names the sealed-recording key without a new =ah-vault-crypto= edge.
+- The store wiring lives in =ah-rest-server= (the daemon that owns both =ah-recorder= and =ah-local-db=, where =session_index.rs= already indexes recordings into the SDS8 store). =ah-local-db= could not host it: =ah-recorder= and =ah-rest-api-contract= are only *dev*-dependencies there (to keep the platform lockfile's resolution of =ah-local-db= unchanged), so production code in =ah-local-db= cannot read a recording. No crate's normal dependency set changed; SDS12 added no external crates.
+- The event → message rendering is deliberately the same reading of the =SessionEvent= variants as the server session index's =render_event=, mapped to the conversation model's =HistoryAuthorRole= (user input → self, thought → llm, tool call/result/log/error/file-edit → bot) instead of the session index's own turn kind.
+- Linux verification, 2026-11-13: =ah-recorder= unit test =coding_transcript::tests::renders_a_coding_transcript_from_a_recording= 1/1; the two SDS12 tests 2/2 (=just test-rust-package-focused ah-rest-server -E 'binary(/sds12_coding_history/)'=). =cargo clippy -p ah-recorder --all-targets= clean of any =coding_transcript= warning. The tests use their own temp =history.sqlite= under =tempfile::tempdir()= and never touch the real daemon database, key store or HOME; the disk gate (>60 GiB) and zero-snapshot checks held around every run. Invented fixtures only (invented session ids, prompts and the =example.invalid= chat account); no key bytes or secrets printed.
+
+*** Key Source Files
+
+- crates/ah-recorder/src/coding_transcript.rs - =CodingSessionMeta=, =extract_coding_transcript= (sealed/legacy via =open_recording=), =collect_session_recordings=; the recording → =session-history= conversation mapping
+- crates/ah-rest-server/src/coding_history.rs - =index_coding_session= (session end), =import_recordings= (idempotent one-time import) into =Fts5HistoryStore=
+- crates/ah-rest-server/tests/sds12_coding_history.rs - the two verification tests, with their negative controls
+
+*** Outstanding Tasks
+
+- [ ] Live daemon seam: call =coding_history::index_coding_session= from the running daemon's recording finalize/append path (beside =session_index::index_session_full=) so a supervised task is written to the unified store at session end, and run =import_recordings= once on upgrade over the recordings directory. Deferred with SDS3's live =Fts5HistoryStore= cutover.
+- [ ] WebUI: surface coding sessions in the history list and search and open one to its task view. No automated WebUI test was runnable on this host; the store side (coding sessions as =session-history= conversations beside chats, both searchable) is done and tested.
+- [ ] macOS and Windows: build and run the SDS12 suites on the fleet; the code is platform-neutral but unproven there.
+- [ ] Carry richer coding-session metadata (model, repository/branch, pull request) from the session row into =CodingSessionMeta=, as =session_index::row_metadata= already gathers for the SDS8 index.
 
 ** SDS13: Per-OS app-binding proof of concept for read keys
 :PROPERTIES:

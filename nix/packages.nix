@@ -130,9 +130,9 @@
           rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca";
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
-        "oq-core-0.1.0" = {
-          rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8";
-          hash = "sha256-nvKBdu/PZ/b0UHGQxqPRw1GAfDtxJENQwGgmEUcG66Y=";
+        "org-query-0.1.0" = {
+          rev = "e6c2c57710ef913763614c1070a932de73ea91ab";
+          hash = "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=";
         };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
@@ -211,7 +211,7 @@
       # `packages/workflow-sdk/src/manager-journal.ts`; operator decision
       # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
       # Org-Document Schema & oq"). It is built from the SAME source the Rust
-      # side links as `oq-core`: the URL and revision come from that crate's
+      # side links as `org-query`: the URL and revision come from that crate's
       # Cargo.lock entry and the source hash from `gitDeps` above (already
       # checked against the lock), so the CLI and the crate cannot drift apart:
       # a pin move is the Cargo.lock change, the `gitDeps` source hash and the
@@ -233,18 +233,18 @@
       #
       # The pin is read exactly as scripts/build-oq-from-cargo-lock.py reads it
       # (the Windows and cargo-built payloads), and refused in the same cases:
-      # anything but one git-sourced `oq-core` entry whose requested `?rev=` is
+      # anything but one git-sourced `org-query` entry whose requested `?rev=` is
       # the resolved full commit `#<rev>` is an evaluation error, never a guess.
       oqLockEntry =
         let
           entries = lib.filter (
-            package: package.name == "oq-core" && lib.hasPrefix "git+" (package.source or "")
+            package: package.name == "org-query" && lib.hasPrefix "git+" (package.source or "")
           ) (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
           entry =
             if lib.length entries == 1 then
               lib.head entries
             else
-              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced oq-core entry, found ${toString (lib.length entries)}";
+              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced org-query entry, found ${toString (lib.length entries)}";
           resolved = lib.last (lib.splitString "#" entry.source);
           pinned = builtins.match "git\\+[^?#]+\\?rev=([0-9a-f]{40})#([0-9a-f]{40})" entry.source;
         in
@@ -253,12 +253,12 @@
         then
           entry
         else
-          throw "nix/packages.nix: oq-core is not pinned to one full commit revision: ${entry.source}";
+          throw "nix/packages.nix: org-query is not pinned to one full commit revision: ${entry.source}";
       oqSource = pkgs.fetchgit {
         # `git+<url>?rev=<rev>#<rev>`
         url = lib.removePrefix "git+" (lib.head (lib.splitString "?" oqLockEntry.source));
-        rev = lockGitRevs."oq-core-${oqLockEntry.version}";
-        inherit (gitDeps."oq-core-${oqLockEntry.version}") hash;
+        rev = lockGitRevs."org-query-${oqLockEntry.version}";
+        inherit (gitDeps."org-query-${oqLockEntry.version}") hash;
       };
       mkOq =
         {
@@ -273,10 +273,11 @@
             src = oqSource;
             # oq's own Cargo.lock lists registry crates only, so the vendored
             # set (and this hash) is the same for every platform and linkage.
-            cargoHash = "sha256-pL3MU21k+qPpePoQYSHb5czFPaSnz+EfoeduJUYqaK0=";
+            cargoHash = "sha256-JsXkoTBZZtbwLUQp/gBBprz7mG9NCO01dndXLn5XfQw=";
+            # The CLI package is `org-query-cli`; its binary is `oq`.
             cargoBuildFlags = [
               "-p"
-              "oq"
+              "org-query-cli"
             ];
             # oq's own suite runs in its repository's CI; here it would only
             # re-test a reviewed, published revision on every dev-shell build.
@@ -321,6 +322,48 @@
       oq-portable = pkgs.runCommand "oq-portable" { } ''
         mkdir -p $out/bin
         cp ${oq-musl}/bin/oq $out/bin/oq
+      '';
+
+      # Musl-based static `ah-mcp-connector`, the built-in Department SaaS
+      # connector server, for the packages that run on a stock (non-Nix)
+      # Linux: the nfpm packages (scripts/build-lightweight-packages.sh), the
+      # portable tarballs and the Electron Linux payload
+      # (scripts/stage-electron-linux-portable-cli.sh). Each ships it beside
+      # `ah`, the only place the Connector Tool Gateway starts it from
+      # (operator decision S, specs/Department-SaaS-Connectors.md § The
+      # connector server). Its HTTP client uses rustls, so no OpenSSL is
+      # linked, and the crate's test-only `test-hooks` feature is never
+      # enabled here. Built for this host's architecture, like `oq-musl`.
+      ah-mcp-connector-musl = workspaceStaticRustPlatform.buildRustPackage {
+        pname = "ah-mcp-connector-musl";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = [
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
+        ];
+        doCheck = false;
+        CARGO_BUILD_TARGET = muslRustTarget;
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        meta = with pkgs.lib; {
+          description = "Agent Harbor built-in SaaS connector server (musl static build)";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-mcp-connector";
+          platforms = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+        };
+      };
+      # `ah-mcp-connector` links no crate that carries a build channel
+      # (specs/Local-State-Channels.md § Build channels), so, like `oq`, one
+      # portable output serves both the dev and the release packages.
+      ah-mcp-connector-portable = pkgs.runCommand "ah-mcp-connector-portable" { } ''
+        mkdir -p $out/bin
+        cp ${ah-mcp-connector-musl}/bin/ah-mcp-connector $out/bin/ah-mcp-connector
       '';
 
       # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
@@ -945,6 +988,17 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
+          # The built-in Department SaaS connector server (operator decision
+          # S, specs/Department-SaaS-Connectors.md § The connector server).
+          # The Connector Tool Gateway starts a built-in connector's
+          # `ah-mcp-connector` only from beside its own executable, never from
+          # PATH, so it lands in the same `bin/`; without it every built-in
+          # connector launch is refused. Built without the crate's test-only
+          # `test-hooks` feature (only its own tests enable it).
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
         ]
         # The Secret Service on Linux, as in `ah-binary` below.
         ++ linuxSecretServiceFeatures;
@@ -989,8 +1043,11 @@
           mkdir -p "$out/lib"
           install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
           test -x "$out/bin/llm-api-proxy"
+          # The built-in connector server, beside `ah` (decision S; see the
+          # cargoBuildFlags above).
+          test -x "$out/bin/ah-mcp-connector"
 
-          # `oq`, at the revision Cargo.lock pins for `oq-core`, beside the
+          # `oq`, at the revision Cargo.lock pins for `org-query`, beside the
           # `ah` executable (`.ah-wrapped` after the wrapProgram above). `ah`
           # names it in AH_OQ_BIN for the processes it starts, so the
           # TypeScript plan readers find it without the dev shell
@@ -1052,6 +1109,17 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
+          # The built-in Department SaaS connector server (operator decision
+          # S, specs/Department-SaaS-Connectors.md § The connector server).
+          # The Connector Tool Gateway starts a built-in connector's
+          # `ah-mcp-connector` only from beside its own executable, never from
+          # PATH, so it lands in the same `bin/`; without it every built-in
+          # connector launch is refused. Built without the crate's test-only
+          # `test-hooks` feature (only its own tests enable it).
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
           # Transparent request capture is on by default
           # (specs/LLM-Request-Capture.md § "When capture runs"). `ah agent
           # start` looks for the capture proxy beside its own executable, and
@@ -3289,7 +3357,7 @@
                   darwinApp.cliBinaries
                 ];
             # The app ships `oq` beside `ah` in Contents/Resources/cli, built
-            # from the oq-core pin of Cargo.lock (`packages.aarch64-darwin.oq`,
+            # from the org-query pin of Cargo.lock (`packages.aarch64-darwin.oq`,
             # the dev shell's `oq`); `ah` names it in AH_OQ_BIN at start. The
             # release app is the same nix/macos-app.nix given the same `oq`;
             # it is not evaluated here because the release channel refuses a
@@ -3315,7 +3383,7 @@
               lib.concatMapStringsSep ", " (app: app.name) appsWithoutBundledOq
             } do not install packages.aarch64-darwin.oq as cli/oq (nix/macos-app.nix cliPortable)";
           assert lib.assertMsg oqPinned
-            "packages.aarch64-darwin.oq is not built from the oq-core revision Cargo.lock pins";
+            "packages.aarch64-darwin.oq is not built from the org-query revision Cargo.lock pins";
           pkgs.writeText "agent-harbor-macos-app-darwin-drv-path" (
             builtins.unsafeDiscardStringContext (
               lib.concatMapStringsSep "\n" (drv: drv.drvPath) [
@@ -3354,7 +3422,7 @@
         inherit cargo-target-prune;
         pjdfstest = pjdfstest;
         # The `oq` Org query/validation CLI at the revision Cargo.lock pins for
-        # `oq-core`; on the dev shell's PATH for the TypeScript oq consumers.
+        # `org-query`; on the dev shell's PATH for the TypeScript oq consumers.
         inherit oq;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         doc2dash = doc2dash;
@@ -3440,6 +3508,9 @@
         # The bundled `oq` (static musl) for the non-Nix Linux packages; it has
         # no build channel, so the release packages use this output too.
         inherit oq-portable;
+        # The built-in connector server (static musl) for the same packages,
+        # beside `ah` (decision S); no build channel either.
+        inherit ah-mcp-connector-portable;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;

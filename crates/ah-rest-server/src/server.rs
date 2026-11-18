@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
@@ -457,6 +458,11 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // FM-AREQ40: the AREQ ledger converges without events, recomputed
+        // every `areq-ledger.refresh-interval`.
+        let refresher = state.config.areq_ledger.start_refresher();
+        dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
 
         // Spend Circuit-Breakers M5: a session whose recorder reports a
         // tripped budget is moved to `paused_by_budget` and its approver is
@@ -1094,6 +1100,12 @@ impl Server {
                 "/extensions",
                 get(handlers::workspace_templates::list_extensions),
             )
+            // Department SaaS Connectors M6, operator decision R: each declared
+            // credential's state in the device vault, never a secret.
+            .route(
+                "/extensions/:name/credential-status",
+                get(handlers::connector_credentials::extension_credential_status),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -1501,6 +1513,10 @@ impl Server {
                 "/notifications/:id/remote-view/ws",
                 get(crate::handoff_view_proxy::socket),
             )
+            // A person's terminal command (`ah browser real-sites sign-in`)
+            // registers so its handoffs' views can be served the same way
+            // (`crate::handoff_hosts`, "A person's terminal command").
+            .merge(terminal_handoff_host_routes())
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -1519,6 +1535,25 @@ impl Server {
             .route(
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
+            )
+            // The hosted person credential (APR-AREQ6): a passkey assertion
+            // with user verification confirms the person on a multi-tenant
+            // deployment (`crate::person_passkey`).
+            .route(
+                "/person-passkeys/registration/options",
+                post(crate::person_passkey::registration_options),
+            )
+            .route(
+                "/person-passkeys/registration",
+                post(crate::person_passkey::registration),
+            )
+            .route(
+                "/person-passkeys/assertion/options",
+                post(crate::person_passkey::assertion_options),
+            )
+            .route(
+                "/person-passkeys/assertion",
+                post(crate::person_passkey::assertion),
             )
             // A prepared compute order (FBAL-AREQ9): an acquisition review's
             // recommendation as an approval request needing spend.approve.
@@ -1653,6 +1688,13 @@ impl Server {
             .route("/branches", get(handlers::branches::list_branches))
             .route("/branches", post(handlers::branches::create_branch))
             .route("/branches/:id/diff", get(handlers::branches::diff_branch))
+            // Changes sidebar scopes (RS-AREQ10, RS-AREQ12, RS-AREQ14)
+            .route("/manager/changes", get(handlers::changes::manager_changes))
+            .route(
+                "/sessions/:id/changes",
+                get(handlers::changes::session_changes),
+            )
+            .route("/changes/needs-you", get(handlers::changes::needs_you))
             .route(
                 "/branches/:id/files/*path",
                 get(handlers::branches::read_branch_file)
@@ -1787,6 +1829,48 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // The AREQ ledger and the operator's decisions on proposals
+            // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
+            // FM-AREQ39..44).
+            .route("/areqs", get(handlers::areqs::list_areqs))
+            .route(
+                "/areqs/:key",
+                get(handlers::areqs::get_areq).patch(handlers::areqs::reword_areq),
+            )
+            .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
+            .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
+            // WHOME-AREQ2: initiatives with per-campaign progress, from the
+            // workspace's milestones files.
+            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Manager conversations (specs/REST-Service/API.md § Manager
+            // Conversations; Manager-Agent.md FM-AREQ45..48).
+            .route(
+                "/manager/conversations",
+                get(handlers::manager_conversations::list_conversations)
+                    .post(handlers::manager_conversations::create_conversation),
+            )
+            .route(
+                "/manager/conversations/:id",
+                get(handlers::manager_conversations::get_conversation)
+                    .patch(handlers::manager_conversations::rename_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/turns",
+                get(handlers::manager_conversations::list_turns)
+                    .post(handlers::manager_conversations::post_turn),
+            )
+            .route(
+                "/manager/conversations/:id/settle",
+                post(handlers::manager_conversations::settle_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/reopen",
+                post(handlers::manager_conversations::reopen_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/read",
+                post(handlers::manager_conversations::mark_read),
+            )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
             // approve/reject decisions that run the held call once.
@@ -2389,6 +2473,8 @@ impl Server {
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
             )
+            // Named starting-point definitions (NSP1): team-scoped reads
+            .merge(named_starting_point_routes())
             .route(
                 "/workspaces/:id/org-chart",
                 get(handlers::workspaces::get_workspace_org_chart),
@@ -3348,6 +3434,9 @@ impl Server {
             // application state (the real store and UI auth), so they stay
             // `Router<AppState>` and take it below (AL5).
             router = router.merge(crate::mock_account_limits::mock_account_limits_router());
+            // The spend ledger seeding route (Spend-Circuit-Breakers M5)
+            // writes the mock's real ledger, so it takes the state too.
+            router = router.merge(crate::mock_spend_ledger::mock_spend_ledger_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,
@@ -4599,6 +4688,49 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The named starting-point read routes, relative to `/api/v1`
+/// (`specs/Named-Starting-Points.md` § "Command line and REST"). Built here,
+/// not in `build_app`'s route chain, like [`budget_approval_routes`]: chained
+/// inline, they pushed a server test that starts a server from its body
+/// (`feedback_channel_symmetry`'s
+/// `test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice`) past a
+/// 2 MiB debug test-thread stack.
+#[inline(never)]
+fn named_starting_point_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/workspaces/:id/starting-points",
+            get(handlers::named_starting_points::list_named_starting_points),
+        )
+        .route(
+            "/workspaces/:id/starting-points/:name",
+            get(handlers::named_starting_points::get_named_starting_point),
+        )
+        .route(
+            "/workspaces/:id/starting-points/:name/resolution",
+            get(handlers::named_starting_points::resolve_named_starting_point),
+        )
+}
+
+/// The routes a person's terminal command registers its handoff view
+/// with, relative to `/api/v1` (`crate::handoff_hosts`, "A person's
+/// terminal command"; `crate::handoff_view_proxy::register_terminal_host`).
+/// Built here, not in `build_app`'s route chain, whose frame in an
+/// unoptimized build is already close to a test thread's stack (see
+/// [`ServerFuture`]).
+#[inline(never)]
+fn terminal_handoff_host_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/browser-handoff-hosts",
+            post(crate::handoff_view_proxy::register_terminal_host),
+        )
+        .route(
+            "/browser-handoff-hosts/:id",
+            delete(crate::handoff_view_proxy::unregister_terminal_host),
+        )
+}
+
 /// The budget-approval routes, relative to `/api/v1`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
 /// Built here, not in `build_app`'s route chain, whose frame in an
@@ -5522,14 +5654,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep when this host has the
-    /// `ah` executable that serves the built-in materializer (without it the
-    /// server does not start the sweep).
+    /// `names`, plus the workspace feed's commit sweep, which starts whenever
+    /// the server has a project materializer directory (both callers give it
+    /// one of their own, so the sweep never reads this user's).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
-        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
-            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
-        }
+        expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.sort_unstable();
         expected
     }

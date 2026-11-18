@@ -453,9 +453,10 @@ const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_num
 /// hidden.
 ///
 /// An observer whose own organization is excluded (a session of an
-/// organization the owner hid, recorded at recording ingest so that showing
-/// it again counts it) records new rows under that organization, where the
-/// rollup does not count them while it stays excluded, and takes no row over.
+/// organization that opted out or that the owner hid, recorded at recording
+/// ingest so that opting back in or showing it again counts it) records new
+/// rows under that organization, where the rollup does not count them while
+/// it stays excluded, and takes no row over.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeObserver<'a> {
     /// The badge owner's user id.

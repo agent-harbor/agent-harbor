@@ -18,13 +18,12 @@
  * navigator is covered by inbox-vm.test.ts). The pages themselves are real.
  */
 
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createSessionListStore } from '../../state/session-list-store';
-import type { ChatHistorySessionItemDto } from '../task-details/history-types';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -88,6 +87,10 @@ function stubInbox(
     serverNow: () => Date.now(),
     setPriority: async (_id, priority) => priority,
     refresh: () => undefined,
+    budgetItemFor: () => null,
+    approveBudget: async () => {
+      throw new Error('no budget approval in this test');
+    },
     readStatus: () => ({ state: 'current' }),
     loaded: () => true,
     localNow: () => Date.now(),
@@ -97,18 +100,20 @@ function stubInbox(
   } as InboxContextValue;
 }
 
-async function renderRoute(options: { q?: string } = {}) {
+async function renderRoute() {
   const navigated: string[] = [];
   const shows: string[] = [];
   const { services: counted, calls } = countedServices(navigated);
-  // The sessions list store is app-wide: record every READ it makes of the hub (not every
-  // request for one: a fresh list is not read again).
+  // The sidebar's history list store is app-wide: record every READ it makes of the hub
+  // (not every request for one: a fresh list is not read again).
   const listReads: Array<Record<string, unknown>> = [];
   const services: TaskDetailsServices = {
     ...counted,
-    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async params => {
-      listReads.push({ ...params });
-      return { ok: true, items: [] };
+    sidebar: createStandInWorkspaceSidebarServices({
+      readHistory: async params => {
+        listReads.push({ ...params });
+        return { ok: true, items: [] };
+      },
     }),
   };
   const [nextId, setNextId] = createSignal<string | null>(NEXT);
@@ -141,7 +146,6 @@ async function renderRoute(options: { q?: string } = {}) {
                     router: {
                       ...services.router,
                       routeId: () => params['id'],
-                      searchParams: () => (options.q ? { q: options.q } : {}),
                     },
                   }}
                 >
@@ -182,11 +186,20 @@ describe('task details: the next item is warm', () => {
   });
 
   it('tdp_areq12_a_warm_page_never_rewrites_the_shared_sessions_list_query', async () => {
-    const { listReads } = await renderRoute({ q: 'oauth' });
-    // Every read of the shared store after the pages settled is the shown page's query.
+    const { listReads } = await renderRoute();
     await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
-    expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') });
-    for (const read of listReads)
+    // The shown page's sidebar searches its history.
+    const search = item(SHOWN).querySelector<HTMLInputElement>(
+      '[data-testid="left-sidebar"] input',
+    )!;
+    fireEvent.input(search, { target: { value: 'oauth' } });
+    await waitFor(() =>
+      expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') }),
+    );
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // Every read of the shared store since is the shown page's query: the warm page reads nothing.
+    const first = listReads.findIndex(read => typeof read['q'] === 'string');
+    for (const read of listReads.slice(first))
       expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
   });
 

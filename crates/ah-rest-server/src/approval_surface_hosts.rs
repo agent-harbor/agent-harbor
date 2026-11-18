@@ -102,10 +102,35 @@ impl ApprovalSurfaceHosts {
             }
             (Arc::clone(&hosted.connection), Arc::clone(&hosted.driver))
         };
-        let driver = cell
-            .get_or_try_init(|| CdpPageDriver::attach(connection, ATTACH_WAIT))
-            .await
-            .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))?;
+        // The channel is trusted only once the browser on its other end is
+        // confirmed non-dumpable and untraced (APR-AREQ6,
+        // `CdpConnection::confirm_browser_non_dumpable`): after the attach,
+        // when the browser has answered and so its final image's preload
+        // constructor has run. A browser that is not is dropped, which closes
+        // the channel and so ends it.
+        let attached = cell
+            .get_or_try_init(|| async {
+                let driver = CdpPageDriver::attach(Arc::clone(&connection), ATTACH_WAIT).await?;
+                connection.confirm_browser_non_dumpable().await?;
+                Ok::<_, ah_approval_surface::DriverError>(driver)
+            })
+            .await;
+        let driver = match attached {
+            Ok(driver) => driver,
+            Err(error) => {
+                if matches!(error, ah_approval_surface::DriverError::Exposed(_)) {
+                    tracing::warn!(
+                        target: "ah_audit",
+                        event = "approval_surface_browser_refused",
+                        request_id,
+                        reason = %error,
+                        "an approval surface browser was refused: it is not out of reach of the user's other processes"
+                    );
+                    self.remove(request_id);
+                }
+                return Err(ServerError::ServiceUnavailable(error.to_string()));
+            }
+        };
         if driver.is_closed() {
             self.remove(request_id);
             return Err(not_ready());

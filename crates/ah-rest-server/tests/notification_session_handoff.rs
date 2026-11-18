@@ -369,6 +369,18 @@ impl Daemon {
     /// `raised_by_host` attestation, through the notification library: what
     /// any process that reaches the store or the loopback REST port can do.
     async fn raise(&self, session: &str, view_url: &str, attestation: Option<Value>) -> uuid::Uuid {
+        self.raise_for(Some(session), view_url, attestation).await
+    }
+
+    /// [`Self::raise`], naming `session` when given and no session at all
+    /// otherwise (a person's terminal command, `ah browser real-sites
+    /// sign-in`).
+    async fn raise_for(
+        &self,
+        session: Option<&str>,
+        view_url: &str,
+        attestation: Option<Value>,
+    ) -> uuid::Uuid {
         let store = self.store();
         let registry = SinkRegistry::new();
         registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
@@ -390,7 +402,9 @@ impl Daemon {
         let mut body = build_new_notification(&handoff_recipient(ORG), &opts);
         body.expect_response = true;
         let extras = body.payload.extras.as_object_mut().expect("extras");
-        extras.insert(RAISED_BY_SESSION_EXTRAS_KEY.to_string(), json!(session));
+        if let Some(session) = session {
+            extras.insert(RAISED_BY_SESSION_EXTRAS_KEY.to_string(), json!(session));
+        }
         if let Some(attestation) = attestation {
             extras.insert(
                 ah_notification_routing::session_handoff::RAISED_BY_HOST_EXTRAS_KEY.to_string(),
@@ -399,7 +413,7 @@ impl Daemon {
         }
         extras.insert(
             "handoff".to_string(),
-            json!({ "schema_version": 1, "handoff_id": format!("hra-{session}"), "profile": GRANTED, "outcome": "pending" }),
+            json!({ "schema_version": 1, "handoff_id": format!("hra-{}", session.unwrap_or("terminal")), "profile": GRANTED, "outcome": "pending" }),
         );
         router.publish(body).await.expect("publish").id
     }
@@ -1345,6 +1359,242 @@ async fn the_proxy_serves_only_a_handoff_a_running_helper_raised() {
     log.check(
         status == reqwest::StatusCode::NOT_FOUND,
         format!("a handoff whose helper has ended has no live page: {status}"),
+    );
+}
+
+/// `POST /api/v1/browser-handoff-hosts` with `headers` (name, value):
+/// its status, `Cache-Control` and body.
+async fn register_terminal(
+    daemon: &Daemon,
+    headers: &[(&str, String)],
+) -> (reqwest::StatusCode, String, Value) {
+    let mut request =
+        reqwest::Client::new().post(format!("{}/api/v1/browser-handoff-hosts", daemon.base));
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let response = request.send().await.expect("register");
+    let status = response.status();
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, cache, body)
+}
+
+/// AQ6 (a terminal sign-in's view through the daemon): a person's terminal
+/// command registers as the host of its handoff's view only with the
+/// person's `AhUiToken`. No credential, the WebUI cookie (or its secret
+/// presented as a token), a made-up token, a session's capability token, a
+/// page's `Origin` (also `null`) or a foreign `Host` (DNS rebinding) is
+/// refused. The registration it gets attests only its own sessionless
+/// request (not one naming a session), is removed only by the token that
+/// made it, attests nothing once that token is revoked (the control
+/// connection that minted it closed), and at most 16 live registrations
+/// exist at once, a revoked token's making room.
+#[tokio::test]
+async fn a_terminal_registration_takes_only_the_persons_token_and_lives_with_it() {
+    let log =
+        TestLog::new("a_terminal_registration_takes_only_the_persons_token_and_lives_with_it");
+    let daemon = Daemon::start().await;
+    let token = daemon.gui_token();
+    let ui = format!("AhUiToken {token}");
+    let cookie = daemon.webui_cookie().await;
+    let cookie_secret = cookie.trim_start_matches("ah_ui_session=").to_string();
+    let (_, session_token) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    let refused: Vec<(&str, Vec<(&str, String)>)> = vec![
+        ("no credential", vec![]),
+        ("the WebUI cookie", vec![("cookie", cookie.clone())]),
+        // As the WebUI's own page would send it (Fetch Metadata saying
+        // same-origin), so only the route's refusal of the cookie stops it.
+        (
+            "the WebUI cookie, same-origin",
+            vec![
+                ("cookie", cookie.clone()),
+                ("sec-fetch-site", "same-origin".to_string()),
+            ],
+        ),
+        (
+            "the cookie's secret as a token",
+            vec![("authorization", format!("AhUiToken {cookie_secret}"))],
+        ),
+        (
+            "a made-up token",
+            vec![("authorization", format!("AhUiToken {}", "ab".repeat(32)))],
+        ),
+        (
+            "a session's token",
+            vec![("authorization", bearer(&session_token))],
+        ),
+        (
+            "a page's Origin",
+            vec![
+                ("authorization", ui.clone()),
+                ("origin", daemon.base.clone()),
+            ],
+        ),
+        (
+            "an opaque Origin",
+            vec![
+                ("authorization", ui.clone()),
+                ("origin", "null".to_string()),
+            ],
+        ),
+        (
+            "a foreign Host",
+            vec![
+                ("authorization", ui.clone()),
+                ("host", "rebound.example".to_string()),
+            ],
+        ),
+    ];
+    for (label, headers) in refused {
+        let (status, _, body) = register_terminal(&daemon, &headers).await;
+        log.line(format!("{label}: {status} {body}"));
+        log.check(
+            status.is_client_error() && body.get("key").is_none(),
+            format!("{label}: refused ({status})"),
+        );
+    }
+
+    let (status, cache, registered) =
+        register_terminal(&daemon, &[("authorization", ui.clone())]).await;
+    log.line(format!(
+        "registered: {status} {cache} id={}",
+        registered["id"]
+    ));
+    let id = registered["id"].as_str().unwrap_or_default().to_string();
+    let key_hex = registered["key"].as_str().unwrap_or_default().to_string();
+    log.check(
+        status == reqwest::StatusCode::OK
+            && cache == "no-store"
+            && !id.is_empty()
+            && key_hex.len() == 64
+            && registered["org"] == ORG,
+        format!("the person's token registers: {status} {cache}"),
+    );
+    let key = hex::decode(&key_hex).expect("key");
+
+    let view_token = "cd".repeat(32);
+    let (view_port, _seen) = start_view(view_token.clone()).await;
+    let view_url = format!("http://127.0.0.1:{view_port}/handoff/{view_token}");
+    let terminal_mac = |session: &str| {
+        json!({
+            "id": id,
+            "mac": ah_notification_routing::session_handoff::host_attestation(&key, ORG, session, &view_url),
+        })
+    };
+    let (session_id, _) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    let sessionless = daemon.raise_for(None, &view_url, Some(terminal_mac(""))).await;
+    let for_a_session = daemon.raise(&session_id, &view_url, Some(terminal_mac(&session_id))).await;
+    let (status, _, page) = person_page(&daemon, sessionless).await;
+    log.check(
+        status.is_success() && page_ticket(&page).is_some(),
+        format!("the terminal's own sessionless request is served: {status}"),
+    );
+    let (status, _, _) = person_page(&daemon, for_a_session).await;
+    log.check(
+        status == reqwest::StatusCode::NOT_FOUND,
+        format!("a terminal key attests no session's request: {status}"),
+    );
+
+    // Only the token that made it removes it.
+    let delete = |id: String, authorization: String| {
+        let base = daemon.base.clone();
+        async move {
+            reqwest::Client::new()
+                .delete(format!("{base}/api/v1/browser-handoff-hosts/{id}"))
+                .header("authorization", authorization)
+                .send()
+                .await
+                .expect("delete")
+                .status()
+        }
+    };
+    let other = format!("AhUiToken {}", daemon.gui_token());
+    let status = delete(id.clone(), other.clone()).await;
+    log.check(
+        status == reqwest::StatusCode::NOT_FOUND,
+        format!("another token cannot remove it: {status}"),
+    );
+    let (status, _, _) = person_page(&daemon, sessionless).await;
+    log.check(status.is_success(), format!("still served: {status}"));
+
+    // The token is revoked (its control connection closed): nothing more.
+    daemon
+        .state
+        .ui_auth
+        .revoke(&ah_rest_server::data_auth::UiSecretId::of(&token))
+        .expect("revoke");
+    let (status, _, _) = person_page(&daemon, sessionless).await;
+    log.check(
+        status == reqwest::StatusCode::NOT_FOUND,
+        format!("a revoked token's registration attests nothing: {status}"),
+    );
+
+    // Removed by its own token: nothing more either.
+    let second_token = daemon.gui_token();
+    let (_, _, second) = register_terminal(
+        &daemon,
+        &[("authorization", format!("AhUiToken {second_token}"))],
+    )
+    .await;
+    let second_id = second["id"].as_str().unwrap_or_default().to_string();
+    let second_key = hex::decode(second["key"].as_str().unwrap_or_default()).expect("key");
+    let second_request = daemon
+        .raise_for(
+            None,
+            &view_url,
+            Some(json!({
+                "id": second_id,
+                "mac": ah_notification_routing::session_handoff::host_attestation(&second_key, ORG, "", &view_url),
+            })),
+        )
+        .await;
+    let (status, _, _) = person_page(&daemon, second_request).await;
+    log.check(
+        status.is_success(),
+        format!("the second is served: {status}"),
+    );
+    let status = delete(second_id.clone(), format!("AhUiToken {second_token}")).await;
+    log.check(
+        status == reqwest::StatusCode::NO_CONTENT,
+        format!("its own token removes it: {status}"),
+    );
+    let (status, _, _) = person_page(&daemon, second_request).await;
+    log.check(
+        status == reqwest::StatusCode::NOT_FOUND,
+        format!("a removed registration attests nothing: {status}"),
+    );
+
+    // At most 16 live at once; a revoked token's registration makes room.
+    let tokens: Vec<String> = (0..16).map(|_| daemon.gui_token()).collect();
+    for token in &tokens {
+        let (status, _, _) =
+            register_terminal(&daemon, &[("authorization", format!("AhUiToken {token}"))]).await;
+        log.check(
+            status.is_success(),
+            format!("a live registration: {status}"),
+        );
+    }
+    let extra = format!("AhUiToken {}", daemon.gui_token());
+    let (status, _, body) = register_terminal(&daemon, &[("authorization", extra.clone())]).await;
+    log.check(
+        status == reqwest::StatusCode::SERVICE_UNAVAILABLE && body.get("key").is_none(),
+        format!("a seventeenth is refused: {status}"),
+    );
+    daemon
+        .state
+        .ui_auth
+        .revoke(&ah_rest_server::data_auth::UiSecretId::of(&tokens[0]))
+        .expect("revoke");
+    let (status, _, _) = register_terminal(&daemon, &[("authorization", extra)]).await;
+    log.check(
+        status.is_success(),
+        format!("a revoked token's registration made room: {status}"),
     );
 }
 

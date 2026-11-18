@@ -720,18 +720,24 @@ file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
 
 **The followers are mnemonic.** After the leader:
 
-| Follower | Binding                       | Action                                                                                                                           |
-| -------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `h`      | `keys:open-command-palette`   | opens the command palette (LRK-AREQ4); `?` (`keys:show-help`) does too                                                           |
-| `c`      | `keys:show-context-breakdown` | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                              |
-| `$`      | `keys:show-cost-breakdown`    | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                  |
-| `a`      | `keys:show-account-popup`     | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                            |
-| `v`      | `keys:show-version-popup`     | opens the [version popup](Session-Viewer-Status-Bar.md#version-popup)                                                            |
-| `t`      | `keys:switch-to-ah-tui`       | runs `keys:toggle-agent-activity-ui`: switches to the AH TUI (the Agent Activity view), and from it back to the agent's terminal |
+| Follower | Binding                        | Action                                                                                                                                                                 |
+| -------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `h`      | `keys:open-command-palette`    | opens the command palette (LRK-AREQ4); `?` (`keys:show-help`) does too                                                                                                 |
+| `c`      | `keys:show-context-breakdown`  | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                                                                    |
+| `$`      | `keys:show-cost-breakdown`     | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                                                        |
+| `a`      | `keys:show-account-popup`      | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                                                                  |
+| `v`      | `keys:show-version-popup`      | opens the [version popup](Session-Viewer-Status-Bar.md#version-popup)                                                                                                  |
+| `Tab`    | `keys:switch-to-ah-tui`        | runs `keys:toggle-agent-activity-ui`: switches to the AH TUI (the Agent Activity view), and from it back to the agent's terminal                                       |
+| `t`      | `keys:open-workspace-terminal` | opens a terminal in the task's workspace, or focuses the one already open ([TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)) |
+| `g`      | `keys:open-workspace-changes`  | opens the configured VCS changes viewer on the task's branch, or focuses it                                                                                            |
+| `e`      | `keys:open-workspace-editor`   | opens the configured editor on the task's workspace, or focuses it                                                                                                     |
 
 They are bindings of the session viewer's keymap like every other `keys:*`
-binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a`, `v` or
-`t` is still the agent's in the native view and the view's own key elsewhere. The
+binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a`, `v`,
+`t`, `g`, `e` or `Tab` is still the agent's in the native view and the view's own key elsewhere. The
+workspace tools' followers `t`, `g` and `e` and the switch's `Tab` are the
+operator's assignment of 2026-11-17 (`t` for the terminal; the switch is also
+leader `F4`). The
 context breakdown's follower is `c` only: `keys:toggle-context-sidebar` (`F2`)
 is a bare key of the Agent Activity view, where it toggles the context sidebar,
 and is not a follower in the native view or a key of the post-record and
@@ -749,7 +755,8 @@ until the next key press, which is resolved against the session viewer's
 keymap (the same `keys:*` bindings, with user overrides):
 
 - a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$`, `a` and `v`
-  open their popups, `t` switches to the AH TUI;
+  open their popups, `Tab` switches to the AH TUI, `t`, `g` and `e` open the
+  workspace tools;
 - a key bound to an Agent Harbor command runs that command, exactly as the
   bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
   closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);
@@ -773,7 +780,7 @@ followers act as in the native view, and the leader twice writes nothing.
 The command palette is an overlay listing **every** Agent Harbor command the
 live recorder offers, one row per command: its name (the operation's
 description, as the `?` help names it) and its keys, written as the full
-sequence with the command's mnemonic follower where it has one (`Ctrl+6 t`,
+sequence with the command's mnemonic follower where it has one (`Ctrl+6 Tab`,
 `Ctrl+6 c`, `Ctrl+6 F10`; inbox commands without the leader). The leader
 `?` opens it too. At the top is a
 search field. While the palette is open:
@@ -899,7 +906,7 @@ bare keys stay bare beside the leader.
   - `Esc` leaves leader mode, and does not start the viewer's exit
     confirmation;
   - any other key leaves leader mode and is discarded: the leader again, the
-    live recorder's other followers (`h`, `?`, `a`, `t`) and commands
+    live recorder's other followers (`h`, `?`, `a`, `Tab`, `t`, `g`, `e`) and commands
     (`F4`, `F10`, `F6`), and the viewer's own bare keys (leader `q` does not
     quit).
 

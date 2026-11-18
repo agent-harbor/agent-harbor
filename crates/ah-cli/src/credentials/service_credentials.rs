@@ -568,6 +568,7 @@ pub mod broker_bridge {
         ClientAuthStyle, ConnectorRelay, OAuthTokenService, OAuthTokenSet, PersistError,
         PersistRequest, RefreshRequest, RefreshedTokens, TokenRefreshError,
     };
+    use ah_domain_types::egress_host::{SealedCredentialShape, credential_release_hosts};
     use zeroize::Zeroizing;
 
     use super::*;
@@ -695,15 +696,14 @@ pub mod broker_bridge {
                 let profile = profile_for(&spec.service)
                     .ok_or_else(|| anyhow!("{} is not an OAuth connector service", spec.service))?;
                 let token_hosts: Vec<String> = url_host(profile.token_url).into_iter().collect();
-                let mut policy = ConnectorEgressPolicy::new(
-                    &spec.service,
+                // The one release rule the REST credential status reports too.
+                let hosts = credential_release_hosts(
+                    SealedCredentialShape::OAuthBundle,
                     &bundle.allowed_egress_hosts,
-                    &token_hosts,
-                )
-                .map_err(|e| anyhow!("{e}"))?;
-                if let Some(manifest) = &spec.manifest_hosts {
-                    policy = policy.intersect_hosts(manifest).map_err(|e| anyhow!("{e}"))?;
-                }
+                    spec.manifest_hosts.as_deref(),
+                );
+                let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &token_hosts)
+                    .map_err(|e| anyhow!("{e}"))?;
                 let auth = match ClientAuth::parse(&bundle.client_auth) {
                     Some(ClientAuth::Basic) => ClientAuthStyle::Basic,
                     _ => ClientAuthStyle::Body,
@@ -730,19 +730,19 @@ pub mod broker_bridge {
                         hosts.iter().filter_map(Value::as_str).map(str::to_string).collect()
                     })
                     .unwrap_or_default();
-                let hosts = match (&spec.manifest_hosts, sealed_hosts.is_empty()) {
-                    (Some(manifest), true) => manifest.clone(),
-                    (Some(manifest), false) => {
-                        sealed_hosts.iter().filter(|h| manifest.contains(h)).cloned().collect()
-                    }
-                    (None, false) => sealed_hosts,
-                    (None, true) => bail!(
+                if spec.manifest_hosts.is_none() && sealed_hosts.is_empty() {
+                    bail!(
                         "{}:{} carries no allowed egress hosts and no manifest list was given; \
                          refusing to bind a credential that could go anywhere",
                         spec.service,
                         spec.credential
-                    ),
-                };
+                    );
+                }
+                let hosts = credential_release_hosts(
+                    SealedCredentialShape::Static,
+                    &sealed_hosts,
+                    spec.manifest_hosts.as_deref(),
+                );
                 let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &[])
                     .map_err(|e| anyhow!("{e}"))?;
                 relay

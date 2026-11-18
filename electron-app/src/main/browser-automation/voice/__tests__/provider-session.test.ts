@@ -47,12 +47,19 @@
  * the counter would see one.
  *
  * The managed session store is real SQLite cookie databases (the sqlite3
- * command) in profile trees under a temporary directory.
+ * command) in profile trees under a temporary directory. One stand-in: the
+ * test of how the store copy finds sqlite3 plants a failing shell script
+ * named `sqlite3` in its working directory, because the property it checks
+ * (the copy runs the sqlite3 that findExecutable resolved, not one the
+ * spawn's own PATH search picks) shows only when the two searches would
+ * start different programs.
  */
 
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'child_process';
+import { findExecutable } from '../executable-path.js';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -65,7 +72,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import type { BrowserContext } from 'playwright';
 import {
   ManagedProfileNotAuthenticated,
@@ -435,8 +442,17 @@ test.describe('provider voice session steps', () => {
       [wav, 'What is two plus two?'],
       [replyWav, 'Four.'],
     ]) {
-      execFileSync('say', ['-v', 'Samantha', '-o', `${p}.aiff`, t]);
-      execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', `${p}.aiff`, p]);
+      execFileSync('/usr/bin/say', ['-v', 'Samantha', '-o', `${p}.aiff`, t]);
+      execFileSync('/usr/bin/afconvert', [
+        '-f',
+        'WAVE',
+        '-d',
+        'LEI16@16000',
+        '-c',
+        '1',
+        `${p}.aiff`,
+        p,
+      ]);
     }
   });
   test.afterAll(() => {
@@ -726,7 +742,10 @@ test.describe('the observed provider voice-mode controls', () => {
 function cookieDb(path: string, rows: number): void {
   mkdirSync(dirname(path), { recursive: true });
   const inserts = Array.from({ length: rows }, (_, i) => `INSERT INTO cookies VALUES ('h${i}');`);
-  execFileSync('sqlite3', [path, `CREATE TABLE cookies (host_key TEXT);${inserts.join('')}`]);
+  execFileSync(findExecutable('sqlite3') ?? 'sqlite3', [
+    path,
+    `CREATE TABLE cookies (host_key TEXT);${inserts.join('')}`,
+  ]);
 }
 
 test.describe('the session store a provider voice run copies', () => {
@@ -796,6 +815,60 @@ test.describe('the session store a provider voice run copies', () => {
     }
     expect(tree(profiles)).toEqual(before);
   });
+
+  test('counts cookie rows with the sqlite3 findExecutable resolves, by its path', () => {
+    test.skip(process.platform === 'win32', 'POSIX PATH search and a shell-script stand-in');
+    // countCookieRows (../managed-profile.ts) resolves sqlite3 with
+    // findExecutable and starts it by that path, so the spawn never searches
+    // PATH itself: on macOS libuv's search costs one posix_spawn per PATH
+    // entry on the calling thread, which in the dev shell on a loaded m4
+    // outlasted the count's 5 s timeout (../executable-path.ts). That cost
+    // cannot be produced reliably here, so the test uses the one input on
+    // which the two searches choose differently: an empty PATH entry, which
+    // the spawn's own search (libuv's on macOS, execvp(3) in the child on
+    // Linux; https://github.com/libuv/libuv/blob/v1.x/src/unix/process.c)
+    // reads as the working directory and findExecutable skips. The stand-in
+    // `sqlite3` in the working directory records that it ran and fails, so it
+    // runs only if the count spawns `sqlite3` by name.
+    const real = findExecutable('sqlite3');
+    expect(real, 'sqlite3 in PATH').not.toBeNull();
+    const dir = join(base, 'sqlite3-lookup');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd, { recursive: true });
+    const ran = join(dir, 'stand-in-ran');
+    // Only shell builtins: the PATH below has nothing but sqlite3's directory.
+    writeFileSync(join(cwd, 'sqlite3'), `#!/bin/sh\n: > '${ran}'\nexit 1\n`);
+    chmodSync(join(cwd, 'sqlite3'), 0o755);
+    // Cookies only in Default/: the store rule picks `default` only when both
+    // counts were read (null, null would pick `root`).
+    const profiles = join(dir, 'profiles');
+    const root = makeProfile(profiles, 'default', ['https://grok.com']);
+    const chromium = join(root, 'browsers', 'chromium');
+    cookieDb(join(chromium, 'Cookies'), 0);
+    cookieDb(join(chromium, 'Default', 'Cookies'), 2);
+    const profile = resolveManagedProfile('grok', 'default', {
+      AGENT_BROWSER_PROFILES_DIR: profiles,
+      HOME: dir,
+    });
+
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    let copy: ReturnType<typeof copyManagedSessionStore>;
+    try {
+      process.env.PATH = ['', dirname(real!)].join(delimiter);
+      process.chdir(cwd);
+      copy = copyManagedSessionStore(profile);
+    } finally {
+      process.chdir(savedCwd);
+      process.env.PATH = savedPath;
+    }
+    try {
+      expect(existsSync(ran), 'the working directory sqlite3 ran').toBe(false);
+      expect(copy.store).toBe('default');
+    } finally {
+      rmSync(copy.userDataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 /** The runtime the adapters are given in these tests (any Chromium in their supported range). */
@@ -854,8 +927,17 @@ test.describe('the voice path answers no login, terms, consent or challenge cont
   test.beforeAll(() => {
     gdir = mkdtempSync(join(tmpdir(), 'ah-voice-gates-'));
     wav = join(gdir, 'q.wav');
-    execFileSync('say', ['-v', 'Samantha', '-o', `${wav}.aiff`, 'Hello.']);
-    execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', `${wav}.aiff`, wav]);
+    execFileSync('/usr/bin/say', ['-v', 'Samantha', '-o', `${wav}.aiff`, 'Hello.']);
+    execFileSync('/usr/bin/afconvert', [
+      '-f',
+      'WAVE',
+      '-d',
+      'LEI16@16000',
+      '-c',
+      '1',
+      `${wav}.aiff`,
+      wav,
+    ]);
   });
   test.afterAll(() => {
     if (gdir) rmSync(gdir, { recursive: true, force: true });
