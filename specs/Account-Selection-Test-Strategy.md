@@ -387,6 +387,7 @@ survives is a missing test, and the fix is the test, never a change to the list.
 | MUT-116 | the configured cap is applied to an `Unavailable` reason other than `NoBindingWindow`, such as a stale 5-hour reading                                                        | SEL-T-135                       |
 | MUT-117 | `NoBindingWindow` no longer requires a fresh weekly reading, so an account with no reading of any window takes the configured cap                                            | SEL-T-135                       |
 | MUT-118 | an account whose 5-hour limit is `present` but has no `rolling_5h` row is handed its weekly row, so it is `NoBindingWindow` and takes the configured cap                     | SEL-T-135                       |
+| MUT-119 | the shipped default `τ` of the overdue boost reverts from half a day to 1 day (the operator's choice of 2026-11-17)                                                          | SEL-T-516, SEL-T-523            |
 
 ### L-h. Performance budgets and determinism (`B`)
 

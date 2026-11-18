@@ -4447,7 +4447,9 @@ days))`, and `O` the time from the target to the reset. While the account still 
   and `B` at the reset. It is zero before the target, for an account with no weekly reading, and
   below the floor. For accounts with the same window length and the same `N`, an earlier weekly
   reset means a larger `o` at any instant, so the larger boost goes to the earlier reset: the
-  boost alone gives the reset order. `τ` is a time constant (default 1 day, a hypothesis for `X14`).
+  boost alone gives the reset order. `τ` is a time constant. Its default is half a day (`N` 2 days,
+  `B` 2500), chosen by the operator on 2026-11-17 because in the `X14` grid it meets measures (b),
+  (c) and (d) of `MAS-AREQ7` and misses (a); it is revisited when a better solution lands.
 - **Dominant, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined spread of every
   other score term over the admitted candidates (`weekly_pressure`, `new_window_bonus`,
   `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`), so an overdue
@@ -4517,7 +4519,8 @@ days))`, and `O` the time from the target to the reset. While the account still 
 series of 2026-11-02 onward (about 33 accounts, proxy-hosted sessions) through the simulator with
 and without the boost, over `N` in 1 to 3 days and `τ` in 0.5 to 2 days, and report the measures
 (a), (b) and (d) of `MAS-AREQ7` and `FM-23`. The proxy's Prometheus keeps 15 days, so the series must
-be exported to the fixture store before the earliest of them ages out (2026-11-17).
+be exported to the fixture store before the earliest of them ages out (2026-11-17). The shipped `τ`
+of half a day is the grid point the operator chose from it on 2026-11-17 ([design](#mas-expiry)).
 
 **Experiment `X15`** (same rules as [Experiments](#mas-experiments); for `MAS-AREQ9`): replay the
 recorded series through the simulator with the weekly gate for the accounts whose 5-hour state is
