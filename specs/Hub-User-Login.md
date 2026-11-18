@@ -2,9 +2,9 @@
 
 # Hub Access by User Login
 
-Status: Draft (2026-11-18). Every requirement below is `[status:proposed]`
-until the operator answers the open questions in
-[§ 7](#7-open-questions); nothing here is implemented yet.
+Status: Approved (2026-11-18). The operator decided Q1 of § 7 and had the
+recommendations of Q2–Q6 taken (relayed by `agent-upgrades`, 2026-11-18).
+Implementation is on branch `hub-user-login`.
 
 Related: [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) §3.1 and §3.2.1 (the
 API-key login and the headless declared enrollment this spec narrows),
@@ -44,7 +44,7 @@ Verbatim, relayed by `main-manager` to `agent-upgrades`:
 
 Namespace `HUL`. Each requirement cites the decision of § 2.
 
-### HUL-AREQ1: Device credentials authorize enrolment only `[status:proposed]`
+### HUL-AREQ1: Device credentials authorize enrolment only `[status:approved]`
 
 A device credential is a credential issued to one machine, not to a person:
 a per-device hub API key (a named key of the hub's `AH_API_KEYS_DIR`,
@@ -64,7 +64,7 @@ hub` on a host that holds only its device key fails with the message above,
   and the same host enrolls, connects its executor and reports
   `ah login status` row `login_required`.
 
-### HUL-AREQ2: Every other call is authorized by the user's login session `[status:proposed]`
+### HUL-AREQ2: Every other call is authorized by the user's login session `[status:approved]`
 
 Every hub endpoint not listed in § 4.1 is authorized by a **user login
 session**: an access token whose subject is a user and which a user granted to
@@ -76,9 +76,9 @@ registration, recording upload, the `daemon-channel` reverse stream, account
 limit batches) runs as the user logged in on the host.
 
 On a single-user (OSS) hub the user is the deployment's owner, so a user
-session sees every session of every host. Which _fields_ the hub can show for
-a session that runs on another host is a separate rule (AD-AREQ6): see
-[§ 7](#7-open-questions) Q1.
+session sees every session of every host, with its prompt, working directory
+and repository, which every daemon uploads to every hub it registers with
+(AD-AREQ6 as amended by the operator on 2026-11-18, § 7 Q1).
 
 - _Rationale:_ § 2: the credentials of the user, not the device, decide what is
   accessible.
@@ -86,7 +86,7 @@ a session that runs on another host is a separate rule (AD-AREQ6): see
   sessions from the hub, with the same fields; a call carrying a device key or
   device session is refused (HUL-AREQ1).
 
-### HUL-AREQ3: The operator logs each headless host in once, with the device-authorization grant `[status:proposed]`
+### HUL-AREQ3: The operator logs each headless host in once, with the device-authorization grant `[status:approved]`
 
 A host with no browser gets its user login by the device-authorization grant
 ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)), which the hosted
@@ -125,7 +125,7 @@ it from activation scripts costs nothing and never shows a new code.
   the operator approves the printed code on another machine, and the host's
   `ah session list --server hub` then succeeds.
 
-### HUL-AREQ4: The host keeps its login, renews it unattended, and stops cleanly when it ends `[status:proposed]`
+### HUL-AREQ4: The host keeps its login, renews it unattended, and stops cleanly when it ends `[status:approved]`
 
 - **Storage.** The session store (`{config-dir}/credentials/vault/session.json`,
   mode `0600`, keyed by server URL) holds the access and refresh tokens, kind
@@ -162,7 +162,7 @@ it from activation scripts costs nothing and never shows a new code.
   `ah servers status` show `login_required` within one request, and its daemon
   log shows exactly one line for it.
 
-### HUL-AREQ5: Existing `api_key` configurations keep working through a stated transition `[status:proposed]`
+### HUL-AREQ5: Existing `api_key` configurations keep working through a stated transition `[status:approved]`
 
 The catalog gains `auth_mode = "login"`, with `device_key_file` naming the
 device key used for enrolment and for starting a login:
@@ -270,19 +270,31 @@ Not started; the plan once § 7 is answered:
 - The hosted platform already uses user OAuth sessions for API calls; for it
   this spec only adds the refusal of device credentials outside § 4.1.
 
-## 7. Open questions
+## 7. Decisions
 
-Kept with options and recommendations in the operator's questions file
-(`hub-user-login-questions.md` beside the workspace). Summary:
+Asked in `hub-user-login-questions.md` beside the workspace; answered
+2026-11-18.
 
-- **Q1 (blocks the motivating symptom).** The hub withholds prompt, working
-  directory and branch for sessions registered by another host because of
-  AD-AREQ6 (operator decision of 2026-10-31), not because of the device key.
-  Moving hosts to user logins does not by itself show those fields.
-- **Q2.** Remote LLM proxy device tokens (`ahpx_`): issue with the user
-  session; is the token, once issued, still accepted by the proxy as a
-  device-held capability?
-- **Q3.** The executor's SVID channel stays device-authorized (§ 4.1)?
-- **Q4.** When `enrolment-only` becomes the default.
-- **Q5.** Session store in the OS keychain/secret store, or the `0600` file.
-- **Q6.** Keys of `AH_API_KEYS_DIR` are device keys.
+- **Q1 — decided by the operator, verbatim: "The fields should be uploaded
+  to all hubs".** The hub withheld prompt, working directory and branch
+  because of AD-AREQ6 (2026-10-31), not because of the device key. That rule
+  is superseded: daemons upload the prompt, working directory and repository
+  (URL, branch, commit) to every hub, whatever its trust level, served by the
+  caller's user credentials ([Auto-Daemonization.md](Auto-Daemonization.md)
+  AD-AREQ6, [REST-Service/API.md](REST-Service/API.md)
+  `PUT /api/v1/sessions/{id}/direct`, [Hub-Trust.md](Hub-Trust.md)).
+- **Q2 — recommendation taken.** Remote LLM proxy device tokens (`ahpx_`) are
+  issued, listed and revoked with the user session; an issued token stays a
+  capability the proxy accepts from that device. Revoking a host's user login
+  revokes the tokens it issued.
+- **Q3 — recommendation taken.** The executor's SVID channel stays
+  device-authorized (§ 4.1): the work on it was placed by a user call.
+- **Q4 — recommendation taken.** `warn` is the default from the release that
+  ships this; the default becomes `enrolment-only` once the operator confirms
+  every fleet host holds a user login. A hub may be set to `enrolment-only`
+  explicitly before that.
+- **Q5 — recommendation taken.** The `0600` session store file; the OS
+  keychain later, where a daemon can unlock it without a person.
+- **Q6 — recommendation taken.** Every key in `AH_API_KEYS_DIR` is a device
+  key; the owner key (`AH_API_KEY` / `AH_API_KEY_FILE`, from the hub claim)
+  is the user's own.

@@ -155,7 +155,7 @@ SUBCOMMANDS
 
 > [!NOTE]
 > **Pending ([Hub-User-Login.md](../Hub-User-Login.md), operator decision of
-> 2026-11-18, proposed).** Against an OSS hub, `ah login` will run the device-authorization
+> 2026-11-18, approved).** Against an OSS hub, `ah login` will run the device-authorization
 > grant and use the API key only as the device credential that asks for it
 > (HUL-AREQ1, HUL-AREQ3); `ah login approve` and `ah login sessions` are
 > added (HUL-AREQ4).

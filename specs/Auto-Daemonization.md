@@ -237,25 +237,44 @@ daemon shows the sessions of every server (SR-AREQ3).
   routed to the live one reaches it at once, and one routed to the stopped
   one reaches it after it is back.
 
-### AD-AREQ6: The server's record of a session identifies it without its working directory
+### AD-AREQ6: The server's record of a session identifies it, and carries its prompt, working directory and repository
 
-> [!NOTE]
-> **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
-> 2026-11-18, proposed).** Whether a trusted hub may receive the prompt, working directory
-> and branch for user-session callers is open as Q1 of Hub-User-Login.md § 7;
-> this requirement stands until the operator answers it.
-
-✓ Met (issue `2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it`;
+✓ Met for the identity fields (issue
+`2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it`;
 `direct_launch_is_identified_on_the_hub_by_host_agent_and_description`).
+☐ The upload of the prompt, working directory and repository (operator
+decision of 2026-11-18 below) is being implemented on branch
+`hub-user-login`.
 
-Decision of the operator, 2026-10-31. The server's record of a session that
-runs on this machine names the machine it runs on (its device name), the
-agent with its version and model when this machine knows them, and the label
-the operator chose to disclose for it — the launch's `--description` — which
-identifies the session in place of the working directory the server never
-learns. A field the server does not know is shown as not reported or
-withheld, never as a placeholder value. With no `--description`, the session
-has no label on the server: none is derived from the working directory.
+**Decision of the operator, 2026-11-18, which supersedes the rule of
+2026-10-31 that the server never learns the working directory, prompt or
+repository.** Verbatim, answering Q1 of
+[Hub-User-Login.md](Hub-User-Login.md) § 7:
+
+> The fields should be uploaded to all hubs
+
+The daemon uploads, with every registration of a session, the session's
+prompt, its working directory, and its repository (remote URL, branch and
+commit), to **every** server it registers the session with, whatever that
+server's trust level ([Hub-Trust.md](Hub-Trust.md)). The server serves them
+according to the caller's user credentials
+([Hub-User-Login.md](Hub-User-Login.md) HUL-AREQ1..5): a caller that may see
+the session sees them, and a device credential sees nothing. Nothing else of
+the machine goes with them: no environment variables, no file contents, no
+credential. A field the machine does not know (a session outside a
+repository, a launch with no prompt) is omitted and shown as not reported,
+never as a placeholder. A session registered by a daemon from before this
+decision still reads as withheld until its daemon registers it again.
+
+Superseded decision of the operator, 2026-10-31, kept for history: the
+server's record of a session named the machine it runs on (its device name),
+the agent with its version and model when this machine knows them, and the
+label the operator chose to disclose for it — the launch's `--description` —
+which identified the session in place of the working directory the server
+never learned. Those identity fields stay. A field the server does not know
+is shown as not reported, never as a placeholder value. With no
+`--description` the session has no label on the server: none is derived
+from the working directory.
 
 Decision of the operator, 2026-11-04
 ([Fleet-Observability.md D6](Fleet-Observability.md#d6-the-daemons-version-in-a-registration)):
@@ -284,13 +303,13 @@ account reports no mode, and the server does not infer one, so that
 session's estimate stays unknown.
 
 - _Rationale:_ with several sessions running, a manager on another machine
-  must tell them apart without opening each one's logs, and the working
-  directory, prompt and repository stay on this machine (§ Daemon as local
-  proxy, item 6).
+  must tell them apart without opening each one's logs, and see what each is
+  doing and where (operator, 2026-11-18: "The fields should be uploaded to all
+  hubs"); access is governed by the user's credentials (HUL-AREQ2).
 - _Observed:_ from another machine, `ah session show` and `ah session list`
-  against the server name the session's host, its agent's version and model
-  and its description, and print no working directory, prompt or placeholder
-  for them.
+  against the server name the session's host, its agent's version and model,
+  its description, and its prompt, working directory and branch; a session
+  without a repository prints none for it, and no placeholder.
 
 ### AD-AREQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
 
@@ -1472,7 +1491,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status, the session's events, and (since the operator decision of 2026-11-18, AD-AREQ6) its prompt, working directory and repository; never its environment — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -1529,7 +1548,9 @@ AD-AREQ5):
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The
    registration names the session's agent with its version and model, this
-   machine's device name and the launch's `--description` (AD-AREQ6) — each
+   machine's device name and the launch's `--description`, and the
+   session's prompt, working directory and repository (AD-AREQ6, operator
+   decision of 2026-11-18) — each
    only when known, never a launch-time stand-in such as `latest` or
    `default` — the authentication mode of the credentials account the
    launch picked, when it picked one (`subscription` or `api_key`,

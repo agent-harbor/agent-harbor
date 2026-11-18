@@ -76,7 +76,7 @@ Verified against `agents` @ `2a4b8d9a1` (2026-10-13):
 
 > [!NOTE]
 > **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
-> 2026-11-18, proposed).** A device key will authorize enrolment only (HUL-AREQ1): the
+> 2026-11-18, approved).** A device key will authorize enrolment only (HUL-AREQ1): the
 > exchange below will return a device session good for self-enroll and for
 > asking the user for a login, and every other call will need a user login
 > granted through the device-authorization grant (HUL-AREQ3), with
@@ -126,7 +126,7 @@ enrolls through the standard per-user daemon (§3.2.1).
 
 > [!NOTE]
 > **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
-> 2026-11-18, proposed).** Under HUL-AREQ1 the declared key keeps the host enrolled but no
+> 2026-11-18, approved).** Under HUL-AREQ1 the declared key keeps the host enrolled but no
 > longer signs the user in; the operator grants each host a user login once
 > (HUL-AREQ3), and the daemon's upstream connection uses it (HUL-AREQ2).
 

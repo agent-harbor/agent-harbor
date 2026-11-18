@@ -52,6 +52,14 @@ no credential.
 
 ## Trust levels
 
+The trust level does not decide what a hub learns of the sessions a daemon
+registers with it. Operator decision of 2026-11-18 ("The fields should be
+uploaded to all hubs", [Auto-Daemonization.md](Auto-Daemonization.md)
+AD-AREQ6): every hub, trusted or untrusted, receives each registered session's
+prompt, working directory and repository, and serves them according to the
+caller's user credentials ([Hub-User-Login.md](Hub-User-Login.md)). The trust
+level governs executors and the secrets released to them, below.
+
 ```toml
 [servers.home]
 url = "https://hub.home.arpa:8443"
