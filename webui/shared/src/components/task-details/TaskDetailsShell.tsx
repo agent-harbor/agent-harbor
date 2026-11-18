@@ -21,6 +21,12 @@ export interface TaskDetailsShellProps {
   files: JSX.Element;
   class?: string;
   testId?: string;
+  /**
+   * Show the task-list column at every width. By default it shows from the
+   * `lg` breakpoint up; a page whose list is its only navigation (the home
+   * page's tree) keeps it on narrow windows too.
+   */
+  taskListAlwaysVisible?: boolean;
 }
 
 export interface TaskDetailsSidebarToggleButtonProps {
@@ -69,10 +75,10 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class="
-            hidden w-72 flex-shrink-0 flex-col overflow-hidden border-r lg:flex
+          class={`
+            ${props.taskListAlwaysVisible ? 'flex' : 'hidden'} w-72 flex-shrink-0 flex-col overflow-hidden border-r ${props.taskListAlwaysVisible ? '' : 'lg:flex'}
             border-bdr-subtle bg-surface-overlay
-          "
+          `}
           data-testid="task-details-task-list-panel"
         >
           {props.taskList}
