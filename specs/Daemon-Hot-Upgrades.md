@@ -1231,6 +1231,19 @@ double-apply the mutation. SSE clients must reconnect with a `since` cursor or
 `Last-Event-Id` equivalent. Session event streams replay from `events.ahr` plus
 runner backlog.
 
+A reconnect is not immediate on every failure. Decided (operator, 2026-11-18, adopting the recommendation), from the operator's decision of
+2026-11-18 that "ah in general should note have high CPU usage": the first
+reconnect after a drain close or a generation change is immediate. After
+that, every failed attempt (refused, closed before the first event, timed out,
+answered `5xx` or undecodable) backs off by the policy of
+[REST-Service/API.md HCC-AREQ4](REST-Service/API.md#hcc-areq4-against-a-peer-it-cannot-fully-serve-a-side-degrades-or-refuses-clearly-and-never-spins),
+whether the server is this machine's daemon or an upstream hub. A successor of
+another build is a server of another build like any other: the follower reads
+its version again before using a capability the predecessor had
+(HCC-AREQ2). _Observed 2026-11-18:_ recorder wrappers on m4 reconnected to the
+hub's event stream with no pause after the hub moved to pin 22, on 6 to 7
+cores.
+
 ### ACP
 
 ACP clients reconnect to `acp_sock` and reattach to known sessions. The daemon
