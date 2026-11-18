@@ -145,6 +145,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           onToggle={vm.toggle}
           historyOpen={vm.historyOpen()}
           onToggleHistory={vm.toggleHistory}
+          initiativesShown={vm.initiativesShown}
+          allInitiatives={vm.allInitiatives()}
+          onToggleAllInitiatives={vm.toggleAllInitiatives}
           onNewConversation={vm.newConversation}
           onOpenConversation={vm.openConversation}
           onOpenSession={vm.openSession}
@@ -206,6 +209,15 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           </header>
         </Show>
 
+        <Show when={vm.deploymentNote}>
+          <div
+            class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
+            role="note"
+            data-testid="home-deployment-note"
+          >
+            {vm.deploymentNote}
+          </div>
+        </Show>
         <Show when={vm.mocked().length > 0}>
           <div
             class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"

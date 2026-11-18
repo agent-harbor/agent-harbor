@@ -26,6 +26,10 @@ export interface HomeTreeProps {
   onToggle: (id: string) => void;
   historyOpen: boolean;
   onToggleHistory: () => void;
+  /** How many initiatives show before "Show all". */
+  initiativesShown: number;
+  allInitiatives: boolean;
+  onToggleAllInitiatives: () => void;
   onNewConversation: () => void;
   onOpenConversation: (id: string) => void;
   onOpenSession: (id: string) => void;
@@ -164,7 +168,7 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
   );
 }
 
-function CampaignProgress(props: { campaign: CampaignNode }) {
+function CampaignProgress(props: { campaign: CampaignNode; named: boolean }) {
   const pct = () =>
     props.campaign.total > 0
       ? Math.round((props.campaign.completed / props.campaign.total) * 100)
@@ -177,7 +181,11 @@ function CampaignProgress(props: { campaign: CampaignNode }) {
         props.campaign.currentMilestone ? ` — ${props.campaign.currentMilestone}` : ''
       }`}
     >
-      <span class="w-24 shrink-0 truncate text-[10px] text-secondary">{props.campaign.title}</span>
+      <Show when={props.named}>
+        <span class="w-24 shrink-0 truncate text-[10px] text-secondary">
+          {props.campaign.title}
+        </span>
+      </Show>
       <div class="h-1 flex-1 overflow-hidden rounded-full bg-surface-hover">
         <div class={`h-full ${dot(props.campaign.state)}`} style={{ width: `${pct()}%` }} />
       </div>
@@ -213,7 +221,15 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
         <Badge count={props.node.inbox} label="Sessions waiting on you" />
       </div>
       <div class="space-y-1 pt-1 pr-2 pb-1.5 pl-7">
-        <For each={props.node.campaigns}>{c => <CampaignProgress campaign={c} />}</For>
+        <For each={props.node.campaigns}>
+          {c => (
+            // A lone plan is its own initiative: its title is already the row's.
+            <CampaignProgress
+              campaign={c}
+              named={props.node.campaigns.length > 1 || c.title !== props.node.title}
+            />
+          )}
+        </For>
       </div>
       <Show when={open()}>
         <For each={props.node.campaigns}>
@@ -330,7 +346,27 @@ export function HomeTree(props: HomeTreeProps): JSX.Element {
             when={props.tree.initiatives.length > 0}
             fallback={<p class="px-3 text-[11px] text-muted">No active initiatives.</p>}
           >
-            <For each={props.tree.initiatives}>{i => <InitiativeRow node={i} tree={props} />}</For>
+            <For
+              each={
+                props.allInitiatives
+                  ? props.tree.initiatives
+                  : props.tree.initiatives.slice(0, props.initiativesShown)
+              }
+            >
+              {i => <InitiativeRow node={i} tree={props} />}
+            </For>
+            <Show when={props.tree.initiatives.length > props.initiativesShown}>
+              <button
+                type="button"
+                class="mx-3 mt-1 text-[11px] text-brand hover:underline"
+                data-testid="home-tree-initiatives-all"
+                onClick={() => props.onToggleAllInitiatives()}
+              >
+                {props.allInitiatives
+                  ? 'Show fewer'
+                  : `Show all ${props.tree.initiatives.length} initiatives`}
+              </button>
+            </Show>
           </Show>
         </section>
 

@@ -60,4 +60,9 @@ export interface HomeServices {
   models?: () => string[];
   /** The changes sidebar (ux-changes); absent: an empty slot. */
   changesSidebar?: Component<{ scope: ChangesSidebarScope }>;
+  /**
+   * A note the deployment puts on the page, e.g. that its ledger is a demo's
+   * (`VITE_HOME_DEMO_NOTE`); absent: none.
+   */
+  notice?: string;
 }

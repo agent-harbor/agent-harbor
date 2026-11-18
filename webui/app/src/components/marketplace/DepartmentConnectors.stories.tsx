@@ -13,10 +13,18 @@ import type { ConnectorProposalListResponse } from '@agent-harbor/rest-client';
 import { DepartmentConnectors, type DepartmentConnectorsTabServices } from './DepartmentConnectors';
 import {
   CONNECTORS,
+  CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
   PENDING_REFUND,
   PRESETS,
 } from '~/test/fixtures/department-connectors';
+
+/** The fixture status of `name`, or the 404 of a connector with none. */
+async function credentialStatus(name: string) {
+  const status = CREDENTIAL_STATUSES[name];
+  if (!status) throw Object.assign(new Error('Not Found'), { status: 404 });
+  return status;
+}
 
 function services(
   overrides: Partial<DepartmentConnectorsTabServices> = {},
@@ -24,6 +32,7 @@ function services(
   return {
     listSaasConnectors: async () => CONNECTORS,
     listDepartmentPresets: async () => PRESETS,
+    getExtensionCredentialStatus: credentialStatus,
     listConnectorProposals: async query => ({
       proposals: [PENDING_REFUND, EXECUTED_REFUND].filter(
         p => query.status === undefined || p.status === query.status,
@@ -48,7 +57,12 @@ export default {
 
 type Story = StoryObj<typeof DepartmentConnectors>;
 
-/** The built-in-like catalog with a pending refund in the queue. */
+/**
+ * The built-in-like catalog with a pending refund in the queue, and each
+ * credential health state: Connected (Stripe), Token Expired (HubSpot), Needs
+ * Setup (DocuSign & PandaDoc), no credentials (Mercury), a locked vault
+ * (Notion) and no status (the installed HR connector).
+ */
 export const Loaded: Story = { args: { services: services() } };
 
 /** No connector offered and no proposal held. */
@@ -72,6 +86,17 @@ export const WithProblems: Story = {
         ...CONNECTORS,
         problems: ['Extension acme-broken: extension.toml: missing field `version`'],
       }),
+    }),
+  },
+};
+
+/** A server with no device vault reports no credential status: no badges. */
+export const CredentialStatusUnavailable: Story = {
+  args: {
+    services: services({
+      getExtensionCredentialStatus: async () => {
+        throw Object.assign(new Error('Not Found'), { status: 404 });
+      },
     }),
   },
 };
@@ -105,6 +130,7 @@ export const Loading: Story = {
       listSaasConnectors: never,
       listDepartmentPresets: never,
       listConnectorProposals: never,
+      getExtensionCredentialStatus: never,
     }),
   },
 };
