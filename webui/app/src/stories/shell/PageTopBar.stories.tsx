@@ -28,7 +28,11 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { PriorityLight } from '../../components/task-details/PriorityLight';
-import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
+import {
+  ActiveAgentsPill,
+  SessionBreadcrumbs,
+} from '../../components/task-details/SessionBreadcrumbs';
+import type { ActiveAgent } from '../../components/task-details/agent-roles';
 import { TaskDetailsSidebarToggleButton } from '../../components/task-details/TaskDetailsShell';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { getAppMenuSections } from '../../lib/nav-registry';
@@ -106,6 +110,16 @@ function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JS
   );
 }
 
+/** The stand-in's live agents, the first `n` of which a story shows. */
+const LIVE_AGENTS: ActiveAgent[] = [
+  { id: 'impl-1', role: 'implementation', label: 'Implement OAuth2', status: 'running' },
+  { id: 'mgr-1', role: 'manager', label: 'Manager', status: 'running' },
+  { id: 'rev-sec', role: 'reviewer', label: 'Security review', status: 'running' },
+  { id: 'rev-perf', role: 'reviewer', label: 'Performance review', status: 'paused' },
+  { id: 'research-1', role: 'research', label: 'Token research', status: 'running' },
+  { id: 'plan-1', role: 'planning', label: 'Rollout plan', status: 'running' },
+];
+
 function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   return (
     <StorybookProviders>
@@ -153,7 +167,9 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
  * The task details page: the workspace switcher › task, then copy branch, share,
  * IDE and priority as small icons, the progress; search on the right; the strip.
  */
-function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom' }): JSX.Element {
+function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number }): JSX.Element {
+  const [focused, setFocused] = createSignal<string>(LIVE_AGENTS[0]!.id);
+  const [managerOpen, setManagerOpen] = createSignal(false);
   const sidebars = createSidebars({ left: true, right: true });
   const [priority, setPriority] = createSignal<SessionPriority>('high');
   const [last, setLast] = createSignal('');
@@ -198,6 +214,20 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom' }): JSX.Element {
                       </span>
                       2/5
                     </span>
+                    <ActiveAgentsPill
+                      agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
+                      focusedAgentId={focused()}
+                      onFocusAgent={id => {
+                        setFocused(id);
+                        setLast(`Message target: ${id}`);
+                      }}
+                      isManagerPopupOpen={managerOpen()}
+                      onToggleManagerPopup={() => setManagerOpen(v => !v)}
+                      onCloseManagerPopup={() => setManagerOpen(false)}
+                      renderManagerPopup={() => (
+                        <p class="p-3 text-xs text-muted">The Manager's popup (a stand-in).</p>
+                      )}
+                    />
                   </>
                 }
               />
@@ -305,6 +335,9 @@ type Story = StoryObj<typeof meta>;
  * edge (the default), its popup opening downward over the bar.
  */
 export const TaskPage: Story = { render: () => <TaskPageBar /> };
+
+/** Six live agents in the pill: three avatars, "+2" and the Manager's chevron. */
+export const TaskPageSixAgents: Story = { render: () => <TaskPageBar agents={6} /> };
 
 /** The strip back under the row (`edgePlacement="bottom"`), the earlier layout. */
 export const TaskPageStripBelow: Story = {
