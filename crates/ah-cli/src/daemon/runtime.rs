@@ -1079,25 +1079,35 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
-/// Install the session writer helper of this build's `ah` (`AH_BIN`, else
-/// this executable) for this process
-/// (`ah_agents::session_writer_helper::install_for_process`). A daemon whose
-/// executable cannot be located keeps the writers in-process and says so.
-fn install_session_writer_helper() {
+/// Make this process one that never parses a foreign database itself, and
+/// install the helpers that do it instead: the session writer helper
+/// (`ah_agents::session_writer_helper`) and the generic foreign-database
+/// helper (`ah_foreign_helper`), both this build's `ah` (`AH_BIN`, else
+/// this executable).
+///
+/// Isolation is declared first and unconditionally, so a daemon whose
+/// executable cannot be located fails every foreign-database operation
+/// instead of running it next to the history key (SDS3, "Foreign opens leave
+/// the daemon").
+fn install_foreign_database_helpers() {
+    ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
         None => std::env::current_exe(),
     };
     match program {
         Ok(program) => {
+            ah_foreign_helper::install_for_process(ah_foreign_helper::ForeignHelper::with_program(
+                program.clone(),
+            ));
             ah_agents::session_writer_helper::install_for_process(
                 ah_agents::session_writer_helper::SessionWriterHelper::with_program(program),
             );
         }
-        Err(error) => warn!(
+        Err(error) => tracing::error!(
             error = %error,
-            "could not locate this ah executable; the goose and opencode session writers run \
-             in the daemon process"
+            "could not locate this ah executable; operations on foreign databases (the goose \
+             and opencode session writers, cookie stores, Cursor's state) will fail"
         ),
     }
 }
@@ -1118,7 +1128,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // must never share a process with such a parse (the SDS2 isolation rule),
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
-    install_session_writer_helper();
+    install_foreign_database_helpers();
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);
@@ -1149,11 +1159,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
     // creates daemon-held surface ends) rather than done for every daemon: no
     // core dump when it crashes, no debugger or profiler attach without root,
-    // and the same-user `/proc` introspection of the daemon falls to its
-    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
-    // count, `ah_server::current_build::runs_this_package`,
-    // `daemon::upgrade::predecessor_path_env`,
-    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // and the same-user `/proc` introspection of the daemon is refused while
+    // it runs. The PID file publishes the executable identity, runtime root,
+    // activation store and `PATH` that
+    // `ah_server::current_build::runs_this_package`,
+    // `daemon::activate::daemon_runs_installed_version` and
+    // `daemon::upgrade::predecessor_path_env` read instead; `ah daemon
+    // footprint` measures a daemon it starts itself and reports an fd count
+    // it is refused as an error. `debugging_pipe` makes any
     // process that creates the ends non-dumpable regardless, so a daemon
     // started without the setting still never holds one dumpable.
     #[cfg(target_os = "linux")]
@@ -3591,6 +3604,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // § 4.2): the build's commit when it embeds one, and the log file.
         commit: crate::daemon::own_build_commit(),
         log_file: crate::daemon::own_log_file(),
+        // The executable and runtime root a client compares to tell whether
+        // this daemon runs its own package. It reads them from
+        // `/proc/<pid>/{exe,environ}`, which the kernel refuses for a
+        // non-dumpable daemon (APR-AREQ6), and reads these instead
+        // (`ah_server::current_build::runs_this_package`).
+        executable: ah_server::pidfile::ExecutableIdentity::of_current_process(),
+        runtime_root: ah_server::current_build::own_runtime_root(),
+        // The activation store and `PATH`, read from the same refused
+        // `/proc/<pid>/environ` by the activation keep rule
+        // (`daemon::activate`) and a hand-over successor
+        // (`daemon::upgrade::predecessor_path_env`).
+        activation_store: ah_server::current_build::own_activation_store(),
+        path_env: std::env::var("PATH").ok(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4898,13 +4924,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

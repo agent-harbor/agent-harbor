@@ -5,7 +5,7 @@
 """Exercise scripts/build-oq-from-cargo-lock.py, which builds the bundled oq.
 
 The pin is read from this checkout's real Cargo.lock and compared with the
-`oq-core` source line in it; the refusal cases use small Cargo.lock texts,
+`org-query` source line in it; the refusal cases use small Cargo.lock texts,
 because a malformed pin is exactly what the real lock must never contain. The
 `cargo install` itself is not run here: it needs the network and a full
 release build of oq (minutes), so this suite checks the exact command line
@@ -40,22 +40,22 @@ REV = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8"
 OTHER = "7f255222e6d39d8c2fc1aa130dac297829dae97d"
 
 
-def lock_with(*sources: str) -> str:
+def lock_with(*sources: str, name: str = "org-query") -> str:
     entries = "".join(
-        f'[[package]]\nname = "oq-core"\nversion = "0.1.0"\nsource = "{source}"\n\n'
+        f'[[package]]\nname = "{name}"\nversion = "0.1.0"\nsource = "{source}"\n\n'
         for source in sources
     )
     return 'version = 4\n\n[[package]]\nname = "ah-cli"\nversion = "0.6.17"\n\n' + entries
 
 
 class OqPin(unittest.TestCase):
-    def test_the_real_cargo_lock_pins_oq_core_to_one_commit(self) -> None:
+    def test_the_real_cargo_lock_pins_org_query_to_one_commit(self) -> None:
         pin = build_oq.oq_pin(ROOT / "Cargo.lock")
         source = re.search(
-            r'name = "oq-core"\nversion = "[^"]+"\nsource = "(git\+[^"]+)"',
+            r'name = "org-query"\nversion = "[^"]+"\nsource = "(git\+[^"]+)"',
             (ROOT / "Cargo.lock").read_text(encoding="utf-8"),
         )
-        self.assertIsNotNone(source, "Cargo.lock has no git oq-core entry")
+        self.assertIsNotNone(source, "Cargo.lock has no git org-query entry")
         self.assertEqual(source.group(1), f"git+{pin.url}?rev={pin.rev}#{pin.rev}")
         self.assertRegex(pin.rev, r"^[0-9a-f]{40}$")
         self.assertEqual(pin.url, "https://github.com/agent-harbor/oq.git")
@@ -79,8 +79,8 @@ class OqPin(unittest.TestCase):
 
     def test_malformed_pins_are_refused(self) -> None:
         cases = {
-            "no oq-core": lock_with(),
-            "registry oq-core": lock_with("registry+https://github.com/rust-lang/crates.io-index"),
+            "no org-query": lock_with(),
+            "registry org-query": lock_with("registry+https://github.com/rust-lang/crates.io-index"),
             "branch pin": lock_with(f"git+https://github.com/agent-harbor/oq.git?branch=main#{REV}"),
             "requested and resolved differ": lock_with(
                 f"git+https://github.com/agent-harbor/oq.git?rev={REV}#{OTHER}"
@@ -96,6 +96,11 @@ class OqPin(unittest.TestCase):
                 f"git+https://github.com/agent-harbor/oq.git?rev={OTHER}#{OTHER}",
             ),
             "not TOML": "[[package]\nname =",
+            # Negative control for the package name: a well-formed pin of the
+            # package's former name, `oq-core`, is not the pin of `org-query`.
+            "only the former oq-core name": lock_with(
+                f"git+https://github.com/agent-harbor/oq.git?rev={REV}#{REV}", name="oq-core"
+            ),
         }
         for label, text in cases.items():
             with self.subTest(label):
@@ -115,9 +120,13 @@ class InstallCommand(unittest.TestCase):
                 "--rev", REV,
                 "--target", "x86_64-pc-windows-msvc",
                 "--root", str(root),
-                "--bin", "oq", "oq",
+                "--bin", "oq", "org-query-cli",
             ],
         )
+        # The CLI package is `org-query-cli`; the installed binary stays `oq`.
+        self.assertEqual(build_oq.OQ_CLI_PACKAGE, "org-query-cli")
+        self.assertEqual(build_oq.OQ_BINARY, "oq")
+        self.assertEqual(build_oq.OQ_LIBRARY_PACKAGE, "org-query")
 
     def test_the_executable_name_follows_the_target(self) -> None:
         self.assertEqual(build_oq.oq_file_name("x86_64-pc-windows-msvc"), "oq.exe")

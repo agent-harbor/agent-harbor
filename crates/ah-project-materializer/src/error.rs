@@ -25,6 +25,22 @@ pub enum ProjectMaterializerError {
         /// The versions the other side speaks.
         supported: Vec<u32>,
     },
+    /// The materializer reports a schema version older than a request needs
+    /// (`describe`'s `schema_version`, absent meaning 1): a path-prefix
+    /// selection is never sent to a materializer that predates it.
+    #[error(
+        "materializer {materializer} reports schema version {reported}; {feature} need schema version {needed}"
+    )]
+    UnsupportedSchemaVersion {
+        /// The materializer's name.
+        materializer: String,
+        /// The schema version it reports.
+        reported: u32,
+        /// The schema version needed.
+        needed: u32,
+        /// What needs it.
+        feature: String,
+    },
     /// The materializer answered with a protocol error.
     #[error("{operation} refused by the materializer: {error}")]
     Refused {

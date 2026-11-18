@@ -5,7 +5,7 @@
 
 /**
  * Status-Row-And-Cost-Meter M12a, the task details page half: the cost,
- * spending-rate and `N% ctx` chips of the info row, the cost popup and the
+ * spending-rate and `N% ctx` chips of the status bar, the cost popup and the
  * context popup (WPAR-AREQ1, WPAR-AREQ2 of specs/WebUI-PRD.md; SVSB-AREQ3,
  * SVSB-AREQ6 and SVSB-AREQ10 of specs/Session-Viewer-Status-Bar.md).
  *
@@ -164,13 +164,17 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 30_000,
     });
-    await expect(page.getByTestId('task-details-header-info')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
   }
+
+  /** The status bar's right-aligned items, where the chips are drawn (after the health chips). */
+  const chipRow = (page: Page) =>
+    page.getByTestId('task-details-status-bar').getByTestId('page-status-bar-end');
 
   const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
     page.getByTestId(`status-chip-${id}`);
 
-  test('shows cost, spending rate and context in the info row in the status row order, with the Rust fixture figures', async ({
+  test('shows cost, spending rate and context in the status bar in the status row order, with the Rust fixture figures', async ({
     page,
   }) => {
     await openPage(page);
@@ -178,8 +182,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(chip(page, 'context')).toHaveText('3% ctx');
     await expect(chip(page, 'rate')).toHaveText(RATE);
 
-    // They are the info row's own children, after the health chips, in order.
-    const order = await page.getByTestId('task-details-header-info').evaluate(row => {
+    // They are the status bar's own items, after the health chips, in order.
+    const order = await chipRow(page).evaluate(row => {
       const children = [...row.querySelectorAll('[data-testid]')].map(
         element => element.getAttribute('data-testid') ?? '',
       );
@@ -339,7 +343,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
     await chip(page, 'context').click();
     await expect(page.getByTestId('context-popup')).toBeVisible();
-    await page.getByTestId('task-details-header-info').click({ position: { x: 2, y: 2 } });
+    await page.getByTestId('task-details-status-bar').click({ position: { x: 2, y: 2 } });
     await expect(page.getByTestId('context-popup')).toHaveCount(0);
 
     // Keyboard: Enter on the focused chip opens it, and Tab stays inside the popup.
@@ -373,8 +377,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
   test('a session with no usage source shows no chip', async ({ page }) => {
     await openPage(page, bareSessionId);
-    // The info row is there and the stream has answered; no chip is drawn.
-    await expect(page.getByTestId('task-details-header-info')).toBeVisible();
+    // The status bar is there and the stream has answered; no chip is drawn.
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible();
     await page.waitForTimeout(3_000);
     await expect(page.locator('[data-testid^="status-chip-"]')).toHaveCount(0);
   });
@@ -411,7 +415,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       await openPage(page);
       await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
 
-      const boxes = await page.getByTestId('task-details-header-info').evaluate(row =>
+      const boxes = await chipRow(page).evaluate(row =>
         [...row.children]
           .filter(child => {
             const rect = child.getBoundingClientRect();

@@ -263,14 +263,9 @@ mod tests {
             version: "0.6.17".to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: PathBuf::from("/tmp/sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
             commit: Some("3c6591578f8a".to_string()),
             log_file: Some(PathBuf::from("/var/log/ah/daemon.log")),
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);
@@ -327,10 +322,7 @@ mod tests {
             }),
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);

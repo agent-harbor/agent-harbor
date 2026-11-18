@@ -12,7 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildHomeTree, sessionToTreeSession } from '../home-tree';
+import { buildHomeTree, sessionToTreeSession, taskListStatus } from '../home-tree';
 import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
 const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
@@ -243,5 +243,41 @@ describe('sessionToTreeSession', () => {
       parentId: 'p',
       kind: 'session',
     });
+  });
+});
+
+describe('reusing the task page components', () => {
+  it("maps every session status onto the task list's", () => {
+    const expected: Record<string, string> = {
+      queued: 'queued',
+      provisioning: 'provisioning',
+      running: 'running',
+      pausing: 'paused',
+      paused: 'paused',
+      resuming: 'running',
+      stopping: 'stopping',
+      // Dormant and resumable, not cancelled.
+      stopped: 'paused',
+      interrupted: 'paused',
+      paused_by_budget: 'paused',
+      completed: 'completed',
+      finished: 'completed',
+      reclaimed: 'completed',
+      failed: 'failed',
+      cancelled: 'cancelled',
+    };
+    for (const [status, shown] of Object.entries(expected)) {
+      expect([status, taskListStatus(status)]).toEqual([status, shown]);
+    }
+    expect(taskListStatus('something-new')).toBe('queued');
+  });
+
+  it('puts reclaimed sessions in History', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [sess({ id: 'r', status: 'reclaimed' })],
+    });
+    expect(tree.history.map(s => s.id)).toEqual(['r']);
   });
 });

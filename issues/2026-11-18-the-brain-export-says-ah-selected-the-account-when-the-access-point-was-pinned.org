@@ -1,0 +1,71 @@
+#+TITLE: The brain export says ah selected the account when the access point was pinned
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: VMP-M11 cloud brain run on m1-mini, 2026-11-18 (=latency/run.sh brain --host-mode m1-mini --cloud gemini --brain-ah-acp-server --variants early-facts=, =AH_ACP_ACCOUNT= set, ah 0.6.17-dev built from agent-harbor =agents= =f54f288fe2=); export =PoC/voice-mode/latency/results/2026-11-18-m1-mini-gemini-brain=; code read at agent-harbor =agents= after =b5e2eb4fc6=
+  :area: PoC/voice-mode/latency/brain_bench.py (=brain_route=, =route_line=, =ah_build=), PoC/voice-mode/latency/check_brain_results.py
+  :END:
+
+* Observed
+
+  - The run pinned the brain's access point to one stored account,
+    account-B: =AH_ACP_ACCOUNT= was set on the bench's command line, and
+    =PoC/voice-mode/brain/ah-acp-agent.sh= passes it as
+    =ah agent access-point --account=. The access point's log names
+    account-B for all 6 sessions ("Using explicitly specified account",
+    =selected=local:<account-B>=), with no account refusal.
+  - The export does not record the pin:
+    - The markdown's Validity line, written by =brain_bench.route_line=,
+      reads "the brain ran through Agent Harbor's ACP server
+      (=--ah-acp-server=), which selected each session's account before
+      starting its adapter (claude-code-acp)".
+    - The JSON's =brain_route= is =ah-acp-server= and =brain_agent_argv= is
+      =["--ah-acp-server"]=, exactly as for an unpinned run
+      (=brain_bench.brain_route=). =ah_build= records the binary, its
+      version, the commit and the adapter, not the pin
+      (=brain_bench.ah_build=).
+    - =check_brain_results.py= prints "brain route: ah-acp-server (ah's
+      account selection)" for it.
+  - So the export and the checker both state that ah selected the account,
+    which it did not, and a reader cannot tell this run from the 2026-11-14
+    run (=2026-11-14-m1-mini-brain=), where ah's selection did choose.
+
+* Expected
+
+  =specs/ACP.md=, "An operator's account pin": with =--account= every
+  session's adapter is chosen for as a launch with that =--account=, and "It
+  never falls back to another account": the operator chose the account, not
+  ah's selection among the stored accounts. An export of a pinned run should
+  say that the account was pinned, so a pinned run can be told from a
+  selected one. It must not name the account: the plan and the exports use
+  neutral labels only.
+
+  Not specified beyond that. Proposed:
+
+  - =brain_bench.ah_build= (or =brain_route=) records whether
+    =AH_ACP_ACCOUNT= was set, as a boolean (for example
+    =ah_build.account_pinned=), never its value.
+  - =route_line= words the Validity line by it: "pinned every session to
+    one stored account (=--account=)" in place of "selected each session's
+    account".
+  - =check_brain_results.py= requires the field on =ah-acp-server= exports
+    written after the change, and prints "(account pinned)" or "(ah's
+    account selection)" accordingly. Older exports, which have no field,
+    are reported as selection, as now.
+
+* Evidence
+
+  - The export's markdown, section "Validity", the "Brain route" line; its
+    JSON's =brain_route=, =brain_agent_argv= and =ah_build=.
+  - =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=, VMP-M11
+    Implementation Details, "The cloud brain run (2026-11-18)": the
+    access-point log lines, counted per session, and the environment counts.
+
+* Related
+
+  - =issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org=
+    (the route this export records).
+  - =issues/2026-11-17-local-account-selection-for-an-acp-adapter-picks-a-claude-account-its-organization-refuses-for-claude-code.org=
+    (why the run was pinned).

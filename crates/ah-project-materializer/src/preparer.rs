@@ -38,8 +38,8 @@ use crate::invocation::{
 };
 use crate::protocol::{
     DescribeParams, DescribeResult, MaterializeParams, MaterializeResult, Operation,
-    PROTOCOL_VERSION, Plan, PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult,
-    SourceSpec, current_platform,
+    PATH_SELECTION_SCHEMA_VERSION, PROTOCOL_VERSION, PathIsolation, PathSelection, Plan,
+    PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult, SourceSpec, current_platform,
 };
 use crate::snapshots::SnapshotStore;
 use crate::validate::{DestinationState, PlanAuthorization, check_destination, validate_plan};
@@ -425,15 +425,66 @@ impl ProjectMaterializerPreparer {
         projects: &[String],
         repositories: Option<&[String]>,
     ) -> Result<Planned> {
+        self.plan_with_paths(snapshot, projects, repositories, None).await
+    }
+
+    /// [`plan`](Self::plan) with an optional path-prefix selection of one
+    /// repository (`specs/Workspace-Repositories.md` § "Path-prefix
+    /// selections").
+    ///
+    /// A path selection is sent only to a materializer whose `describe`
+    /// reports [`PATH_SELECTION_SCHEMA_VERSION`] or later; an older one is
+    /// refused with [`Error::UnsupportedSchemaVersion`] before `plan` runs.
+    /// The plan must answer exactly the request: the requested repository and
+    /// prefixes, focus-only, and no path selection when none was requested.
+    pub async fn plan_with_paths(
+        &self,
+        snapshot: &ResolutionSnapshot,
+        projects: &[String],
+        repositories: Option<&[String]>,
+        paths: Option<&PathSelection>,
+    ) -> Result<Planned> {
         check_snapshot(snapshot)?;
+        if paths.is_some() {
+            let described = self.describe().await?.result;
+            let reported = described.schema_version();
+            if reported < PATH_SELECTION_SCHEMA_VERSION {
+                return Err(Error::UnsupportedSchemaVersion {
+                    materializer: described.name,
+                    reported,
+                    needed: PATH_SELECTION_SCHEMA_VERSION,
+                    feature: "path-prefix selections".to_string(),
+                });
+            }
+        }
         let params = PlanParams {
             snapshot: snapshot.clone(),
             projects: projects.to_vec(),
             repositories: repositories.map(<[String]>::to_vec),
+            paths: paths.cloned(),
         };
         let invoked: Invoked<Plan> = self.pure(Operation::Plan, &params).await?;
+        let plan = invoked.result;
+        let answered = match (paths, &plan.path_selection) {
+            (None, None) => true,
+            (Some(requested), Some(planned)) => {
+                planned.repository == requested.repository
+                    && planned.prefixes == requested.prefixes
+                    && planned.isolation == PathIsolation::FocusOnly
+            }
+            _ => false,
+        };
+        if !answered {
+            return Err(Error::MalformedResponse {
+                operation: Operation::Plan,
+                reason: format!(
+                    "the plan's path selection {:?} does not answer the request {paths:?}",
+                    plan.path_selection
+                ),
+            });
+        }
         Ok(Planned {
-            plan: invoked.result,
+            plan,
             isolation: invoked.isolation.unwrap_or(Isolation::Unconfined),
         })
     }

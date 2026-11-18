@@ -1749,14 +1749,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: recorded_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1783,13 +1776,7 @@ mod tests {
                     host: "127.0.0.1@192.0.2.10".to_string(),
                     port: 8080,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1819,13 +1806,7 @@ mod tests {
                     host: "169.254.169.254".to_string(),
                     port: 80,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1855,13 +1836,7 @@ mod tests {
                     host: "::1".to_string(),
                     port: 4317,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");

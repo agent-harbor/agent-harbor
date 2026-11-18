@@ -6974,16 +6974,15 @@ phase's questions:
 - *The database lift between commercial deployments* belongs to the
   platform repo's =specs/Platform-On-Prem-Migration.md=;
   Tenant-Data-Moves.md covers only moves between OSS and commercial
-  deployments and points to it. That spec does not yet specify a lift (read
-  at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
-  is an amendment made in the platform repo.
+  deployments and points to it.
 - *Exports to OSS wait for per-tenant databases too* (operator decision,
   2026-11-17, relayed by the fleet manager): no export path is built from
   today's shared tables, so a commercial tenant's data moves to OSS only
   from its own database (Tenant-Data-Moves.md).
 - *The lift amendment* is drafted in the platform repo's
-  =specs/Platform-On-Prem-Migration.md= (operator instruction, 2026-11-17),
-  as a draft awaiting approval.
+  =specs/Platform-On-Prem-Migration.md= § "Tenant database lift" (operator
+  instruction, 2026-11-17; drafted 2026-11-18 at platform =7ca1f49e=), as a
+  draft awaiting approval, with CPO.M8 widened to every tenant.
 
 *Manager decisions (2026-11-17, fsa-mgr; reversible)*:
 - *Membership re-check: yes.* The member transaction
@@ -7022,9 +7021,19 @@ phase's questions:
   server; the content routes still =501= on a multi-tenant server.
   Implemented and reviewed 2026-11-17, landed on =agents= in
   =26bf19f5a6c6= (Implementation Details, "Code phase").
-- [ ] The manager decisions of 2026-11-17: the member transaction re-checks
+- [x] The manager decisions of 2026-11-17: the member transaction re-checks
   membership, and a single-user server on PostgreSQL writes its configured
-  user as the owner, with existing empty-owner rows migrated to it.
+  user as the owner, with existing empty-owner rows migrated to it. — Done
+  2026-11-18: =TenantTransactionContext::active_member= (the hosted provider
+  runs the vault's =org_members= query inside the signed transaction; a
+  removed member gets =MembershipInactive=, =403=); the store maps the
+  single-user scope to =SINGLE_OWNER_PRINCIPAL= (=single-user=) on
+  PostgreSQL. No empty-owner row can exist to migrate: the PostgreSQL
+  relations carried the CHECK from their creation. Tests:
+  =chat_history_sync_state_tenant_pg= (real memberships; a removed member is
+  refused, another keeps access) with =hosted_rls_boot= 34/34;
+  =single_owner_postgres= (the owner principal is stored, no =''= row);
+  =chat_history_sync_state= 3/3.
 - [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant

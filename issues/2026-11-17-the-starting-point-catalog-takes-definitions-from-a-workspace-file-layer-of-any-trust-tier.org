@@ -1,0 +1,40 @@
+#+TITLE: The starting-point catalog takes definitions from a workspace-file layer of any trust tier
+
+* Issue
+  :PROPERTIES:
+  :status: open (question for the campaign driver; decide before NSP3 runs recipes)
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =nsp1= (NSP1 review, on =agents= =78c08c5f34f=)
+  :area: crates/ah-named-starting-points/src/catalog.rs (=DefinitionCatalog::from_config=)
+  :END:
+
+* Observed
+
+  =DefinitionCatalog::from_config= reads =[starting-points]= from every layer
+  whose scope tag is =workspace-file= or =db-workspace=, and ignores the
+  layer's trust tier. =config_core= gives the workspace file the
+  =Untrusted= tier until its loaded layer proves it is the enrolled revision
+  (=Scope::trust_tier=, =crates/config-core/src/provenance.rs=: "In-tree
+  workspace files — attacker-supplied when a repository is cloned"). A
+  definition carries recipe commands, which preparation (NSP3) runs.
+
+  In NSP1 no production path builds a catalog from a workspace-file layer:
+  the REST server reads the DB workspace layer only, and the CLI reads
+  through the REST server. The question becomes live when NSP3 prepares a
+  starting point from a checkout.
+
+* Expected
+
+  =specs/Named-Starting-Points.md= § "Where definitions are read" states
+  whether a workspace file's definitions are read only from a layer at the
+  enrolled revision (as its other security-relevant values are trusted), and
+  the catalog enforces it with a diagnostic naming the layer. Until then,
+  NSP3 does not run the recipe of a definition taken from an =Untrusted=
+  workspace-file layer.
+
+* Evidence
+
+  - =catalog.rs= filters layers by =layer.scope.tag= only; =layer.scope.tier=
+    is not read.
+  - =crates/ah-rest-server/src/handlers/named_starting_points.rs= resolves
+    the database layers only (=resolve_database_configuration=).
