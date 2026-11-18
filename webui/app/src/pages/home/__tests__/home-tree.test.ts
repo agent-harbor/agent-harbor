@@ -43,34 +43,41 @@ const sess = (over: Partial<TreeSession>): TreeSession => ({
   ...over,
 });
 
+const campaign = (over: Partial<Initiative['campaigns'][number]>) => ({
+  id: 'k',
+  title: 'k',
+  repo: 'agent-harbor',
+  planPath: 'milestones/k.milestones.org',
+  branch: 'agents',
+  state: 'running',
+  milestonesCompleted: 0,
+  milestonesTotal: 1,
+  currentMilestone: null,
+  manager: null,
+  sessionIds: [],
+  ...over,
+});
+
 const INITIATIVE: Initiative = {
   id: 'i1',
   title: 'Manager UX',
-  state: 'active',
-  branch: null,
+  state: 'running',
+  undeliveredAreqs: 3,
   campaigns: [
-    {
+    campaign({
       id: 'k1',
       title: 'FM plan',
-      planPath: 'milestones/fm.milestones.org',
-      state: 'running',
       milestonesCompleted: 3,
       milestonesTotal: 8,
       sessionIds: ['s1'],
-      currentMilestone: null,
-      managerSessionId: null,
-    },
-    {
+    }),
+    campaign({
       id: 'k2',
       title: 'Inbox plan',
-      planPath: 'milestones/inbox.milestones.org',
       state: 'completed',
       milestonesCompleted: 5,
       milestonesTotal: 5,
-      sessionIds: [],
-      currentMilestone: null,
-      managerSessionId: null,
-    },
+    }),
   ],
 };
 
@@ -120,6 +127,15 @@ describe('buildHomeTree', () => {
       sessions: [],
     });
     expect(tree.conversations.active[0]!.badge).toBe(3);
+  });
+
+  it('leaves completed initiatives out and carries the undelivered AREQ count', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [INITIATIVE, { ...INITIATIVE, id: 'done', state: 'completed' }],
+      sessions: [],
+    });
+    expect(tree.initiatives.map(i => [i.id, i.undeliveredAreqs])).toEqual([['i1', 3]]);
   });
 
   it('gives each initiative one progress indicator per campaign', () => {
