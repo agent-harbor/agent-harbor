@@ -8,12 +8,12 @@
  * each connector card showing its vault credential health badge (operator
  * decision R, from `GET /api/v1/extensions/{name}/credential-status`), its
  * access-policy mode, allowed egress hosts and tool tiers, and below them the
- * queue of held write-gated tool calls as read-only proposal cards with
- * their role spend envelope.
+ * queue of held write-gated tool calls as proposal cards with their role
+ * spend envelope and, on a pending card, **Approve & Execute** / **Reject
+ * with Feedback** (operator decision Q).
  *
- * Everything here is read-only. Not built yet: the **Configure
- * Credentials** wizard (decisions H and F) and the Approve / Reject actions
- * (decision Q).
+ * The catalog is read-only. Not built yet: the **Configure Credentials**
+ * wizard (decisions H and F).
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
@@ -28,6 +28,7 @@ import {
 import {
   loadProposalQueue,
   PROPOSAL_QUEUE_FILTERS,
+  type DecideConnectorProposals,
   type ListConnectorProposals,
   type ProposalQueueFilter,
 } from '~/viewmodel/connector-proposal-card-vm';
@@ -39,10 +40,12 @@ import {
 } from '~/viewmodel/connector-credential-health-vm';
 import { ConnectorProposalCardView } from './ConnectorProposalCard';
 
-/** What the tab reads; the default is the live REST client. */
+/** What the tab reads and sends; the default is the live REST client. */
 export interface DepartmentConnectorsTabServices extends DepartmentConnectorsServices {
   listConnectorProposals: ListConnectorProposals;
   getExtensionCredentialStatus: GetExtensionCredentialStatus;
+  /** Approve & Execute / Reject with Feedback (operator decision Q). */
+  decideConnectorProposals: DecideConnectorProposals;
 }
 
 const liveServices: DepartmentConnectorsTabServices = {
@@ -51,6 +54,10 @@ const liveServices: DepartmentConnectorsTabServices = {
   getExtensionCredentialStatus: name => apiClient.getExtensionCredentialStatus(name),
   listConnectorProposals: query =>
     apiClient.listConnectorProposals(query.status ? { status: query.status } : {}),
+  decideConnectorProposals: {
+    approve: (id, request) => apiClient.approveConnectorProposal(id, request),
+    reject: (id, note) => apiClient.rejectConnectorProposal(id, note),
+  },
 };
 
 const MODE_CLASS: Record<string, string> = {
@@ -276,9 +283,11 @@ function GroupView(props: {
   );
 }
 
-function ProposalQueue(props: { list: ListConnectorProposals }) {
+function ProposalQueue(props: { list: ListConnectorProposals; decide: DecideConnectorProposals }) {
   const [filter, setFilter] = createSignal<ProposalQueueFilter>('pending');
-  const [queue] = createResource(filter, current => loadProposalQueue(props.list, current));
+  const [queue, { refetch }] = createResource(filter, current =>
+    loadProposalQueue(props.list, current),
+  );
   return (
     <section aria-labelledby="proposal-queue-title" class="space-y-2" data-testid="proposal-queue">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -336,7 +345,15 @@ function ProposalQueue(props: { list: ListConnectorProposals }) {
                   </p>
                 }
               >
-                {card => <ConnectorProposalCardView card={card} />}
+                {card => (
+                  <ConnectorProposalCardView
+                    card={card}
+                    decide={props.decide}
+                    onSettled={reload => {
+                      if (reload) void refetch();
+                    }}
+                  />
+                )}
               </For>
             </div>
           );
@@ -389,7 +406,10 @@ export function DepartmentConnectors(props: { services?: DepartmentConnectorsTab
           )}
         </Show>
       </Show>
-      <ProposalQueue list={query => services().listConnectorProposals(query)} />
+      <ProposalQueue
+        list={query => services().listConnectorProposals(query)}
+        decide={services().decideConnectorProposals}
+      />
     </div>
   );
 }
