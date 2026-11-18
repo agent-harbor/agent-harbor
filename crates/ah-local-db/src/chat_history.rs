@@ -3554,6 +3554,16 @@ pub use status::{
 mod profile_throttle;
 pub use profile_throttle::{BrowserProfileThrottle, ensure_backfill_cursor_schema};
 
+// SDS11: the background chat-history backfill scheduler the daemon runs, kept
+// in its own file. The decision core is pure (clock, profile state and sweep
+// results injected) so it is driven deterministically in tests; the live
+// daemon seam that binds the real `run_sweep` engine and persists each outcome
+// is deferred with SDS3/SDS4's daemon cutover.
+pub mod backfill_scheduler;
+pub use backfill_scheduler::{
+    BackfillScheduler, ProfileKey, ProfileSnapshot, SchedulerConfig, SessionAuth, SweepResult,
+};
+
 // The server's index of recorded sessions (FSA5), kept in its own file.
 pub mod session_index;
 

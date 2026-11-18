@@ -47,7 +47,10 @@ readonly STAGE_DIR="$REPO_ROOT/target/$TRIPLE/release"
 # same silent loss as dropping `ah`: an app with no tray and no hotkeys.
 # oq is the bundled Org query/schema CLI `ah` names in AH_OQ_BIN, built by
 # scripts/build-oq-from-cargo-lock.py at Cargo.lock's oq-core pin.
-readonly BINARIES=(ah ah-background ah-fs-snapshots-daemon llm-api-proxy oq)
+# ah-mcp-connector is the built-in SaaS connector server, which the Connector
+# Tool Gateway starts only from beside `ah` (decision S,
+# specs/Department-SaaS-Connectors.md § The connector server).
+readonly BINARIES=(ah ah-background ah-fs-snapshots-daemon ah-mcp-connector llm-api-proxy oq)
 
 missing=()
 for binary in "${BINARIES[@]}"; do
@@ -62,7 +65,8 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   fi
   echo "  Build them first:" >&2
   echo "    cargo build --release --target $TRIPLE \\" >&2
-  echo "      --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy" >&2
+  echo "      --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy \\" >&2
+  echo "      --package ah-mcp-connector" >&2
   echo "    cargo build --release --target $TRIPLE --package ah-background" >&2
   echo "  (ah-background on its own, so it does not link ONNX Runtime; see the" >&2
   echo "  build-cli-darwin-* recipes in the Justfile)" >&2
