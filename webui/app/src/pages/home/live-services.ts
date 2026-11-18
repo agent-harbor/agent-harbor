@@ -14,12 +14,14 @@ import { apiClient } from '../../lib/api';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
+import {
+  createLiveWorkspaceSidebarServices,
+  sharedHomeApi,
+} from '../../components/sidebar/live-services';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
 import { createHomeChangesApi } from './changes-slot';
-import { createFixtureHomeApi } from './fixture-api';
-import { sessionToTreeSession } from './home-tree';
-import { createRestHomeApi, type RestHomeApi } from './rest-api';
+import type { RestHomeApi } from './rest-api';
 import type { HomeServices } from './services';
 
 interface Shared {
@@ -36,12 +38,8 @@ let shared: Shared | undefined;
 
 function sharedServices(): Shared {
   if (shared) return shared;
-  const api = createRestHomeApi({
-    fetch: createAuthAwareFetch(),
-    fallback: createFixtureHomeApi(),
-    listSessions: async () =>
-      (await apiClient.listSessions({ perPage: 200 })).items.map(sessionToTreeSession),
-  });
+  // The same API the sidebar reads, so a conversation started here is in its tree.
+  const api = sharedHomeApi();
   const [models, setModels] = createRoot(() => createSignal<string[]>([]));
   if (typeof window !== 'undefined') {
     apiClient.listAgents().then(
@@ -76,6 +74,7 @@ export function createLiveHomeServices(
     // The banner names every read that is a fixture or a mock, the sidebar's too.
     mocked: () => [...api.mocked(), ...changes.mocked()],
     navigate,
+    sidebar: createLiveWorkspaceSidebarServices(path => navigate(path)),
     pollMs: HOME_POLL_MS,
     models,
     changes,

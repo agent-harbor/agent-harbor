@@ -41,11 +41,9 @@ import type {
 } from '@agent-harbor/rest-client';
 import { ApiClientError } from '@agent-harbor/rest-client';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { createSessionListStore } from '../../state/session-list-store';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
-import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
@@ -59,7 +57,6 @@ import {
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
-  mockTaskList,
 } from '../fixtures/task-details';
 
 /** Everything a story varies: the task, its sessions, its events and its neighbours. */
@@ -74,8 +71,6 @@ export interface TaskDetailsFixture {
   events: SessionEvent[];
   /** The unified diff of each modified file, by path. */
   fileDiffs: Record<string, string>;
-  /** The left sidebar's other sessions. */
-  sidebar: ChatHistorySessionItemDto[];
   /** Which centre view opens. */
   centerView: CenterView;
   /** Capabilities of the deployment. */
@@ -332,21 +327,6 @@ export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   pdfExport: false,
 };
 
-/** A sidebar item for a coding session, as the history API lists it. */
-function sidebarItem(id: string, title: string, createdAt: string): ChatHistorySessionItemDto {
-  return {
-    id,
-    sessionKind: 'coding',
-    provider: 'agent-harbor',
-    externalId: id,
-    title,
-    createdAt,
-    updatedAt: createdAt,
-    turnCount: 0,
-    encryptedAtRest: false,
-  };
-}
-
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
@@ -396,11 +376,6 @@ export function defaultTaskDetailsFixture(
     events: withBinaryFileEdit(mockEvents, sessionId),
     fileDiffs: { ...mockFileDiffs, [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF },
     binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
-    sidebar: mockTaskList
-      .filter(entry => entry.sessionId !== sessionId)
-      .map(entry =>
-        sidebarItem(entry.sessionId ?? entry.prompt, entry.prompt, '2026-01-26T09:00:00Z'),
-      ),
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
     timeline: recentTimeline(sessionId),
@@ -800,13 +775,14 @@ export function createMockTaskDetailsServices(
     api: createMockApi(fixture, bus),
     events: bus.subscribe,
     history: {
-      facets: async () => emptyHistoryFacets(),
       detail: async () => ({ detail: null, stepUp: null }),
     },
-    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async () => ({
-      ok: true,
-      items: fixture.sidebar,
-    })),
+    // The left sidebar's stand-in, the very one the home page's stories inject.
+    sidebar: createStandInWorkspaceSidebarServices({
+      navigate: path => {
+        navigated.push(path);
+      },
+    }),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],

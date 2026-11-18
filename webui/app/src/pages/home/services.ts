@@ -10,6 +10,7 @@
  */
 
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { NavSection } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
@@ -52,11 +53,13 @@ export interface ChangesSidebarScope {
 
 export interface HomeServices {
   api: HomeApi;
+  /** The left sidebar's services, the same as the task page's. */
+  sidebar: WorkspaceSidebarServices;
   /** The reads served by the fixture because the server lacks their route. */
   mocked: () => string[];
   /** Navigates; `state` rides in the history entry (the full-screen mode's way back). */
   navigate: (path: string, state?: Record<string, unknown>) => void;
-  /** How often the tree and the open conversation are re-read; 0 never. */
+  /** How often the open conversation is re-read; 0 never (the sidebar polls on its own). */
   pollMs: number;
   /** Models the Advanced Launch Task dialog offers. */
   models?: () => string[];

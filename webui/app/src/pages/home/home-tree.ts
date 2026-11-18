@@ -12,6 +12,8 @@
 
 import type { Session } from '@agent-harbor/rest-client';
 
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
+
 import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
 
 import type {
@@ -185,6 +187,7 @@ export function sessionToTreeSession(s: Session): TreeSession {
   const fallback = `${s.agent?.type ?? 'session'}${host ? ` on ${host}` : ''} · ${s.id.slice(0, 8)}`;
   const title = (s.prompt ?? '').split('\n')[0]!.trim() || fallback;
   const parent = s.parentSessionIds?.[0];
+  const handle = sessionHandleDisplay(s);
   return {
     id: s.id,
     title,
@@ -192,6 +195,7 @@ export function sessionToTreeSession(s: Session): TreeSession {
     inbox: s.awaiting_input ? 1 : 0,
     ...(s.agent?.type ? { agent: s.agent.type } : {}),
     ...(parent ? { parentId: parent } : {}),
+    ...(handle ? { handle } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
   };
 }

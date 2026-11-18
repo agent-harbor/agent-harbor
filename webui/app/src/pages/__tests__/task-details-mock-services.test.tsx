@@ -94,10 +94,10 @@ describe('TaskDetailsPageView over fake services', () => {
         'analyze the existing auth module',
       ),
     );
-    // The sidebar lists the fixture's other sessions.
+    // The left sidebar lists the stand-in's workspace tree, the home page's own.
     await waitFor(() =>
       expect(screen.getByTestId('task-details-task-list-panel').textContent).toContain(
-        'Fix TypeScript compilation errors',
+        'webui-typeahead: terminal typeahead',
       ),
     );
   });
@@ -127,13 +127,13 @@ describe('TaskDetailsPageView over fake services', () => {
     expect(
       within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
-    // The focused session's row in the sidebar shows it as its second line.
+    // The left sidebar's rows show the handles of the tree's own records (the stand-in's).
     await waitFor(() =>
       expect(
         within(screen.getByTestId('task-details-task-list-panel')).getByTestId(
-          `task-list-item-handle-${base.session.id}`,
+          `sidebar-handle-${base.session.id}`,
         ).textContent,
-      ).toBe('nixos-ci-bare-001:webui-taskpage'),
+      ).toBe('nixos-ci-bare-001:oauth2'),
     );
     // The breadcrumb's current segment stays what it was.
     expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(

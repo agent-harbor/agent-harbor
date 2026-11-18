@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page's ViewModel (specs/WebUI-PRD.md § Home: the Conversation Page;
- * specs/WebUI-Task-Details-Page.md TDP-AREQ17): the tree, the open Manager
- * conversation, the input's Send to choice and what each click does, decided
- * from its services alone (WTA-AREQ3).
+ * specs/WebUI-Task-Details-Page.md TDP-AREQ17): the left sidebar (the shared
+ * `WorkspaceSidebarVM`, which highlights the open conversation), the open
+ * Manager conversation, the input's Send to choice and what each click does,
+ * decided from its services alone (WTA-AREQ3).
  */
 
 import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
@@ -13,25 +14,12 @@ import { createStore, reconcile } from 'solid-js/store';
 
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import {
-  DASHBOARD_PATH,
-  DEFAULT_SEND_TO,
-  HOME_PATH,
-  INITIATIVES_SHOWN,
-  conversationPath,
-} from './config';
+import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
+import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
-import { buildHomeTree, type HomeTree } from './home-tree';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError } from './types';
-import type {
-  Conversation,
-  ConversationSummary,
-  Initiative,
-  SendTo,
-  TreeSession,
-  Turn,
-} from './types';
+import type { Conversation, SendTo, Turn } from './types';
 
 export const SEND_TO_CHOICES: { value: SendTo; label: string }[] = [
   { value: 'auto', label: 'Auto (the router decides)' },
@@ -58,11 +46,7 @@ export function createHomePageVM(
 ) {
   const { api } = services;
 
-  const [conversations, setConversations] = createSignal<ConversationSummary[]>();
-  const [initiatives, setInitiatives] = createSignal<Initiative[]>();
-  const [sessions, setSessions] = createSignal<TreeSession[]>();
   const [detail, setDetail] = createSignal<Conversation>();
-  const [treeSettled, setTreeSettled] = createSignal(false);
   /**
    * Turns sent and not yet listed by the server, with the server's `seq` once
    * it answered. A pending turn's own `seq` is negative, so it never collides.
@@ -71,15 +55,12 @@ export function createHomePageVM(
   const [missing, setMissing] = createSignal(false);
   const [notice, setNotice] = createSignal<string>();
   // One error per source, so a later read of one does not clear another's.
-  const [treeError, setTreeError] = createSignal<string>();
   const [conversationError, setConversationError] = createSignal<string>();
   const [actionError, setActionError] = createSignal<string>();
   /** The input's text, given back when a message could not be sent. */
   const [draft, setDraft] = createSignal({ text: '' });
 
-  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
-  const [historyOpen, setHistoryOpen] = createSignal(false);
-  // The task page's layout (TaskDetailsLayoutVM): the tree is its task list,
+  // The task page's layout (TaskDetailsLayoutVM): the sidebar is its task list,
   // the changes sidebar its files column.
   const [treeVisible, setTreeVisible] = createSignal(true);
   const [changesVisible, setChangesVisible] = createSignal(true);
@@ -89,7 +70,16 @@ export function createHomePageVM(
       initialTaskListVisible: treeVisible(),
       initialFilesVisible: changesVisible(),
     });
-  const [allInitiatives, setAllInitiatives] = createSignal(false);
+
+  // The left sidebar, the task page's own: it highlights the open conversation.
+  const sidebar = createWorkspaceSidebarVM(services.sidebar, {
+    selection: () => {
+      const id = params.conversationId();
+      return id ? { kind: 'conversation', id } : { kind: 'new' };
+    },
+    fullWidth: () => fullWidth() === 'left',
+    toggleFullWidth: () => setFullWidth(e => (e === 'left' ? null : 'left')),
+  });
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
   const [sendTo, setSendTo] = createSignal<SendTo>();
@@ -97,30 +87,9 @@ export function createHomePageVM(
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [sending, setSending] = createSignal(false);
 
-  // A read applies only if no later read of the same kind started meanwhile:
-  // a slow poll must not undo a settle that finished after it began.
-  let treeSeq = 0;
+  // A read applies only if no later read started meanwhile: a slow poll must
+  // not undo a settle that finished after it began.
   let conversationSeq = 0;
-
-  const refreshTree = async () => {
-    const seq = ++treeSeq;
-    const [c, i, s] = await Promise.allSettled([
-      api.listConversations(),
-      api.listInitiatives(),
-      api.listSessions(),
-    ]);
-    // The first reads have answered, one way or the other: the tree stops
-    // showing them as loading even when one failed (the error says so).
-    setTreeSettled(true);
-    if (seq !== treeSeq) return;
-    if (c.status === 'fulfilled') setConversations(c.value);
-    if (i.status === 'fulfilled') setInitiatives(i.value);
-    if (s.status === 'fulfilled') setSessions(s.value);
-    const failed = [c, i, s].find(r => r.status === 'rejected') as
-      | PromiseRejectedResult
-      | undefined;
-    setTreeError(failed ? message(failed.reason) : undefined);
-  };
 
   const refreshConversation = async () => {
     const id = params.conversationId();
@@ -140,7 +109,7 @@ export function createHomePageVM(
       // Opening a conversation reads its turns (the tree's unread marker).
       if (d.unread) {
         api.markRead(id, d.turns.at(-1)?.seq).then(
-          () => void refreshTree(),
+          () => void sidebar.refresh(),
           () => undefined,
         );
       }
@@ -153,20 +122,21 @@ export function createHomePageVM(
     }
   };
 
-  const refresh = () => Promise.all([refreshTree(), refreshConversation()]).then(() => undefined);
+  const refresh = () =>
+    Promise.all([sidebar.refresh(), refreshConversation()]).then(() => undefined);
 
   const timers = new Set<ReturnType<typeof setTimeout>>();
   onCleanup(() => timers.forEach(clearTimeout));
 
   // Reads run in the browser only: the page is client-rendered data.
+  // The sidebar reads and polls the tree itself.
   onMount(() => {
-    void refreshTree();
     if (services.pollMs > 0) {
       let inFlight = false;
       const timer = setInterval(() => {
         if (inFlight) return;
         inFlight = true;
-        void refresh().finally(() => (inFlight = false));
+        void refreshConversation().finally(() => (inFlight = false));
       }, services.pollMs);
       onCleanup(() => clearInterval(timer));
     }
@@ -182,25 +152,9 @@ export function createHomePageVM(
     }),
   );
 
-  // The tree and the chat are stores reconciled by id: a refresh that brings
-  // the same records keeps the same rows, so scroll, selection and focus stay.
-  const [view, setView] = createStore<{ tree: HomeTree; turns: Turn[] }>({
-    tree: buildHomeTree({ conversations: [], initiatives: [], sessions: [] }),
-    turns: [],
-  });
-  createEffect(() =>
-    setView(
-      'tree',
-      reconcile(
-        buildHomeTree({
-          conversations: conversations() ?? [],
-          initiatives: initiatives() ?? [],
-          sessions: sessions() ?? [],
-        }),
-        { key: 'id', merge: true },
-      ),
-    ),
-  );
+  // The chat is a store reconciled by seq: a refresh that brings the same
+  // turns keeps the same elements, so scroll, selection and focus stay.
+  const [view, setView] = createStore<{ turns: Turn[] }>({ turns: [] });
   createEffect(() =>
     setView(
       'turns',
@@ -265,7 +219,7 @@ export function createHomePageVM(
       setSendTo(undefined);
       setSendToModel('');
       services.navigate(conversationPath(started.id));
-      void refreshTree();
+      void sidebar.refresh();
     } catch (e) {
       setPending(p => p.filter(x => x.turn.seq !== pendingSeqNo));
       // Only where it was typed: after a switch, another conversation's input
@@ -292,10 +246,9 @@ export function createHomePageVM(
   };
 
   return {
-    tree: () => view.tree,
-    /** The tree's first reads have all answered (successfully or not). */
-    loaded: treeSettled,
-    error: () => actionError() ?? conversationError() ?? treeError(),
+    /** The left sidebar, the same as the task page's. */
+    sidebar,
+    error: () => actionError() ?? conversationError(),
     notice,
     mocked: services.mocked,
     /** The deployment's note, shown above the chat. */
@@ -322,22 +275,9 @@ export function createHomePageVM(
     settle: () => void setConversationState(true),
     reopen: () => void setConversationState(false),
 
-    isExpanded: (id: string) => expanded().has(id),
-    toggle: (id: string) =>
-      setExpanded(prev => {
-        const next = new Set(prev);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      }),
-    historyOpen,
-    toggleHistory: () => setHistoryOpen(v => !v),
     layout,
     toggleTree: () => setTreeVisible(v => !v),
     toggleChanges: () => setChangesVisible(v => !v),
-    initiativesShown: INITIATIVES_SHOWN,
-    allInitiatives,
-    toggleAllInitiatives: () => setAllInitiatives(v => !v),
 
     sendTo,
     sendToModel,
@@ -359,8 +299,8 @@ export function createHomePageVM(
      */
     fullWidth,
     setFullWidth,
-    /** The tree's full-screen button: widen the tree, or narrow it back. */
-    openFullScreen: () => setFullWidth(e => (e === 'left' ? null : 'left')),
+    /** The sidebar's full-width button: widen the sidebar, or narrow it back. */
+    openFullScreen: sidebar.toggleFullWidth,
     toggleChangesFullScreen: () => setFullWidth(e => (e === 'right' ? null : 'right')),
     /** The existing dashboard page (`/dashboard`), told where to return to. */
     openDashboard: () => {

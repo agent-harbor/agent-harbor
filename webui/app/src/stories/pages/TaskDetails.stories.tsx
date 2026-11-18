@@ -82,12 +82,20 @@ function manyAgentsFixture(): TaskDetailsFixture {
   };
 }
 
-/** The task details page as the operator reviews it: header, task list, activity, files. */
+/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
 
-/** The task list collapsed (the left sidebar toggle). */
+/** The left sidebar collapsed (the left sidebar toggle). */
 export const LeftCollapsed: Story = {
   render: () => page(defaultTaskDetailsFixture(), { taskListVisible: false }),
+};
+
+/**
+ * The left sidebar at the full width (its header's full-width button, the same
+ * sidebar as the home page's): the groups reflow into cards.
+ */
+export const LeftWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
 };
 
 /** The files panel collapsed (the right sidebar toggle). */

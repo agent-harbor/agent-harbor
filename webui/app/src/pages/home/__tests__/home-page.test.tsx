@@ -19,6 +19,7 @@ import { createFixtureHomeApi } from '../fixture-api';
 import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
 import { createMockChangesApi } from '../../../components/changes-sidebar/changes-mock';
+import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
 
 afterEach(() => cleanup());
 
@@ -39,6 +40,7 @@ function setup(
     mocked: () => opts.mocked ?? [],
     navigate,
     pollMs: 0,
+    sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changes ? { changes: opts.changes } : {}),
     ...(opts.notice ? { notice: opts.notice } : {}),
@@ -59,7 +61,7 @@ function setup(
 describe('the new-conversation page (WHOME-AREQ1)', () => {
   it('shows the tree, an empty chat with the input, and the changes sidebar', async () => {
     setup();
-    expect(await screen.findByTestId('home-tree')).toBeTruthy();
+    expect(await screen.findByTestId('left-sidebar')).toBeTruthy();
     expect(screen.getByTestId('home-new-conversation')).toBeTruthy();
     expect(screen.getByTestId('instructions-input')).toBeTruthy();
     expect(screen.getByTestId('home-changes-sidebar')).toBeTruthy();
@@ -74,7 +76,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
 
   it('lists conversations, then initiatives with per-campaign progress (WHOME-AREQ2)', async () => {
     setup();
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="conversation"]').length).toBe(3));
     const groups = [...tree.querySelectorAll('[data-group]')].map(g =>
       g.getAttribute('data-group'),
@@ -111,7 +113,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       ],
     }));
     setup({ api: { listInitiatives: async () => many } });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
     // A lone plan is one row: its title once, its progress as the row's pie dot.
     const first = tree.querySelector('[data-node="initiative"]')!;
@@ -121,21 +123,26 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
   });
 
-  it("renders sessions with the task page's TaskListItem", async () => {
+  it("renders sessions as rows with the task page's TaskListItem spacing", async () => {
     setup();
-    const tree = await screen.findByTestId('home-tree');
-    await waitFor(() =>
-      expect(tree.querySelector('[data-testid="task-list-item-sess-typeahead"]')).toBeTruthy(),
-    );
+    const tree = await screen.findByTestId('left-sidebar');
+    const row = await waitFor(() => {
+      const r = tree.querySelector('[data-node="session"][data-id="sess-typeahead"]');
+      if (!r) throw new Error('no row yet');
+      return r;
+    });
+    expect(row.className).toMatch(/\bpx-3\b/);
+    expect(row.className).toMatch(/\bpy-2\b/);
+    expect(row.className).toMatch(/\brounded-lg\b/);
   });
 
   it('draws progress as a pie in the status dot, with no fill or bar', async () => {
     setup();
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     const pct = (e: Element) => Math.round(Number(e.getAttribute('data-fraction')) * 100);
     const dot = await waitFor(() => {
       const d = tree.querySelector(
-        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
       );
       if (!d) throw new Error('no dot yet');
       return d;
@@ -145,36 +152,22 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
     expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
     expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
-    fireEvent.click(
-      tree.querySelector(
-        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="tree-toggle"]',
-      )!,
-    );
+    // The campaigns show under their initiative, with no chevron.
     const campaignDots = [
-      ...tree.querySelectorAll('[data-node="campaign"] [data-testid="campaign-progress-dot"]'),
+      ...tree.querySelectorAll(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="campaign-progress-dot"]',
+      ),
     ];
     expect(campaignDots.map(pct)).toEqual([47, 75]);
     expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
+    expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
 
-  it('expands an initiative down to its campaigns and sessions', async () => {
-    setup();
-    const tree = await screen.findByTestId('home-tree');
-    const toggle = await waitFor(() => {
-      const t = tree.querySelector('[data-node="initiative"] [data-testid="tree-toggle"]');
-      if (!t) throw new Error('no initiative yet');
-      return t as HTMLElement;
-    });
-    expect(tree.querySelector('[data-node="campaign"]')).toBeNull();
-    fireEvent.click(toggle);
-    expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
-  });
-
-  it('widens the tree to the full width from its full-screen button, and back (WHOME-AREQ3)', async () => {
+  it('widens the sidebar to the full width from its full-width button, and back (WHOME-AREQ3)', async () => {
     setup();
     const shell = await screen.findByTestId('home-page');
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(screen.getByTestId('home-sidebar-fullscreen'));
+    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
     expect(shell.getAttribute('data-expanded')).toBe('left');
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
@@ -233,7 +226,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
     cleanup();
     setup();
-    await screen.findByTestId('home-tree');
+    await screen.findByTestId('left-sidebar');
     expect(screen.queryByTestId('home-deployment-note')).toBeNull();
   });
 
@@ -265,7 +258,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
     settle();
     await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
-    expect(screen.getByTestId('home-tree').textContent).toContain('No conversations yet.');
+    expect(screen.getByTestId('left-sidebar').textContent).toContain('No conversations yet.');
   });
 
   it('stops showing the tree loading when the conversation list fails', async () => {
@@ -282,7 +275,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
 
   it('marks the changes column as a landmark', async () => {
     setup();
-    await screen.findByTestId('home-tree');
+    await screen.findByTestId('left-sidebar');
     expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
   });
 
@@ -323,11 +316,11 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
 
   it('marks the open conversation selected in the tree', async () => {
     setup({ conversationId: 'conv-areq-ledger' });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     await waitFor(() =>
       expect(
         tree
-          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"] [data-row-title]')
           ?.getAttribute('aria-current'),
       ).toBe('page'),
     );
@@ -336,7 +329,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
   it('settles a conversation from its header, which sinks it below the active ones', async () => {
     setup({ conversationId: 'conv-release-0617' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
-    const tree = screen.getByTestId('home-tree');
+    const tree = screen.getByTestId('left-sidebar');
     await waitFor(() =>
       expect(
         tree
@@ -353,7 +346,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
     expect(
       screen
-        .getByTestId('home-tree')
+        .getByTestId('left-sidebar')
         .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
         ?.getAttribute('data-state'),
     ).toBe('active');
@@ -372,7 +365,7 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
 describe('robustness (review of increment 1)', () => {
   it('keeps the rows of the tree and the chat across a refresh', async () => {
     const { vm } = setup({ conversationId: 'conv-areq-ledger' });
-    const tree = await screen.findByTestId('home-tree');
+    const tree = await screen.findByTestId('left-sidebar');
     const chat = screen.getByTestId('home-chat');
     await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
     const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');

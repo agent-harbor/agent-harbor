@@ -19,6 +19,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { AppFrame } from '../../components/layout/AppFrame';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
@@ -56,11 +57,20 @@ function page(opts: PageOptions = {}) {
     if (match) setConversationId(decodeURIComponent(match[1]!));
     else if (path === '/home' || path === '/') setConversationId(undefined);
   };
+  // One fixture behind the page and its sidebar: a conversation started shows in the tree.
+  const api = { ...createFixtureHomeApi(), ...opts.api };
   const vm = createHomePageVM(
     {
-      api: { ...createFixtureHomeApi(), ...opts.api },
+      api,
       mocked: () => opts.mocked ?? [],
       navigate,
+      // The left sidebar's stand-in, the very one the task page's stories inject.
+      sidebar: createStandInWorkspaceSidebarServices({
+        tree: api,
+        navigate,
+        pollMs: 2_000,
+        mocked: () => opts.mocked ?? [],
+      }),
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
       // The same menu the app's top bar shows, over the task page stories' capabilities.

@@ -48,7 +48,7 @@ vi.mock('@solidjs/router', () => ({
   useLocation: () => ({ pathname: '/tasks/x' }),
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
-  // The sidebar's history query lives in `?q=`; these tests start without one.
+  // The page reads `?at=` (a moment of the session); these tests start without one.
   useSearchParams: () => [{}, () => undefined],
 }));
 
@@ -202,10 +202,6 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/MilestoneProgress', () => ({
-  MilestoneDetailView: () => <div data-testid="milestone-detail" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackBadge', () => ({
   FeedbackBadge: () => <button data-testid="feedback-badge" />,
 }));
@@ -246,14 +242,6 @@ vi.mock('../../../components/task-details/SnapshotBrowser', () => ({
 
 vi.mock('../../../components/task-details/TaskHealthChips', () => ({
   TaskHealthChips: () => <div data-testid="task-health-chips" />,
-}));
-
-vi.mock('../../../components/task-details/TaskListItem', () => ({
-  TaskListItem: (props: { sessionId?: string; prompt?: string }) => (
-    <div data-testid="task-list-item">
-      session:{props.sessionId}; prompt:{props.prompt}
-    </div>
-  ),
 }));
 
 vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
@@ -395,47 +383,6 @@ describe('TaskDetails route loading', () => {
     expect(screen.getByText('Loading task details'), `log: ${logPath}`).toBeTruthy();
     expect(screen.getByText('task-loop-1'), `log: ${logPath}`).toBeTruthy();
     expect(screen.queryByTestId('task-details-shell'), `log: ${logPath}`).toBeNull();
-  });
-
-  it('uses role labels for startup sessions with placeholder prompts', async () => {
-    const logPath = writeTestLog(
-      'task-details-startup-placeholder-label',
-      'expected=startup task history item uses role label instead of Unknown task',
-    );
-
-    apiClientMock.getTaskSessions.mockResolvedValue({
-      task_id: 'task-loop-1',
-      total: 2,
-      sessions: [
-        {
-          id: 'startup-session',
-          role: 'startup',
-          status: 'failed',
-          started_at: '2026-07-05T08:03:04Z',
-          prompt: 'Unknown task',
-        },
-        {
-          id: 'implementation-session',
-          role: 'implementation',
-          status: 'failed',
-          started_at: '2026-07-05T08:03:05Z',
-          parentSessionIds: ['startup-session'],
-          prompt: '# Curated-Backlog Iteration 1.123',
-        },
-      ],
-    });
-
-    render(() => <TaskDetailsPage />);
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('task-details-loading'), `log: ${logPath}`).toBeNull();
-    });
-
-    const taskItems = screen.getAllByTestId('task-list-item').map(item => item.textContent ?? '');
-    expect(taskItems.join('\n'), `log: ${logPath}`).toContain(
-      'session:startup-session; prompt:Startup session',
-    );
-    expect(taskItems.join('\n'), `log: ${logPath}`).not.toContain('prompt:Unknown task');
   });
 
   it('does not eagerly fetch session diffs for every file', async () => {
