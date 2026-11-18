@@ -2506,8 +2506,8 @@ compaction delivers each record once, live.
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
   again. A recorded remote-mode launch
-  reads that stream with its own credential for the hub, reconnecting with a
-  backoff, and passes only `remote-proxy` records on: a direct launcher
+  reads that stream with its own credential for the hub, reconnecting as the
+  next item says, and passes only `remote-proxy` records on: a direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
   REST executor's recorder) resolves it from the same configuration its recorded
   agent launch reads; a configuration it cannot resolve, or a launch routed by an
@@ -2517,6 +2517,38 @@ compaction delivers each record once, live.
   [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md#sources) are still delivered by
   the device.
 
+- **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
+  while it does not serve the session's records, which is before the proxy
+  announces the capture session, and for a session it never serves. A stream
+  it served ends when the hub restarts, or when a session with no row loses
+  its binding. The recorder's feed reconnects after every refusal, failure or
+  end for as long as the recorder wants records, and never gives up:
+  - **Backoff.** The wait before the next attempt starts at 250 ms and
+    doubles with each attempt, up to 5 minutes. Each wait is drawn uniformly
+    from the upper half of the current step, so recorders refused together do
+    not retry together. A session refused for an hour costs the hub 20 to 35
+    requests from each recorder.
+  - **Reset on progress.** The wait returns to 250 ms only when a connection
+    delivers a record the feed had not received before. A connection that
+    opens and ends without a new record, such as the hub's replay of records
+    already received, does not reset it. The hub replays a session's records
+    on each connection, so a wait delays records and never loses them. A launch
+    whose capture session opens after the recorder started (the REST
+    executor's `ah agent start`) is connected within the current wait, at
+    most 5 minutes.
+  - **Logging.** The first refusal or failure is logged at info, with the
+    hub's answer (its HTTP status, or the connection error) and the wait
+    before the next attempt. Each failure that differs from the one before is
+    logged at info too, and the same failure again at debug. A new record
+    starts this over, so the first failure after a working stream is logged
+    at info.
+  - **One TLS connector per process.** Every session event stream connects
+    through one TLS connector, with the platform's root certificates loaded
+    once per process. Loading them is costly: on macOS it asks `trustd` for
+    the trust settings of every keychain certificate. Each connection still
+    opens its own HTTP connection. A stream the hub answers `401` renews the
+    stored session's credential, and every refresh request is sent with one
+    HTTP client per process too.
 - **One feed in the recorder** (`ah_tui::live_usage_feed`): every record, whatever
   its feed, passes through it before the live view, the recording and the daemon,
   and only what changes the ledger is passed on, so the hub's replay after a

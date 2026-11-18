@@ -180,12 +180,45 @@ impl CredentialRenewal for StoredSessionRenewal {
     }
 }
 
+/// How many refresh clients this process built ([`build_http_client`]). Read by
+/// the test that guards the once-per-process build.
+#[cfg(test)]
+static REFRESH_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The refresh client, built once per process ([`http_client`]).
+static REFRESH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// The HTTP client every refresh request is sent with: one per process,
+/// cloned (a clone shares its connection pool and TLS configuration).
+/// Building one loads the platform's root certificates, which on macOS is an
+/// XPC round trip to `trustd` per keychain certificate; a usage stream the
+/// hub answers `401` renews on every reconnect (LRC-AREQ1). A build that
+/// fails is not kept, so the next refresh tries again; two refreshes racing
+/// the first build may both build, and the first one stored is kept.
+///
+/// The client keeps no idle connection: a pooled connection is driven by a
+/// task of the runtime that opened it, and this process runs more than one
+/// tokio runtime, so a connection kept for later could be dead when another
+/// runtime's refresh picks it up. Refreshes are rare enough that each opening
+/// its own connection costs nothing that matters.
 fn http_client() -> Result<reqwest::Client, RefreshFailure> {
+    if let Some(client) = REFRESH_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_http_client()?;
+    Ok(REFRESH_CLIENT.get_or_init(|| client).clone())
+}
+
+fn build_http_client() -> Result<reqwest::Client, RefreshFailure> {
+    #[cfg(test)]
+    REFRESH_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     reqwest::Client::builder()
         .timeout(REFRESH_TIMEOUT)
         // The body carries the refresh token, and reqwest strips only the
         // `Authorization` header when a redirect changes host: never follow.
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|err| RefreshFailure::Failed(format!("build the refresh client: {err}")))
 }
@@ -369,6 +402,33 @@ mod tests {
             let again = renewal.renew_access_token(Some("at-old")).await.expect("reused");
             assert_eq!(again, "at-new");
         }
+    }
+
+    /// LRC-AREQ1 (the usage feed's reconnects): a hub that answers the
+    /// usage stream `401` makes the stream renew its credential on every
+    /// reconnect. Each refresh request reuses the process's one HTTP client;
+    /// building one loads the platform's root certificates, which on macOS
+    /// is an XPC round trip to `trustd` per keychain certificate.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn refreshes_share_one_http_client() {
+        let server = oss_server().await;
+        // A session stored before its kind was recorded tries the platform
+        // endpoint first, so each renewal sends two refresh requests.
+        for _ in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            store_session(dir.path(), &server, "rt-good", None);
+            let renewal =
+                StoredSessionRenewal::new(server.clone(), dir.path().to_path_buf(), "hub".into());
+            // Vacuity guard: each renewal refreshed for real.
+            let token = renewal.renew_access_token(Some("at-old")).await.expect("renewed");
+            assert_eq!(token, "at-new");
+        }
+        assert_eq!(
+            REFRESH_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "six refresh requests share one client"
+        );
     }
 
     #[tokio::test]
