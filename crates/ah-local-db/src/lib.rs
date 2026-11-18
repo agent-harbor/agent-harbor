@@ -55,6 +55,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod llm_proxy_usage_bindings;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
@@ -248,6 +249,9 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
+/// hub restart").
+pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).

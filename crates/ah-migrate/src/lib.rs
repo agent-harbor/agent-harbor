@@ -662,7 +662,11 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `llm_proxy_tokens`: device and service token digests;
 /// * `llm_proxy_revoked_devices`: device revocations;
-/// * `llm_proxy_registrations`: the proxy's CA fingerprint report.
+/// * `llm_proxy_registrations`: the proxy's CA fingerprint report;
+/// * `llm_proxy_usage_bindings`: the owner each session's usage items were
+///   bound to, which the hub reloads when it restarts (migration
+///   `20261118000100_llm_proxy_usage_bindings`; LLM-Request-Capture.md
+///   LRC-AREQ1, "A binding outlasts a hub restart").
 ///
 /// Account limits dashboard state (Account-Limits-Dashboard.md; migration
 /// `20261021000100_account_limits`), whose stores run in the local daemon and
@@ -768,7 +772,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 36] = [
+const UNSERVED_TENANT_TABLES: [&str; 37] = [
     "agents",
     "runtimes",
     "operations",
@@ -780,6 +784,7 @@ const UNSERVED_TENANT_TABLES: [&str; 36] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "llm_proxy_usage_bindings",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",

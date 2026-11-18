@@ -7675,7 +7675,15 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   - an item for a session another user launched or another owner is bound to;
   - an item the hub's bounds have no room for.
 
-  The hub keeps each session's records in memory: at most 4096 records and 4 MiB
+  The hub keeps each session's binding in its database (table
+  `llm_proxy_usage_bindings`) and reloads the bindings of the past day when it
+  starts, so a restart does not cut a bound session's owner off its stream
+  until the next item (operator decision, 2026-11-18: "Persist bindings in the
+  DB"; [LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "A binding outlasts a hub restart"). The stored time of the owner's last item
+  is refreshed at most every ten minutes, and a binding's row is deleted when
+  the binding goes. The hub keeps each session's records
+  in memory, and a restart loses them: at most 4096 records and 4 MiB
   per session. Each owner may hold at most 1024 sessions and 16 MiB per
   organization, its records and the live channel's buffered copies of them
   counted; an owner over that drops its own least recently used session, never

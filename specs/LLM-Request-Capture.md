@@ -2490,6 +2490,29 @@ compaction delivers each record once, live.
   - A session with no row is bound to the owner of its first item, and items of
     any other owner are refused. The binding lasts until its owner has posted
     nothing for a day; only the owner's items refresh it.
+  - **A binding outlasts a hub restart** (operator decision, 2026-11-18:
+    "Persist bindings in the DB"). The hub stores each binding in its database
+    (table `llm_proxy_usage_bindings`): the organization, the session, the
+    owner's user and device, the capture session, and the time of the owner's
+    last item. The stored rows follow the bindings the hub holds. A row is
+    written when its binding is made, changes owner or capture session, and
+    otherwise at most every ten minutes while the owner posts, so a binding
+    reloaded after a restart can expire up to ten minutes early. It is deleted
+    when its binding goes (the day's expiry, its owner's quota, the
+    launcher's takeover). One writer per hub makes these changes after the
+    item is answered, from the bindings as they are when it writes, so a post
+    never waits for the database and no write can undo a later one; a failed
+    write is retried five seconds later, and a restart before it succeeds
+    loses that binding as before. At start the hub deletes the rows
+    past their day and reloads the others, oldest first under the same
+    quotas; a row that does not fit is deleted. A failed reload is logged and
+    does not stop the hub. Only the open server, which alone serves the usage
+    route, stores bindings. The proxy announces a capture session only once,
+    so without the stored binding a restarted hub refused the stream of every
+    idle session until its agent's next request. A binding still lasts its
+    day after the device token or user it came from is revoked, across a
+    restart as in memory. Only the bindings are stored: a restart still loses
+    the records the hub held, which the device's recording keeps.
   - Each owner has its own quota of sessions and bytes per organization (its
     records and the live channel's buffered copies of them). An owner over it
     drops only its own least recently used session, so no owner's traffic
