@@ -1718,6 +1718,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_acp_command: manager.acp_command,
+            manager_agent_ui_style: manager.agent_ui_style,
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
