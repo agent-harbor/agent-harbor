@@ -221,7 +221,8 @@ impl SessionSpawnManagerLlm {
 
 /// How `session`'s turn went: its events once the turn ended (its
 /// reply), or the wait it parked on to ask the operator. A session that
-/// ends without parking did not reply. The wait is read as the inbox
+/// completes is replied (it was single-turn); one that ends otherwise
+/// without parking did not reply. The wait is read as the inbox
 /// reads it ([`crate::inbox::WaitFold`]).
 pub(crate) async fn turn_of(
     host: &dyn ManagerSessionHost,
@@ -256,6 +257,14 @@ pub(crate) async fn turn_of(
             .chain(stored)
             .find(SessionStatus::is_terminal)
         {
+            // A Manager session launched as a task is single-turn: its
+            // completion is its turn's end, and its events are its reply.
+            // A native launch exits right after its turn, before the
+            // recorder's quiet-period turn end is emitted, so it may
+            // complete with no ended-turn wait at all.
+            if status == SessionStatus::Completed {
+                return Ok(Turn::Replied(events));
+            }
             return Err(ManagerLlmError::Provider(format!(
                 "the Manager session {session} ended ({status:?}) without replying"
             )));

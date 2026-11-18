@@ -2590,8 +2590,13 @@ These points the decisions above leave to the implementation:
   any other's, is not evaluated in a new spawn (§ The Manager's own waits).
   A session that parks on a question, a permission prompt or a login is
   kept with its wait, its hold is released, and the evaluation ends as a
-  deferral (`ManagerLlmError::Deferred`); one that ends without parking has
-  not decided. Otherwise the session is ended (`cancelled`) and its hold
+  deferral (`ManagerLlmError::Deferred`). A session that _completes_ has
+  ended its turn: a Manager session launched as a task is single-turn, and a
+  native launch (`--non-interactive`) exits right after its turn, before the
+  recorder's quiet-period turn end is emitted, so its completion may be the
+  only turn end it records (found by the full-loop end-to-end test,
+  2026-11-18, inbox7). One that ends otherwise without parking (failed,
+  cancelled) has not decided. Otherwise the session is ended (`cancelled`) and its hold
   released, also when the evaluation is cancelled at the claim lifetime,
   including while the session is still being spawned. It carries the task
   label `ah.manager.role = evaluation`. The scheduler evaluates a Manager

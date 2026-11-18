@@ -48,6 +48,10 @@ struct ScriptedLauncher {
     failing: Mutex<HashSet<usize>>,
     /// Launch numbers whose session never ends its turn.
     silent: Mutex<HashSet<usize>>,
+    /// Launch numbers whose session replies and then completes without
+    /// parking, as a single-turn native launch (`--non-interactive`) does:
+    /// it exits before the recorder's quiet-period turn end is emitted.
+    completing: Mutex<HashSet<usize>>,
 }
 
 impl ScriptedLauncher {
@@ -78,13 +82,22 @@ impl ManagerSessionHost for ScriptedLauncher {
         if self.silent.lock().unwrap().contains(&Self::number(session)) {
             return Ok(Vec::new());
         }
+        if self.completing.lock().unwrap().contains(&Self::number(session)) {
+            return Ok(vec![
+                SessionEvent::log(SessionLogLevel::Info, "Noted.".to_string(), None, 1),
+                SessionEvent::status(SessionStatus::Completed, 2),
+            ]);
+        }
         Ok(vec![
             SessionEvent::log(SessionLogLevel::Info, "Noted.".to_string(), None, 1),
             SessionEvent::session_awaiting_input("turn", 2),
         ])
     }
 
-    async fn status(&self, _session: &str) -> anyhow::Result<Option<SessionStatus>> {
+    async fn status(&self, session: &str) -> anyhow::Result<Option<SessionStatus>> {
+        if self.completing.lock().unwrap().contains(&Self::number(session)) {
+            return Ok(Some(SessionStatus::Completed));
+        }
         Ok(Some(SessionStatus::Running))
     }
 
@@ -219,6 +232,26 @@ async fn the_first_spawn_starts_feeds_and_forks_one_conversation() {
         ["s0", "s1", "s2"],
         "the fork is the caller's to end"
     );
+}
+
+/// A single-turn native launch exits before the recorder parks its turn
+/// end, so its session completes with no ended-turn wait. Its completion is
+/// its turn's end: a feed whose session completed, and that the proxy
+/// answered, feeds the baseline, and the spawn goes on to fork it. Seen in
+/// the full-loop end-to-end run, where the baseline's start failed with "ended
+/// (Completed) without replying" although the proxy had answered it.
+#[tokio::test]
+async fn a_feed_session_that_completes_without_parking_is_answered() {
+    let f = fixture();
+    f.launcher.completing.lock().unwrap().extend([0, 1, 2]);
+    let session = f.host.spawn(&spawn_of("role", 2, "event A")).await.expect("spawned");
+    let launches = f.launcher.launches();
+    assert_eq!(
+        launches.len(),
+        4,
+        "the start, two feeds and the fork: {launches:?}"
+    );
+    assert_eq!(launches[3].session, session);
 }
 
 /// The Manager session is S's start session: the start names no parent,
