@@ -304,6 +304,31 @@ describe('the starting point (the operator, 2026-11-18: "The starting point is a
     expect(imageGcReads).toBe(1);
   });
 
+  it('does not wait on its build and image reads: the timeline and the event show while they are unanswered', async () => {
+    renderPage(defaultTaskDetailsFixture(), services => {
+      const never = () => new Promise<never>(() => undefined);
+      services.api = new Proxy(services.api, {
+        get(target, property, receiver) {
+          if (
+            property === 'getStartingPointBranchMaintenanceStatus' ||
+            property === 'getStartingPointImageGcStatus'
+          )
+            return never;
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    expect(screen.getByTestId('activity-timeline-scroll-container')).toBeTruthy();
+    expect(screen.queryByTestId('loading')).toBeNull();
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).not.toContain(
+      'build oauth2-build',
+    );
+  });
+
   it('is absent, and nothing is read, for a session that did not start from one', async () => {
     const fixture = defaultTaskDetailsFixture();
     const {

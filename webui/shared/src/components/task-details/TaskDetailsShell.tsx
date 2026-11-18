@@ -257,14 +257,10 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     });
   const clamp = (w: number, other: number) =>
     Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
-  const otherWidth = (side: 'left' | 'right') =>
-    side === 'left'
-      ? props.layout.isFilesVisible
-        ? right()
-        : 0
-      : props.layout.isTaskListVisible
-        ? left()
-        : 0;
+  // The other sidebar's width as drawn (fitted to the shell), not as dragged:
+  // below the widths that fit both, the drawn one is narrower, and measuring
+  // against the dragged one would stop (and widen) a sidebar too early.
+  const otherWidth = (side: 'left' | 'right') => fitted()[side === 'left' ? 'right' : 'left'];
   const toggleFull = (side: 'left' | 'right') =>
     props.onExpandedChange?.(props.expanded === side ? null : side);
   // Where the pointer would have put the edge, unclamped, since the drag began:
@@ -273,9 +269,12 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   // Dragging a sidebar past the centre's minimum (by FULL_WIDTH_OVERSHOOT)
   // widens it to the full width, with the fast animation.
   const drag = (side: 'left' | 'right', dx: number) => {
-    setDragging(true);
+    // Once widened, the rest of the drag is ignored and leaves the widening's
+    // animation running (a drag turns transitions off).
     if (props.expanded) return;
-    raw = (raw ?? (side === 'left' ? left() : right())) + (side === 'left' ? dx : -dx);
+    setDragging(true);
+    // From the width as drawn, which a narrow shell fits below the dragged one.
+    raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
     if (raw > width() - otherWidth(side) - MIN_CENTER + FULL_WIDTH_OVERSHOOT) {
       raw = undefined;
       setDragging(false);
