@@ -69,6 +69,15 @@ pub fn has_opened_foreign_database() -> bool {
 
 /// Record a foreign open, or refuse it in a key-holding process.
 pub(crate) fn enter_foreign_open(path: &Path) -> Result<(), ForeignSqliteError> {
+    // A process that declared it must never parse a foreign file (the daemon,
+    // [`require_isolation`]) refuses before the open counts as
+    // one: such work belongs in its helper, and a caller that did not route it
+    // there is a defect this turns into an error.
+    if isolation_required() {
+        return Err(ForeignSqliteError::IsolatedProcess {
+            path: path.to_path_buf(),
+        });
+    }
     FOREIGN_DATABASE_OPENED.store(true, Ordering::SeqCst);
     if HISTORY_KEY_HOLDER.load(Ordering::SeqCst) {
         return Err(ForeignSqliteError::KeyHolderProcess {
@@ -76,4 +85,20 @@ pub(crate) fn enter_foreign_open(path: &Path) -> Result<(), ForeignSqliteError> 
         });
     }
     Ok(())
+}
+
+static ISOLATION_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+/// Declare that this process must never parse a foreign database itself (the
+/// daemon, which will hold the history key). From then on every foreign open
+/// refuses ([`crate::ForeignSqliteError::IsolatedProcess`]), and the
+/// `ah-foreign-helper` crate sends such work to a helper process or fails it.
+/// It never resets, like the other flags here.
+pub fn require_isolation() {
+    ISOLATION_REQUIRED.store(true, Ordering::SeqCst);
+}
+
+/// Whether this process declared [`require_isolation`].
+pub fn isolation_required() -> bool {
+    ISOLATION_REQUIRED.load(Ordering::SeqCst)
 }

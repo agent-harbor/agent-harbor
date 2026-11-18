@@ -9,7 +9,8 @@
  * priority. This can be just in front of the task name in the top bar."
  *
  * Three upward chevrons, the lit ones showing the level, with a glow in the
- * level's tone. A menu button (the WAI-ARIA menu button pattern,
+ * level's tone, stacked inside a button as tall as the bar's other icon
+ * buttons (28 px; operator, 2026-11-18: it was taller than the others). A menu button (the WAI-ARIA menu button pattern,
  * https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/): the button has
  * `aria-haspopup="menu"` and `aria-expanded`; the menu is a `menu` of
  * `menuitemradio` entries with the current level checked. ArrowUp/ArrowDown
@@ -38,6 +39,8 @@ export interface PriorityLightProps {
   onChange: (level: SessionPriority) => Promise<SessionPriority>;
   /** Disables the control, e.g. while a session is not known yet. */
   disabled?: boolean;
+  /** 24 px tall, as the breadcrumb's small icons (the copy-branch button); 28 px otherwise. */
+  compact?: boolean;
 }
 
 const TONE_CLASS: Record<PriorityLightTone, string> = {
@@ -52,7 +55,7 @@ function Chevron(props: { lit: boolean; class: string }): JSX.Element {
   return (
     <svg
       viewBox="0 0 12 8"
-      class="h-2 w-3"
+      class="-my-px h-[7px] w-3"
       classList={{ [props.class]: props.lit, 'text-muted/30': !props.lit }}
       fill="none"
       stroke="currentColor"
@@ -175,7 +178,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class="flex flex-col items-center gap-px rounded px-1.5 py-1 transition-colors hover:bg-surface-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+        class={`flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none flex-col items-center justify-center rounded-md transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"

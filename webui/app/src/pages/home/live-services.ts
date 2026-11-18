@@ -9,8 +9,11 @@
 
 import { createRoot, createSignal } from 'solid-js';
 
+import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
+import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
 import { createChangesSidebarSlot } from './changes-slot';
@@ -59,6 +62,8 @@ export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
+  // The same app menu the task page's top bar builds from the platform's capabilities.
+  const { capabilities, webSession } = usePlatform();
   const changes = createChangesSidebarSlot(
     path => navigate(path),
     input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
@@ -71,6 +76,11 @@ export function createLiveHomeServices(
     pollMs: HOME_POLL_MS,
     models,
     changesSidebar: changes.component,
+    // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
+    menuSections: () =>
+      getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
+    // The workspace switcher, wired as the app's navbar wires it.
+    workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

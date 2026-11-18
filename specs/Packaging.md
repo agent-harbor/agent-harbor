@@ -26,7 +26,8 @@ Namespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-1
 on public release channels. They apply to every channel in
 [Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's
 decision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them
-by ID.
+by ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release
+metadata for user fleets.
 
 ### Source
 
@@ -105,6 +106,24 @@ change. _Observed by:_ `ELECTRON_RUN_AS_NODE=1` with the installed app's executa
 printing a Node.js version of 22.14 or newer and `process.features.require_module`
 true; the automatic choice selecting the app on a Mac with no `node` on `PATH`; and
 `ah review` and an `ah exec` workflow completing there.
+
+### PKG-AREQ6: Every release publishes the metadata a fleet needs to roll it out `[status:proposed]`
+
+Operator, 2026-11-18 (relayed by agent-upgrades), on users' fleets with
+automatic updates ([Live-Upgrades.md LU-AREQ17](Live-Upgrades.md#lu-areq17-a-users-fleet-with-automatic-updates-can-roll-out-in-rings)):
+"Our release publishing channels need to provide any necessary metadata that
+might be relevant for this."
+
+Every release publishes, beside its artifacts, a machine-readable record of
+what a fleet needs to decide whether and how to take it: its API revision
+and compatibility window, its breaking changes, its urgency and its soak
+hints. A user's hub reads it without credentials, and can verify that it
+comes from the release. The record's format and location are in
+[§ Release Metadata](#release-metadata), ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+_Why:_ a fleet that updates automatically acts on a release before any
+person reads its notes, so what the notes say about compatibility must be
+data it can read. _Observed by:_ the channel probe reading the record of the
+latest release, and the release gate failing a release without one.
 
 ## Public Release Channels
 
@@ -347,6 +366,75 @@ whether that has happened.
 - **Install script.** Fixed in the repository, not yet live (it goes live with
   v0.6.18): an Intel Mac gets one message and a non-zero exit before any
   download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
+
+## Release Metadata
+
+Serves PKG-AREQ6. ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+
+**Where.** Each release publishes `release.json` on the direct-downloads
+channel (3), at `https://downloads.agent-harbor.com/releases/v<ver>/release.json`,
+with a detached signature `release.json.sig`, and the same files as assets of
+the GitHub release. `https://downloads.agent-harbor.com/releases/index.json`
+lists every release with its `release.json` URL, newest first, and is
+rewritten by each release. The package-manager channels (4 to 8, 10) cannot
+carry the record, so a hub reads it from channel 3 whatever channel its hosts
+install from, and then checks that the version is available on each host's
+own channel before that host's ring is promoted (PKG-AREQ1 makes it so).
+
+**Signature.** The record is signed with the release signing key whose
+public half ships in every build, so a hub verifies a record with the key of
+the build it runs; a record that fails verification is ignored and reported.
+
+**Contents** (`schema: 1`; readers ignore fields they do not know, and a
+field is never removed or changes meaning within a schema):
+
+```json
+{
+  "schema": 1,
+  "version": "0.7.0",
+  "publishedAt": "2026-12-01T10:00:00Z",
+  "prerelease": false,
+  "api": {
+    "revision": 31,
+    "window": { "minReleaseRevision": 24, "releasedRevisions": [24, 26, 29, 31] },
+    "nextMinorFloor": { "minReleaseRevision": 29, "takesEffectIn": "0.8.0" }
+  },
+  "breaking": [
+    {
+      "id": "proxy-usage-v1-removed",
+      "components": ["llm-proxy", "hub"],
+      "audience": "self-hosted",
+      "summary": "…",
+      "notes": "https://…/v0.7.0#proxy-usage-v1-removed"
+    }
+  ],
+  "urgency": "normal",
+  "rollout": { "canarySoakHours": 24, "hubSoakHours": 6, "hubFirst": false },
+  "notes": "https://github.com/agent-harbor/agent-harbor-public/releases/tag/v0.7.0"
+}
+```
+
+- `api` is HCC-AREQ1's window as the release's own build declares it
+  ([REST-Service/API.md](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions)),
+  and `nextMinorFloor` the floor change HCC-AREQ6 announces. A user's hub
+  compares them with every build its fleet runs before it starts a rollout.
+- `breaking` holds the release's `breaking` and `deprecation` entries
+  (Versioning-Strategy.md § Release Manager), each with a link into the
+  notes.
+- `urgency` is `normal`, `security` or `critical`. A `security` or
+  `critical` release's `rollout` may shorten the soaks (to 1 hour, as an
+  urgent pin, Live-Upgrades.md § Order of the stages); a user fleet's
+  administrator may lengthen them.
+- `rollout.hubFirst` is true only for a release whose clients need its hub
+  (it should never be, HCC-AREQ3; the field exists so that a release that
+  breaks the rule says so instead of breaking fleets).
+
+The release manager generates the record from the same entries as the notes;
+the release gate (`public-channels-gate`) fails a release whose record is
+missing, unsigned, or disagrees with the `apiRevision` of the release's
+build. A published record's fields never change. A breaking change found
+after publication is appended to `breaking`, the record gains `"revisedAt"`
+and is signed again; nothing is removed from it.
 
 ## Related Hot-Upgrade Specs
 

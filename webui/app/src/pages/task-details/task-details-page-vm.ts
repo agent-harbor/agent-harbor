@@ -86,6 +86,7 @@ import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
+import type { Milestone } from '../../viewmodel/milestone-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
@@ -111,11 +112,8 @@ import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
 } from '../../viewmodel/task-details-session-resolution-vm';
-import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
 import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
 import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
-import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
-import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -377,6 +375,10 @@ export interface TaskDetailsPageOptions {
   viewer?: TaskDetailsViewerState;
   taskListVisible?: boolean;
   filesVisible?: boolean;
+  /** The sidebar shown at the full width when the page opens (a story's wide Files view). */
+  expanded?: 'left' | 'right' | null;
+  /** Whether the Files view's file list opens pinned beside the diff. */
+  filesListPinned?: boolean;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -410,8 +412,13 @@ export function createTaskDetailsPageVM(
   } as Record<string, string | undefined>;
   const navigate = services.router.navigate;
   const { capabilities } = services.platform;
-  // Every navigation destination, for the hamburger menu (TDP-AREQ8).
-  const menuSections = createMemo(() => getAppMenuSections(capabilities()));
+  // Every navigation destination, for the hamburger menu (TDP-AREQ8), and Sign out when the
+  // browser is signed in to a hub (WSIGN-AREQ3), as the app's Navbar builds it.
+  const menuSections = createMemo(() =>
+    getAppMenuSections(capabilities(), {
+      signedInToHub: services.platform.signedInToHub?.() ?? false,
+    }),
+  );
 
   // Session-Sharing WS9: the Share control's scope policy is server-driven,
   // sourced from the platform capabilities `sharing` object (mirroring the
@@ -442,11 +449,19 @@ export function createTaskDetailsPageVM(
     const value = typeof next === 'function' ? next(isFilesVisible()) : next;
     sidebars.update(key, { filesVisible: value });
   };
+  // The sidebar widened to the full width (the shell's resizable mode, as on the
+  // home page): the Files view's diff then reflows to the page's width.
+  const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
+    options.expanded ?? null,
+  );
+  const toggleFilesFullWidth = () => {
+    if (expandedSidebar() !== 'right') setFilesVisible(true);
+    setExpandedSidebar(side => (side === 'right' ? null : 'right'));
+  };
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
-  const [exportingFormat, setExportingFormat] =
-    createSignal<ConversationExportDownloadFormat | null>(null);
+  const [exportingFormat, setExportingFormat] = createSignal<PageExportFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
@@ -861,7 +876,7 @@ export function createTaskDetailsPageVM(
   // timeline uses (`subscribeToSession`), filtering for terminal-source
   // `link_spans` events — the panel does no path detection of its own. The
   // subscription lives at the route (not inside TerminalPanel) so spans keep
-  // arriving while the user is on the Activity view and are ready when they
+  // arriving while the user is on the Rich Text view and are ready when they
   // switch to Terminal.
   const [terminalLinkSpans, setTerminalLinkSpans] = createSignal<LinkSpan[]>([]);
   createEffect(() => {
@@ -1080,6 +1095,39 @@ export function createTaskDetailsPageVM(
 
   const milestoneProgress = createMemo(() => new MilestoneProgressVM(milestoneData.latest ?? null));
 
+  /**
+   * The breadcrumb's progress button ("2/5", the April design): the primary
+   * milestone file's completed and total milestones; null without a plan.
+   */
+  const breadcrumbProgress = createMemo(() => {
+    const file = milestoneProgress().files[0];
+    if (!file || file.summary.totalMilestones <= 0) return null;
+    return {
+      completed: file.summary.completedMilestones,
+      total: file.summary.totalMilestones,
+      percent: file.summary.progressPercent,
+      current: milestoneProgress().currentMilestoneLabel,
+    };
+  });
+
+  /** The plan as the progress viewer draws it (the API sends deliverable counts only). */
+  const progressMilestones = createMemo((): Milestone[] => {
+    const file = milestoneProgress().files[0];
+    if (!file) return [];
+    return file.milestones.map(milestone => ({
+      id: milestone.id,
+      title: milestone.title,
+      status: (['planned', 'in_progress', 'completed', 'blocked'].includes(milestone.status)
+        ? milestone.status
+        : 'planned') as Milestone['status'],
+      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => ({
+        text: `Deliverable ${index + 1} of ${milestone.deliverables.total}`,
+        done: index < milestone.deliverables.done,
+      })),
+    }));
+  });
+  const [showTaskProgress, setShowTaskProgress] = createSignal(false);
+
   // Fetch pending feedback from the REST API
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
     taskScopedId,
@@ -1125,6 +1173,18 @@ export function createTaskDetailsPageVM(
     const moment = typeof at === 'string' ? Number(at) : NaN;
     return Number.isFinite(moment) && moment > 0 ? moment : undefined;
   };
+
+  /**
+   * The strip's current-position marker: the moment the files show (a seek),
+   * else the `?at=` moment the activity timeline focuses.
+   */
+  const stripViewingMs = createMemo((): number | undefined => {
+    const seek = timelineSeek();
+    const moment = seek
+      ? sessionTimelineData.latest?.moments.find(candidate => candidate.id === seek.momentId)
+      : undefined;
+    return moment ? momentMs(moment) : timelineFocusMoment();
+  });
   const urlHistoryQuery = () => {
     const q = searchParams['q'];
     return typeof q === 'string' ? q : '';
@@ -1449,36 +1509,24 @@ export function createTaskDetailsPageVM(
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
-  const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
+  /** The session's branch, for the breadcrumb's copy button (the April design). */
+  const branchName = createMemo(() => task()?.vcs?.branch ?? null);
+  const [branchCopied, setBranchCopied] = createSignal(false);
+  const copyBranchName = async () => {
+    const branch = branchName();
+    if (!branch || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(branch);
+      setBranchCopied(true);
+      setTimeout(() => setBranchCopied(false), 1500);
+    } catch {
+      // The clipboard refused (no permission): nothing to undo.
+    }
+  };
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
     buildTaskDetailsContextReconstructionHint(task()),
-  );
-  const [branchMaintenanceStatusData] = createResource(browserTaskId, async id => {
-    if (!id) return null;
-    try {
-      return await services.api.getStartingPointBranchMaintenanceStatus();
-    } catch {
-      return null;
-    }
-  });
-  const startingPointMaintenanceStatus = createMemo(() =>
-    buildTaskDetailsStartingPointMaintenanceStatus({
-      session: task(),
-      status: branchMaintenanceStatusData(),
-    }),
-  );
-  const [startingPointImageGcStatusData] = createResource(browserTaskId, async id => {
-    if (!id) return null;
-    try {
-      return await services.api.getStartingPointImageGcStatus();
-    } catch {
-      return null;
-    }
-  });
-  const startingPointImageGcStatus = createMemo(() =>
-    buildTaskDetailsStartingPointImageGcStatus(startingPointImageGcStatusData()),
   );
 
   // Fetch semantic index status when workspace path is available
@@ -1902,7 +1950,7 @@ export function createTaskDetailsPageVM(
 
   /**
    * TDP-AREQ7: follows a link of the strip's popup. A recorded moment seeks (read-only);
-   * a session opens that session; a commit, summary or question shows the Activity view,
+   * a session opens that session; a commit, summary or question shows the Rich Text view,
    * scrolled to the item when the feed carries an anchor for it.
    */
   const followActivityLink = (link: ActivityLink, event: ActivityEvent) => {
@@ -2001,6 +2049,32 @@ export function createTaskDetailsPageVM(
     link.click();
     document.body.removeChild(link);
     window.setTimeout(() => URL.revokeObjectURL(url), 100);
+  };
+
+  /**
+   * The Terminal view's download: the terminal's text as plain text, built in
+   * the browser from the recording replayed to now (`getTerminalAt`, whose grid
+   * is the scrollback then the screen). There is no server-side text export.
+   */
+  const handleTerminalTextExport = async () => {
+    const sessionId = focusedSessionId();
+    if (!sessionId || exportingFormat() != null) return;
+    setExportingFormat('txt');
+    setExportError(null);
+    try {
+      const moment = await services.api.getTerminalAt(sessionId, Date.now());
+      const lines = moment.grid ?? [];
+      if (lines.length === 0) throw new Error('The terminal recorded no text');
+      const text = terminalTranscriptText(lines);
+      triggerConversationDownload(
+        new Blob([text], { type: 'text/plain; charset=utf-8' }),
+        `session-${sessionId.replace(/[^A-Za-z0-9._-]+/g, '_')}-terminal.txt`,
+      );
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Export failed');
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   const handleConversationExport = async (format: ConversationExportDownloadFormat) => {
@@ -2337,6 +2411,8 @@ export function createTaskDetailsPageVM(
   return {
     answerQuestion,
     menuSections,
+    /** The breadcrumb's workspace switcher (its list and template picker). */
+    workspaceSwitcher: services.workspaceSwitcher,
     api: services.api,
     events: services.events,
     activeChatSession,
@@ -2419,6 +2495,11 @@ export function createTaskDetailsPageVM(
     sessionOptions,
     sessionTimelineData,
     setFilesVisible,
+    /** The sidebar at the full width, if one is; the right one is the Files view. */
+    expandedSidebar,
+    setExpandedSidebar,
+    toggleFilesFullWidth,
+    filesListPinned: options.filesListPinned ?? false,
     setFootprintOverride,
     setHistoryReadGeneration,
     setHistoryStepUp,
@@ -2442,9 +2523,6 @@ export function createTaskDetailsPageVM(
     sidebarChatHistoryItems,
     sidebarListStale,
     sidebarSearchQuery,
-    startingPointImageGcStatus,
-    startingPointMaintenanceStatus,
-    startingPointSummary,
     statusChips,
     contextBreakdown,
     statusFilter,
@@ -2475,7 +2553,26 @@ export function createTaskDetailsPageVM(
     upgradeState,
     workspaceName,
     workspacePath,
+    branchName,
+    branchCopied,
+    copyBranchName,
+    breadcrumbProgress,
+    progressMilestones,
+    showTaskProgress,
+    setShowTaskProgress,
+    handleTerminalTextExport,
+    stripViewingMs,
   };
+}
+
+/** What the page downloads: a conversation export, or the terminal's text. */
+export type PageExportFormat = ConversationExportDownloadFormat | 'txt';
+
+/** The terminal's lines as a text file: trailing blanks trimmed, one newline at the end. */
+export function terminalTranscriptText(lines: readonly string[]): string {
+  const trimmed = lines.map(line => line.replace(/\s+$/, ''));
+  while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop();
+  return `${trimmed.join('\n')}\n`;
 }
 
 export type TaskDetailsPageVM = ReturnType<typeof createTaskDetailsPageVM>;

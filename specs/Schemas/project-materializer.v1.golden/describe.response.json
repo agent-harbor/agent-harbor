@@ -26,6 +26,7 @@
         }
       },
       "additionalProperties": false
-    }
+    },
+    "schema_version": 2
   }
 }

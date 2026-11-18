@@ -208,3 +208,145 @@ export function ageInStage(since: string | null | undefined, now: number): strin
 export function stageLabel(stage: AreqStage): string {
   return stage.replace(/_/g, ' ');
 }
+
+// ---------------------------------------------------------------------------
+// AREQ card text
+// ---------------------------------------------------------------------------
+
+/** A Markdown block that keeps its own line breaks (list item, quote, fence, table). */
+const KEEPS_BREAK = /^\s*([-*+]\s|\d+[.)]\s|>|```|\||#)/;
+
+/**
+ * The AREQ body as paragraphs with the spec file's hard line breaks undone: the
+ * lines of one paragraph join with a space, so the card soft-wraps to its own
+ * width. Blank lines separate paragraphs; list items, quotes, tables and code
+ * fences keep their breaks (a fenced block is passed through verbatim).
+ */
+export function reflowParagraphs(text: string): string[] {
+  const paragraphs: string[] = [];
+  let current: string[] = [];
+  let inFence = false;
+  const flush = () => {
+    if (current.length > 0) paragraphs.push(current.join(inFence ? '\n' : ' '));
+    current = [];
+  };
+  for (const raw of text.replace(/\r\n?/g, '\n').split('\n')) {
+    const line = raw.trimEnd();
+    if (line.trimStart().startsWith('```')) {
+      if (!inFence) {
+        flush();
+        inFence = true;
+        current.push(line);
+      } else {
+        current.push(line);
+        paragraphs.push(current.join('\n'));
+        current = [];
+        inFence = false;
+      }
+      continue;
+    }
+    if (inFence) {
+      current.push(raw);
+      continue;
+    }
+    if (line.trim() === '') {
+      flush();
+      continue;
+    }
+    if (KEEPS_BREAK.test(line)) {
+      // A list item starts its own block; its wrapped continuation lines join it.
+      flush();
+      current.push(line.trim());
+      continue;
+    }
+    current.push(line.trim());
+  }
+  flush();
+  return paragraphs;
+}
+
+/** The whole AREQ body on one soft-wrapped run, for the clamped excerpt and the editor. */
+export function reflowText(text: string): string {
+  return reflowParagraphs(text).join('\n\n');
+}
+
+/** Words in an AREQ body (the card shows a word count when it is clamped). */
+export function wordCount(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+// ---------------------------------------------------------------------------
+// Range comments sent to the Manager
+// ---------------------------------------------------------------------------
+
+export type CommentTarget =
+  | { kind: 'areq'; key: string; title: string; field: 'title' | 'text' }
+  | { kind: 'diff'; path: string; lines?: { from: number; to: number }; branch?: string };
+
+/**
+ * The operator turn a range comment becomes (POST …/conversations/{id}/turns):
+ * what was selected, quoted, then the comment. The AREQ key or the file and
+ * lines name the range, so the Manager can find it without the screen.
+ */
+export function managerCommentText(input: {
+  target: CommentTarget;
+  quote: string;
+  comment: string;
+}): string {
+  const t = input.target;
+  const where =
+    t.kind === 'areq'
+      ? `AREQ ${t.key} ("${t.title}"), ${t.field === 'title' ? 'its title' : 'its text'}`
+      : `${t.path}${
+          t.lines
+            ? t.lines.from === t.lines.to
+              ? `, line ${t.lines.from}`
+              : `, lines ${t.lines.from}–${t.lines.to}`
+            : ''
+        }${t.branch ? ` on branch ${t.branch}` : ''}`;
+  const quoted = input.quote
+    .trim()
+    .split('\n')
+    .map(l => `> ${l}`)
+    .join('\n');
+  return `Comment on ${where}:\n\n${quoted}\n\n${input.comment.trim()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Files for the task page's diff components
+// ---------------------------------------------------------------------------
+
+/** Lines added and removed by a unified diff. */
+export function patchLineCounts(patch: string | undefined): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of (patch ?? '').split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) removed += 1;
+  }
+  return { added, removed };
+}
+
+/** A review-record file as the task page's `ModifiedFile` (FileDiff, ModifiedFiles). */
+export function toModifiedFile(file: FileChange): {
+  id: string;
+  path: string;
+  status: string;
+  linesAdded: number;
+  linesRemoved: number;
+} {
+  const counts = patchLineCounts(file.patch);
+  return {
+    id: file.path,
+    path: file.path,
+    status: file.status,
+    linesAdded: counts.added,
+    linesRemoved: counts.removed,
+  };
+}
+
+/** The same path listed twice in one group (spec and wide blast radius) shows once. */
+export function uniqueFiles(files: readonly FileChange[]): FileChange[] {
+  const seen = new Set<string>();
+  return files.filter(f => (seen.has(f.path) ? false : (seen.add(f.path), true)));
+}
