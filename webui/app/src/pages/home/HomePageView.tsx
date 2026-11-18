@@ -84,7 +84,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
     ...(props.vm.conversationId() ? { conversationId: props.vm.conversationId()! } : {}),
   });
   return (
-    <div
+    <aside
       class="flex h-full min-h-0 flex-col overflow-hidden"
       aria-label="Changes"
       data-testid="home-changes-sidebar"
@@ -103,7 +103,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
       >
         {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
       </Show>
-    </div>
+    </aside>
   );
 }
 
@@ -143,6 +143,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
       <TaskDetailsShell
         layout={vm.layout()}
         testId="home-page"
+        taskListAlwaysVisible
         taskList={
           <HomeTree
             tree={vm.tree()}

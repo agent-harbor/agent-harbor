@@ -62,6 +62,7 @@ export function createHomePageVM(
   const [initiatives, setInitiatives] = createSignal<Initiative[]>();
   const [sessions, setSessions] = createSignal<TreeSession[]>();
   const [detail, setDetail] = createSignal<Conversation>();
+  const [treeSettled, setTreeSettled] = createSignal(false);
   /**
    * Turns sent and not yet listed by the server, with the server's `seq` once
    * it answered. A pending turn's own `seq` is negative, so it never collides.
@@ -107,6 +108,9 @@ export function createHomePageVM(
       api.listInitiatives(),
       api.listSessions(),
     ]);
+    // The first reads have answered, one way or the other: the tree stops
+    // showing them as loading even when one failed (the error says so).
+    setTreeSettled(true);
     if (seq !== treeSeq) return;
     if (c.status === 'fulfilled') setConversations(c.value);
     if (i.status === 'fulfilled') setInitiatives(i.value);
@@ -288,7 +292,8 @@ export function createHomePageVM(
 
   return {
     tree: () => view.tree,
-    loaded: () => conversations() !== undefined,
+    /** The tree's first reads have all answered (successfully or not). */
+    loaded: treeSettled,
     error: () => actionError() ?? conversationError() ?? treeError(),
     notice,
     mocked: services.mocked,

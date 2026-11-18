@@ -218,6 +218,24 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(screen.getByTestId('home-tree').textContent).toContain('No conversations yet.');
   });
 
+  it('stops showing the tree loading when the conversation list fails', async () => {
+    setup({ api: { listConversations: () => Promise.reject(new Error('GET …: 500')) } });
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+
+  it('keeps the tree visible at every width, unlike the task page list', async () => {
+    setup();
+    const panel = await screen.findByTestId('task-details-task-list-panel');
+    expect(panel.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
+  it('marks the changes column as a landmark', async () => {
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
+  });
+
   it('says which data is a fixture', async () => {
     setup({ mocked: ['conversations'] });
     expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');

@@ -75,7 +75,7 @@ const FINISHED = new Set([
   'cancelled',
   'finished',
   'stopped',
-  'released',
+  'reclaimed',
 ]);
 
 export const isFinished = (status: string) => FINISHED.has(status);
@@ -230,12 +230,14 @@ const TASK_LIST_STATUS: Record<string, TaskListItemProps['status']> = {
   pausing: 'paused',
   resuming: 'running',
   stopping: 'stopping',
-  stopped: 'cancelled',
+  // Dormant and resumable, so shown as paused rather than cancelled.
+  stopped: 'paused',
+  interrupted: 'paused',
+  paused_by_budget: 'paused',
   cancelled: 'cancelled',
-  interrupted: 'cancelled',
   completed: 'completed',
   finished: 'completed',
-  released: 'completed',
+  reclaimed: 'completed',
   failed: 'failed',
 };
 
