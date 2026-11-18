@@ -1559,6 +1559,28 @@ const STUCK_FIXTURES: &[StuckFixture] = &[
     },
 ];
 
+/// The note macOS records in a bundle when it diagnosed without
+/// `task_for_pid`, or `None` on a platform that has no such mode.
+///
+/// CAREFUL: this is a function with two `cfg` bodies rather than a direct
+/// reference to `ah_hang_diag::macos::MACOS_DEGRADED_NOTE`, because that
+/// module is `#[cfg(target_os = "macos")]` and this file is not. The direct
+/// reference compiled on the macOS host that wrote it, passed the pre-push
+/// hook (which lints only the host platform), and failed `lint` on Linux
+/// with E0433 two draws later -- "could not find `macos` in `ah_hang_diag`"
+/// (run 44281472237, job 134726740909). Keep every reference to that module
+/// inside a `cfg`-gated item, so the file compiles everywhere by
+/// construction rather than by review.
+#[cfg(target_os = "macos")]
+fn macos_degraded_note() -> Option<&'static str> {
+    Some(ah_hang_diag::macos::MACOS_DEGRADED_NOTE)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_degraded_note() -> Option<&'static str> {
+    None
+}
+
 /// The confidence a category carries when the level that would have
 /// confirmed it could not run: L0's own reading, unraised. See the gate in
 /// `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process`.
@@ -1707,10 +1729,8 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // `hang_stdin_block` where 0.9 is documented, with no stacks and
         // "sample(1) did not finish within 2.999999417s" in the reasons.
         let blind_without_stacks = needs_stacks
-            || bundle
-                .degradation_reasons
-                .iter()
-                .any(|reason| reason == ah_hang_diag::macos::MACOS_DEGRADED_NOTE);
+            || macos_degraded_note()
+                .is_some_and(|note| bundle.degradation_reasons.iter().any(|reason| reason == note));
         let blind = !l2_delivered && blind_without_stacks;
         let min_confidence = if blind {
             log.line(format!(
