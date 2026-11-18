@@ -28,6 +28,12 @@ export interface TaskDetailsShellProps {
    */
   taskListAlwaysVisible?: boolean;
   /**
+   * Show the files sidebar at every width. By default it shows from the `xl`
+   * breakpoint up (in the resizable mode, at any width while it is widened to
+   * the full width), so that a phone keeps the centre column.
+   */
+  filesAlwaysVisible?: boolean;
+  /**
    * Resizable sidebars (the operator's design, 2026-11-18): drag handles
    * between the columns, and either sidebar can be widened to the full
    * width, with a fast animation; each sidebar is a CSS container, so its
@@ -112,6 +118,8 @@ function ResizeHandle(props: {
   onDrag: (dx: number) => void;
   onDragEnd: () => void;
   onToggleFull: () => void;
+  /** Extra classes (the breakpoint that hides the handle with its sidebar). */
+  class?: string | undefined;
 }): JSX.Element {
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
@@ -179,7 +187,7 @@ function ResizeHandle(props: {
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
       title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class="group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none"
+      class={`group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}
@@ -237,6 +245,11 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     };
   };
   const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
+  // As the fixed shell: on a narrow window the task list (below lg) and the files
+  // sidebar (below xl) give way to the centre, unless the page keeps them at
+  // every width or the sidebar is widened to the full width.
+  const leftNarrowHidden = () => !props.taskListAlwaysVisible && props.expanded !== 'left';
+  const rightNarrowHidden = () => !props.filesAlwaysVisible && props.expanded !== 'right';
   return (
     <div
       ref={root}
@@ -246,7 +259,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class="@container flex flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay"
+          class={`@container ${leftNarrowHidden() ? 'hidden lg:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -261,6 +274,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('left', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('left')}
+            class={leftNarrowHidden() ? 'hidden lg:block' : undefined}
           />
         </Show>
       </Show>
@@ -283,10 +297,11 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('right', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('right')}
+            class={rightNarrowHidden() ? 'hidden xl:block' : undefined}
           />
         </Show>
         <aside
-          class="@container flex min-w-0 flex-none flex-col overflow-hidden bg-surface-page"
+          class={`@container ${rightNarrowHidden() ? 'hidden xl:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
         >
@@ -327,7 +342,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
 
       <Show when={props.layout.isFilesVisible}>
         <aside
-          class="hidden min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page xl:flex"
+          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page`}
           data-testid="task-details-files-panel"
         >
           {props.files}

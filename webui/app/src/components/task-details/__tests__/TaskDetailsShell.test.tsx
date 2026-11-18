@@ -86,12 +86,17 @@ describe('TaskDetailsShell', () => {
   });
 
   describe('resizable', () => {
-    function renderResizable(initial: 'left' | 'right' | null = null) {
+    function renderResizable(
+      initial: 'left' | 'right' | null = null,
+      always: { taskList?: boolean; files?: boolean } = {},
+    ) {
       const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(initial);
       const onExpandedChange = vi.fn((side: 'left' | 'right' | null) => setExpanded(side));
       render(() => (
         <TaskDetailsShell
           resizable
+          taskListAlwaysVisible={always.taskList === true}
+          filesAlwaysVisible={always.files === true}
           layout={new TaskDetailsLayoutVM()}
           expanded={expanded()}
           onExpandedChange={onExpandedChange}
@@ -144,6 +149,37 @@ describe('TaskDetailsShell', () => {
       expect(expanded()).toBe('left');
       fireEvent.keyDown(document.body, { key: 'Escape' });
       expect(onExpandedChange).toHaveBeenLastCalledWith(null);
+    });
+
+    it('gives a narrow window to the centre as the fixed shell does: the list from lg, the files from xl', () => {
+      const { onExpandedChange } = renderResizable();
+      const list = screen.getByTestId('task-details-task-list-panel');
+      const files = screen.getByTestId('task-details-files-panel');
+      expect(list.className).toContain('hidden lg:flex');
+      expect(files.className).toContain('hidden xl:flex');
+      expect(screen.getByTestId('task-details-left-resize-handle').className).toContain(
+        'hidden lg:block',
+      );
+      expect(screen.getByTestId('task-details-right-resize-handle').className).toContain(
+        'hidden xl:block',
+      );
+      // Widened to the full width (the Files full-width icon), the files show at any width.
+      fireEvent.keyDown(screen.getByTestId('task-details-right-resize-handle'), { key: 'Enter' });
+      expect(onExpandedChange).toHaveBeenLastCalledWith('right');
+      expect(files.classList.contains('hidden')).toBe(false);
+      expect(files.style.width).toBe('100%');
+    });
+
+    it('keeps a sidebar the page shows at every width (the home tree and changes)', () => {
+      renderResizable(null, { taskList: true, files: true });
+      for (const id of [
+        'task-details-task-list-panel',
+        'task-details-files-panel',
+        'task-details-left-resize-handle',
+        'task-details-right-resize-handle',
+      ]) {
+        expect(screen.getByTestId(id).classList.contains('hidden')).toBe(false);
+      }
     });
 
     it('ends a drag when the pointer is cancelled', () => {

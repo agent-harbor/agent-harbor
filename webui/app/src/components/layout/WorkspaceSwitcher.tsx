@@ -104,6 +104,8 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         aria-expanded={isOpen()}
         aria-haspopup="listbox"
         title={`Workspace: ${props.currentWorkspace.name}`}
+        // The compact crumb hides the name on a phone: the label keeps it named.
+        aria-label={`Workspace: ${props.currentWorkspace.name}`}
         data-testid="workspace-switcher-trigger"
       >
         {/* Workspace initials avatar */}

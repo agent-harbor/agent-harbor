@@ -112,11 +112,8 @@ import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
 } from '../../viewmodel/task-details-session-resolution-vm';
-import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
 import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
 import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
-import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
-import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -1526,36 +1523,10 @@ export function createTaskDetailsPageVM(
       // The clipboard refused (no permission): nothing to undo.
     }
   };
-  const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
     buildTaskDetailsContextReconstructionHint(task()),
-  );
-  const [branchMaintenanceStatusData] = createResource(browserTaskId, async id => {
-    if (!id) return null;
-    try {
-      return await services.api.getStartingPointBranchMaintenanceStatus();
-    } catch {
-      return null;
-    }
-  });
-  const startingPointMaintenanceStatus = createMemo(() =>
-    buildTaskDetailsStartingPointMaintenanceStatus({
-      session: task(),
-      status: branchMaintenanceStatusData(),
-    }),
-  );
-  const [startingPointImageGcStatusData] = createResource(browserTaskId, async id => {
-    if (!id) return null;
-    try {
-      return await services.api.getStartingPointImageGcStatus();
-    } catch {
-      return null;
-    }
-  });
-  const startingPointImageGcStatus = createMemo(() =>
-    buildTaskDetailsStartingPointImageGcStatus(startingPointImageGcStatusData()),
   );
 
   // Fetch semantic index status when workspace path is available
@@ -2552,9 +2523,6 @@ export function createTaskDetailsPageVM(
     sidebarChatHistoryItems,
     sidebarListStale,
     sidebarSearchQuery,
-    startingPointImageGcStatus,
-    startingPointMaintenanceStatus,
-    startingPointSummary,
     statusChips,
     contextBreakdown,
     statusFilter,

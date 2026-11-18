@@ -259,6 +259,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         layout={vm.layout()}
         testId="home-page"
         taskListAlwaysVisible
+        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}

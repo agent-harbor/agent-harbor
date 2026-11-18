@@ -126,6 +126,8 @@ describe('the task details top bar', () => {
     expect(within(controls).queryByTestId('open-ide-button')).toBeNull();
     expect(within(controls).queryByTestId('priority-light')).toBeNull();
     const actions = await within(header).findByTestId('breadcrumb-actions');
+    // Outside the crumbs' nav, which clips sideways: their menus are never cut off.
+    expect(within(header).getByTestId('session-breadcrumbs').contains(actions)).toBe(false);
     await waitFor(() => expect(within(actions).getByTestId('share-button')).toBeTruthy());
     const ide = within(actions).getByTestId('open-ide-button');
     expect(ide.getAttribute('aria-label')).toMatch(/^Open in IDE/);
@@ -180,7 +182,7 @@ describe('the task details status bar', () => {
     const header = screen.getByTestId('task-details-header');
     await within(status).findByTestId('inbox-item-strip');
     // The agent is the chat's avatars, the priority the breadcrumb's light, the
-    // starting point the chat timeline's, the editor the IDE icon's caret.
+    // editor the IDE icon's caret; the starting point is not shown at all.
     for (const id of [
       'task-details-agent-badge',
       'priority-control',

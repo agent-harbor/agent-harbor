@@ -80,38 +80,17 @@ describe('Task details live wiring', () => {
 
     expect(source, `log: ${logPath}`).toContain('import { useModifiedFiles }');
     expect(source, `log: ${logPath}`).toContain('buildStandaloneSessionDagFromSessionList');
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-summary-vm',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-maintenance-vm',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../viewmodel/task-details-starting-point-image-gc-vm',
-    );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      'services.api.getStartingPointBranchMaintenanceStatus()',
-    );
-    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
-    expect(source, `log: ${logPath}`).toContain('catch {\n      return null;\n    }');
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointMaintenanceStatus = createMemo(() =>',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      'const startingPointImageGcStatus = createMemo(() =>',
-    );
-    expect(source, `log: ${logPath}`).toContain('session: task(),');
-    // The starting-point chips left the status bar (operator, 2026-11-18: the
-    // chat timeline has that technical information); the page draws none.
+    // The starting-point chips left the status bar (operator, 2026-11-18:
+    // "technical information that's not that relevant"); the page draws none
+    // and no longer fetches the branch-maintenance and image-GC statuses.
     expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary');
     expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus');
     expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus');
+    expect(source, `log: ${logPath}`).not.toContain('getStartingPointBranchMaintenanceStatus');
+    expect(source, `log: ${logPath}`).not.toContain('getStartingPointImageGcStatus');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
     expect(source, `log: ${logPath}`).toContain(
