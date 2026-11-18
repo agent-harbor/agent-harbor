@@ -9916,6 +9916,18 @@ export interface ConnectorProposalDecision {
   person?: string;
   at: string;
   note?: string;
+  /**
+   * Which proof of the local owner decided: `approver_token`, `gui_token` or
+   * `webui_session`. Absent for a signed-in principal and for decisions
+   * recorded before it existed.
+   */
+  credential?: string;
+}
+
+/** The body of `POST /api/v1/proposals/{id}/approve` and `…/reject`. */
+export interface ConnectorProposalDecideRequest {
+  /** The approver's note; required (non-blank) to reject. */
+  note?: string;
 }
 
 /** An over-envelope approval attempt that was escalated. */
