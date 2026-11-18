@@ -161,6 +161,12 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     );
   });
 
+  it('links the live fork serving the current turn (TDP-AREQ17)', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    const link = await screen.findByTestId('home-live-fork');
+    expect(link.getAttribute('href')).toBe('/tasks/fork-b7');
+  });
+
   it('marks the open conversation selected in the tree', async () => {
     setup({ conversationId: 'conv-areq-ledger' });
     const tree = await screen.findByTestId('home-tree');

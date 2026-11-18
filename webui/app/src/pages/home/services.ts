@@ -35,7 +35,7 @@ export interface HomeApi {
   settleConversation(id: string, note?: string): Promise<ConversationSummary>;
   /** `POST /api/v1/manager/conversations/{id}/reopen`. */
   reopenConversation(id: string): Promise<ConversationSummary>;
-  /** `GET /api/v1/initiatives?state=active` (provisional). */
+  /** `GET /api/v1/initiatives` (active: running or planned campaigns). */
   listInitiatives(): Promise<Initiative[]>;
   /** `GET /api/v1/sessions`, as tree nodes. */
   listSessions(): Promise<TreeSession[]>;

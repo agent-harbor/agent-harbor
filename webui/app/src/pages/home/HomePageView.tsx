@@ -167,6 +167,18 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 started by the Manager ({vm.conversation()!.origin})
               </span>
             </Show>
+            <Show when={vm.conversation()?.currentSessionId}>
+              {fork => (
+                <a
+                  class="font-mono text-[10px] text-secondary hover:text-heading"
+                  href={`/tasks/${encodeURIComponent(fork())}`}
+                  title="The fork serving the current turn: its terminal and activity"
+                  data-testid="home-live-fork"
+                >
+                  live: {fork()}
+                </a>
+              )}
+            </Show>
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
