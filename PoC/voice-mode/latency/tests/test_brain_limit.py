@@ -3,7 +3,9 @@
 """The brain bench and the provider's usage limit (2026-11-12, m1-mini: the
 account had hit its weekly limit, every warm-up and question came back as
 "You've hit your weekly limit · resets Nov 13 at 8pm (Europe/Sofia)", and
-brain_bench accepted those runs as unanswered ones).
+brain_bench accepted those runs as unanswered ones), and its refusal of the
+account itself (2026-11-17, m1-mini: errorKind "oauth_org_not_allowed" for
+the warm-up and the turn, and the bench accepted the run as unanswered).
 
 A turn the provider refused for its usage limit is a run that failed
 outright (the m1-mini rule, decided 2026-11-04 by Zahary Karadjov: only
@@ -11,7 +13,9 @@ runs that fail outright are discarded): the bench rejects it, stops at once
 with exit brain_bench.EXIT_PROVIDER_LIMIT and the reset time, and exports
 nothing; refused at the warm-up, it stops before any measured turn. An
 ordinary unanswered result is still accepted and exported. The checker
-refuses an export whose accepted run is a refusal.
+refuses an export whose accepted run is a refusal. An account refusal is
+the same kind of failure (brain.account_refusal): rejected, the bench
+stopped with brain_bench.EXIT_ACCOUNT_REFUSED, nothing exported.
 
 What is real: brain_bench.main (the lock, the plan, run_one, the rejection
 and the export), brain.py as its own process with --trace (its real
@@ -60,6 +64,12 @@ BRAIN = HERE.parents[1] / "brain" / "brain.py"
 FAKE_AGENT = HERE.parents[1] / "conductor" / "tests" / "fake_acp_agent.py"
 FAKE_CONDUCTOR = HERE / "fake_conductor.py"
 LIMIT = "You've hit your weekly limit · resets Nov 13 at 8pm (Europe/Sofia)"
+# The account refusal of 2026-11-17 (m1-mini, the VMP-M11 cloud brain bench):
+# the account Agent Harbor chose belonged to an organization that refuses
+# Claude Code subscription access; claude-agent-acp relayed it with errorKind
+# "oauth_org_not_allowed" for the warm-up and every turn.
+ORG_REFUSED = ("Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic "
+               "API key instead, or ask your admin to enable access")
 M1 = {"host": "m1-mini", "at": 1.0, "loadavg": [40.0, 30.0, 30.0], "ncpu": 10, "memory_pressure": "warning",
       "memory_free_pct": 29, "swap_used_mb": 100.0}
 
@@ -236,3 +246,104 @@ def test_usage_limit_reads_the_structured_signal_and_the_notice_only():
     for answer in ("NOTE: The platform repo is on the dev branch.", "NOTE: I could not check that.", "NOTHING",
                    "NOTE: You've hit your weekly limit, says the README.", None):
         assert brain_bench.usage_limit(answer) is None, answer
+
+
+# --------------------------------------------------------------------------
+# the provider's refusal of the account (2026-11-17)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("error_kind", ["oauth_org_not_allowed", None], ids=["errorKind", "text-only"])
+def test_a_refused_account_at_the_warm_up_stops_before_any_measured_turn(bench_env, capsys, error_kind):
+    # As on 2026-11-17: the warm-up and every turn after it refused.
+    rc, printed, out, prompts = bench_env({"limit": {"text": ORG_REFUSED, "on": "all", "error_kind": error_kind,
+                                                     "status_code": 403}, "default": "NOTHING"},
+                                          "--variants", "late,early", capsys=capsys)
+    assert rc == brain_bench.EXIT_ACCOUNT_REFUSED == 6, printed
+    assert "STOPPED: the provider refused the brain's account (warm-up" in printed, printed
+    assert "accepted:" not in printed and "usage limit" not in printed, printed
+    assert "not exported" in printed and not (out.parent.parent / "export").exists()
+    # One brain, its warm-up only: no question was asked, no second run started.
+    assert len(prompts) == 1 and "Reply to this message with just: Ready." in prompts[0]["text"], prompts
+    accepted, rejected = run_files(out)
+    assert accepted == [] and rejected == ["t-brain-late-branch-r1-a1.json"]
+    b = json.loads((out / "runs" / "rejected" / rejected[0]).read_text())["bench"]
+    assert not b["accepted"] and b["rc"] == "account refused at the warm-up"
+    assert b["limit"]["request"] == "warm-up" and b["limit"]["kind"] == "account"
+    assert b["limit"]["source"] == ("error_kind" if error_kind else "text")
+    assert b["limit"]["error_kind"] == error_kind and b["limit"]["message"] == ORG_REFUSED
+    assert b["rejected"][0].startswith("the provider refused the brain's account (")
+
+
+def test_a_refused_account_mid_run_is_a_failed_run_never_an_unanswered_one(bench_env, capsys):
+    rc, printed, out, prompts = bench_env({"limit": {"text": ORG_REFUSED, "on": "thinker",
+                                                     "error_kind": "oauth_org_not_allowed", "status_code": 403},
+                                           "default": "NOTHING"}, "--variants", "late,early", capsys=capsys)
+    assert rc == brain_bench.EXIT_ACCOUNT_REFUSED, printed
+    assert "STOPPED: the provider refused the brain's account (fake-conductor-1, oauth_org_not_allowed)" in printed
+    assert "accepted:" not in printed, printed
+    assert not (out.parent.parent / "export").exists()
+    assert len(prompts) == 2 and "Which branch is the platform repo on?" in prompts[1]["text"], prompts
+    accepted, rejected = run_files(out)
+    assert accepted == [] and rejected == ["t-brain-late-branch-r1-a1.json"]
+    data = json.loads((out / "runs" / "rejected" / rejected[0]).read_text())
+    assert not data["bench"]["accepted"] and data["bench"]["limit"]["kind"] == "account"
+    assert ("the provider refused the brain's account (oauth_org_not_allowed): " + repr(ORG_REFUSED)
+            in data["bench"]["rejected"]), data["bench"]["rejected"]
+    assert brain_bench.accepted_runs(out, "t") == {}
+
+
+def org_refused(data):
+    """Make a run report's brain answer the 2026-11-17 refusal, as the bench
+    before the fix recorded it (accepted, the trace with the errorKind)."""
+    data["brain_requests"][0]["note"] = ORG_REFUSED
+    data["brain_requests"][0]["stream"][1]["note"] = ORG_REFUSED
+    data["brain_trace"][0].update(raw=ORG_REFUSED, note=ORG_REFUSED, turn={"trace": [
+        {"t": 0, "what": "prompt_sent"},
+        {"t": 1, "what": "prompt_result", "stop_reason": "error", "error": f"Internal error: {ORG_REFUSED}",
+         "error_kind": "oauth_org_not_allowed"}]})
+    return data
+
+
+def test_an_accepted_account_refusal_is_run_again_and_refused_by_the_checker(tmp_path):
+    out = tmp_path / "cache"
+    tcb.write_runs(out, "s")
+    path = out / "runs" / f"{brain_bench.run_name('s', 'late', 'branch', 1)}.json"
+    path.write_text(json.dumps(org_refused(json.loads(path.read_text()))))
+    assert json.loads(path.read_text())["bench"]["accepted"]  # as the 2026-11-17 run was recorded
+    done = brain_bench.accepted_runs(out, "s")
+    assert path.stem not in done and len(done) == 17
+    js, md = brain_bench.export(tcb.args_of(out, "s"), tmp_path / "x")
+    doc = json.loads(js.read_text())
+    assert [r["name"] for r in doc["rejected"]] == [path.stem]
+    assert doc["rejected"][0]["rejected"][-1].startswith("the provider refused the brain's account")
+    (tmp_path / "README.md").write_text(md.name)
+    assert checker.check(js, 3, tmp_path / "README.md") == ["missing run late/branch r1"]
+    # An export that kept it accepted (forged back) fails the check on the refusal itself.
+    run = doc["rejected"][0]
+    run.update(accepted=True, rejected=[])
+    doc["runs"].append(run)
+    doc["rejected"] = []
+    doc["summary"] = brain_bench.summary(doc["runs"])
+    js.write_text(json.dumps(doc))
+    found = checker.check(js, 3, tmp_path / "README.md")
+    assert any("the provider refused the brain's account (oauth_org_not_allowed)" in p for p in found), found
+
+
+def test_turn_refusal_tells_the_account_from_the_limit_and_from_an_answer():
+    org = brain_bench.turn_refusal("", "oauth_org_not_allowed", f"Internal error: {ORG_REFUSED}")
+    assert org == {"kind": "account", "source": "error_kind", "error_kind": "oauth_org_not_allowed",
+                   "message": ORG_REFUSED, "resets": None}
+    for kind in ("authentication_failed", "billing_error"):
+        assert brain_bench.turn_refusal("", kind, "Internal error: x")["kind"] == "account", kind
+    assert brain_bench.turn_refusal(ORG_REFUSED)["source"] == "text"
+    assert brain_bench.turn_refusal(LIMIT)["kind"] == "usage_limit"
+    assert brain_bench.turn_refusal("", "rate_limit", "Internal error: x")["kind"] == "usage_limit"
+    # The account's errorKind wins over a text that reads like a limit.
+    assert brain_bench.turn_refusal(LIMIT, "oauth_org_not_allowed", LIMIT)["kind"] == "account"
+    assert brain_bench.turn_refusal("", "overloaded", "Internal error: overloaded") is None
+    for answer in ("NOTE: The platform repo is on the dev branch.", "NOTE: I could not check that.", "NOTHING",
+                   "NOTE: Your organization has disabled nothing, says the README.", None):
+        assert brain_bench.turn_refusal(answer) is None, answer
+    # A refusal recorded before refusals had a kind reads as a usage limit.
+    assert brain_bench.limit_reason({"message": "m", "resets": None}).startswith(
+        "the provider refused the brain's turn for its usage limit")

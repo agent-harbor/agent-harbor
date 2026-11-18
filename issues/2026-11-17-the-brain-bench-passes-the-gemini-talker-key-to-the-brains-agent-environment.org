@@ -1,0 +1,42 @@
+#+TITLE: The brain bench passes the Gemini talker key to the brain's agent environment
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-17
+  :fixed_by: fix(voice-poc): keep the talker key out of the brain bench's brain
+  :recorded: 2026-11-17
+  :observed_in: VMP-M11 cloud brain bench on m1-mini, 2026-11-17 16:25 EET (=keys/with-gemini-key -- bash latency/run.sh brain --host-mode m1-mini --cloud gemini --brain-ah-acp-server ...=); code read at agent-harbor =agents= @ 72886df1aa with the =--cloud gemini= change
+  :area: PoC/voice-mode/latency/brain_bench.py (=start_brain=, =ah_build=), PoC/voice-mode/keys/with-gemini-key
+  :END:
+
+* Observed
+
+  - =keys/with-gemini-key= exports =GEMINI_API_KEY= and execs its command;
+    for the cloud brain bench that command is the whole bench, and
+    =brain_bench.start_brain= started each brain (=brain/run.sh=) with the
+    bench's full environment. The brain hands its environment to its agent:
+    through =ah acp server= to the access point, the ACP adapter and Claude
+    Code. So the Gemini key was in the environment of a third-party agent
+    that has no use for it. It was never printed or written.
+
+* Expected
+
+  - =keys/README.md= and =with-gemini-key='s header: the key is for the
+    talker (=talkers.py='s =GeminiTalker= reads it), reaches the command
+    only through its environment, and is never written anywhere. The
+    proposed dev-credentials policy the key store follows (plan VMP-M8,
+    "Reader") gives a secret to the consumer that needs it. Only the
+    conductor's talker needs the key.
+
+* Resolution
+
+  =brain_bench.brain_env= is the bench's environment without
+  =TALKER_KEY_VARS= (=GEMINI_API_KEY=, =GOOGLE_API_KEY=, the two
+  =GeminiTalker= reads); =start_brain= starts each brain in it, and
+  =ah_build='s =ah --version= runs in it too. The conductor keeps the
+  bench's environment with the key. =with-gemini-key= still wraps the
+  bench (the conductor is the bench's child), which is now safe. Test:
+  =latency/tests/test_brain_cloud.py=
+  =test_the_key_reaches_the_conductor_and_never_the_brain= (scripts record
+  which key variables the brain and the conductor saw, names only).

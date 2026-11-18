@@ -13584,6 +13584,20 @@
               "null"
             ]
           },
+          "handle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the sessions shown with this handle: a full handle\n`<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in\nevery scope. A child session holds no handle of its own and matches\nnone."
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the sessions whose handle's name ends in `@<manager>`: on a home\nfleet, the manager that launched them."
+          },
           "offset": {
             "type": [
               "integer",
@@ -13607,6 +13621,13 @@
             "format": "int32",
             "description": "1-based page number for bounded session listings.",
             "minimum": 0
+          },
+          "parentSessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the direct children of this session: those naming it among their\n`parentSessionIds`."
           },
           "perPage": {
             "type": [
@@ -31455,6 +31476,13 @@
           "kind": {
             "type": "string",
             "description": "`root`, `dedicated` or `db-only`."
+          },
+          "materializer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The project materializer the workspace names: the id of a registered\nmaterializer (`plain-git`, `reprobuild`, ...) that plans its\nmembership (`specs/Workspace-Repositories.md` \"Tracked branches\"). The\nserver looks it up in its own registry. Absent means the built-in\nplain Git materializer."
           },
           "path": {
             "type": [

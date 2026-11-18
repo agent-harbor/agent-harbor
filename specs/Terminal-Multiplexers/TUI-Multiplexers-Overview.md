@@ -227,8 +227,9 @@ passes whether or not any of this exists.
 
 An AH‑specific adapter provides:
 
-- Standard AH layouts (per TUI PRD) expressed as composition of `open_window` + `split_pane` + `run_command`.
-- Role mapping (editor/tui/logs) to concrete PaneIds maintained in an adapter‑level `LayoutHandle`.
+- The task window (per TUI PRD): one pane running the session TUI, placed by `open_window` or `split_pane` per the launch split mode.
+- Workspace tools (terminal, changes viewer, editor) opened beside a session pane on demand, by `open_window` or `split_pane` per `workspace-tools.placement`, and marked so a second request focuses the open one ([TUI-PRD.md → Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)).
+- Role mapping (session / terminal / changes / editor) to concrete PaneIds maintained in an adapter‑level `LayoutHandle`.
 - Discovery/reuse using title hints and the low‑level `list_*` methods.
 
 This separation keeps the low‑level trait reusable outside Agent Harbor and allows us to iterate on AH layouts without changing backend implementations. In the repository, the AH adapter and all backend implementations live in the `ah-mux` monolith crate under feature‑gated modules; optional facade crates re‑export individual backends when separate packages are desirable.
@@ -263,7 +264,7 @@ Future candidates (not committed yet):
 
 Each individual doc should answer all template questions and provide copy‑pasteable commands for:
 
-- Creating a new tab with a split layout suited for an agent coding session (as per TUI PRD).
+- Creating a task window running the session TUI, and opening a workspace tool as a new window or a split beside it (as per TUI PRD).
 - Launching specific commands in each pane.
 - Scripting automated answers/keystrokes when necessary (e.g., “send keys”).
 - Focusing an existing task’s pane/window by task id or title hint.

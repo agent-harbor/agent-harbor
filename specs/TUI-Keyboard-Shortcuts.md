@@ -34,7 +34,7 @@ All such variables are in under the "[tui.keymap]" section.
 ## Configuration Variable Mapping
 
 | Category                        | Operation                                                                           | Config Variable                  | Key Bindings                                                                    |
-| ------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------- | --- | --- | ------------------------- | --------------------------- | ----------- |
+| ------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
 | **Cursor Movement**             | Move to beginning of line                                                           | `move-to-beginning-of-line`      | C-a (Emacs), Home (CUA/PC), Cmd+Left (macOS)                                    |
 |                                 | Move to end of line                                                                 | `move-to-end-of-line`            | C-e (Emacs), End (CUA/PC), Cmd+Right (macOS)                                    |
 |                                 | Move forward one character                                                          | `move-forward-one-character`     | C-f (Emacs), Right                                                              |
@@ -48,7 +48,8 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Scroll down one screen                                                              | `scroll-down-one-screen`         | C-v (Emacs), PgDn (CUA/PC), Fn+Down (macOS)                                     |
 |                                 | Scroll up one screen                                                                | `scroll-up-one-screen`           | M-v (Emacs), PgUp (CUA/PC), Fn+Up (macOS)                                       |
 |                                 | Scroll timeline down card by card                                                   | `scroll-down-one-item`           | `Shift+Down`                                                                    |
-|                                 | Scroll timeline up card by card                                                     | `scroll-up-one-item`             | `Shift+Up`                                                                      |     |     | Recenter screen on cursor | `recenter-screen-on-cursor` | C-l (Emacs) |
+|                                 | Scroll timeline up card by card                                                     | `scroll-up-one-item`             | `Shift+Up`                                                                      |
+|                                 | Recenter screen on cursor                                                           | `recenter-screen-on-cursor`      | C-l (Emacs)                                                                     |
 |                                 | Move to beginning of document                                                       | `move-to-beginning-of-document`  | Ctrl+Home (CUA/PC), Cmd+Up (macOS)                                              |
 |                                 | Move to end of document                                                             | `move-to-end-of-document`        | Ctrl+End (CUA/PC), Cmd+Down (macOS)                                             |
 |                                 | Move to beginning of paragraph                                                      | `move-to-beginning-of-paragraph` | Opt+Up (macOS)                                                                  |
@@ -121,17 +122,23 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Open the recorded-changes management modal                                          | `show-recorded-changes`          | Ctrl+Shift+S                                                                    |
 |                                 | Scroll the session view up three lines                                              | `scroll-up-three-lines`          | Ctrl+Up                                                                         |
 |                                 | Scroll the session view down three lines                                            | `scroll-down-three-lines`        | Ctrl+Down                                                                       |
-| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder's native view                 | `ah-leader`                      | Ctrl+6 (0x1E; also accepted as Ctrl+Shift+6 and Ctrl+^)                         |
+| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder and the `.ahr` replay viewer  | `ah-leader`                      | Ctrl+6 (0x1E; also accepted as Ctrl+Shift+6 and Ctrl+^)                         |
 |                                 | After the leader: open the command palette                                          | `open-command-palette`           | h                                                                               |
 |                                 | After the leader: open the context breakdown popup                                  | `show-context-breakdown`         | c                                                                               |
 |                                 | After the leader: open the session cost popup                                       | `show-cost-breakdown`            | $                                                                               |
 |                                 | After the leader: open the Agent Harbor versions popup                              | `show-version-popup`             | v                                                                               |
-|                                 | After the leader: switch to the AH TUI (runs `toggle-agent-activity-ui`)            | `switch-to-ah-tui`               | t                                                                               |
+|                                 | After the leader: switch to the AH TUI (runs `toggle-agent-activity-ui`)            | `switch-to-ah-tui`               | Tab                                                                             |
 |                                 | Toggle the Agent Activity view's context sidebar                                    | `toggle-context-sidebar`         | F2 (Agent Activity view only)                                                   |
-|                                 | Toggle between the native agent TUI and the Agent Harbor Activity UI                | `toggle-agent-activity-ui`       | F4 (in the live recorder's native view: leader, then `t` or F4)                 |
+|                                 | Toggle between the native agent TUI and the Agent Harbor Activity UI                | `toggle-agent-activity-ui`       | F4 (in the live recorder's native view: leader, then `Tab` or F4)               |
 |                                 | Close the live recorder (stop the agent) and return to the dashboard                | `close-session-to-dashboard`     | F10 (in the live recorder `Esc` is the agent's)                                 |
 |                                 | Open/cycle the status-bar view switcher (all session views + opened files)          | `open-view-switcher`             | F6                                                                              |
 |                                 | Toggle the in-viewer sandbox tool-execution follower pane                           | `show-execution-follower`        | Ctrl+Shift+T                                                                    |
+| **Workspace Tools**             | Open (or focus) a terminal in the task's workspace                                  | `open-workspace-terminal`        | t (after the leader)                                                            |
+|                                 | Open (or focus) the configured VCS changes viewer on the task's branch              | `open-workspace-changes`         | g (after the leader)                                                            |
+|                                 | Open (or focus) the configured editor on the task's workspace                       | `open-workspace-editor`          | e (after the leader)                                                            |
+|                                 | Open another terminal in the task's workspace (command palette; no default key)     | `open-new-workspace-terminal`    | none                                                                            |
+|                                 | Open another changes viewer (command palette; no default key)                       | `open-new-workspace-changes`     | none                                                                            |
+|                                 | Open another editor (command palette; no default key)                               | `open-new-workspace-editor`      | none                                                                            |
 | **Inbox Navigation**            | Show the next inbox item's session (server order)                                   | `inbox-next`                     | Alt+]                                                                           |
 |                                 | Show the previous inbox item's session (visit history)                              | `inbox-prev`                     | Alt+[                                                                           |
 | **Dashboard Views**             | Toggle the tree view of live work                                                   | `toggle-tree-view`               | F5                                                                              |
@@ -150,7 +157,8 @@ In the live recorder's native view (the third-party agent's terminal, as
 agent's. Agent Harbor's commands there are reached as `keys:ah-leader`
 followed by its mnemonic follower (leader `h` the command palette, `c` the
 context breakdown, `$` the session cost, `a` the account popup, `v` the Agent
-Harbor versions, `t` the switch to the AH TUI) or the command's own key from this table (leader `F4`, leader
+Harbor versions, `Tab` the switch to the AH TUI, `t`, `g` and `e` the workspace
+tools) or the command's own key from this table (leader `F4`, leader
 `F10`, leader `PgUp`, ...); leader `h` or `?` opens the command palette, which
 lists and runs every command by name. `F2` (`toggle-context-sidebar`) is a key
 of the Agent Activity view only. The one exception is `keys:inbox-next` /
@@ -159,8 +167,16 @@ The leader, its default (`Ctrl+6`) and why, the follower rules and the palette
 are specified in
 [`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
 (LRK-AREQ1..8); the status bar's leader caption in
-[`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md). Elsewhere (the dashboard, the post-record viewer, the Agent
-Activity view) the keys in this table are bare, as before.
+[`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md).
+
+The `.ahr` replay viewer (`ah agent replay --viewer`) has the leader too
+(LRK-AREQ9): its own keys stay bare, and after the leader only `c` (the
+context breakdown), `$` (the session cost) and `v` (the Agent Harbor
+versions) act; `Esc` or any other key leaves leader mode. `ah session attach`
+reads the leader followed by `h` or `?` (its palette), `t` or `F4` (the AH
+TUI), `F10` (close) and `v` (the Agent Harbor versions). Elsewhere (the
+dashboard, the post-record viewer, the Agent Activity view) the keys in this
+table are bare, as before.
 
 ### Emacs Key Binding Conflicts
 

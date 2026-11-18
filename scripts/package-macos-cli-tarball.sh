@@ -92,7 +92,13 @@ main() {
   mkdir -p "$out_dir"
 
   local binary
-  for binary in ah ah-fs-snapshots-daemon; do
+  # `oq` is the bundled Org query/schema CLI (scripts/build-oq-from-cargo-lock.py,
+  # run by the build-cli-darwin-* recipes); `ah` finds it beside itself, or
+  # beside the target of the Homebrew bin/ symlink, and names it in AH_OQ_BIN.
+  # `ah-mcp-connector` is the built-in SaaS connector server; the Connector Tool
+  # Gateway starts it only from beside `ah` (or beside the target of that
+  # symlink; decision S, specs/Department-SaaS-Connectors.md).
+  for binary in ah ah-fs-snapshots-daemon ah-mcp-connector oq; do
     cp "${build_dir}/${binary}" "${out_dir}/${binary}"
     chmod u+w "${out_dir}/${binary}"
     rewrite_nix_refs_to_system "${out_dir}/${binary}"
@@ -111,7 +117,7 @@ main() {
 
   # Guard: fail if any bundled binary still has an unresolved @rpath dylib
   # (closure not staged) or a remaining /nix/store reference.
-  for binary in ah ah-fs-snapshots-daemon; do
+  for binary in ah ah-fs-snapshots-daemon ah-mcp-connector oq; do
     verify_rpath_resolvable "${out_dir}/${binary}"
     verify_no_nix_refs "${out_dir}/${binary}"
   done

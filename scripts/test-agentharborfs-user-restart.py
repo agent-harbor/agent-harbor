@@ -28,6 +28,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
 
+# Select this checkout's test snapshots daemon (and the worktree-isolated state
+# paths) for every `ah` this test starts: a test selects it itself, the dev
+# shell does not (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development
+# Mode").
+os.environ["AH_DEV_MODE"] = "1"
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (REPO_ROOT / "target")

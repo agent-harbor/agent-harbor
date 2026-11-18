@@ -350,7 +350,10 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 schedule of `agents-branch-workflow` is added with the promotion workflow (EP9),
 and so are its landing-branch rules, once EP6 adds the rule schema and the
 landing-branch validation. `spec-index`
-is planned (EP13).
+is planned (EP13). ✓ `accounting-operations` and `marketing-operations` ship
+(operator decision K of 2026-11-15, delivered by milestones M4 and M5 of
+[Department SaaS Connectors](Department-SaaS-Connectors.md); this text is
+agent-proposed, pending human approval).
 
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -360,6 +363,8 @@ is planned (EP13).
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
 | ~~`coordinator`~~         | —                 | —        | Withdrawn (2026-10-21): superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager). Not built.                        |
 | `spec-index`              | —                 | disabled | A maintainer schedule and a materialized `[[persistent_agents]]` part (`@spec-index`) answering `ah spec ask`.                   |
+| `accounting-operations`   | —                 | disabled | One skill: the accounting operating loop of `ah-lib/skills/Accounting-Operations.md`.                                            |
+| `marketing-operations`    | —                 | disabled | One skill: the marketing operating loop of `ah-lib/skills/Marketing-Operations.md`.                                              |
 
 `spec-driven-development` is enabled by default because the guidance it carries
 is in today's base and role prompts; extracting it into a practice must not
@@ -488,6 +493,30 @@ spec in the workspace, and a materialized `[[persistent_agents]]` part aliased
 `index-token-budget`, `max-edit-percent` and the pinned `agent`. When it is
 effective, `ah spec ask` defaults to the session backend and the Manager's triage
 prompt is filled from its answer; without it, `ah spec ask` uses the Semantic Index.
+
+### The department operating practices
+
+`accounting-operations` and `marketing-operations` each package one
+department's operating loop as a single `[[skills]]` entry: the
+acquire → reconcile → report → approve → file → learn loop of
+[Accounting-Operations](../ah-lib/skills/Accounting-Operations.md), and the
+monitor → draft → approve → post → learn loop of
+[Marketing-Operations](../ah-lib/skills/Marketing-Operations.md). They have no
+slot, no options, no `depends_on` and no prompt fragments, and are opt-in.
+
+A payload path may not leave its package, so each practice ships a copy of its
+skill at `skills/<name>.md`. The copy is the `ah-lib/skills/` file with its
+relative links re-rooted for the package directory and nothing else changed;
+the `ah-lib/skills/` file stays the source, and a test fails when the two
+differ otherwise.
+
+They are what the department presets of
+[Department SaaS Connectors](Department-SaaS-Connectors.md#department-preset-bundles)
+depend on (`finance-suite` on `accounting-operations`, `marketing-suite` on
+`marketing-operations`), and what the `solo-full-company`, `finance-and-legal`,
+`marketing-and-docs` and `zero-human-company`
+[Workspace Templates](Workspace-Templates.md) bundle, so a workspace created
+from one of those templates enables them.
 
 ## Milestone Landing Branch
 

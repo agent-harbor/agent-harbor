@@ -1,0 +1,99 @@
+#+TITLE: Chromium's AudioWorklet reports currentFrame 0 in a new processor's first render quanta after the context has been rendering
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: m4 on 2026-11-17, Playwright 1.59.1, =chromium_headless_shell-1217= (Chrome for Testing 147.0.7727.15) from the dev shell's =PLAYWRIGHT_BROWSERS_PATH=, headless, =--disable-audio-output=, 1-minute load 41-70; agent-harbor =agents= =18abdc3579= with instrumentation added in a scratch copy (not in the repository)
+  :area: upstream Chromium (=third_party/blink/renderer/modules/webaudio=); worked around in =electron-app/src/main/browser-automation/voice/audio-tap.ts=
+  :END:
+
+* Observed
+
+  The audio tap's =AudioWorkletProcessor= (the =WORKLET= source in
+  =audio-tap.ts=) stores the global =currentFrame= at the first =process()=
+  call of each 1280-frame batch (ten 128-frame render quanta) and posts it
+  with the batch. The node is created only after =audioWorklet.addModule()=
+  resolves, 0.01-0.36 s after the =AudioContext= was created, and its
+  =process()= returns =true= on every call.
+
+  In 47 instrumented turns the first batch always carried frame 0. In 10 of
+  them the second batch started 37-325 ms (1776-15616 frames) past where the
+  first should have ended, i.e. at frame 1280 + skew rather than 1280; in
+  the other 37 the skew was at most 30 ms. The first batch arrived on the
+  main thread about one batch (27 ms) before the second, so it was rendered
+  just before it, not when the context started. The skew grew with the time
+  =addModule()= took. The fake microphone's own clock
+  (=MediaStreamTrack.stats.totalFramesDuration=, sampled every 10 ms in the
+  page) showed no audio missing in those turns, and the page's own speech
+  detection agreed with it, not with the tap's first frame.
+
+* Expected
+
+  Web Audio API (W3C Editor's Draft, https://webaudio.github.io/web-audio-api/):
+
+  - §1.32.3.1 =AudioWorkletGlobalScope= attributes, =currentFrame=: "The
+    current frame of the block of audio being processed. This must be equal
+    to the value of the [[current frame]] internal slot of the
+    BaseAudioContext."
+  - §2.6 "Rendering an Audio Graph": [[current frame]] is set to 0 once
+    before the rendering loop starts. Each render quantum calls =process()=
+    on every =AudioWorkletNode= in the ordered node list, then increments
+    [[current frame]] by the render quantum size (128).
+
+  So a processor whose node joins a context that has already rendered N
+  quanta must read N × 128 at its first =process()= call. Consecutive calls
+  must also read values 128 apart. The observed sequence fails both: the
+  first call read 0, and ten calls later the value was 1280 + the skew (up
+  to 16896) instead of 1280. One of two things happened. Either =currentFrame= was
+  misreported in the processor's first quanta, or =process()= was not called
+  for quanta the context rendered while the processor's active source flag
+  was true. Each contradicts §1.32.3.1 together with §2.6.
+
+  Verdict: this is Chromium's behaviour contradicting the spec, not an
+  assumption of ours that the spec does not support. It is therefore a
+  candidate for an upstream Chromium report. Not reported upstream: whether
+  and how to report it is the manager's decision. The tap's dating no longer
+  depends on the first batch's frame (below).
+
+  Caveats on the evidence:
+
+  - Inferred from the frame numbers our processor posted, not from
+    Chromium's source.
+  - Seen only on a loaded host (load 41-70), in headless mode with
+    =--disable-audio-output=.
+  - Not reduced to a minimal page, and not checked on a 1228 or newer
+    build.
+
+* Evidence
+
+  Scratch only (=$S= =
+  =/private/tmp/claude-501/-Users-zahary-ah-voice-campaign/a0d0a21a-6f4f-4ae5-8696-3f712b95d84c/scratchpad/vmp-m7-e2e/=):
+  =logs/offs-*.json=, analysed by =scripts/gaps.py=, =scripts/feed.py= and
+  =scripts/offs.py=. Per-turn skew against the feed delay the unpatched tap
+  measured (should be about 1.5 s): 325 ms → 1.184 s, 261 → 1.258,
+  240 → 1.280, 208 → 1.313, 107 → 1.413, 85 → 1.434/1.435, 64 → 1.456,
+  37 → 1.472; turns with skew ≤ 30 ms: 1.483-1.522 s. The per-message clock
+  offsets were flat, so the render clock did not slip.
+
+  To reduce it: a page that creates an =AudioContext=, waits 300 ms, then
+  adds a worklet module and an =AudioWorkletNode= that posts =currentFrame=
+  on each of its first 20 =process()= calls, compared with
+  =context.currentTime × sampleRate= read on the main thread at node
+  creation.
+
+* Workaround in our code
+
+  =audio-tap.ts= places recorded samples at their frames: the first message
+  is moved to end where the second starts, frames the recorder missed are
+  filled with silence and overlapping frames are dropped (=gaps= counts
+  both). Tests: =voice/__tests__/audio-tap.test.ts= ("a first message that
+  reports frame 0 late is placed where the second starts").
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7,
+    verification =browser voice backend= (status 2026-11-17).
+  - The commit that closed
+    =issues/2026-11-16-the-browser-voice-backends-end-to-end-timing-tests-fail-on-a-loaded-m4-with-the-dev-shells-chromium-1217.org=
+    (its body records the root causes).

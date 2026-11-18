@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by K (package the accounting-operations and marketing-operations practices, add them to Enabled-Practices.md, add xero-accounting to finance-suite; M4, M5), S (resolve the built-in ah-mcp-connector only beside ah's executable and ship it in every distribution; M4), Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Still blocked: M7c and M7d wait on decision H (the service a broker placeholder names; F and G are decided), and M7e, decided as a fresh-sandbox executor (I), waits on them for its credential path; M4's approved-call execution waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Every Spec Changes entry other than M7a's stays approval: pending. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Still blocked: M7c and M7d wait on decision H (the service a broker placeholder names; F and G are decided), and M7e, decided as a fresh-sandbox executor (I), waits on them for its credential path; M4's approved-call execution waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text pending approval; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Every Spec Changes entry other than M7a's stays approval: pending. A live check of the seven OAuth providers needs registered OAuth applications (human step).
   :last_updated: 2026-11-16
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1623,10 +1623,10 @@
 
 *** Deliverables
     - [x] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting` and `mercury-brex-treasury` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions.
-    - [ ] (Decision K: package the practice and add Xero.) Package the `accounting-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Accounting-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `finance-suite` preset under `ah-lib/extensions/`, depending on that practice and on `xero-accounting` as well as the other three finance connectors. Amend Department-SaaS-Connectors.md § Department Preset Bundles and § `--with` Selection item 1 (Xero in `finance-suite`) and Enabled-Practices.md; pending Spec Changes entries.
+    - [x] (Decision K: package the practice and add Xero.) Package the `accounting-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Accounting-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `finance-suite` preset under `ah-lib/extensions/`, depending on that practice and on `xero-accounting` as well as the other three finance connectors. Amend Department-SaaS-Connectors.md § Department Preset Bundles and § `--with` Selection item 1 (Xero in `finance-suite`) and Enabled-Practices.md; pending Spec Changes entries.
     - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. The spec text is pending approval (Spec Changes below).
-    - [ ] (Decision S: shipped in every distribution, found only beside `ah`.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
-    - [ ] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
+    - [x] (Decision S: shipped in every distribution, found only beside `ah`.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
+    - [x] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
     - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on decision H through M7d.) Execute an approved write-gated call through the write functions.
@@ -1642,6 +1642,26 @@
       sections: Finance connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying what the four finance handlers do, which the connector-server section left to each connector. `read-only` mode lists only the read tier and a write tool is then an unknown tool; `write-gated` mode also lists the write tools but the server never executes one received over stdio (a tool error). The credential comes from the manifest's `inject_as` environment variable and a missing one is a tool error with nothing sent. QuickBooks tools take `realm_id` and Xero tools `tenant_id`. Read tools return normalized records (`source`, `source_id`, decimal-string amounts with an ISO 4217 currency, ISO dates, flattened reports, Stripe MRR over `active` and `past_due`, treasury records without account or routing numbers) as MCP content and the server writes no file. Write functions take the proposal id as idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`), move only USD (Stripe checks the charge or invoice currency first), refuse an unbalanced journal entry or a Xero draft whose lines do not sum to `total_usd` before sending, create Xero documents as `DRAFT`, and categorize a QuickBooks bill by a full update with the `SyncToken` read.
       commits: 1cfaecc5b8
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Department Preset Bundles; `--with` Selection (item 1 and the packaging paragraph); Finance connector handlers (status); Implementation; Key Integration Tests
+      summary: Decision K (approved 2026-11-15; this text is not approved). `finance-suite` also enables `xero-accounting`, in § Department Preset Bundles and in item 1's expansion example. A preset's `depends_on` is exactly its listed members, connectors in catalog order then the practice; the practices are the built-in practice Extensions of Enabled-Practices.md, which also resolves the workspace templates' practice hints; a preset never names an unpackaged Extension. All three presets are packaged; until M7d a launch enabling `finance-suite` or `marketing-suite` is refused under decision C, and `--without` cannot avoid it (item 3). The packaging paragraph no longer says the presets wait on K and notes that an installed Extension shadows the built-in. The finance status line marks the preset and practice done.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Enabled-Practices.md
+      sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
+      summary: Decision K (approved 2026-11-15; this text is not approved). Adds `accounting-operations` and `marketing-operations` to the standard practice set as opt-in practices with no slot. The new section says each packages its department's operating loop (`ah-lib/skills/Accounting-Operations.md`, `Marketing-Operations.md`) as one `[[skills]]` entry with no options, `depends_on` or prompt fragments; that because a payload path may not leave its package, each ships a copy at `skills/<name>.md` that differs from the `ah-lib/skills/` source only in re-rooted relative links, kept so by a test; and that the department presets depend on them and four workspace templates bundle them, so a workspace created from one enables them. Shared with M5.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: The connector server (`ah-mcp-connector`) (status; new item "Where it is found"); The interceptor; Implementation; Key Integration Tests
+      summary: Decision S (approved 2026-11-15; this text is not approved). `ah-mcp-connector` ships in the directory of the `ah` executable in every distribution (Nix, native Linux packages in the versioned payload directory with no `/usr/bin` launcher, portable tarballs, Homebrew `libexec/`, the `cli/` directory of the app bundles and installers). For a built-in connector (one the shipped `ah-lib` provides and no installed Extension shadows) the Connector Tool Gateway resolves the bare `ah-mcp-connector` only in the directory of its own `ah` executable's canonical path (beside the real binary; the directory of a link to it is a `PATH` directory such as Homebrew's shared `bin/` and is not consulted, a review amendment of 2026-11-17), never on `PATH`, with no environment override; a missing file refuses the connector with an error naming it and the paths looked at, before the daemon is reached. An installed (third-party) Extension's command, even the bare name, keeps the ordinary `PATH` resolution. The launch still passes the declared command unchanged; the gateway decides the program from its own store lookup. Packaged builds have no `test-hooks`, and `scripts/verify-package-completeness.sh` fails a binary that serves the `fixture` connector.
+      commits: d019841cbf
+      approval: pending
+    - spec: specs/Packaging.md
+      sections: Package Components (row and paragraph); Packaged Component Upgrade Stance (row); Portable Tarballs; the macOS app layout; the Nix-built macOS app (`Contents/Resources/cli/`); the Windows installer layout and activation store
+      summary: Decision S (approved 2026-11-15; this text is not approved). Adds `ah-mcp-connector` to the package components: every package installs it beside `ah` as it installs `oq` (the Nix `ah` derivations build it with `ah` and their postInstall fails without it; `ah-mcp-connector-portable`, static musl with no build channel, serves the native Linux packages, portable tarballs and Electron Linux payload of both channels; the cargo-built payloads build it in the `build-cli-*` recipes), with no `/usr/bin` launcher or Homebrew `bin/` link; packaged builds have no `test-hooks`, checked by `verify-package-completeness.sh` and, in the release, `just verify-portable-ah-mcp-connector`. A stance row: session-scoped, started per connector by the gateway from beside the `ah` running it, a running server keeps its version until its session restarts it. The layout trees list the file.
+      commits: d019841cbf
       approval: pending
 
 *** Verification
@@ -1751,12 +1771,38 @@
       status: passing 2026-11-15
     - test_name: test_with_expands_each_finance_connector
       file: crates/ah-extensions/src/builtin.rs
-      description: --with through the layered store resolves each finance connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged finance-suite listing the four as known
-      status: passing 2026-11-15
+      description: --with through the layered store resolves each finance connector to itself, all four in request order with a duplicate folded and a version pin kept (until decision K it also asserted that finance-suite was refused as unpackaged; that assertion moved to the suite test below, inverted)
+      status: passing 2026-11-17
+    - test_name: test_accounting_operations_practice_wraps_the_skill
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. accounting-operations is an embedded built-in of exactly the practice category, opt-in, with no slot, options, dependencies, MCP server, credential, policy, prompt fragment or schedule, and exactly one skill, skills/accounting-operations.md; the payload loader accepts it and it ships its README; the skill is ah-lib/skills/Accounting-Operations.md (front matter `name: accounting-operations`) with only its ../../specs/ links re-rooted, and every relative link of the copy resolves in the source tree
+      status: passing 2026-11-17
+    - test_name: test_with_finance_suite_expands_to_the_practice_and_four_connectors
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. finance-suite is an embedded, opt-in, pure department-preset whose depends_on is exactly stripe-finance, quickbooks-accounting, xero-accounting, mercury-brex-treasury, accounting-operations; --with finance-suite through the layered store selects exactly the preset and those five in that order; a pinned xero-accounting and the practice named beside it keep their place and are not repeated; and decision C refuses a launch of the expanded stack at stripe-finance
+      status: passing 2026-11-17
     - test_name: test_decision_c_refuses_each_credentialed_write_gated_finance_connector
       file: crates/ah-extensions/src/builtin.rs
       description: The launch refusal of decision C refuses stripe-finance, quickbooks-accounting and xero-accounting naming each credential, lets mercury-brex-treasury launch, and refuses a launch combining the treasury connector with stripe-finance
       status: passing 2026-11-15
+    - test_name: a_builtin_connectors_server_runs_only_from_beside_ah
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Decision S through the ah binary, hard-linked into a directory of its own with an ah-mcp-connector stand-in first on PATH. For the built-in mercury-brex-treasury, with nothing beside ah, the gateway exits non-zero naming the connector, "is not installed beside the `ah` executable" and the expected path, and no server ran; with a stand-in shipped beside ah, exactly that file ran with the declared arguments and the PATH one never did
+      falsifying_mutation: Falling back to PATH when the file is missing (resolve_connector_server returning the bare program instead of the error) fails the first half (the gateway succeeds and the PATH stand-in runs); skipping the resolution in the gateway (spawning the declared program) fails it too (the gateway succeeds, running the PATH stand-in). Both run 2026-11-17
+      status: passing 2026-11-17
+    - test_name: an_installed_connectors_command_keeps_the_ordinary_resolution
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Decision S. The test home installs its own stripe-finance, which shadows the built-in; its bare ah-mcp-connector command is started from PATH although a server ships beside ah
+      falsifying_mutation: Treating every connector as built-in (load_connector reporting ConnectorOrigin::BuiltIn for an installed Extension) fails it (the server beside ah runs; run 2026-11-17)
+      status: passing 2026-11-17
+    - test_name: a_builtin_connectors_server_resolves_beside_ah
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: Decision S, the rule itself on real files. A built-in's bare ah-mcp-connector resolves to the absolute file beside ah; with the tests beside it, a_builtin_connectors_server_missing_beside_ah_is_refused (refused naming the connector and the expected path; a relative ah names no directory), a_builtin_connectors_server_resolves_beside_the_target_of_a_linked_ah (the canonical directory of a symlinked ah), a_server_beside_a_link_to_ah_but_not_beside_the_real_binary_is_refused (a server beside the link only is refused, looking only beside the real binary) and other_commands_keep_the_ordinary_resolution (an installed Extension's command and a built-in's non-bare command are returned unchanged)
+      status: passing 2026-11-17
+    - test_name: verify-portable-ah-mcp-connector
+      file: Justfile
+      description: Decision S. The packaged-binary check of scripts/verify-package-completeness.sh (also run for every directory, .deb, .rpm, tarball and Docker target, beside the real ah): the binary must refuse the test-only fixture connector with exit 2 and list served connectors none of which is a test connector. Run 2026-11-17 with --connector-server on a `cargo build --release -p ah-mcp-connector --bin ah-mcp-connector` in a separate target directory (no test-hooks), which passes, and on the test-hooks binary the crate's own tests build, which fails ("accepted the test-only 'fixture' connector"); the release's portable binary (`nix build .#ah-mcp-connector-portable`) was not built on this host
+      status: passing 2026-11-17 (the --connector-server check of a release build; see the description)
     - test_name: test_finance_connectors_ingest_ledgers_and_gate_refunds_and_journal_entries
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies against a local mock SaaS server that stripe-finance, quickbooks-accounting, xero-accounting, and mercury-brex-treasury ingest statements into departments/finance/inbox/, enforce read-only floor on mercury-brex, and gate Stripe refunds and QBO journal entries on spend.approve
@@ -1818,18 +1864,78 @@
     `-p ah-mcp-connector -p ah-extensions -p ah-cli --all-targets -D warnings`
     clean.
 
-    Still blocked: the `finance-suite` preset (K), webhook adapters (L), polling
+    Built (2026-11-17, decision K, with M5's half):
+    - `ah-lib/extensions/accounting-operations/` is a `categories =
+      ["practice"]` Extension with one `[[skills]]`,
+      `skills/accounting-operations.md`. A payload path may not leave its
+      package (`validate_relative_payload_path`), so the skill cannot point at
+      `ah-lib/skills/Accounting-Operations.md`; the package carries a copy
+      whose only change is that its `../../specs/` links become
+      `../../../../specs/`, and `test_accounting_operations_practice_wraps_the_skill`
+      fails if the two differ otherwise (the `figma-wireframing` package keeps
+      a hand-edited copy instead; this one is mechanical). Built-ins are
+      discovered by directory, so no registry changes.
+    - `ah-lib/extensions/finance-suite/` depends on the four connectors in
+      catalog order, then the practice. `--with finance-suite` resolves, but
+      decision C refuses the launch (three of the four connectors are
+      credentialed and write-gated) until M7d.
+    - The packaged practices now also resolve the `solo-full-company`,
+      `finance-and-legal`, `marketing-and-docs` and `zero-human-company`
+      templates' practice hints, so `ah workspace init` with one of them
+      enables the practice instead of reporting it unavailable.
+
+    Still blocked: webhook adapters (L), polling
     triggers (N), executing approved writes (I, M7e), launching any
     credentialed write-gated finance connector (decision C until M7d; asserted
-    by `test_decision_c_refuses_each_credentialed_write_gated_finance_connector`),
-    and the shipping of the binary (S).
+    by `test_decision_c_refuses_each_credentialed_write_gated_finance_connector`).
+
+    Built (2026-11-17, decision S):
+    - Resolution: `resolve_connector_server` in
+      `crates/ah-extensions/src/gateway_launch.rs` returns, for a built-in
+      connector's bare `ah-mcp-connector`, the file beside the given `ah`
+      (the directory of its canonical path only, never that of a link to
+      it, and an absolute `ah` only; tightened at review 2026-11-17, see
+      the Spec Changes entry) or `BuiltinServerNotBesideAh`; anything else is returned as
+      declared. The gateway (`GatewayArgs::run`) learns the origin from
+      `load_connector`, which uses the new `LayeredExtensionStore::resolve`
+      (manifest plus `ExtensionSource`), and resolves against
+      `current_exe()` before it reaches the daemon; `run_proxy` now takes any
+      `AsRef<OsStr>` program. There is deliberately no environment override:
+      `AH_COMMAND_RELAY_PATH` exists for the relay, but here a variable would
+      choose the program a credential is handed to, which § The connector
+      server rules out. Tests that drive `run_proxy` directly keep passing the
+      built binary's absolute path, and the end-to-end tests hard-link `ah`
+      into a directory of their own (under `CARGO_TARGET_TMPDIR`) to control
+      what lies beside it, since `target/debug/` may already hold an
+      `ah-mcp-connector`.
+    - Packaging, following `oq` and `ah-command-relay`: `--package
+      ah-mcp-connector --bin ah-mcp-connector` in `ah-binary-unwrapped` and
+      `ah-binary` (hence `ah-release` and the macOS app's `cliBinaries`),
+      `test -x` in `ahPostInstall`; `ah-mcp-connector-musl` and
+      `ah-mcp-connector-portable` (no build channel, like `oq-portable`) for
+      `build-lightweight-packages.sh`, `package-portable-linux-tarballs.sh`
+      (both tarballs) and `stage-electron-linux-portable-cli.sh`; the
+      `build-cli-{darwin,linux,windows}-*` recipes build it with `ah` and the
+      Darwin, Linux and Windows stagers require it; electron-builder.yml ships
+      it in `cli/` for macOS, Windows (the NSIS installer) and Linux; the
+      macOS CLI tarball and Homebrew (`libexec/`, no `bin/` link); both nfpm
+      manifests beside `ah` in the versioned payload with no launcher; the
+      release builds the portable binary and runs
+      `just verify-portable-ah-mcp-connector`. `verify-package-completeness.sh`
+      requires it beside the real `ah` (following symlinks and makeWrapper
+      scripts, or in `usr/lib/agent-harbor/pkg/*/bin`) and runs the
+      production-build check on it.
+    - Not built or run here: no Nix package was built (`nix-instantiate
+      --parse` only), no Windows or macOS build, and no package was assembled.
 
 *** Key Source Files
     - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
     - ah-lib/extensions/xero-accounting/extension.toml - Xero Accounting connector manifest and skill
     - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
-    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (not yet built; decision K taken 2026-11-15)
+    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (decision K): the four connectors and `accounting-operations`
+    - ah-lib/extensions/accounting-operations/extension.toml - The `accounting-operations` practice (decision K)
+    - ah-lib/extensions/accounting-operations/skills/accounting-operations.md - The packaged copy of `Accounting-Operations.md` (links re-rooted)
     - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
     - crates/ah-mcp-connector/src/server.rs - The stdio MCP server (`McpServer`: framing, lifecycle, dispatch, JSON-RPC error mapping, bounded line reader)
     - crates/ah-mcp-connector/src/handler.rs - `ConnectorHandler`, `ToolDefinition`, `ToolCall`, `ToolOutput`, `ToolError`, `AccessMode`
@@ -1837,6 +1943,11 @@
     - crates/ah-mcp-connector/src/registry.rs - The compiled-in connector table the handlers will be added to
     - crates/ah-mcp-connector/src/cli.rs - The `<connector> --mode <mode>` command line and `run`, as a library
     - crates/ah-mcp-connector/src/main.rs - The `ah-mcp-connector` binary
+    - crates/ah-extensions/src/gateway_launch.rs - `resolve_connector_server`: a built-in connector's server only beside `ah` (decision S)
+    - crates/ah-cli/src/extras/gateway.rs - `load_connector`, `connector_server_program`: the gateway resolves the server before it starts
+    - crates/ah-cli/tests/connector_gateway_cli.rs - Decision S through the `ah` binary
+    - scripts/verify-package-completeness.sh - The connector server beside `ah` in a package, and the production-build check
+    - nix/packages.nix - `ah-binary`/`ah-binary-unwrapped` build `ah-mcp-connector`; `ah-mcp-connector-portable`
     - crates/ah-mcp-connector/src/test_support.rs - (`test-hooks` only) fixture-replay server, intercepting proxy fixture, test CA, `fixture` connector
     - crates/ah-mcp-connector/tests/stdio_server.rs - Stdio round trips and malformed input through the binary
     - crates/ah-mcp-connector/tests/proxy_and_ca.rs - Proxy, CA, base-override and redirect tests
@@ -1851,7 +1962,7 @@
     - crates/ah-mcp-connector/tests/finance_write_functions.rs - The write functions in process
     - crates/ah-mcp-connector/tests/finance_gateway_policy.rs - The packaged policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/finance/ - Hand-authored provider fixtures
-    - crates/ah-extensions/src/builtin.rs - `finance_connector_tests`
+    - crates/ah-extensions/src/builtin.rs - `finance_connector_tests`; `department_practice_support` (the practice and preset checks shared with M5)
     - ah-lib/extensions/stripe-finance/skills/stripe-reconciliation.md - Stripe skill
     - ah-lib/extensions/quickbooks-accounting/skills/quickbooks-bookkeeping.md - QuickBooks skill
     - ah-lib/extensions/xero-accounting/skills/xero-bookkeeping.md - Xero skill
@@ -1893,7 +2004,7 @@
 *** Deliverables
     - [x] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console` and `cms-social-publisher` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions, without the staging-draft tools (next item).
     - [ ] (Blocked on decision P, pending the capability-model proposal: separate capabilities for creating drafts and for publishing public content.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
-    - [ ] (Decision K: package the practice.) Package the `marketing-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Marketing-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `marketing-suite` preset under `ah-lib/extensions/`, depending on that practice. Pending Spec Changes entries.
+    - [x] (Decision K: package the practice.) Package the `marketing-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Marketing-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `marketing-suite` preset under `ah-lib/extensions/`, depending on that practice. Pending Spec Changes entries.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
     - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
@@ -1905,6 +2016,16 @@
       sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
       commits: 8ad7ebfd2a
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Department Preset Bundles; `--with` Selection (packaging paragraph); Marketing and CRM connector handlers (status)
+      summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-suite` half of M4's entry: the preset is packaged with the members § Department Preset Bundles already listed (`hubspot-crm`, `google-analytics-search-console`, `cms-social-publisher`) and the `marketing-operations` practice; its launch is refused under decision C until M7d; the marketing status line marks the preset and practice done.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Enabled-Practices.md
+      sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
+      summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-operations` half of M4's Enabled-Practices.md entry (one text for both practices): an opt-in practice with no slot packaging `ah-lib/skills/Marketing-Operations.md` as its one skill, a copy differing only in re-rooted links.
+      commits: 01cf5f586d
       approval: pending
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed); Manifest Validation Rules (`approval_category` pointer); Approval Proposals ("Who may decide" pointer); Catalog of Built-In Department SaaS Connectors (pointer)
@@ -2007,8 +2128,16 @@
       status: passing 2026-11-15
     - test_name: test_with_expands_each_marketing_connector
       file: crates/ah-extensions/src/builtin.rs
-      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged marketing-suite listing the four as known
-      status: passing 2026-11-15
+      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept (until decision K it also asserted that marketing-suite was refused as unpackaged; that assertion moved to the suite test below, inverted)
+      status: passing 2026-11-17
+    - test_name: test_marketing_operations_practice_wraps_the_skill
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. marketing-operations is an embedded built-in of exactly the practice category, opt-in, contributing only one skill, skills/marketing-operations.md, which is ah-lib/skills/Marketing-Operations.md (front matter `name: marketing-operations`) with only its ../../specs/ links re-rooted; the payload loader accepts it, it ships its README, and every relative link of the copy resolves in the source tree
+      status: passing 2026-11-17
+    - test_name: test_with_marketing_suite_expands_to_the_practice_and_its_connectors
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. marketing-suite is an embedded, opt-in, pure department-preset whose depends_on is exactly hubspot-crm, google-analytics-search-console, cms-social-publisher, marketing-operations (the members § Department Preset Bundles lists; not salesforce-crm); --with marketing-suite selects exactly the preset and those four in that order, salesforce-crm named beside it is added after the requested names; and decision C refuses a launch of the expanded stack at hubspot-crm
+      status: passing 2026-11-17
     - test_name: test_decision_c_refuses_each_credentialed_write_gated_marketing_connector
       file: crates/ah-extensions/src/builtin.rs
       description: The launch refusal of decision C refuses hubspot-crm, salesforce-crm and cms-social-publisher naming each first credential, lets google-analytics-search-console launch, and refuses a launch combining it with hubspot-crm
@@ -2060,8 +2189,7 @@
       is `forbidden_tools = ["*"]` with no write tier and a fixed `--mode
       read-only`; the other three have the `access_mode` option. Deliberately
       not declared, as in M4: `broker_only` (G), `[[trigger_adapters]]` (L,
-      N), a `service` key on `[[credentials]]` (H), the `marketing-suite`
-      preset (K). The manifests request read scopes; the write scopes M7e
+      N), a `service` key on `[[credentials]]` (H). The manifests request read scopes; the write scopes M7e
       needs are named in each manifest's header comment.
     - Handlers: `crates/ah-mcp-connector/src/connectors/{hubspot,salesforce,
       google_analytics,cms_social}.rs`, registered in `registry.rs`, over a
@@ -2107,12 +2235,26 @@
       `solo-full-company`. The `stdio_server` usage test names `notion` as
       the unserved connector.
 
+    Built (2026-11-17, decision K; details under M4's Implementation Details):
+    - `ah-lib/extensions/marketing-operations/` is a practice Extension whose
+      one skill, `skills/marketing-operations.md`, is
+      `ah-lib/skills/Marketing-Operations.md` with its links re-rooted.
+    - `ah-lib/extensions/marketing-suite/` depends on `hubspot-crm`,
+      `google-analytics-search-console`, `cms-social-publisher` and the
+      practice, the members § Department Preset Bundles lists.
+      `salesforce-crm` is not one: neither the spec nor decision K puts it
+      in the preset (Outstanding Tasks). Decision C refuses a launch of the
+      preset (`hubspot-crm` and `cms-social-publisher` are credentialed and
+      write-gated) until M7d.
+
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
     - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
     - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
     - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
-    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet built; decision K taken 2026-11-15)
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (decision K): three connectors and `marketing-operations`
+    - ah-lib/extensions/marketing-operations/extension.toml - The `marketing-operations` practice (decision K)
+    - ah-lib/extensions/marketing-operations/skills/marketing-operations.md - The packaged copy of `Marketing-Operations.md` (links re-rooted)
     - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
     - crates/ah-mcp-connector/src/connectors/hubspot.rs - `hubspot` handler, `summarize_pipeline`, write functions
     - crates/ah-mcp-connector/src/connectors/salesforce.rs - `salesforce` handler, `build_soql`, `hygiene_findings`, write functions
@@ -2125,7 +2267,7 @@
     - crates/ah-mcp-connector/tests/marketing_write_functions.rs - The write functions and Salesforce reads in process
     - crates/ah-mcp-connector/tests/marketing_gateway_policy.rs - The packaged cms-social-publisher policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/marketing/ - Hand-authored provider fixtures
-    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`
+    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`; `department_practice_support`
 
 *** Outstanding Tasks
     Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -2142,6 +2284,7 @@
     - [ ] Unspecified: "renewal risk summaries" (catalog, `salesforce-crm`) has no definition of risk or of the fields it reads (renewal date fields are org-specific custom fields). The structured SOQL query and the hygiene audit cover the reads; a risk rule needs a spec.
     - [ ] A launch needs every declared credential, so `cms-social-publisher` (four providers) cannot launch for an operator who uses only some of them; the same item as `mercury-brex-treasury` in M4. Options there (optional `[[credentials]]`, or one connector per provider).
     - [ ] None of the marketing providers deduplicates by idempotency key, so the proposal id cannot make a retried publication or note safe. M7e's mapping (a lost answer is `ambiguous` unless the connector is declared idempotent) applies per tool here: each module's `IDEMPOTENT_WRITE_TOOLS` names the naturally idempotent ones. Whether the registration that declares idempotency is per tool is part of decision I.
+    - [ ] Found while packaging `marketing-suite` (decision K, 2026-11-17): the preset leaves out `salesforce-crm`, as § Department Preset Bundles has always listed it, while `finance-suite` now includes every finance connector. Options: (a) keep it out (its handler sends nothing until the per-tenant host template is approved); (b) add it to the preset and to § Department Preset Bundles. Not changed, since neither the spec nor the decision puts it in.
     - [ ] The HubSpot association type ids, the LinkedIn API version (`LINKEDIN_VERSION = "202610"`, which LinkedIn serves for about a year) and the Salesforce API version (`v61.0`) are constants in the handlers taken from the providers' documentation; a live check needs registered applications (the human step M7 already records for OAuth providers).
 
 ** M6: Built-In Legal & Knowledge Connectors (Google Workspace, Notion, DocuSign/PandaDoc) and WebUI Connector Hub

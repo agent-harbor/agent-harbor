@@ -32,13 +32,18 @@
 //! it is swept from the first sweep after its snapshot is recorded. `plan` is
 //! pure and runs in the session sandbox, never unconfined.
 //!
-//! The materializer is the server's built-in plain Git materializer
-//! ([`crate::handlers::execution_profiles::builtin_plain_git`]), the one
-//! previews select: nothing records which materializer a workspace uses yet,
-//! so a workspace whose accepted commit only another materializer resolved
-//! has no snapshot here and is not swept. Planning through the materializer a
-//! workspace names, and reporting one this server cannot run, is planned with
-//! the Reprobuild adapter (Workspace-and-Execution-Profiles WA2b).
+//! The materializer is the one the workspace names
+//! ([`ah_local_db::AcceptedSource::materializer`], recorded by its
+//! enrollment; none names the built-in plain Git materializer), looked up in
+//! the server's own registry ([`crate::workspace_materializers`]: the built-in
+//! plain Git materializer and the trusted `[project-materializers.<id>]`
+//! entries of the workspace's database configuration). The snapshot
+//! is the one *that* materializer recorded for the accepted commit, so a
+//! workspace resolved only by the Reprobuild adapter is swept through it. A
+//! workspace whose materializer this server cannot run is **logged and
+//! reported** ([`TrackedDeclarations::unswept`], returned by
+//! [`crate::workspace_feed::CommitProducer::sweep_declarations`]) with the
+//! reason, and is never planned through another materializer.
 //!
 //! # Hosted servers
 //!
@@ -71,23 +76,24 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ah_local_db::{Database, WorkspaceCatalog};
+use ah_local_db::{CatalogWorkspace, Database, WorkspaceCatalog};
 use ah_project_materializer::protocol::ResolutionSnapshot;
+use ah_project_materializer::registry::ProjectMaterializerRegistry;
 use ah_project_materializer::snapshots::SnapshotStore;
 use ah_project_materializer::track::check_tracked_branches;
 use ah_project_materializer::{
-    PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerDescriptor,
-    ProjectMaterializerPreparer,
+    PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerPreparer,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
 
-use crate::config::DeploymentMode;
+use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configuration};
 use crate::state::AppState;
 use crate::workspace_feed::{
-    CommitProducer, RepositoryUrlPolicy, TrackedRepository, TrackedRepositorySource,
-    spawn_commit_sweep,
+    CommitProducer, RepositoryUrlPolicy, TrackedDeclarations, TrackedRepository,
+    TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep,
 };
+use crate::workspace_materializers::{select_named, server_registry};
 
 /// The name of the producer's fetch cache under the server's project
 /// materializer directory.
@@ -97,48 +103,84 @@ pub const FEED_CACHE_DIR: &str = "workspace-feed";
 /// each workspace's membership (see the module documentation).
 pub struct CatalogTrackedRepositories {
     db: Arc<Database>,
-    preparer: ProjectMaterializerPreparer,
+    dirs: PreparerDirs,
+    options: PreparerOptions,
 }
 
 impl CatalogTrackedRepositories {
-    /// A source reading the catalog of `db` and planning with `descriptor`
-    /// from the snapshots recorded in `dirs`.
-    pub fn new(
-        db: Arc<Database>,
-        descriptor: ProjectMaterializerDescriptor,
-        dirs: PreparerDirs,
-    ) -> anyhow::Result<Self> {
-        let client = ProjectMaterializerClient::new(descriptor)
-            .map_err(|error| anyhow::anyhow!("cannot use the materializer: {error}"))?;
+    /// A source reading the catalog of `db` and planning each workspace
+    /// through the materializer it names, from the snapshots recorded in
+    /// `dirs`.
+    pub fn new(db: Arc<Database>, dirs: PreparerDirs) -> Self {
         // Unattended preparation never falls back to an unconfined `plan`.
         let options = PreparerOptions {
             fall_back_to_unconfined: false,
             ..PreparerOptions::default()
         };
-        Ok(Self {
-            db,
-            preparer: ProjectMaterializerPreparer::new(client, dirs, options),
-        })
+        Self { db, dirs, options }
     }
 
-    /// The snapshot recorded for `commit`, if one was.
-    fn recorded_snapshot(&self, commit: &str) -> anyhow::Result<Option<ResolutionSnapshot>> {
-        let id = &self.preparer.client().descriptor().id;
-        SnapshotStore::new(&self.preparer.dirs().state_dir)
+    /// Plan with `options` instead of the unattended default. For a host that
+    /// has no session sandbox (the sandbox is Linux-only), which cannot
+    /// confine `plan` and so cannot run the sweep as the server does; the
+    /// server's own wiring ([`start_commit_sweep`]) never calls it.
+    pub fn with_preparer_options(mut self, options: PreparerOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The registry for `workspace`: the built-in and operator-registered
+    /// materializers, and, only when the workspace names one they do not hold,
+    /// the trusted entries of its database configuration (the registration
+    /// route of `[project-materializers.<id>]`). A configuration that cannot
+    /// be read is part of the reason a materializer is not found.
+    async fn registry_for(
+        &self,
+        workspace: &CatalogWorkspace,
+        named: Option<&str>,
+    ) -> (ProjectMaterializerRegistry, Option<String>) {
+        let registry = server_registry(None);
+        if select_named(&registry, named).is_ok() {
+            return (registry, None);
+        }
+        let selectors = DbLayerSelectors {
+            org_id: &workspace.org_id,
+            team_key: workspace.team_id.as_deref(),
+            workspace_key: Some(&workspace.uid),
+            repo_key: None,
+        };
+        match resolve_database_configuration(&self.db, &selectors).await {
+            Ok(resolved) => (server_registry(Some(&resolved)), None),
+            Err(error) => (
+                registry,
+                Some(format!(
+                    "its database configuration cannot be read: {error:#}"
+                )),
+            ),
+        }
+    }
+
+    /// The snapshot `preparer`'s materializer recorded for `commit`, if one
+    /// was.
+    fn recorded_snapshot(
+        preparer: &ProjectMaterializerPreparer,
+        commit: &str,
+    ) -> anyhow::Result<Option<ResolutionSnapshot>> {
+        let id = &preparer.client().descriptor().id;
+        SnapshotStore::new(&preparer.dirs().state_dir)
             .latest_for_commit(id, commit)
             .map_err(|error| anyhow::anyhow!("cannot read the recorded snapshots: {error}"))
     }
 
     /// The tracked repositories of one workspace, planned from `snapshot`.
     async fn workspace_repositories(
-        &self,
+        preparer: &ProjectMaterializerPreparer,
         org_id: &str,
         workspace_uid: &str,
         snapshot: &ResolutionSnapshot,
     ) -> anyhow::Result<Vec<TrackedRepository>> {
         // The catalog lists the projects; the plan of no project carries it.
-        let catalog = self
-            .preparer
+        let catalog = preparer
             .plan(snapshot, &[], None)
             .await
             .map_err(|error| anyhow::anyhow!("cannot read the project catalog: {error}"))?;
@@ -147,10 +189,10 @@ impl CatalogTrackedRepositories {
         if projects.is_empty() {
             return Ok(Vec::new());
         }
-        let planned =
-            self.preparer.plan(snapshot, &projects, None).await.map_err(|error| {
-                anyhow::anyhow!("cannot plan the workspace's projects: {error}")
-            })?;
+        let planned = preparer
+            .plan(snapshot, &projects, None)
+            .await
+            .map_err(|error| anyhow::anyhow!("cannot plan the workspace's projects: {error}"))?;
         let mut repositories = Vec::new();
         for repository in planned.plan.repositories {
             if repository.track.is_empty() {
@@ -176,52 +218,88 @@ impl CatalogTrackedRepositories {
         }
         Ok(repositories)
     }
+
+    /// Plan one workspace through the materializer it names.
+    async fn plan_workspace(
+        &self,
+        workspace: &CatalogWorkspace,
+        commit: &str,
+        named: Option<&str>,
+    ) -> Result<Vec<TrackedRepository>, String> {
+        let (registry, configuration_problem) = self.registry_for(workspace, named).await;
+        let descriptor =
+            select_named(&registry, named).map_err(|reason| match configuration_problem {
+                Some(problem) => format!("{reason} ({problem})"),
+                None => reason,
+            })?;
+        let client = ProjectMaterializerClient::new(descriptor)
+            .map_err(|error| format!("cannot use the materializer: {error}"))?;
+        let preparer =
+            ProjectMaterializerPreparer::new(client, self.dirs.clone(), self.options.clone());
+        let id = preparer.client().descriptor().id.clone();
+        let snapshot = match Self::recorded_snapshot(&preparer, commit) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                debug!(
+                    workspace = %workspace.uid,
+                    commit = %commit,
+                    materializer = %id,
+                    "workspace feed: the accepted commit has not been resolved yet by its \
+                     materializer; nothing to sweep"
+                );
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(format!("{error:#}")),
+        };
+        Self::workspace_repositories(&preparer, &workspace.org_id, &workspace.uid, &snapshot)
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
 }
 
 #[async_trait]
 impl TrackedRepositorySource for CatalogTrackedRepositories {
     async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
+        Ok(self.declarations().await?.repositories)
+    }
+
+    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
         let workspaces = {
             let mut conn = self.db.pool().acquire().await?;
             WorkspaceCatalog::list_enrolled_with_revision(&mut conn).await?
         };
-        let mut tracked = Vec::new();
+        let mut declarations = TrackedDeclarations::default();
         for workspace in workspaces {
             // The listing admits only active enrollments with a revision; the
             // record is re-checked here rather than trusted.
-            let Some(commit) =
-                workspace.enrollment.active_source().and_then(|source| source.revision.clone())
-            else {
+            let Some(source) = workspace.enrollment.active_source() else {
                 continue;
             };
-            let snapshot = match self.recorded_snapshot(&commit) {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) => {
-                    debug!(
+            let Some(commit) = source.revision.clone() else {
+                continue;
+            };
+            let named = source.materializer.clone();
+            // One workspace that cannot be planned does not stop the others
+            // from being swept, and is reported rather than skipped.
+            match self.plan_workspace(&workspace, &commit, named.as_deref()).await {
+                Ok(repositories) => declarations.repositories.extend(repositories),
+                Err(reason) => {
+                    warn!(
                         workspace = %workspace.uid,
                         commit = %commit,
-                        "workspace feed: the accepted commit has not been resolved yet; \
-                         nothing to sweep"
+                        materializer = named.as_deref().unwrap_or("plain-git"),
+                        "workspace feed: the workspace is not swept: {reason}"
                     );
-                    continue;
+                    declarations.unswept.push(UnsweptWorkspace {
+                        org_id: workspace.org_id.clone(),
+                        workspace_uid: workspace.uid.clone(),
+                        materializer: named,
+                        reason,
+                    });
                 }
-                Err(error) => {
-                    warn!(workspace = %workspace.uid, "workspace feed: {error:#}");
-                    continue;
-                }
-            };
-            // One workspace whose membership cannot be planned does not stop
-            // the others from being swept.
-            match self.workspace_repositories(&workspace.org_id, &workspace.uid, &snapshot).await {
-                Ok(repositories) => tracked.extend(repositories),
-                Err(error) => warn!(
-                    workspace = %workspace.uid,
-                    commit = %commit,
-                    "workspace feed: the workspace is not swept: {error:#}"
-                ),
             }
         }
-        Ok(tracked)
+        Ok(declarations)
     }
 }
 
@@ -239,15 +317,10 @@ pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
 /// database, every `ServerConfig::workspace_feed_sweep_interval`; the first
 /// sweep runs at once. `None` (logged) when the server has no project
 /// materializer directory (a multi-tenant server that is not configured with
-/// one) or cannot find the `ah` executable that serves the built-in
-/// materializer: then nothing declares tracked repositories it could plan.
+/// one): then there are no recorded resolutions it could plan from.
 pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(base) = crate::handlers::execution_profiles::preparer_base(state) else {
         info!("workspace feed: no project materializer directory; the commit sweep is not started");
-        return None;
-    };
-    let Some(descriptor) = crate::handlers::execution_profiles::builtin_plain_git() else {
-        warn!("workspace feed: the ah executable was not found; the commit sweep is not started");
         return None;
     };
     let dirs = PreparerDirs {
@@ -255,13 +328,10 @@ pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()
         state_dir: base.join("state"),
     };
     let db = Arc::clone(&state.background_db);
-    let source = match CatalogTrackedRepositories::new(Arc::clone(&db), descriptor, dirs) {
-        Ok(source) => source,
-        Err(error) => {
-            warn!("workspace feed: the commit sweep is not started: {error:#}");
-            return None;
-        }
-    };
+    // Which materializers can be run is decided per workspace, from the one it
+    // names: a server that cannot find its `ah` executable still sweeps the
+    // workspaces that name another materializer, and reports the others.
+    let source = CatalogTrackedRepositories::new(Arc::clone(&db), dirs);
     let cache: PathBuf = base.join(FEED_CACHE_DIR);
     let producer = CommitProducer::new(db, cache)
         .with_url_policy(url_policy(&state.config.deployment_mode))

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 mod version;
 /// Where to find artifacts this workspace built (honors CARGO_TARGET_DIR).
 mod workspace_artifacts;
-pub use version::{BuildInfo, build_info, version_string};
+pub use version::{BuildInfo, build_info, long_version_string, version_string};
 
 pub mod account_limits;
 pub mod accounts;
@@ -43,6 +43,7 @@ pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub mod bundle;
+pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
@@ -728,7 +729,7 @@ pub enum AgentCommands {
     Workspace(agent::workspace::WorkspaceArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
-    AccessPoint(Box<agent::access_point::AccessPointArgs>),
+    AccessPoint(Box<agent::access_point::AgentAccessPointArgs>),
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),

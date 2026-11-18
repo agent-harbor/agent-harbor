@@ -4,7 +4,7 @@
 //! The passkeys a person of an organization registered to confirm, on a hosted
 //! (multi-tenant) deployment, that it is them acting on an approval request or
 //! granting the payment capability (`specs/Interactive-Login-Requests.md`
-//! APR-AREQ6; migration `20261117000100_person_passkeys`).
+//! APR-AREQ6; migration `20261117000300_person_passkeys`).
 //!
 //! Only public material is stored: the WebAuthn credential id, the ES256 public
 //! key as an uncompressed SEC1 point (both base64url) and the signature counter

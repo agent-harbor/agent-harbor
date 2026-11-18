@@ -35,6 +35,7 @@ use crate::handlers::workspaces::CatalogCaller;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::side_effects::{SideEffect, SideEffectCounters};
 use crate::state::AppState;
+use crate::workspace_materializers::{select_named, server_registry};
 use ah_execution_profiles::db::{CatalogWorkspaces, StoredRevisions, publish};
 use ah_execution_profiles::planner::MaterializerClosurePlanner;
 use ah_execution_profiles::preview::{
@@ -43,13 +44,8 @@ use ah_execution_profiles::preview::{
 };
 use ah_execution_profiles::{Tenancy, normalize_revision, preview};
 use ah_local_db::{TeamContext, TeamPermission};
-use ah_project_materializer::protocol::PROTOCOL_VERSION;
-use ah_project_materializer::registry::{
-    DescriptorOrigin, PLAIN_GIT_ID, ProjectMaterializerDescriptor, ProjectMaterializerRegistry,
-};
-use ah_project_materializer::{
-    EffectObserver, PreparerDirs, PreparerEffect, PreparerOptions, capability,
-};
+use ah_project_materializer::registry::ProjectMaterializerRegistry;
+use ah_project_materializer::{EffectObserver, PreparerDirs, PreparerEffect, PreparerOptions};
 use ah_rest_api_contract::{
     ExecutionProfilePreview, ExecutionProfilePreviewRequest, ExecutionProfileRevision,
     FieldDiagnostic, PublishExecutionProfileRequest,
@@ -105,65 +101,29 @@ pub(crate) fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
     })
 }
 
-/// The built-in plain Git materializer, which `ah` serves itself
-/// (`ah __project-materializer plain-git`), or `None` when this server cannot
-/// find its `ah` executable.
-pub(crate) fn builtin_plain_git() -> Option<ProjectMaterializerDescriptor> {
-    let ah = ah_core::agent_executor::ah_full_path().ok()?;
-    Some(ProjectMaterializerDescriptor {
-        id: PLAIN_GIT_ID.to_string(),
-        argv: vec![
-            ah,
-            "__project-materializer".to_string(),
-            PLAIN_GIT_ID.to_string(),
-        ],
-        protocol_version: PROTOCOL_VERSION,
-        config: None,
-        required_capabilities: vec![
-            capability::NETWORK_FETCH.to_string(),
-            capability::CREDENTIALS_REPOSITORY.to_string(),
-        ],
-        origin: DescriptorOrigin::Builtin,
-    })
-}
-
-/// The materializers this server may run: the built-in plain Git adapter
-/// (served by `ah`) and descriptors from the trusted database layers.
-fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
-    let mut registry = ProjectMaterializerRegistry::new();
-    if let Some(builtin) = builtin_plain_git() {
-        registry.register_builtin(builtin);
-    }
-    registry.register_from_configuration(&resolved.json, &resolved.provenance);
-    registry
-}
-
-/// The closure planner of one request: the workspace materializer over the
-/// server's preparer directory, its effects counted.
+/// The closure planner of one request: the materializer each workspace names
+/// ([`crate::workspace_materializers`]) over the server's preparer directory,
+/// its effects counted.
 pub(crate) struct ServerPlanner {
-    inner: Option<MaterializerClosurePlanner>,
+    inner: Option<Planning>,
     unavailable: String,
+}
+
+/// What planning needs: the materializers the server can run, the preparer
+/// directories and the options of every preparer.
+struct Planning {
+    registry: ProjectMaterializerRegistry,
+    dirs: PreparerDirs,
+    options: PreparerOptions,
 }
 
 impl ServerPlanner {
     /// The planner of one request over the server's preparer directory.
     pub(crate) fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
         let Some(dirs) = preparer_dirs(state) else {
-            return Self {
-                inner: None,
-                unavailable: "this server has no project materializer directory".to_string(),
-            };
+            return Self::unavailable("this server has no project materializer directory");
         };
-        let registry = registry(resolved);
-        let descriptor = match registry.select(PLAIN_GIT_ID) {
-            Ok(descriptor) => descriptor.clone(),
-            Err(message) => {
-                return Self {
-                    inner: None,
-                    unavailable: message,
-                };
-            }
-        };
+        let registry = server_registry(Some(resolved));
         let counters: Arc<SideEffectCounters> = Arc::clone(&state.side_effects);
         let options = PreparerOptions {
             observer: Some(EffectObserver::new(move |effect| match effect {
@@ -177,8 +137,20 @@ impl ServerPlanner {
             ..PreparerOptions::default()
         };
         Self {
-            inner: Some(MaterializerClosurePlanner::new(descriptor, dirs, options)),
+            inner: Some(Planning {
+                registry,
+                dirs,
+                options,
+            }),
             unavailable: String::new(),
+        }
+    }
+
+    /// A planner that plans nothing, and says why.
+    pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            inner: None,
+            unavailable: reason.into(),
         }
     }
 }
@@ -190,10 +162,16 @@ impl ClosurePlanner for ServerPlanner {
         workspace: &WorkspaceRef,
         projects: &[String],
     ) -> Result<PlannedClosure, String> {
-        match &self.inner {
-            Some(planner) => planner.plan(workspace, projects).await,
-            None => Err(self.unavailable.clone()),
-        }
+        let Some(planning) = &self.inner else {
+            return Err(self.unavailable.clone());
+        };
+        // The materializer the workspace names, and no other: a workspace
+        // whose materializer this server cannot run is reported, never planned
+        // with the plain Git one.
+        let descriptor = select_named(&planning.registry, workspace.materializer.as_deref())?;
+        MaterializerClosurePlanner::new(descriptor, planning.dirs.clone(), planning.options.clone())
+            .plan(workspace, projects)
+            .await
     }
 }
 
@@ -361,10 +339,7 @@ pub async fn publish_execution_profile(
     )?;
     let config = resolved.sandbox_effective_config();
     let workspaces = CatalogWorkspaces::new(&state.db, &caller.org_id, caller.team.as_deref());
-    let planner = ServerPlanner {
-        inner: None,
-        unavailable: String::new(),
-    };
+    let planner = ServerPlanner::unavailable(String::new());
     let accounts = configured_accounts_of(request.configured_accounts.as_deref());
     let context = PreviewContext {
         config: &config,
@@ -520,4 +495,94 @@ pub async fn get_session_execution_contract(
         ServerError::NotFound(format!("session {session_id} has no execution contract"))
     })?;
     Ok(Json(contract.record()))
+}
+
+#[cfg(test)]
+mod tests {
+    //! # Mocks
+    //!
+    //! None. A planner is built over a registry and refuses before it plans,
+    //! so no materializer executable is started: the cases are decided by
+    //! the workspace's choice of materializer alone.
+
+    use super::*;
+    use ah_project_materializer::protocol::PROTOCOL_VERSION;
+    use ah_project_materializer::registry::{DescriptorOrigin, ProjectMaterializerDescriptor};
+
+    fn planner_with(ids: &[&str]) -> ServerPlanner {
+        let mut registry = ProjectMaterializerRegistry::new();
+        for id in ids {
+            registry.register_builtin(ProjectMaterializerDescriptor {
+                id: (*id).to_string(),
+                argv: vec!["/nonexistent/materializer".to_string()],
+                protocol_version: PROTOCOL_VERSION,
+                config: None,
+                required_capabilities: Vec::new(),
+                origin: DescriptorOrigin::Configuration {
+                    scope: "server".to_string(),
+                },
+            });
+        }
+        let state = std::env::temp_dir().join("wa2b-server-planner-unused");
+        ServerPlanner {
+            inner: Some(Planning {
+                registry,
+                dirs: PreparerDirs {
+                    cache_dir: state.join("cache"),
+                    state_dir: state.join("state"),
+                },
+                options: PreparerOptions::default(),
+            }),
+            unavailable: String::new(),
+        }
+    }
+
+    fn workspace(materializer: Option<&str>) -> WorkspaceRef {
+        WorkspaceRef {
+            id: "ws_X".to_string(),
+            name: "x".to_string(),
+            // No accepted source: a planner that reached the materializer
+            // would fail with "no accepted source to plan from", which no
+            // case below expects.
+            source: None,
+            materializer: materializer.map(str::to_string),
+        }
+    }
+
+    /// A workspace is planned through the materializer it names, never
+    /// another: one the server does not hold is reported with its name, even
+    /// when other materializers are registered, and the default (none named) is
+    /// plain Git.
+    #[tokio::test]
+    async fn a_workspace_is_planned_through_the_materializer_it_names() {
+        let planner = planner_with(&["reprobuild"]);
+
+        let error = planner.plan(&workspace(Some("ghost")), &[]).await.expect_err("not registered");
+        assert!(
+            error.contains("names the materializer ghost") && error.contains("cannot run"),
+            "{error}"
+        );
+        let error = planner.plan(&workspace(None), &[]).await.expect_err("plain-git is absent");
+        assert!(error.contains("plain-git"), "{error}");
+
+        // Control: the registered one is reached (and then, having no accepted
+        // source to plan from, says so: the selection itself did not refuse).
+        let error = planner
+            .plan(&workspace(Some("reprobuild")), &[])
+            .await
+            .expect_err("no accepted source");
+        assert!(error.contains("no accepted source"), "{error}");
+    }
+
+    /// A planner with no preparer directory says why for every workspace.
+    #[tokio::test]
+    async fn an_unavailable_planner_reports_its_reason() {
+        let planner =
+            ServerPlanner::unavailable("this server has no project materializer directory");
+        let error = planner.plan(&workspace(None), &[]).await.expect_err("unavailable");
+        assert!(
+            error.contains("no project materializer directory"),
+            "{error}"
+        );
+    }
 }

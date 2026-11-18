@@ -77,6 +77,11 @@ tracing = { workspace = true }
 # reduces to the add-from-file primitive.
 tempfile = { workspace = true }
 
+# The canonical path of `ah`, beside which a built-in connector's server is
+# found (`gateway_launch::resolve_connector_server`), in the plain `C:\...`
+# form on Windows rather than a verbatim `\\?\` path.
+dunce = "1.0"
+
 # Capture untrusted payloads via held directory handles, never check-then-read.
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }

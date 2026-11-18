@@ -228,7 +228,9 @@ json.dump({{"argv": argv, "pid": os.getpid()}}, open({str(self.uv_record)!r}, "w
         # A short TMPDIR: the server's socket path must fit a Unix socket
         # address (104 bytes on macOS), which pytest's tmp_path may not.
         self.short_tmp = tempfile.mkdtemp(prefix="bac", dir="/tmp")
-        env = {k: v for k, v in os.environ.items() if k not in TELEMETRY_KEYS}
+        # AH_ACP_ACCOUNT is not inherited: a caller's pin would change the
+        # access point's argv; the pin's own test sets it.
+        env = {k: v for k, v in os.environ.items() if k not in TELEMETRY_KEYS and k != "AH_ACP_ACCOUNT"}
         # AH_BIN and AH_ACP_ADAPTER are set, never inherited: a caller's
         # exported AH_BIN would otherwise run the real ah.
         self.adapter = f"{sys.executable} {FAKE_AGENT}"
@@ -371,6 +373,29 @@ def test_run_sh_routes_the_brain_through_the_ah_acp_server(tmp_path):
         world.assert_nothing_left()
     finally:
         world.close()
+
+
+def test_ah_acp_account_pins_the_access_point_to_one_account(tmp_path):
+    """AH_ACP_ACCOUNT reaches the access point as `--account <value>`, and only
+    when it is set and not empty (agent-harbor specs/ACP.md, "An operator's
+    account pin"). The value is an invented name."""
+    for name, value, expected in [("set", "claude:pinned-test-account", ["--account", "claude:pinned-test-account"]),
+                                  ("empty", "", [])]:
+        (tmp_path / name).mkdir()
+        world = RunShWorld(tmp_path / name)
+        world.env["AH_ACP_ACCOUNT"] = value
+        try:
+            world.start()
+            [server] = world.ah_records("access-point")
+            socket_path = server["argv"][server["argv"].index("--acp-uds") + 1]
+            assert server["argv"] == ["agent", "access-point", "--acp-uds", socket_path,
+                                      "--acp-standard-agents", "false", "--fs-snapshots", "disable",
+                                      "--acp-agent-cmd", world.adapter] + expected
+            assert world.ah_records("adapter"), "the brain's session reached an adapter"
+            assert stop(world) == 143
+            world.assert_nothing_left()
+        finally:
+            world.close()
 
 
 def test_the_access_point_gives_its_adapter_the_brains_telemetry(tmp_path):

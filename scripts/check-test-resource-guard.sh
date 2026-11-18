@@ -12,6 +12,13 @@ if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
   if [[ -n "${NEXTEST_ENV:-}" ]]; then
     echo "AGENTHARBORFS_INTERPOSE_LOG=1" >>"$NEXTEST_ENV"
     echo "STACKABLE_HOOKS_LOG=1" >>"$NEXTEST_ENV"
+    # Select the checkout's test snapshots daemon for every test process.
+    # This script is the setup script of every nextest run (both nextest
+    # configurations bind it to `all()`), so a hand-typed
+    # `AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p <crate> <filter>` selects
+    # it as surely as `just test-rust`; the dev shell does not
+    # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+    echo "AH_DEV_MODE=1" >>"$NEXTEST_ENV"
   fi
   exit 0
 fi

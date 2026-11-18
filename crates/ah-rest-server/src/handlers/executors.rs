@@ -181,7 +181,17 @@ pub fn executor_use_entitlement(
         return Err(ExecutorEntitlementDenial::OtherOrganization);
     }
     if let Some(owner) = executor.owner_user_id {
-        if caller.user_id != Some(owner) {
+        // The caller is named the way the self-enroll mint named the owner
+        // (`owner_principal`), as placement names it too. On a single-user
+        // deployment a request with no user id (the owner key, a named key)
+        // is the deployment owner, and the mint anchored the machines such a
+        // request enrolls to the deployment's principal id; comparing the
+        // raw `None` against that id told the owner its own machine was
+        // somebody else's (Executor-Enrollment.md §2.4.5). A multi-tenant
+        // caller with no user id stays `None` and is refused.
+        let caller_principal =
+            crate::handlers::executor_enrollment::owner_principal(caller.mode, caller.user_id);
+        if caller_principal.as_deref() != Some(owner) {
             return Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal);
         }
     }
@@ -1528,6 +1538,68 @@ mod tests {
                 }
             ),
             Ok(())
+        );
+    }
+
+    /// @tag ah-rest-server
+    /// @tag fleet-connect
+    ///
+    /// On a single-user deployment the owner resolves no user id (the owner
+    /// key and every named key authenticate as the deployment owner), while
+    /// the self-enroll mint anchors the machines it enrolls to
+    /// `SINGLE_USER_PRINCIPAL_ID`. The verdict must compare the two as the
+    /// same principal, as placement does (`owner_principal`), or the owner
+    /// is told their own machine is somebody else's
+    /// (`issues/2026-11-17-a-single-user-hub-lists-the-owners-own-self-enrolled-executor-as-owned-by-another-principal.org`).
+    /// A multi-tenant caller with no user id still owns nothing.
+    #[test]
+    fn test_the_single_user_owner_may_use_the_machines_it_self_enrolled() {
+        use crate::handlers::executor_enrollment::SINGLE_USER_PRINCIPAL_ID;
+        let owned_by = |owner| ExecutorBinding {
+            org_id: Some("org-mine"),
+            owner_user_id: Some(owner),
+        };
+        let caller = |mode, user_id| FleetCaller {
+            mode,
+            org_id: "org-mine",
+            user_id,
+        };
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller(DeploymentMode::SingleUser, None),
+                owned_by(SINGLE_USER_PRINCIPAL_ID),
+            ),
+            Ok(()),
+            "the single user's own self-enrolled machine is usable by the owner key"
+        );
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller(DeploymentMode::SingleUser, Some("  ")),
+                owned_by(SINGLE_USER_PRINCIPAL_ID),
+            ),
+            Ok(()),
+            "a blank user id is no principal, exactly as the mint treats it"
+        );
+        // The rule is still live on a single-user hub: a machine bound to an
+        // explicit other id is not the owner's.
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller(DeploymentMode::SingleUser, None),
+                owned_by("user-someone-else"),
+            ),
+            Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal)
+        );
+        // Fail-closed where the absence of a user id IS ambiguity.
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller(DeploymentMode::MultiTenant, None),
+                owned_by(SINGLE_USER_PRINCIPAL_ID),
+            ),
+            Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal)
         );
     }
 

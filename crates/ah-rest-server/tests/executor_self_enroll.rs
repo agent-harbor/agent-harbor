@@ -1397,3 +1397,186 @@ async fn an_svid_rotation_waits_for_a_concurrent_sqlite_writer() {
     assert_eq!(row.vm_id, issued.vm_id);
     assert_eq!(row.spiffe_id, issued.spiffe_id);
 }
+
+// =============================================================================
+// Single-user fleet listing
+// =============================================================================
+
+/// The single-user owner is told its own self-enrolled machine is usable.
+///
+/// On a single-user hub the owner key and every named per-host key
+/// authenticate as the deployment owner, with no user id, and the self-enroll
+/// mint anchors the machine to the deployment's one principal. The fleet
+/// listing must read that as the owner's own machine, as placement does
+/// (Executor-Enrollment.md §2.4.5). The executor is known only from its
+/// gateway lease here, never from the in-memory host registry, because that
+/// is the arm that compared the bound owner against the raw caller and
+/// answered `owned-by-another-principal`
+/// (`issues/2026-11-17-a-single-user-hub-lists-the-owners-own-self-enrolled-executor-as-owned-by-another-principal.org`).
+///
+/// The control, a machine bound to an explicit other principal on the same
+/// hub, shows the owner rule is still applied rather than switched off.
+///
+/// Both verdicts are then asked again with the two machines also in the host
+/// registry, as a connected executor is: the verdict must be the gateway
+/// owner's wherever the listing found the machine, or it moves between
+/// machines as they drop out of the registry and come back.
+#[tokio::test]
+async fn test_single_user_owner_may_use_its_self_enrolled_executor_in_the_fleet_listing() {
+    use ah_local_db::{
+        DEFAULT_CELL_ID, ExecutorGatewayStore, IssuedSvidRow, ServerNodeStore, TeamContext,
+    };
+    use ah_rest_server::fleet_assignment::AvailableHost;
+    use ah_rest_server::handlers::capabilities::{ExecutorsListQuery, list_executors};
+    use axum::extract::Query;
+
+    let mut config = ServerConfig::default();
+    config.deployment_mode = ah_rest_server::config::DeploymentMode::SingleUser;
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
+    let tenant_ctx = TenantContext::default();
+    let org = tenant_ctx.org_id().as_str().to_string();
+    // What the tenant middleware resolves for the owner key and for a named
+    // key on a single-user deployment: the owner role, and no user id.
+    let owner = AuthenticatedTenantPrincipal {
+        user_id: None,
+        role: Some("owner".to_string()),
+    };
+
+    // The owner's own machine, enrolled through the real mint and redemption
+    // so the owner binding is the one production writes.
+    let (own_machine, issued) = mint_and_redeem(&state, &tenant_ctx, &owner, DEVICE_A).await;
+    // The premise: the mint bound the machine to the deployment's principal,
+    // not to "nobody".
+    let minted = IssuedSvidStore::new(state.db.pool())
+        .get_by_serial(&issued.serial_hex)
+        .await
+        .expect("read the owner's machine's issuance")
+        .expect("the owner's machine's issuance is recorded");
+    assert_eq!(minted.owner_user_id.as_deref(), Some("single-user"));
+
+    // The gateway node holding both leases.
+    ServerNodeStore::new(state.db.pool())
+        .register("gateway-test", "test", "internal-gateway-test")
+        .await
+        .expect("register the gateway node");
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    gateways
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            &own_machine,
+            &org,
+            "gateway-test",
+            300,
+            &issued.serial_hex,
+        )
+        .await
+        .expect("claim the owner's machine's gateway lease");
+
+    // The control: a machine on the same hub bound to somebody else.
+    let foreign_machine = "byo-foreign-machine";
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(state.db.pool())
+        .record_issued(&IssuedSvidRow {
+            serial_hex: "serial-foreign-machine".to_string(),
+            tenant: org.clone(),
+            team_id: None,
+            owner_user_id: Some("user-someone-else".to_string()),
+            project: None,
+            vm_id: foreign_machine.to_string(),
+            spiffe_id: format!("spiffe://example.test/ah/executor/{foreign_machine}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+            managed: None,
+        })
+        .await
+        .expect("record the foreign machine's issuance");
+    gateways
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            foreign_machine,
+            &org,
+            "gateway-test",
+            300,
+            "serial-foreign-machine",
+        )
+        .await
+        .expect("claim the foreign machine's gateway lease");
+
+    // The premise: neither machine is in the host registry, so the verdict
+    // below is the gateway arm's.
+    for id in [own_machine.as_str(), foreign_machine] {
+        assert!(
+            state.host_registry.get_all_hosts().iter().all(|host| host.name != id),
+            "{id} must be known only from its gateway lease"
+        );
+    }
+
+    // Asks the listing as the owner and checks both verdicts.
+    let check = |stage: &'static str| {
+        let state = state.clone();
+        let tenant_ctx = tenant_ctx.clone();
+        let owner = owner.clone();
+        let own_machine = own_machine.clone();
+        async move {
+            let response = list_executors(
+                Extension(tenant_ctx.clone()),
+                Extension(TeamContext::new(tenant_ctx, None)),
+                Extension(owner),
+                State(state),
+                Query(ExecutorsListQuery::default()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{stage}");
+            let body: serde_json::Value = body_of(response).await;
+            let entry = |id: &str| {
+                let matching: Vec<serde_json::Value> = body["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .filter(|item| item["id"] == id)
+                    .cloned()
+                    .collect();
+                assert_eq!(matching.len(), 1, "{stage}: {id} listed once: {body}");
+                matching.into_iter().next().expect("one entry")
+            };
+
+            let own = entry(&own_machine);
+            assert_eq!(
+                own["source"], "auto",
+                "{stage}: the premise: it is a self-enrolled machine: {own}"
+            );
+            assert_eq!(
+                own["capabilities"]["entitled"], true,
+                "{stage}: the single-user owner must be able to use the machine it enrolled: {own}"
+            );
+            assert!(
+                own["capabilities"].get("entitlementReason").is_none(),
+                "{stage}: a usable machine carries no refusal: {own}"
+            );
+
+            let foreign = entry(foreign_machine);
+            assert_eq!(
+                foreign["capabilities"]["entitled"], false,
+                "{stage}: {foreign}"
+            );
+            assert_eq!(
+                foreign["capabilities"]["entitlementReason"], "owned-by-another-principal",
+                "{stage}: {foreign}"
+            );
+        }
+    };
+    check("known only from the gateway leases").await;
+
+    // Connected: the fleet listener registers each machine in the host
+    // registry when its `Hello` arrives.
+    for id in [own_machine.as_str(), foreign_machine] {
+        let mut host = AvailableHost::new(id.to_string(), ah_domain_types::OperatingSystem::Linux);
+        host.org_id = Some(org.clone());
+        state.host_registry.register(host);
+    }
+    check("also in the host registry").await;
+}

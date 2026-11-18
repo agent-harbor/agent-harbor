@@ -1735,8 +1735,32 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     }
     #[cfg(not(windows))]
     {
-        portable_socket_path("task-manager.sock")
+        match ah_home_scoped_socket_base() {
+            Some(ah_home) => ah_home.join("task-manager.sock"),
+            None => portable_socket_path("task-manager.sock"),
+        }
     }
+}
+
+/// The `AH_HOME` the task-manager socket follows by default: set and
+/// non-empty, with no `AH_SOCKET_DIR` naming a socket directory explicitly.
+///
+/// A daemon started with its own `AH_HOME` keeps its PID file and control
+/// socket there (`ah_server::paths`, a plain `$AH_HOME/daemon.sock`), so its
+/// task-manager socket is `$AH_HOME/task-manager.sock` the same way: joined,
+/// not validated or created, so that a client merely asking for the path
+/// changes nothing on disk. Its task-manager socket must be there (`specs/Auto-Daemonization.md` § Sockets and ports): in the
+/// per-user socket directory it would be the per-user daemon's path, which
+/// such a daemon once unlinked and took over, so that every recorder started
+/// afterwards reported to it and none of their sessions reached the fleet hub.
+#[cfg(not(windows))]
+fn ah_home_scoped_socket_base() -> Option<std::path::PathBuf> {
+    if std::env::var_os("AH_SOCKET_DIR").is_some() {
+        return None;
+    }
+    std::env::var_os("AH_HOME")
+        .filter(|ah_home| !ah_home.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 #[cfg(test)]
@@ -3722,6 +3746,61 @@ mod tests {
             "unsafe ancestor must be rejected with PermissionDenied; {}",
             log.failure_hint()
         );
+    }
+
+    /// A daemon given its own `AH_HOME` binds its task-manager socket there,
+    /// like its PID file and control socket, unless `AH_SOCKET_DIR` names the
+    /// socket directory. Fails if the default stays the per-user path under
+    /// an `AH_HOME`: such a daemon then unlinks and takes over the per-user
+    /// daemon's socket (issue
+    /// `2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub`).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_manager_socket_path_follows_ah_home_unless_a_socket_dir_is_given() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_home = std::env::var_os("AH_HOME");
+        let saved_socket_dir = std::env::var_os("AH_SOCKET_DIR");
+        let ah_home = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let socket_dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+
+        std::env::remove_var("AH_SOCKET_DIR");
+        std::env::set_var("AH_HOME", ah_home.path());
+        let under_home = task_manager_socket_path();
+
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+        let under_socket_dir = task_manager_socket_path();
+
+        std::env::remove_var("AH_SOCKET_DIR");
+        std::env::set_var("AH_HOME", "");
+        let empty_home = task_manager_socket_path();
+        std::env::remove_var("AH_HOME");
+        let per_user = task_manager_socket_path();
+
+        match saved_home {
+            Some(value) => std::env::set_var("AH_HOME", value),
+            None => std::env::remove_var("AH_HOME"),
+        }
+        match saved_socket_dir {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+
+        assert_eq!(
+            under_home,
+            ah_home.path().join("task-manager.sock"),
+            "an AH_HOME without AH_SOCKET_DIR scopes the socket"
+        );
+        assert_ne!(
+            under_home, per_user,
+            "the AH_HOME socket is not the per-user one"
+        );
+        assert_eq!(
+            under_socket_dir,
+            portable_socket_path_in(socket_dir.path(), "task-manager.sock"),
+            "AH_SOCKET_DIR wins over AH_HOME"
+        );
+        assert_eq!(empty_home, per_user, "an empty AH_HOME is no AH_HOME");
     }
 
     /// Production keeps the well-known pipe name, because that is the name

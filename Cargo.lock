@@ -2427,6 +2427,7 @@ dependencies = [
  "chrono",
  "config-core",
  "dirs 5.0.1",
+ "dunce",
  "fs2",
  "hex",
  "libc",
@@ -3841,6 +3842,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+]
+
+[[package]]
+name = "ah-reprobuild-materializer"
+version = "0.6.17"
+dependencies = [
+ "ah-git-materializer",
+ "ah-process-output",
+ "ah-project-materializer",
+ "ah-repo",
+ "ah-test-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

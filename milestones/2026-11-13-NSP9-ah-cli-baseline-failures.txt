@@ -7,6 +7,9 @@
 #                        (in a separate worktree of 616b769482; 151 of the 168 failed)
 # The last two entries passed on clean origin/agents in that run but failed there on
 # a rerun of the 7 that failed twice with the diff: flaky on the mainline.
+# 2026-11-17: the four direct_sessions_reach_hub_m20 entries were removed; they
+# pass once the test harness marks its daemons primary (AH_TEST_DAEMON_IS_PRIMARY,
+# issues/2026-11-02-direct-sessions-reach-hub-m20-watching-through-the-hub-gets-503.org).
 # Format: <nextest binary id> <test name>
 ah-cli::access_point_account_selection each_account_gets_its_own_adapter_and_a_session_joins_its_accounts
 ah-cli::agent_monitor test_monitor_writes_no_diagnostics_to_stdout
@@ -50,10 +53,6 @@ ah-cli::daemon_hot_upgrade_m3 upgrade_apply_hands_an_older_daemon_over_to_the_in
 ah-cli::daemon_rest session_list_reconciles_disconnected_recorder_status
 ah-cli::daemon_rest session_list_reconciles_running_recordings_after_daemon_restart
 ah-cli::direct_session_activity acp_model_error_finishes_session_and_publishes_report_and_monitor_event
-ah-cli::direct_sessions_reach_hub_m20 a_slow_first_capture_says_so_through_the_hub_and_on_the_host
-ah-cli::direct_sessions_reach_hub_m20 direct_launch_files_file_and_file_diff_are_answered_through_the_hub
-ah-cli::direct_sessions_reach_hub_m20 direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
-ah-cli::direct_sessions_reach_hub_m20 participants_and_snapshots_of_a_watched_session_without_snapshots
 ah-cli::e2e_live_hard_recovery_m15 hermetic::e2e_hermetic_hard_recovery_with_totp_seed_enrolled_via_m17
 ah-cli::enabled_practices_ep2 e2e_practices_prompt_program_is_pure
 ah-cli::enrollment_pool_multiplexer pool_isolates_disconnect_to_one_enrollment

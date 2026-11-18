@@ -2745,10 +2745,13 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   session starts on one any more, so they end where they run.
 
   Known limits:
-  - A foreground session's recorder may be registered with the primary
-    rather than the isolated daemon (they share the task-manager socket
-    path), so the isolated daemon's database can omit a session whose
-    client still talks to it.
+  - A foreground session's recorder started by a build from before
+    2026-11-17 may be registered with the primary rather than the isolated
+    daemon: such builds put an `AH_HOME`-scoped daemon's task-manager socket
+    at the per-user path, so the isolated daemon's database can omit a
+    session whose client still talks to it. Since then an `AH_HOME` without
+    `AH_SOCKET_DIR` scopes that socket too
+    ([Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
   - A stale row (a session whose recorder died) keeps its daemon running
     and reported on every rollout. No release build starts that daemon
     again, so an operator stops it.

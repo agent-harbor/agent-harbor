@@ -1051,7 +1051,7 @@ impl EncryptedChatHistoryStore {
             is_chat: true,
             account_key: entry.account_key.as_deref(),
         };
-        let target = super::sync::resolve_write_target(&mut conn, &identity).await?;
+        let target = super::sync::resolve_write_target(&mut conn, &self.scope, &identity).await?;
         let Some(target) = target else {
             // Decided here, before any write, so the dry run reports it and
             // the real import never meets `upsert_session`'s refusal.

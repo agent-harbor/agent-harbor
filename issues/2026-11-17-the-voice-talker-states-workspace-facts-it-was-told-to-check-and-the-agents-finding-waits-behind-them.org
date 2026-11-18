@@ -1,0 +1,71 @@
+#+TITLE: The voice talker states workspace facts it was told to check, and the agent's finding waits behind them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 7407f84c6, the committed export =PoC/voice-mode/latency/results/2026-11-14-m1-mini-brain.json= (VMP-M5 brain bench, stamp =20261114-m1-brain-ah2=, m1-mini everyday load; conductor at c580f4809 with the m1-mini harness; talker MiniCPM-o 4.5 on gpu-server-002, sources server.py 625cb015679c, minicpm.py d22bafb9012a)
+  :area: PoC/voice-mode/conductor/conductor.py (=TALKER_INSTRUCTIONS=, note delivery), PoC/voice-mode/conductor/scheduler.py, PoC/voice-mode/talker/
+  :END:
+
+* Observed
+
+  Read from the export's per-run records (=runs[].utterance.reply_text=,
+  =from_true_end=); nothing was rerun.
+
+  - In 6 of the 18 runs the talker's first reply to a workspace question
+    stated an answer of its own, and every one was wrong. The expected
+    answers (=runs[].expected=) are the branch "agents" and 21
+    repositories.
+    - early/branch r1: "The platform repo is on the develop branch."
+    - early/branch r3: "The platform repo is on the master branch."
+    - late/branch r3: "The platform repo is on the main branch."
+    - early-facts/repos r1: "I can see two repositories in this workspace,
+      one is called harbor and the other is called test."
+    - early-facts/repos r2: "There are three repositories in this
+      workspace. They're called harper, harbor, and harbor manager."
+    - early/repos r3: "I see two repositories in this workspace, one is a
+      private repo called harbor and the other one is a public repo called
+      harbor."
+  - The brain's correct finding was then spoken after the wrong one, in the
+    same conversation.
+  - With pre-fetched facts the brain answered 2.27-3.94 s after the end of
+    speech, but the note was injected only when the talker's own reply had
+    ended. In five of six runs it waited 1.81-13.73 s
+    (=note_injected − brain_first_note=). The two longest waits, 8.67 and
+    13.73 s, are early-facts/repos r1 and r2, the two runs whose talker gave a
+    long invented answer (its reply ended 10.62 and 16.48 s after the end of
+    speech). The answer was heard 13.66 and 19.92 s after the end of speech,
+    against 3.73 and 3.81 s when the brain had it.
+
+* Expected
+
+  - The talker's instructions (=TALKER_INSTRUCTIONS=, the same at c580f4809)
+    say: "Never guess facts about the user's work, files, repositories,
+    code, builds, tasks or schedule, or anything you are not sure of: for
+    those, say briefly that you will check ("Let me check.", "One moment,
+    I'll look.") and stop there". =PoC/voice-mode/conductor-design.md=
+    ("Architecture") says the talker "says 'let me check' for real work", and
+    =PoC/voice-mode/talker/README.md= says MiniCPM-o "follows the 'let me
+    check' rule".
+  - =specs/Voice-Channel.md=, "Live Responder Prompt Contract", delegation
+    contract: exploration and repository inspection go to the thinking
+    assistants "instead of blocking the spoken turn"; the safety of the
+    answer depends on the live responder not answering them itself.
+
+* Not decided here
+
+  - How to keep the talker from stating such facts (an instruction alone did
+    not hold in 6 of 18 runs), and whether a finding that arrives while the
+    talker is still speaking should cut its reply. Both are proposed to the
+    operator as SP3 and SP4 in =PoC/voice-mode/findings-spec-proposals.md=
+    (VMP-M11; SP4 carries the open question), not approved.
+  - Whether the rate depends on the early partial: 5 of the 6 are early or
+    early-facts runs, 1 is late; three runs per case cannot tell.
+
+* Evidence
+
+  - =PoC/voice-mode/latency/results/2026-11-14-m1-mini-brain.json=, the 18
+    accepted runs: =utterance.reply_text=, =utterance.note=, =expected=,
+    =utterance.from_true_end= (=brain_first_note=, =note_injected=,
+    =note_audible=, =talker_response_done=).
