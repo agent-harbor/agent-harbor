@@ -1,0 +1,162 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Connector credential health view-model (Department SaaS Connectors M6,
+ * operator decision R; `specs/Department-SaaS-Connectors.md` "WebUI Surface").
+ *
+ * Pure presentation logic — no SolidJS imports. It turns an Extension's
+ * credential status (`GET /api/v1/extensions/{name}/credential-status`,
+ * `specs/REST-Service/API.md` §"Extensions") into the vault credential health
+ * badge a connector card shows — `Connected`, `Token Expired` or
+ * `Needs Setup` — and one row per declared credential. The rules are the
+ * spec's, first that applies:
+ *
+ * 1. no declared credential: no badge;
+ * 2. a vault the server cannot read, or a failed request: no badge, and the
+ *    reason;
+ * 3. a credential missing, ambiguous, or sealed but released to no host:
+ *    `Needs Setup`;
+ * 4. a sealed OAuth access token that has expired: `Token Expired` (a stored
+ *    refresh token does not change it: until the brokered launch path exists
+ *    nothing refreshes the token a launch injects);
+ * 5. otherwise `Connected`.
+ *
+ * The status endpoint returns no secret, so nothing here can show one.
+ */
+
+import type {
+  DeclaredCredentialStatus,
+  ExtensionCredentialStatusResponse,
+} from '@agent-harbor/rest-client';
+
+/** The three badges of the spec. */
+export type CredentialHealthBadge = 'Connected' | 'Token Expired' | 'Needs Setup';
+
+/** One declared credential as the card lists it. */
+export interface CredentialRow {
+  name: string;
+  kind: string;
+  state: DeclaredCredentialStatus['state'];
+  /** The vault service of the sealed entry. */
+  service?: string | undefined;
+  /** The access-token expiry as an ISO 8601 instant, for an OAuth bundle that records one. */
+  expiresAt?: string | undefined;
+  /** For a sealed connector credential: the hosts the broker would release it to. */
+  intersectedHosts?: string[] | undefined;
+  /** What is wrong with it, when something is; `undefined` when it is ready. */
+  problem?: string | undefined;
+}
+
+/** What a connector card shows about its credentials. */
+export type CredentialHealth =
+  /** Still loading. */
+  | { kind: 'loading' }
+  /** The Extension declares no credential: there is nothing to set up. */
+  | { kind: 'none-declared' }
+  /** The status could not be determined; no badge is shown. */
+  | { kind: 'unavailable'; reason: string; credentials: CredentialRow[] }
+  /** The badge, computed from every declared credential. */
+  | { kind: 'badge'; badge: CredentialHealthBadge; credentials: CredentialRow[] };
+
+/** The problem of one declared credential, by the spec's rules 3 and 4. */
+function credentialProblem(credential: DeclaredCredentialStatus): string | undefined {
+  switch (credential.state) {
+    case 'missing':
+      return 'not sealed in the vault';
+    case 'ambiguous':
+      return 'several vault entries share this name; a launch refuses it';
+    case 'unknown':
+      return 'its vault state is unknown';
+    case 'sealed':
+      if (credential.intersectedHosts !== undefined && credential.intersectedHosts.length === 0) {
+        return "released to no host: its sealed hosts and the connector's share none";
+      }
+      if (credential.oauth?.expired) return 'the access token has expired';
+      return undefined;
+    default:
+      return 'its vault state is not one this client knows';
+  }
+}
+
+/** The row of one declared credential. */
+export function credentialRow(credential: DeclaredCredentialStatus): CredentialRow {
+  const expiresAt = credential.oauth?.expiresAt;
+  return {
+    name: credential.name,
+    kind: credential.kind,
+    state: credential.state,
+    service: credential.service,
+    expiresAt: expiresAt === undefined ? undefined : new Date(expiresAt * 1000).toISOString(),
+    intersectedHosts: credential.intersectedHosts,
+    problem: credentialProblem(credential),
+  };
+}
+
+/** Whether a declared credential needs setting up (rule 3). */
+function needsSetup(credential: DeclaredCredentialStatus): boolean {
+  if (credential.state === 'missing' || credential.state === 'ambiguous') return true;
+  if (credential.state !== 'sealed') return true;
+  return credential.intersectedHosts !== undefined && credential.intersectedHosts.length === 0;
+}
+
+/** Compute the health a card shows from the status the server answered. */
+export function credentialHealth(status: ExtensionCredentialStatusResponse): CredentialHealth {
+  if (status.credentials.length === 0) return { kind: 'none-declared' };
+  const credentials = status.credentials.map(credentialRow);
+  if (status.vault === 'locked' || status.vault === 'unreadable') {
+    return {
+      kind: 'unavailable',
+      reason:
+        status.vault === 'locked'
+          ? `The server cannot unlock its vault${status.vaultProblem ? `: ${status.vaultProblem}` : ''}`
+          : `The server cannot read its vault${status.vaultProblem ? `: ${status.vaultProblem}` : ''}`,
+      credentials,
+    };
+  }
+  if (status.credentials.some(needsSetup)) {
+    return { kind: 'badge', badge: 'Needs Setup', credentials };
+  }
+  if (status.credentials.some(credential => credential.oauth?.expired === true)) {
+    return { kind: 'badge', badge: 'Token Expired', credentials };
+  }
+  return { kind: 'badge', badge: 'Connected', credentials };
+}
+
+/** Reads one Extension's credential status. */
+export type GetExtensionCredentialStatus = (
+  name: string,
+) => Promise<ExtensionCredentialStatusResponse>;
+
+/** The HTTP status of a client error, when it carries one. */
+function errorStatus(error: unknown): number | undefined {
+  if (error !== null && typeof error === 'object' && 'status' in error) {
+    const status = (error as { status: unknown }).status;
+    return typeof status === 'number' ? status : undefined;
+  }
+  return undefined;
+}
+
+/** Load and compute one connector's credential health. Never rejects: failures are states. */
+export async function loadCredentialHealth(
+  get: GetExtensionCredentialStatus,
+  name: string,
+): Promise<CredentialHealth> {
+  try {
+    return credentialHealth(await get(name));
+  } catch (error) {
+    if (errorStatus(error) === 404) {
+      return {
+        kind: 'unavailable',
+        reason:
+          'This server does not report credential status (a multi-tenant server, or one with no device vault)',
+        credentials: [],
+      };
+    }
+    return {
+      kind: 'unavailable',
+      reason: error instanceof Error ? error.message : 'Failed to load the credential status',
+      credentials: [],
+    };
+  }
+}

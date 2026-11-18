@@ -27,6 +27,7 @@ function setup(
     mocked?: string[];
     api?: Partial<HomeApi>;
     changesSidebar?: HomeServices['changesSidebar'];
+    notice?: string;
   } = {},
 ) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
@@ -39,6 +40,7 @@ function setup(
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -80,6 +82,48 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     await waitFor(() =>
       expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
     );
+  });
+
+  it('shows the first initiatives and the rest on request; a lone plan is not named twice', async () => {
+    const many = Array.from({ length: 20 }, (_, n) => ({
+      id: `agent-harbor:milestones/p${n}.milestones.org`,
+      title: `Plan ${n}`,
+      state: 'running' as const,
+      undeliveredAreqs: 0,
+      campaigns: [
+        {
+          id: `agent-harbor:milestones/p${n}.milestones.org`,
+          title: `Plan ${n}`,
+          repo: 'agent-harbor',
+          planPath: `milestones/p${n}.milestones.org`,
+          branch: 'agents',
+          state: 'running',
+          milestonesCompleted: n,
+          milestonesTotal: 20,
+          currentMilestone: null,
+          manager: null,
+          sessionIds: [],
+        },
+      ],
+    }));
+    setup({ api: { listInitiatives: async () => many } });
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
+    expect(tree.querySelector('[data-testid="campaign-progress"]')?.textContent).not.toContain(
+      'Plan 0',
+    );
+    fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
+  });
+
+  it("renders sessions with the task page's TaskListItem and campaigns with its MilestoneProgressBar", async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() =>
+      expect(tree.querySelector('[data-testid="task-list-item-sess-typeahead"]')).toBeTruthy(),
+    );
+    const bar = tree.querySelector('[data-testid="campaign-progress"] .milestone-progress-bar');
+    expect(bar?.textContent).toContain('9/19 milestones');
   });
 
   it('expands an initiative down to its campaigns and sessions', async () => {
@@ -130,6 +174,66 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(chip.textContent).toContain('Manager conversation');
     fireEvent.click(screen.getByTestId('home-send-to-clear'));
     expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it("shows the deployment's note (a demo ledger), and none by default", async () => {
+    setup({ notice: 'Demo ledger: approvals write only local records.' });
+    expect((await screen.findByTestId('home-deployment-note')).textContent).toContain(
+      'Demo ledger',
+    );
+    cleanup();
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.queryByTestId('home-deployment-note')).toBeNull();
+  });
+
+  it("is laid out in the task page's shell, whose toggles hide the tree and the changes", async () => {
+    setup();
+    expect(await screen.findByTestId('task-details-task-list-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-task-list-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+  });
+
+  it('shows the tree loading until its reads settle, then says what is empty', async () => {
+    let settle!: () => void;
+    const gate = new Promise<void>(resolve => (settle = resolve));
+    setup({
+      api: {
+        listConversations: async () => {
+          await gate;
+          return [];
+        },
+        listInitiatives: async () => [],
+        listSessions: async () => [],
+      },
+    });
+    expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
+    settle();
+    await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
+    expect(screen.getByTestId('home-tree').textContent).toContain('No conversations yet.');
+  });
+
+  it('stops showing the tree loading when the conversation list fails', async () => {
+    setup({ api: { listConversations: () => Promise.reject(new Error('GET …: 500')) } });
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+
+  it('keeps the tree visible at every width, unlike the task page list', async () => {
+    setup();
+    const panel = await screen.findByTestId('task-details-task-list-panel');
+    expect(panel.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
+  it('marks the changes column as a landmark', async () => {
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
   });
 
   it('says which data is a fixture', async () => {

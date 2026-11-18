@@ -17,6 +17,7 @@ import {
   loadProposalQueue,
   MAX_ARGUMENT_ROWS,
   proposalCard,
+  spendEnvelope,
 } from '../connector-proposal-card-vm';
 import { EXECUTED_REFUND, PENDING_REFUND } from '~/test/fixtures/department-connectors';
 
@@ -99,6 +100,72 @@ describe('proposalCard', () => {
     const card = proposalCard({ ...PENDING_REFUND, arguments: many });
     expect(card.arguments).toHaveLength(MAX_ARGUMENT_ROWS);
     expect(card.hiddenArgumentCount).toBe(5);
+  });
+});
+
+describe('spendEnvelope', () => {
+  it("states whether each route level's per-request role envelope covers the amount", () => {
+    const proposal = {
+      ...PENDING_REFUND,
+      routing: {
+        ...PENDING_REFUND.routing,
+        levels: [
+          { role: 'finance_lead', people: ['dana'], covering: [], role_covers: false },
+          { role: 'founder_owner', people: [], covering: [], role_covers: true },
+          // A level from a store that predates `role_covers`: not covering.
+          { role: 'cfo', people: ['kim'], covering: ['kim'] },
+        ],
+      },
+    };
+    expect(spendEnvelope(proposal)).toEqual({
+      kind: 'per-request',
+      amountUsd: 150,
+      levels: [
+        {
+          role: 'finance_lead',
+          covers: false,
+          label: "finance_lead's per-request envelope does not cover $150.00",
+        },
+        {
+          role: 'founder_owner',
+          covers: true,
+          label: "founder_owner's per-request envelope covers $150.00",
+        },
+        { role: 'cfo', covers: false, label: "cfo's per-request envelope does not cover $150.00" },
+      ],
+    });
+    expect(proposalCard(proposal).routeLevels.map(l => l.roleCovers)).toEqual([false, true, false]);
+    expect(proposalCard(proposal).spendEnvelope).toEqual(spendEnvelope(proposal));
+  });
+
+  it('applies no envelope without an amount or in a workspace without an org', () => {
+    const { amount_usd: _amount, ...noAmount } = PENDING_REFUND;
+    expect(spendEnvelope(noAmount)).toEqual({
+      kind: 'not-applicable',
+      reason: 'No amount: no spend envelope applies to this call',
+    });
+    const solo = {
+      ...PENDING_REFUND,
+      routing: { ...PENDING_REFUND.routing, levels: [], outcome: 'unrestricted' },
+    };
+    const summary = spendEnvelope(solo);
+    expect(summary.kind).toBe('not-applicable');
+    expect(summary.kind === 'not-applicable' && summary.reason).toContain(
+      'No spend envelopes are configured',
+    );
+  });
+
+  it('gives the grant-holders level no role envelope', () => {
+    const proposal = {
+      ...PENDING_REFUND,
+      routing: {
+        ...PENDING_REFUND.routing,
+        levels: [
+          { role: '(grant holders)', people: ['dana'], covering: ['dana'], role_covers: false },
+        ],
+      },
+    };
+    expect(spendEnvelope(proposal)).toEqual({ kind: 'per-request', amountUsd: 150, levels: [] });
   });
 });
 

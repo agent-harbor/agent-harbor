@@ -1100,6 +1100,12 @@ impl Server {
                 "/extensions",
                 get(handlers::workspace_templates::list_extensions),
             )
+            // Department SaaS Connectors M6, operator decision R: each declared
+            // credential's state in the device vault, never a secret.
+            .route(
+                "/extensions/:name/credential-status",
+                get(handlers::connector_credentials::extension_credential_status),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -1682,6 +1688,13 @@ impl Server {
             .route("/branches", get(handlers::branches::list_branches))
             .route("/branches", post(handlers::branches::create_branch))
             .route("/branches/:id/diff", get(handlers::branches::diff_branch))
+            // Changes sidebar scopes (RS-AREQ10, RS-AREQ12, RS-AREQ14)
+            .route("/manager/changes", get(handlers::changes::manager_changes))
+            .route(
+                "/sessions/:id/changes",
+                get(handlers::changes::session_changes),
+            )
+            .route("/changes/needs-you", get(handlers::changes::needs_you))
             .route(
                 "/branches/:id/files/*path",
                 get(handlers::branches::read_branch_file)

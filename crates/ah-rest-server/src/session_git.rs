@@ -678,6 +678,10 @@ fn command(repo: &Path) -> Command {
     #[cfg(test)]
     GIT_COMMANDS.with(|count| count.set(count.get() + 1));
     let mut command = Command::new("git");
+    // Git runs as the server's child: it gets none of the server's secrets
+    // (ah_core::server_secrets), and keeps everything else it needs (HOME,
+    // PATH, SSH_AUTH_SOCK, the locale); the GIT_* settings below follow.
+    ah_core::server_secrets::scrub_std(&mut command);
     command.stdin(std::process::Stdio::null());
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command
@@ -2384,6 +2388,58 @@ mod tests {
     use ah_local_db::session_git_state::Store;
     use ah_process_output::ReliableOutput;
     use std::io::Write;
+
+    /// The session's Git commands inherit none of the server's secrets, and
+    /// keep what Git needs from the server's environment.
+    #[test]
+    fn a_session_git_command_inherits_no_server_secret() {
+        let git = command(Path::new("."));
+        assert!(
+            ah_core::server_secrets::command_is_scrubbed(&git),
+            "a session Git command inherits the server's secrets"
+        );
+        for kept in ["HOME", "PATH", "SSH_AUTH_SOCK", "LANG"] {
+            assert!(
+                !git.get_envs().any(|(name, value)| name == kept && value.is_none()),
+                "{kept} is removed from Git's environment"
+            );
+        }
+    }
+
+    /// What a real Git child of this process sees: an alias that runs `env`
+    /// prints the environment Git was started with.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_real_session_git_child_holds_no_server_secret() {
+        let repo = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo.path())
+            .reliable_output()
+            .unwrap();
+        assert!(init.status.success());
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let output = command(repo.path())
+            .args(["-c", "alias.environment=!env", "environment"])
+            .reliable_output()
+            .unwrap();
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        let seen = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
+    }
 
     struct Fixture {
         directory: tempfile::TempDir,

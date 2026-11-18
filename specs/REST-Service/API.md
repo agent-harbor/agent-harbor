@@ -5252,12 +5252,13 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants (implemented). Planned next: the conversation routes and the AREQ
-reads are allowlisted on the daemon's token-only session listener, so a sandboxed
-Manager can use them, and a conversation turn's author and the Manager-only check
-derive from the session capability token (its session's `ah.manager.role` label),
-never from the request body. Until then the `author` field of a posted turn is
-trusted as sent.
+deployment grants. The conversation routes and the AREQ and initiative reads
+are allowlisted on the daemon's token-only session listener for a live session's
+capability token, so a sandboxed Manager can use them. A conversation turn's author,
+and whether a caller may start or post as the Manager, derive from that token (its
+session's `ah.manager.role` label), never from the request body: a request without an
+agent credential is the operator's and may not claim `author: manager` or a non-operator
+`origin` (`403`), and a session that is not the Manager's is refused (`403`).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -5341,8 +5342,10 @@ makes it `active` again (FM-AREQ46). Where an operator turn goes
 `conversation-stickiness-secs`, to the conversation's own session (stickiness,
 independent of the event-fork knobs); once it has gone quiet, to a fresh fork
 from the latest journal whose kick-off prompt names the conversation and its
-history. ☐ TODO (ux-ledger): delivery is not wired yet; the sticky path follows
-the fresh-fork path. In either case the reply arrives as a later `manager` turn,
+history. Implemented: the fresh-fork path, for every operator turn (the
+kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
+(ux-ledger): the sticky path. When the server runs no Manager, or the fork
+fails, a `system` turn says so. In every case the answer arrives as a later turn,
 so poll `turns?afterSeq=`.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
@@ -7028,9 +7031,90 @@ by an admin removal), surfaced here from the merged configuration.
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
   any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is not part of it.
+  connector's credentials are sealed, expired or missing is the
+  credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
+
+- `GET /api/v1/extensions/{name}/credential-status` → the state of each
+  credential the Extension's manifest declares (`[[credentials]]`) in the
+  daemon's device vault, for the vault credential health badges of the WebUI
+  **Department Connectors** tab. (M6, operator decision R, approved
+  2026-11-15; this wording agent-proposed, pending human approval.) Any
+  authenticated caller, as for the catalog. Response `200 OK`,
+  `ExtensionCredentialStatusResponse`:
+
+  ```json
+  {
+    "name": "google-workspace-docs",
+    "vault": "readable",
+    "credentials": [
+      {
+        "name": "google-workspace-oauth",
+        "kind": "oauth_subscription",
+        "state": "sealed",
+        "service": "google-workspace",
+        "oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true },
+        "intersectedHosts": ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com"]
+      }
+    ]
+  }
+  ```
+
+  - **It never returns a secret.** No access token, refresh token, API key,
+    bearer token or OAuth client secret is part of the response, nor anything
+    derived from one; only the facts listed here are. The vault is read with
+    the passphrase or OS keystore the daemon's other vault stores use
+    (`AH_VAULT_PASSPHRASE`, `AH_VAULT_PASSPHRASE_FILE`, else the OS keystore)
+    and locked again before the answer is built.
+  - **Which Extension.** `{name}` resolves in the same layered store as the
+    catalog and `--with` (an installed Extension shadows a built-in of its
+    name). A name that is not an Extension name (empty, longer than 128
+    bytes, or holding anything but ASCII letters, digits, `.`, `_` and `-`,
+    or starting with `.`) is `400`; a name no Extension has is `404`; an
+    installed Extension whose manifest cannot be read is `422`, with the
+    reason.
+  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
+    a `service`, a declared credential is matched as a launch matches it
+    (`ah-extra-credential:<name>`): the vault's service credentials whose
+    sealed `name` equals the declared `name`, whatever their service.
+    `state` is `sealed` for exactly one match, `missing` for none and
+    `ambiguous` for several (a launch refuses both); it is `unknown` when
+    `vault` is not `readable`. `service` is the matched entry's vault
+    service, present only when `sealed`.
+  - **`oauth`** is present when the matched entry is an OAuth bundle (the
+    sealed `oauth` object, [Department-SaaS-Connectors.md → Vault Sealing &
+    OAuth2 Flows](../Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials)):
+    `expiresAt` is the access token's expiry in Unix seconds (absent when the
+    bundle records none), `expired` is true when `expiresAt` is at or before
+    the server's clock, and `refreshTokenStored` says whether a refresh token
+    is sealed beside it (whether, not which).
+  - **`intersectedHosts`** is present for a sealed credential of a
+    `saas-connector`: the hosts the egress broker would release it to,
+    computed by the broker's own rule — the hosts both the sealed list (the
+    bundle's `oauth.allowed_egress_hosts`, or a static credential's
+    `allowed_egress_hosts`) and the manifest's `[connector_policy]
+allowed_egress_hosts` name, in the sealed list's order; a static
+    credential sealed with no list takes the manifest's. An empty list means
+    the broker would bind the credential to no host.
+  - **`vault`** is `readable`; `absent` when no vault is enrolled on the
+    daemon's device (every credential is then `missing`); `locked` when the
+    daemon cannot unlock it; `unreadable` when a sealed service credential
+    does not open or parse (a launch fails on the same vault). For `locked`
+    and `unreadable`, `vaultProblem` says why, never with a secret. The
+    vault is not read for an Extension that declares no credentials
+    (`credentials` is empty and `vault` is `readable`).
+  - **Freshness.** Unlocking is a deliberately slow key derivation, and the
+    WebUI asks once per connector, so the server keeps the secret-free facts
+    of one vault read for up to 15 seconds and every request in that window
+    is answered from them; a credential sealed or removed meanwhile shows on
+    the next read.
+  - **Scope.** The vault is the daemon operator's own, as are the credentials
+    a single-user launch injects. A multi-tenant server answers `404`, as
+    does a server that keeps no device vault (no credential registry).
+  - The endpoint reads; it changes nothing in the vault or the configuration.
+    Which badge a client shows is the client's: see
+    [Department-SaaS-Connectors.md → WebUI Surface](../Department-SaaS-Connectors.md#webui-surface).
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required

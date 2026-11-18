@@ -842,6 +842,10 @@ ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by
 # `ah-git-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
+# `tests/common/private_daemon.rs` and the other test harnesses keep the
+# host's managed configuration file away from the `ah` they run
+# (`ah_test_private_daemon::no_managed_config`).
+ah-test-private-daemon = { workspace = true }
 # Agent Notification Channel M10: the live `ah agent record` tests tear down
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.

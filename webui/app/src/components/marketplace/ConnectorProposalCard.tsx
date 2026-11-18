@@ -6,14 +6,20 @@
  * Connectors M6, `specs/Department-SaaS-Connectors.md` "WebUI Surface" item
  * 2). It renders a {@link ProposalCard} view-model: the exact API parameters
  * that run on approval, the requesting session, the required authority
- * badge, the approval route, the decision and the execution receipt.
+ * badge, the role spend envelope (operator decision R: whether each route
+ * level's per-request envelope covers the amount), the approval route, the
+ * decision and the execution receipt.
  *
- * It offers no decision: how a WebUI approves or rejects a proposal is open
- * operator decision Q.
+ * It offers no decision: the Approve and Reject actions (operator decision
+ * Q) are not built yet.
  */
 
 import { For, Show } from 'solid-js';
-import type { ExecutionTone, ProposalCard } from '~/viewmodel/connector-proposal-card-vm';
+import type {
+  ExecutionTone,
+  ProposalCard,
+  SpendEnvelopeSummary,
+} from '~/viewmodel/connector-proposal-card-vm';
 
 const STATUS_CLASS: Record<ProposalCard['status'], string> = {
   pending: 'bg-amber-400/15 text-amber-400',
@@ -31,6 +37,38 @@ const TONE_CLASS: Record<ExecutionTone, string> = {
 
 function formatUsd(amount: number): string {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount);
+}
+
+/** The role spend envelope: why none applies, or each level's coverage. */
+function SpendEnvelopeView(props: { envelope: SpendEnvelopeSummary }) {
+  const reason = () =>
+    props.envelope.kind === 'not-applicable' ? props.envelope.reason : undefined;
+  const levels = () => (props.envelope.kind === 'per-request' ? props.envelope.levels : undefined);
+  return (
+    <>
+      <Show when={reason()}>
+        {text => (
+          <p class="mt-1 text-xs text-muted" data-testid="proposal-spend-envelope">
+            {text()}
+          </p>
+        )}
+      </Show>
+      <Show when={levels()}>
+        {rows => (
+          <ul class="mt-1 space-y-0.5 text-xs" data-testid="proposal-spend-envelope">
+            <For
+              each={rows()}
+              fallback={<li class="text-muted">No role in the route carries an envelope.</li>}
+            >
+              {row => (
+                <li class={row.covers ? 'text-emerald-400' : 'text-amber-400'}>{row.label}</li>
+              )}
+            </For>
+          </ul>
+        )}
+      </Show>
+    </>
+  );
 }
 
 export function ConnectorProposalCardView(props: { card: ProposalCard }) {
@@ -128,6 +166,11 @@ export function ConnectorProposalCardView(props: { card: ProposalCard }) {
             <span class="font-mono text-secondary">{card().supportingDocuments.join(', ')}</span>
           </p>
         </Show>
+      </section>
+
+      <section class="mt-3" aria-label="Role spend envelope">
+        <h5 class="text-xs font-semibold text-heading">Role spend envelope</h5>
+        <SpendEnvelopeView envelope={card().spendEnvelope} />
       </section>
 
       <section class="mt-3" aria-label="Approval route">

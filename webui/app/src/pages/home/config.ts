@@ -35,6 +35,13 @@ export const conversationPath = (id: string) => `/c/${encodeURIComponent(id)}`;
  */
 export const DEFAULT_SEND_TO = 'auto' as const;
 
+/**
+ * How many initiatives the tree shows before "Show all": a workspace can have
+ * hundreds (every milestones plan is one until plans name an `:initiative:`),
+ * and the full-screen dashboard is the place for all of them (WHOME-AREQ3).
+ */
+export const INITIATIVES_SHOWN = 12;
+
 /** Q18 (a): History is a collapsed group at the bottom of the tree. */
 export const HISTORY_IN_TREE = true;
 
