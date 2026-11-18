@@ -1867,6 +1867,11 @@ pub(crate) struct BrowserScriptOptions {
     /// variable or session request reaches it, and the durable instance
     /// host refuses it (`browser_host`).
     person_sign_in_site: Option<String>,
+    /// `ah browser real-sites sign-in` only: its registration with the
+    /// running local daemon, so the daemon serves its handoff's view to the
+    /// person (`crate::browser_handoff::TerminalViewHost`). Set only by
+    /// [`run_person_sign_in`].
+    terminal_view_host: Option<std::sync::Arc<crate::browser_handoff::TerminalViewHost>>,
 }
 
 /// The environment variable the daemon sets for the `ah browser` helpers it
@@ -1961,11 +1966,30 @@ pub(crate) async fn run_person_sign_in(
             }
             _ => bail!("the sign-in runs only in a browser this command starts itself"),
         };
+        // The running daemon serves the handoff's view to the person (the
+        // inbox's Open) only for a request it can attest; without one the
+        // person reaches the view at its loopback address only.
+        let terminal_view_host = match crate::browser_handoff::TerminalViewHost::register().await {
+            Ok(host) => host.map(std::sync::Arc::new),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ah browser: the daemon cannot serve this sign-in's view ({error:#}); \
+                     open it at the remote view's address printed below"
+                );
+                None
+            }
+        };
         let options = BrowserScriptOptions {
             person_sign_in_site: Some(site.to_string()),
+            terminal_view_host: terminal_view_host.clone(),
             ..Default::default()
         };
-        execute_browser_script_electron(&run, &local, script, options).await
+        let execution = execute_browser_script_electron(&run, &local, script, options).await;
+        if let Some(host) = terminal_view_host {
+            host.unregister().await;
+        }
+        execution
     }
     .await;
     if let Err(error) = kill_one(&registry, &instance.id) {
@@ -2002,6 +2026,7 @@ impl Default for BrowserScriptOptions {
                 .unwrap_or(256 * 1024 * 1024),
             refuse_file_inputs: daemon_hosted_run(),
             person_sign_in_site: None,
+            terminal_view_host: None,
         }
     }
 }
@@ -2548,7 +2573,7 @@ async fn execute_browser_script_via_host(
     // This process answers the script's `ah.requestHumanAttention`, as in a
     // per-command run; the host only forwards (`browser_host`, "Handoffs
     // through the host").
-    let handoffs = handoff_broker_for(local);
+    let handoffs = handoff_broker_for(local, false, None);
     let body =
         crate::browser_host::HostRequestBody::Eval(Box::new(crate::browser_host::EvalRequest {
             script: script.to_string(),
@@ -2623,16 +2648,31 @@ fn execution_from_session_eval_value(value: Value) -> Result<BrowserScriptExecut
 /// The broker that answers a run's `ah.requestHumanAttention` calls, or
 /// `None` when handoffs cannot be raised (the script's call then fails at
 /// once with `HANDOFF_UNAVAILABLE`).
+///
+/// `announce` prints each raised request to stderr
+/// (`HandoffContext::announce_to_terminal`), and `terminal_host` attests
+/// them for the daemon (`HandoffContext::terminal_host`): a sign-in run's
+/// only.
 fn handoff_broker_for(
     local: &LocalTarget,
+    announce: bool,
+    terminal_host: Option<std::sync::Arc<crate::browser_handoff::TerminalViewHost>>,
 ) -> Option<std::sync::Arc<crate::browser_handoff::HandoffBroker>> {
     match crate::browser_handoff::HandoffContext::from_env(&local.instance.id, &local.profile.name)
     {
-        Ok(context) => Some(std::sync::Arc::new(
-            crate::browser_handoff::HandoffBroker::new(
-                context.with_site_policy(local.site_policy.clone()),
-            ),
-        )),
+        Ok(context) => {
+            let context = context
+                .with_site_policy(local.site_policy.clone())
+                .with_terminal_host(terminal_host);
+            let context = if announce {
+                context.announcing_to_the_terminal()
+            } else {
+                context
+            };
+            Some(std::sync::Arc::new(
+                crate::browser_handoff::HandoffBroker::new(context),
+            ))
+        }
         Err(error) => {
             tracing::warn!(%error, "browser handoffs are unavailable for this run");
             None
@@ -2669,7 +2709,11 @@ async fn execute_browser_script_electron(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    let handoffs = handoff_broker_for(local);
+    let handoffs = handoff_broker_for(
+        local,
+        options.person_sign_in_site.is_some(),
+        options.terminal_view_host.clone(),
+    );
     let request = ElectronBrowserScriptRequest {
         profile_name: local.profile.name.clone(),
         profile_path: local.profile.path.clone(),
@@ -2775,14 +2819,18 @@ fn execute_browser_script_electron_blocking(
         }
         return Err(err);
     }
+    let mut open_options = electron_browser_session_options(
+        request.timeout,
+        request.viewport,
+        request.headed,
+        request.site_modes.as_ref(),
+    );
+    if request.options.person_sign_in_site.is_some() {
+        person_sign_in_session_options(&mut open_options);
+    }
     let result = client.call_session_eval_script(
         &request.profile_path,
-        electron_browser_session_options(
-            request.timeout,
-            request.viewport,
-            request.headed,
-            request.site_modes.as_ref(),
-        ),
+        open_options,
         json!({
             "script": request.script,
             "profile": {
@@ -2805,6 +2853,24 @@ fn execute_browser_script_electron_blocking(
         tracing::debug!(error = %err, "Electron shutdown after browser script failed");
     }
     execution_from_session_eval_value(result?)
+}
+
+/// The Electron host's limit on a `sessionOpen` timeout
+/// (`MAX_AUTOMATION_SESSION_TIMEOUT_MS` in `electron-app/src/main/automation-rpc.ts`).
+const MAX_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The `sessionOpen` options of a sign-in run ([`run_person_sign_in`]),
+/// whose script may outlast the host's session limit
+/// (`MAX_PERSON_SIGN_IN_TIMEOUT_MS` in `site-modes.ts`): the session's own
+/// timeout is held to the host's limit (it is also its default operation
+/// timeout), and `keepOpen` keeps the page open past it. The page still goes
+/// with the run: the script's limit ends it, and the per-command host,
+/// started for this run alone, shuts down after it.
+fn person_sign_in_session_options(options: &mut Value) {
+    let limit = MAX_SESSION_OPEN_TIMEOUT.as_millis() as u64;
+    let timeout = options["timeout"].as_u64().unwrap_or(limit).min(limit);
+    options["timeout"] = json!(timeout);
+    options["keepOpen"] = json!(true);
 }
 
 fn electron_browser_session_options(
@@ -4853,6 +4919,35 @@ mod tests {
             assert!(
                 error.contains("--viewport-size"),
                 "unexpected error for {raw}: {error}; {}",
+                log.failure_context()
+            );
+        }
+    }
+
+    /// A sign-in run's session stays within the host's session limit and
+    /// keeps its page open past it; nothing else changes.
+    #[test]
+    fn a_sign_in_session_keeps_its_page_open_within_the_host_limit() {
+        let mut log = TestLog::new("a_sign_in_session_keeps_its_page_open_within_the_host_limit");
+        let viewport = BrowserViewport::default();
+        for (secs, expected) in [(1800, 300_000), (300, 300_000), (60, 60_000)] {
+            let mut options =
+                electron_browser_session_options(Duration::from_secs(secs), viewport, false, None);
+            let before = options.clone();
+            person_sign_in_session_options(&mut options);
+            log.record(format!("{secs}s: {options}"));
+            assert_eq!(options["timeout"], expected, "{}", log.failure_context());
+            assert_eq!(options["keepOpen"], true, "{}", log.failure_context());
+            assert_eq!(
+                options["headless"],
+                before["headless"],
+                "{}",
+                log.failure_context()
+            );
+            assert_eq!(
+                options["startUrl"],
+                before["startUrl"],
+                "{}",
                 log.failure_context()
             );
         }

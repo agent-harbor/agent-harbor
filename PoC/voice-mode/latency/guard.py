@@ -30,6 +30,14 @@ machines that produced it:
   talker-host and client conditions, and it must carry that talker's
   records (`cloud_reasons`); a cloud record in any other run counts for
   nothing. The conductor host's conditions are unchanged.
+- **Browser talkers.** A provider's web voice mode driven in a browser
+  (`BROWSER_TALKERS`; the brain bench's `--browser`, VMP-M11) is judged
+  like a cloud talker: no host of ours, no client count, its
+  `cloud_talker()` record in their place. The microphone is Chromium's own
+  fake capture device, not a conductor feeding audio in real time, so such
+  a run has no feed lag to record or limit; the browser's own evidence
+  (fake microphone, no real audio device, the page signed in) is the
+  bench's to check (browser_bench.turn_reasons).
 - **A clean talker.** When a run exhausts the talker's GPU memory (the
   8000-token context cases do), the talker is left short of memory, and a
   later run hits CUDA OOM too: the talker recovers (`oom_recovery`), rebuilds
@@ -156,19 +164,30 @@ def talker_health(talker_url: str, timeout: float = 5) -> dict:
 # make_talker), each with the API host recorded in place of a talker host.
 CLOUD_TALKERS = {"gemini": "generativelanguage.googleapis.com"}
 
+# The talkers reached through a provider's web voice mode in a browser
+# (brain_bench.py --browser SERVICE: "browser-" + browser_brain.SERVICES),
+# each with the page's host recorded in place of a talker host. local-test is
+# the local voice test page, for functional runs.
+BROWSER_TALKERS = {"browser-chatgpt": "chatgpt.com", "browser-grok": "grok.com",
+                   "browser-local-test": "127.0.0.1"}
+
+# Every talker with no host of ours: judged by its cloud_talker() records.
+REMOTE_TALKERS = {**CLOUD_TALKERS, **BROWSER_TALKERS}
+
 
 def cloud_talker(spec: str) -> dict:
-    """What a run on a cloud talker records where a talker host's load and the
-    talker's GET /health would be: which API it was, and when."""
-    if spec not in CLOUD_TALKERS:
-        raise ValueError(f"not a cloud talker: {spec!r} (one of {', '.join(CLOUD_TALKERS)})")
-    return {"cloud": spec, "host": CLOUD_TALKERS[spec], "at": round(time.time(), 3)}
+    """What a run on a cloud or browser talker (REMOTE_TALKERS) records where
+    a talker host's load and the talker's GET /health would be: which API or
+    page it was, and when."""
+    if spec not in REMOTE_TALKERS:
+        raise ValueError(f"not a cloud talker: {spec!r} (one of {', '.join(REMOTE_TALKERS)})")
+    return {"cloud": spec, "host": REMOTE_TALKERS[spec], "at": round(time.time(), 3)}
 
 
 def is_cloud(snap) -> bool:
     """A record `cloud_talker()` wrote (a known API and its host, nothing else claimed)."""
-    return (isinstance(snap, dict) and snap.get("cloud") in CLOUD_TALKERS
-            and snap.get("host") == CLOUD_TALKERS[snap["cloud"]])
+    return (isinstance(snap, dict) and snap.get("cloud") in REMOTE_TALKERS
+            and snap.get("host") == REMOTE_TALKERS[snap["cloud"]])
 
 
 def cloud_spec_of(run: dict) -> str | None:
@@ -178,7 +197,7 @@ def cloud_spec_of(run: dict) -> str | None:
     gpu run's talker fields proves nothing about that run and leaves its
     talker-host and client checks in force (they then fail)."""
     path = (run.get("config") or {}).get("path")
-    return path if path in CLOUD_TALKERS else None
+    return path if path in REMOTE_TALKERS else None
 
 
 def cloud_reasons(run: dict, spec: str) -> list[str]:
@@ -399,7 +418,9 @@ class IdleThreshold:
             out += self.server_reasons(bench.get("server_before"), "before", check_gpu=True)
             out += self.server_reasons(bench.get("server_after"), "after", check_gpu=False)
             out += self.talker_reasons(bench.get("talker_health_before"), meta.get("talker_clients_max"))
-        out += self.feed_lag_reasons(meta.get("feed_lag_max"))
+        if spec not in BROWSER_TALKERS:
+            # A browser plays its own fake microphone: no conductor feed (the module docstring).
+            out += self.feed_lag_reasons(meta.get("feed_lag_max"))
         out += self.recovery_reasons(bench.get("talker_recovery"))
         return out
 

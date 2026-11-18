@@ -786,7 +786,7 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      the structural schema for Manager Journal entries is declared in
      `ah-lib/specs/manager-journal.schema.toml` (loaded via `ah-lib-loader` and
      overridable via `--ah-lib-overlay`) and validated/queried by **`oq`** (`github.com/agent-harbor/oq` —
-     the standalone public `oq` CLI / `oq-core` library crate providing `jq`/`yq`-style
+     the standalone public `oq` CLI / `org-query` library crate providing `jq`/`yq`-style
      querying, mutation, and schema validation for Org-mode) in `ah lint`,
      `ah-notification-routing`, and agent shell workflows.
 
@@ -1047,8 +1047,8 @@ agent processes under the normal `ah` runner, each one recorded and attachable.
   Manager session with its feeds and evaluations nested under it
   (`FM-AREQ20`). A rolling restart, which makes a new S, makes a new Manager
   session (agent-upgrades, 2026-11-17, confirming inbox7's assumption A1).
-- ☐ The sub-agent registration of the native path's feeds and forks is not
-  built yet (M15).
+- Built: each launch after the start names it as its `parentSessionId`
+  (`crates/ah-rest-server/src/manager_proxy_fed.rs`).
 
 **`ah`, or `manager.agent = "acp"`.** The long-lived ACP agent host below is
 used only when the agent UI style is `ah`, or when `manager.agent` names an ACP
@@ -1058,7 +1058,15 @@ agent (`manager.acp-command`).
   Otherwise it is the Manager model's ACP stdio command, which is how a normal
   session picks it.
 - agy's in-process fork needs a running agy instance, so it runs on that host
-  in this mode.
+  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
+  this mode is refused at install, and the refusal is logged and shown by the
+  Manager status.
+- The selection is `manager_mode` in
+  `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
+  style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
+  `task.agent-ui-style` in the host's layers. The default ACP command is the
+  agent's `acp_stdio_launch_command` from the catalog a normal session reads
+  (`ah_core::agent_catalog`).
 - ☐ In `native` mode agy keeps the fresh spawn until a native-TUI equivalent of
   its in-process fork is specified.
 
@@ -1077,9 +1085,12 @@ operator can change it; the questions it raises for the operator are in
 **What the server owns.** The host
 (`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
 lifecycle is built and tested against doubles of the agent, the session
-recorder, the proxy's registry and the answer ledger; ☐ their production
-implementations and the install wiring for `manager.agent = "acp"` are
-planned) starts the agent process,
+recorder, the proxy's registry and the answer ledger. Their production
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
+`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+(`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
+wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
+of this has run against a live claude-code-acp yet) starts the agent process,
 watches it, restarts it, and shuts it down, and records the Manager session
 and its forks from the ACP stream it is the client of (below, "The Manager
 session and its forks are sessions"). It talks ACP over the process's stdio
@@ -2579,8 +2590,18 @@ These points the decisions above leave to the implementation:
   any other's, is not evaluated in a new spawn (§ The Manager's own waits).
   A session that parks on a question, a permission prompt or a login is
   kept with its wait, its hold is released, and the evaluation ends as a
-  deferral (`ManagerLlmError::Deferred`); one that ends without parking has
-  not decided. Otherwise the session is ended (`cancelled`) and its hold
+  deferral (`ManagerLlmError::Deferred`). A session that _completes_ with
+  a non-empty answer has replied. A Manager session launched as a task is
+  single-turn, and a native launch (`--non-interactive`) exits right after
+  its turn, before the recorder's quiet-period turn end is emitted, so its
+  completion may be the only turn end it records (found twice on
+  2026-11-18: the Manager conversation demo, and inbox7's full-loop
+  end-to-end test). One that completes without an answer, or ends otherwise
+  without parking (failed, cancelled), has not decided. A proxy-fed
+  baseline's feed is the exception: its answer is the proxy's ledger record,
+  not its text, and a `--resume S` feed records none (its recorder skips S's
+  transcript, which existed before the launch), so a feed that completed is
+  read through the ledger alone. Otherwise the session is ended (`cancelled`) and its hold
   released, also when the evaluation is cancelled at the claim lifetime,
   including while the session is still being spawned. It carries the task
   label `ah.manager.role = evaluation`. The scheduler evaluates a Manager

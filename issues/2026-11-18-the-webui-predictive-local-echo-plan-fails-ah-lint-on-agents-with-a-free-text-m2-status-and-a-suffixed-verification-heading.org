@@ -1,0 +1,63 @@
+#+TITLE: The WebUI Predictive Local Echo plan fails =ah lint= on =agents=: a free-text M2 =:status:= and a suffixed Verification heading
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ abc2ca1088 (agents); the plan's last commit is 09a572c887
+  :area: =milestones/Webui-Predictive-Local-Echo.milestones.org= (milestone M2)
+  :END:
+
+* Observed
+
+  =ah lint milestones= on =agents= exits 1 with two errors, both in this
+  plan; the other 236 files report no error:
+
+  #+begin_example
+  milestones/Webui-Predictive-Local-Echo.milestones.org:
+    [ERROR] Line:88: Invalid milestone status 'wiring reviewed and fixed; on agents', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done [milestone.required]
+    [ERROR] Line:86: Milestone 'M2: Panel wiring and per-viewer toggle' missing required subsection: *** Verification [milestone.required]
+  2 error(s), 271 warning(s) in 237 file(s)
+  #+end_example
+
+  M2's =:status:= is the progress note =wiring reviewed and fixed; on
+  agents=. M2 does have verification entries, but under the heading =***
+  Verification (=webui/app/src/__tests__/terminal-local-echo-panel.test.tsx=)=,
+  and the required-subsection check wants a subsection titled exactly
+  =Verification=, so it reports the subsection as missing.
+
+  The same free-text value also fails
+  =cargo nextest run -p ah-cli --test milestone_parser_conformance=
+  (=milestone_parser_conformance_specs_public=, observed 2026-11-18 at
+  b55d1279c2e), which holds the Rust and TypeScript parsers to the same ids
+  and statuses on every plan under =milestones/=: Rust keeps the whole value
+  and TypeScript only its first word.
+
+  #+begin_example
+  Webui-Predictive-Local-Echo.milestones.org:
+      rust: [("M1", "in_progress"), ("M2", "wiring reviewed and fixed; on agents"), ("M3", "planned")]
+      ts:   [("M1", "in_progress"), ("M2", "wiring"), ("M3", "planned")]
+  #+end_example
+
+* Expected
+
+  =ah-lib/specs/Milestones-Files.md=: "Milestone Properties" (=:status:= is
+  one of the closed vocabulary) and "Validation Rules → Structure
+  Validation" item 4 (each milestone has the required subsections
+  Deliverables and Verification). The commit-stage =milestone-lint= hook
+  runs =ah lint= on staged plan files, so the plan's next edit is refused
+  until both are fixed.
+
+* Evidence
+
+  Run on home-pc with an =ah= built from =agents= (=cargo build -p ah-cli
+  --bin ah=): =ah lint milestones=, exit 1, the output above. Lines 86 and 88
+  are M2's heading and its =:status:= line; its Verification heading is the
+  one quoted above.
+
+* Suggested direction
+
+  Set M2's =:status:= to a vocabulary value (=in_progress= or =completed=,
+  by the plan owner's judgement) and move the progress note into the
+  milestone's text; rename the heading to =*** Verification= and keep the
+  test file's path in the entries (=file:=) or in the text below it.

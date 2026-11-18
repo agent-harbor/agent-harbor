@@ -146,7 +146,10 @@ pipeline.
 
 ### Always-On Leader Keyword
 
-☐ The wake phrase, the keyword spotter and the per-workspace names below are
+Approved, not built (operator, 2026-11-18): the `NoManagerName` gate ships
+first, before the keyword spotter, so no listener runs without a Manager name;
+the audit must also find out why a default launch started the listener. The
+wake phrase, the keyword spotter and the per-workspace names below are
 planned (Manager naming decisions MN-Q1, MN-Q2 and MN-Q8, approved 2026-11-03 by
 Zahary Karadjov;
 [Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment)).
@@ -361,6 +364,15 @@ the options panel, or prompt sigils, not in permanently expanded lists.
   later spec adds native monitoring.
 - On failure, the launcher stays open, preserves the prompt and selections, and
   shows a concise error with a retry path.
+- The launcher dismisses after the launch result, not before it, so a failure
+  can offer Retry (operator, 2026-11-18; amends the earlier "about 50 ms
+  dismiss" wording in Auto-Daemonization.md).
+- Every task the launcher submits declares `origin: launcher`. The control-socket
+  RPC carries an `origin` field and the daemon records it (operator, 2026-11-18).
+- Quick-launch mode: the resident-mode key `background.quick-launch-shortcuts`
+  is read at startup; off means no global shortcuts are registered. The
+  launcher stays reachable with `ah server show-launcher`, which is also the
+  GNOME-Wayland keybinding fallback (operator, 2026-11-18).
 
 ## Web Chat Mode
 
@@ -396,6 +408,9 @@ timeout, result handling), or `@service` and `/capability` sigils.
 
 ### Web Chat Launch Behavior
 
+- The launcher submits web chat through the daemon's REST API. The daemon gets
+  a chat-submit endpoint if it has none; chat adapters are never linked into the
+  resident process (operator, 2026-11-18).
 - Single-service submission maps to the current ask-expert command semantics:
   prompt, service, browser profile, timeout, and streaming option.
 - Multi-service submission fans out to all selected services where the
@@ -456,6 +471,10 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   interaction, consistent with the WebUI design system.
 - Platform hotkey diagnostics must explain registration failures, conflicts, and
   permission problems without crashing the launcher.
+- A global shortcut that cannot be registered degrades; it never ends the
+  process. The tray is installed anyway, the failed shortcut is marked disabled
+  in the menu with the reason, a diagnostic is written, and the other shortcuts
+  keep working (operator, 2026-11-18).
 
 ## Configuration and Defaults
 
@@ -466,11 +485,31 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   audio-save policy are configurable. Microphone selection uses explicit
   `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.
+  They are launcher-only keys in the local database, for both modes, seeded once
+  from the TUI's keys when the launcher has none (operator, 2026-11-18).
 - Defaults can come from repo context, Agent Harbor config, browser-profile
   config, or daemon state, but the UI must show the selected effective value.
 - Config paths and writes must respect the user's Nix-managed environment:
   source-controlled dotfiles are edited through their source repo, not by
   writing directly into read-only symlinks under `~/.config`.
+
+### Decisions of 2026-11-18
+
+The operator decided the following on the tray audit
+(`milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org`):
+
+- Tier 1 is relaunched after a crash on every platform, throttled like the
+  daemon's unit.
+- A restart announces only feedback requests it has not announced before
+  (announced request ids are remembered).
+- The residency budget is measured on a release build with the launcher hidden,
+  the tray installed, the feeds running and always-on voice off, after a settle
+  period: 50 MiB on macOS and Linux, 120 MiB on Windows. Always-on voice is a
+  separate delta. If the build is over, report it and the operator chooses.
+- Windows is in scope: Tier 1 launch submission over a named-pipe control
+  channel, and tray parity.
+- Global input has one owner. The Electron app's tray and global shortcuts are
+  retired; its shortcuts become in-app and non-global.
 
 ### Not Yet Wired
 

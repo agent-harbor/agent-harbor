@@ -11,6 +11,7 @@
 - AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
 - Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and both approaches of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs); the chroot approach's placement is `launch_private_temp_dir` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs))
 - Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
+- `~/Library/Logs` read-write (MACSB-AREQ3): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`configure_macos_launcher` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); ☐ for the chroot approach, whose view does not hold the host's logs ([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org))
 - Agent Harbor's own state hidden (§5.2): `✓` for `ah <agent>` and both approaches of `ah sandbox` (read and write denied, ancestors pinned against renaming: [`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `rename_pins_for_hidden_subpaths`; the `ah <agent>` set is `agent_harbor_hidden_state_paths` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); the notification channel's hook, proxy-note and monitor endpoints are bound for `ah <agent>` only
 
 ---
@@ -219,9 +220,23 @@ Differences from Linux that Seatbelt leaves:
 
 ### MACSB-AREQ3: `~/Library/Logs` stays read-write in the sandbox; Agent Harbor's logs are not sensitive `[status:approved]`
 
-✓ Holds today for `ah <agent>`: `configure_macos_launcher`
-([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)) grants
-writes on all of `~/Library/Logs`. Operator decision of 2026-11-17, settling
+✓ Holds for `ah <agent>` and for `ah sandbox`'s Seatbelt approach 2. Both
+build their profile with `configure_macos_launcher`
+([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)), which
+grants writes on all of `~/Library/Logs`, and neither arm's hidden set names a
+path there. Test: `library_logs::the_default_profile_keeps_library_logs_read_write`
+in that file runs a command under the profile (through `sandbox-exec`, so the
+kernel enforces it) with both hidden sets denied, and checks that it reads
+`agent-harbor.log`, appends to it, creates another log and a log directory, and
+cannot write beside `Logs`; without the grant the append is refused.
+☐ Not for the chroot approach (approach 1): its profile carries the same grant,
+but the chroot holds only the workspace, the working directory, the sandbox
+tools and the interpose socket, so the host's `~/Library/Logs` is not in the
+workload's view. A workload there can create and write a `~/Library/Logs` of
+its own inside the chroot's staging root, and a nested `ah` can log there, but
+it can neither read nor write the host's logs. Read from the code, not run: the
+approach needs the root daemon
+([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)). Operator decision of 2026-11-17, settling
 the "Logs" item of
 `issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org`.
 

@@ -216,6 +216,11 @@ the last release tag. The release workflow uses an AI agent to:
 3. Generate human-readable release notes
 4. Include contributor acknowledgments
 
+_Observed 2026-11-18:_ no agent writes them yet. `.github/workflows/release.yml`
+(step "Create GitHub Release") passes `generate_release_notes: true`, so a
+release's notes are GitHub's list of the pull requests merged since the
+previous tag. [§ Release Manager](#release-manager) replaces that step.
+
 ### Commit Message Guidelines
 
 To ensure accurate release notes, follow the [Conventional Commits](https://www.conventionalcommits.org/)
@@ -250,6 +255,137 @@ BREAKING CHANGE: Configuration file format changed from YAML to TOML"
 # Or with exclamation mark
 git commit -m "feat(cli)!: Change config format"
 ```
+
+## Release Manager
+
+☐ Not implemented. **Operator decision, 2026-11-18** (relayed by
+agent-upgrades), answering how breaking changes between hub and client
+builds are tracked
+([REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)):
+
+> This work is about tracking breaking changes which is a subset of the work
+> we have to do for each release, which is to write proper release notes. We
+> need to figure out what would be the process for this. It must be executed
+> completely by agents and potentially reviewed by humans with the option to
+> incorporate feedback (e.g. a user should be able to tell the agent acting
+> as a release manager that certain changes to the release notes are
+> necessary or what should be the emphasis in the public messaging).
+
+Decided by those words:
+
+- Every release has proper release notes and public messaging, and agents
+  produce them from start to finish: tracking the changes, drafting, revising
+  and publishing. No step needs a person.
+- One agent acts as the **release manager** for each release.
+- A person may review the draft and tell the release manager what to change:
+  a correction, something missing, or what the public messaging should
+  emphasise. The release manager incorporates it.
+- Tracking breaking changes, including the compatibility window and its
+  floors (HCC-AREQ1, HCC-AREQ6), is part of this process, not a separate one.
+
+The process below is ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+
+### Tracking changes as they land
+
+A release's notes are only as good as what was recorded when each change was
+made, so the change is described by the agent that makes it, while it still
+knows why.
+
+- **One entry per user-visible change**, written by the agent that lands the
+  change, in the same branch: a file `release-notes/unreleased/<slug>.md` in
+  the product repository. One file per change means parallel branches never
+  conflict on it (the pattern of
+  [Changesets](https://github.com/changesets/changesets) and
+  Python's [news fragments](https://towncrier.readthedocs.io/)). Its front matter:
+
+  ```yaml
+  kind: breaking | deprecation | feature | fix | performance | security | internal
+  audience: users | self-hosted | fleet # who notices it
+  components: [cli, daemon, hub, webui, executor, llm-proxy, macos-app]
+  api: additive | breaking | none # HCC-AREQ3's classification, for the protocols it covers
+  capability: sessions.direct.upgrade-marks # when it adds one (HCC-AREQ2)
+  ```
+
+  The body is two to five sentences for a user: what changed, who it
+  affects, and what to do, if anything.
+
+- **What forces an entry.** The contract check of HCC-AREQ3 (the candidate's
+  OpenAPI document against the window's oldest build) and the `apiRevision`
+  bump require an entry with the matching `api` value in the same branch; a
+  Conventional Commit marked breaking (`!` or `BREAKING CHANGE:`, above)
+  requires a `breaking` entry. The check runs in the gates that branch runs
+  before it lands (the local gates on `agents`, CI on `dev`).
+- **Fleet pins** consume nothing: entries accumulate until the next release.
+  A pin's own rollout record (Live-Upgrades.md § Rollout record) lists the
+  `fleet`-audience entries it carries.
+- **Floors.** The release manager adds the entries for a floor that the
+  release advances (HCC-AREQ6) and for a floor the next minor release will
+  advance; no change's author writes those.
+
+### The release manager's run
+
+The release workflow (`release.yml`) starts the release-manager agent when a
+version tag is prepared (§ Version Bump Workflow), before the tag is pushed.
+For the release it:
+
+1. **Collects** the unreleased entries and the commits since the previous
+   tag, and cross-checks them: a breaking commit with no entry, an entry with
+   no commit, an `api` value the contract check contradicts. It fixes what
+   the record settles and lists what it cannot in the draft's review notes.
+2. **Drafts**, in a pull request into the mainline from branch
+   `release-notes/v<ver>`:
+   - `release-notes/v<ver>.md`, the release notes, in this order: Breaking
+     changes; Compatibility (the API revision, the window: the oldest
+     release this one still serves and is served by, the floor changes
+     announced for the next minor release); Highlights; Features; Fixes;
+     Performance; Security; Deprecations; Upgrade notes; contributors.
+   - `release-notes/v<ver>.announcement.md`, the public messaging: a short
+     announcement for the website and the social channels, leading with
+     what most users will notice.
+   - the release's compatibility metadata
+     ([Packaging.md § Release Metadata](Packaging.md#release-metadata)),
+     generated from the same entries, so the notes and the metadata never
+     disagree.
+     It removes the consumed `release-notes/unreleased/` files in the same pull
+     request.
+3. **Reviews itself:** the draft names no private specification, internal
+   host or private repository (public documentation boundary), states no
+   change the entries do not, and uses the Brand Style Guide's wording.
+4. **Waits for review.** A patch release proceeds when the pull request's
+   checks pass. A minor or major release, or any release that advances a
+   floor, waits up to 24 hours for a person's review, and then proceeds if
+   nobody asked for a change. A change requested in that time holds the
+   release until the release manager has made it.
+5. **Publishes** on merge: the notes become the GitHub release's body
+   (replacing `generate_release_notes: true`), and the announcement and the
+   metadata go to the channels of [Packaging.md](Packaging.md).
+
+### Feedback from people
+
+A reviewer can talk to the release manager in either of two places, and gets
+the same result:
+
+- **On the pull request:** a review comment on a line, or a general comment
+  ("lead with the WebUI changes", "this fix also affects Windows",
+  "too technical for the announcement").
+- **To the agent directly:** the release manager runs as an Agent Harbor
+  session (`release-manager-v<ver>`), so a person can message it as they would
+  any agent.
+
+For each piece of feedback the release manager changes the draft in one
+commit, answers the comment with what it changed, and resolves it. It does not
+decline a correction of fact; when feedback conflicts with the record (a
+reviewer asks to call a change additive that the contract check found
+breaking), it says so and asks once, and the reviewer decides. Feedback that
+should hold for every release ("always say which platforms a fix covers")
+goes, with the reviewer's agreement, into `release-notes/STYLE.md`, which
+the release manager reads at the start of every run.
+
+**After publication** a reviewer may still ask for a change. The release
+manager edits the release's notes and announcement where they are published,
+and records the edit in the notes' history. The compatibility metadata of a
+published release is never changed, only added to (a newly found breaking
+change), because user fleets act on it (LU-AREQ17).
 
 ## Pre-Release Versions
 

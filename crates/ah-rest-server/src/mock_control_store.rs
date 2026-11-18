@@ -495,6 +495,12 @@ impl SessionStore for MockControlSessionStore {
         let mut stamped = session.clone();
         stamped.touch();
         let session = &stamped;
+        // The session's Git inspection, as `DatabaseSessionStore::update_session`
+        // records it: the launch baseline once the executor has set the
+        // provisioned workspace, the end once the session is terminal. Without
+        // it a session this store keeps (the M7 REST server's) answered its
+        // files and diff endpoints 404, "has no recorded Git launch baseline".
+        crate::session_git::record_session(self, &session.session).await;
         // O(1) lookup via session index
         let previous_status =
             if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
@@ -1111,6 +1117,73 @@ mod tests {
             tenant_a_ids,
             vec!["session-a"],
             "strict list must reject a foreign session value in the authenticated tenant's bucket"
+        );
+        log.finish();
+        Ok(())
+    }
+
+    /// A Git repository with one commit, for a session's provisioned workspace.
+    fn git_workspace() -> anyhow::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            anyhow::ensure!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
+                "git {args:?}"
+            );
+        }
+        std::fs::write(
+            dir.path().join("feature.nim"),
+            "proc featureValue*(): int = 1\n",
+        )?;
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "base"]] {
+            anyhow::ensure!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
+                "git {args:?}"
+            );
+        }
+        Ok(dir)
+    }
+
+    // Real Git and SQLite: the M7 REST server's sessions live in this store,
+    // and their files endpoint reads the launch baseline it records.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn provisioning_a_workspace_records_the_git_launch_baseline() -> anyhow::Result<()> {
+        let mut log = TestLog::new("git-launch-baseline")?;
+        let workspace = git_workspace()?;
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
+        let mut session = make_internal_session("baseline-session");
+        store.insert_session(session.clone(), None, None).await?;
+        anyhow::ensure!(
+            crate::session_git::load(&store, "baseline-session").await?.is_none(),
+            "no baseline before the workspace is provisioned"
+        );
+
+        // What the executor does once it has provisioned the worktree.
+        session.session.workspace.mount_path = workspace.path().display().to_string();
+        store.update_session("baseline-session", &session).await?;
+
+        let inspection = crate::session_git::load(&store, "baseline-session").await?;
+        log.record(format!("inspection recorded: {}", inspection.is_some()))?;
+        assert!(
+            inspection.is_some(),
+            "updating the session with its provisioned workspace records the launch baseline"
         );
         log.finish();
         Ok(())

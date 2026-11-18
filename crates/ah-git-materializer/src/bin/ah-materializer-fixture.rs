@@ -27,6 +27,11 @@
 //! - `--fault slow-materialize`: `materialize` writes the repositories, then
 //!   sleeps for ten minutes before answering (to be killed).
 //!
+//! - `--fault old-schema-version`: `describe` reports no `schema_version`
+//!   (schema version 1) and refuses a `plan` that carries `paths`, as a
+//!   materializer that predates path-prefix selections does; everything else
+//!   behaves as the plain Git adapter.
+//!
 //! Confinement probes (`e2e_wa5_materializer_fetches_are_confined`): each
 //! fails its operation with a `probe:` error when the attempt fails, and lets
 //! the operation proceed when it succeeds.
@@ -137,6 +142,11 @@ impl ProjectMaterializerAdapter for Fixture {
     ) -> Result<DescribeResult, ProtocolError> {
         let mut result = GitMaterializer.describe(config, params)?;
         result.name = "fixture".to_string();
+        if self.has("old-schema-version") {
+            // A materializer that predates path-prefix selections reports
+            // no schema version (meaning 1).
+            result.schema_version = None;
+        }
         Ok(result)
     }
 
@@ -166,6 +176,15 @@ impl ProjectMaterializerAdapter for Fixture {
             std::fs::write("plan-was-here", "a pure operation wrote this").map_err(|e| {
                 ProtocolError::new(ErrorCode::PlanFailed, format!("cannot write: {e}"))
             })?;
+        }
+        if self.has("old-schema-version") && params.paths.is_some() {
+            // A materializer built before path-prefix selections does not know
+            // `paths` and refuses the request (its parameters deny unknown
+            // fields) rather than plan the whole selection unfocused.
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "unknown field `paths`: this materializer reports schema version 1",
+            ));
         }
         GitMaterializer.plan(config, params)
     }

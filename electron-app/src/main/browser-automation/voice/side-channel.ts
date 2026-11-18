@@ -89,6 +89,8 @@ export interface SideChannelResult {
   text: string;
   /** The composer candidate typed into, or null when none was visible. */
   composer: string | null;
+  /** Epoch seconds the first character was typed, or null (nothing typed). */
+  typing_started_at: number | null;
   /** Epoch seconds the message was submitted (Enter), or null. */
   sent_at: number | null;
   /** A stop control was visible just before typing (voice mode was on). */
@@ -146,19 +148,27 @@ async function anyVisible(frame: Frame, candidates: string[]): Promise<boolean> 
 /**
  * Type `text` into the composer during a live voice session and observe the
  * page for `waitMs` (default 20000). A composer that is not shown yet is
- * waited for up to `composerWaitMs` (default 5000).
+ * waited for up to `composerWaitMs` (default 5000). Each character is typed
+ * `typeDelayMs` after the one before (default 15, the pace of the
+ * side-channel checks of 2026-11-03 and 2026-11-17).
  */
 export async function typeDuringVoice(
   frame: Frame,
   controls: VoiceModeControls,
   text: string,
-  options: { waitMs?: number; audibleRms?: number; composerWaitMs?: number } = {},
+  options: {
+    waitMs?: number;
+    audibleRms?: number;
+    composerWaitMs?: number;
+    typeDelayMs?: number;
+  } = {},
 ): Promise<SideChannelResult> {
   const waitMs = options.waitMs ?? 20_000;
   const audibleRms = options.audibleRms ?? AUDIBLE_RMS_INT16;
   const result: SideChannelResult = {
     text,
     composer: null,
+    typing_started_at: null,
     sent_at: null,
     voice_active_before: await anyVisible(frame, controls.stop),
     voice_active_after: false,
@@ -213,7 +223,8 @@ export async function typeDuringVoice(
     );
     await input.focus();
   }
-  await input.pressSequentially(text, { delay: 15 });
+  result.typing_started_at = Date.now() / 1000;
+  await input.pressSequentially(text, { delay: options.typeDelayMs ?? 15 });
   await input.press('Enter');
   const sentAt = Date.now();
   result.sent_at = sentAt / 1000;

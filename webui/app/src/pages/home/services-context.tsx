@@ -12,7 +12,9 @@ import { createContext, useContext, type JSX } from 'solid-js';
 import { createLiveHomeServices } from './live-services';
 import type { HomeServices } from './services';
 
-export type HomeServicesFactory = (navigate: (path: string) => void) => HomeServices;
+export type HomeServicesFactory = (
+  navigate: (path: string, state?: Record<string, unknown>) => void,
+) => HomeServices;
 
 const HomeServicesContext = createContext<HomeServicesFactory>();
 
@@ -30,5 +32,7 @@ export function HomeServicesProvider(props: {
 /** The provided services, or the live ones. Call inside a route's component body. */
 export function useHomeServices(): HomeServices {
   const navigate = useNavigate();
-  return (useContext(HomeServicesContext) ?? createLiveHomeServices)(path => navigate(path));
+  return (useContext(HomeServicesContext) ?? createLiveHomeServices)((path, state) =>
+    navigate(path, state ? { state } : undefined),
+  );
 }

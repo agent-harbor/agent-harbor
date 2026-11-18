@@ -5,11 +5,11 @@
  * The REST shapes the home page reads. Manager conversations follow ux-ledger's
  * proposal v1 (specs/REST-Service/API.md § "AREQ Ledger and Manager
  * Conversations" on branch `ux-ledger`; specs/Manager-Agent.md FM-AREQ45..49),
- * which is authoritative. Initiatives with per-campaign progress (WHOME-AREQ2)
- * are not in v1 yet: their shape is ux-home's proposal in the same style, and
- * follows ux-ledger's once it lands. All move to `@agent-harbor/rest-client`
- * when the server has them.
+ * which is authoritative, at v1.1 (which adds initiatives, § 3). They move to
+ * `@agent-harbor/rest-client` once the server has them on `agents`.
  */
+
+import type { Session } from '@agent-harbor/rest-client';
 
 export type ConversationOrigin = 'operator' | 'event' | 'schedule' | 'split';
 export type ConversationState = 'active' | 'settled' | 'hidden';
@@ -35,10 +35,12 @@ export interface ConversationSummary {
   unread: boolean;
   turnCount: number;
   lastTurn: { seq: number; author: TurnAuthor; preview: string; at: string } | null;
-  /** The badge's source; feedback requests come later. */
+  /** The badge's source. */
   waiting: { proposedAreqs: number; feedbackRequests?: number };
   /** Written when it expires (FM-AREQ48), Markdown. */
   summary: string | null;
+  /** The live fork serving the current turn (v1.1); null while none is live. */
+  currentSessionId?: string | null;
 }
 
 /** `Turn`. */
@@ -64,31 +66,42 @@ export interface ConversationList {
   hideSettledAfterSecs: number;
 }
 
-export type CampaignState = 'planned' | 'running' | 'waiting' | 'stalled' | 'completed';
+/** A campaign's state; v1.1 names `planned`, `running`, `completed`. */
+export type CampaignState = 'planned' | 'running' | 'completed' | (string & {});
 
-/** Provisional (ux-home's proposal, passed to ux-ledger). */
+/** A `.milestones.org` plan of a workspace repository (ux-ledger v1.1 § 3). */
 export interface Campaign {
+  /** `<repo>:<planPath>`. */
   id: string;
   title: string;
+  repo: string;
   /** The milestones file, repository-relative. */
   planPath: string;
+  branch: string | null;
   state: CampaignState;
   milestonesCompleted: number;
   milestonesTotal: number;
   currentMilestone: string | null;
-  /** The campaign's manager session, when it has one. */
-  managerSessionId: string | null;
-  /** Sessions working on the campaign. */
+  /** The plan's `:manager:` alias (`@fm-mgr`), not a session id. */
+  manager: string | null;
+  /** Sessions the AREQ records name for its milestones. */
   sessionIds: string[];
 }
 
-/** Provisional (ux-home's proposal, passed to ux-ledger). */
+/** The plans sharing an `:initiative:`, or one plan alone (ux-ledger v1.1 § 3). */
 export interface Initiative {
   id: string;
   title: string;
-  state: 'active' | 'paused' | 'done';
-  branch: string | null;
+  state: 'planned' | 'running' | 'completed';
+  /** Undelivered AREQs whose record names this initiative. */
+  undeliveredAreqs: number;
   campaigns: Campaign[];
+}
+
+/** `GET /api/v1/initiatives`. */
+export interface InitiativeList {
+  computedAt: string;
+  items: Initiative[];
 }
 
 /** One session as the tree shows it: a node with its state and inbox badge. */
@@ -102,6 +115,27 @@ export interface TreeSession {
   parentId?: string;
   /** `observed` for sub-agents a third-party agent started for itself (FM-AREQ20). */
   kind?: 'session' | 'fork' | 'observed';
+  /** The handle the server sent, as sent (WSID-AREQ1); absent: none is shown. */
+  handle?: { text: string; superseded: boolean };
+  /** Milestones done of the session's plan, when it works through one: its dot draws a pie. */
+  progress?: { completed: number; total: number };
+  /**
+   * The workspace branch the session works on (`vcs.branch`), and its
+   * repository (`vcs.repo_url`, or a plan's repo name): the sidebar groups
+   * live sessions under their branch.
+   */
+  branch?: string;
+  repo?: string;
+  /** Where a session with no known branch works (its mount path, else its host). */
+  workdir?: string;
+  /** When the session last changed (`updatedAt`): the branches' order. */
+  lastActivityAt?: string;
+  /**
+   * The session's REST record, which the dashboard's session card draws when
+   * the sidebar is wide enough for cards (WHOME-AREQ3). Absent (a fixture
+   * session): the card is drawn from the fields above.
+   */
+  record?: Session;
 }
 
 /** Where a message from the input box goes (WHOME-AREQ4). */

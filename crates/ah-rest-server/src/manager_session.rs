@@ -256,6 +256,13 @@ pub(crate) async fn turn_of(
             .chain(stored)
             .find(SessionStatus::is_terminal)
         {
+            // A runtime that records its turn's end only as an activity
+            // record (an installed `ah` older than the ended-turn wait) still
+            // finished the turn: a session that completed with an answer
+            // replied. A failed or cancelled one did not, whatever it wrote.
+            if status == SessionStatus::Completed && !reply_text(&events).trim().is_empty() {
+                return Ok(Turn::Replied(events));
+            }
             return Err(ManagerLlmError::Provider(format!(
                 "the Manager session {session} ended ({status:?}) without replying"
             )));
@@ -409,5 +416,78 @@ impl Drop for EndGuard {
                 tracing::warn!(%session, "no runtime to end the Manager session on");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    //! How [`turn_of`] reads a session that ends without the ended-turn
+    //! wait. The host is a stand-in for the session store: it returns fixed
+    //! events and a fixed status, which is the whole of what `turn_of` reads.
+    use super::*;
+    use ah_rest_api_contract::SessionLogLevel;
+
+    struct Ended {
+        events: Vec<SessionEvent>,
+        status: SessionStatus,
+    }
+
+    #[async_trait]
+    impl ManagerSessionHost for Ended {
+        async fn spawn(&self, _spawn: &ManagerSpawn) -> anyhow::Result<String> {
+            anyhow::bail!("not spawned in these tests")
+        }
+        async fn end(&self, _session: &str) {}
+        async fn events(&self, _session: &str) -> anyhow::Result<Vec<SessionEvent>> {
+            Ok(self.events.clone())
+        }
+        async fn status(&self, _session: &str) -> anyhow::Result<Option<SessionStatus>> {
+            Ok(Some(self.status.clone()))
+        }
+        async fn subscribe(&self, _session: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+            None
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    fn answered(status: SessionStatus) -> Ended {
+        Ended {
+            events: vec![
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "[session-file:agent] The ledger tracks requirements.".to_string(),
+                    None,
+                    1,
+                ),
+                SessionEvent::status(status.clone(), 2),
+            ],
+            status,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_session_with_an_answer_replied() {
+        let host = answered(SessionStatus::Completed);
+        let Turn::Replied(events) = turn_of(&host, "s").await.expect("replied") else {
+            panic!("expected a reply");
+        };
+        assert_eq!(reply_text(&events), "The ledger tracks requirements.");
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_did_not_reply_whatever_it_wrote() {
+        let error = turn_of(&answered(SessionStatus::Failed), "s").await.err().expect("no reply");
+        assert!(format!("{error}").contains("without replying"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_completed_session_without_an_answer_did_not_reply() {
+        let host = Ended {
+            events: vec![SessionEvent::status(SessionStatus::Completed, 1)],
+            status: SessionStatus::Completed,
+        };
+        assert!(turn_of(&host, "s").await.is_err());
     }
 }

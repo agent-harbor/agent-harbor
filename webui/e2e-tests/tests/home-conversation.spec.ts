@@ -20,11 +20,11 @@ import { expect, test } from '@playwright/test';
 const HOME = '/home';
 
 test.describe('home: the conversation page', () => {
-  test('opens on a new conversation with the tree, the input and the changes sidebar', async ({
+  test('opens on a new conversation with the left sidebar, the input and the changes sidebar', async ({
     page,
   }) => {
     await page.goto(HOME);
-    const tree = page.getByTestId('home-tree');
+    const tree = page.getByTestId('left-sidebar');
     await expect(tree).toBeVisible();
     await expect(tree.locator('[data-group="conversations"]')).toBeVisible();
     await expect(tree.locator('[data-group="initiatives"]')).toBeVisible();
@@ -36,16 +36,47 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByTestId('home-mock-badge')).toContainText('conversations');
   });
 
-  test('the sidebar full-screen button shows the dashboard at /dashboard and Back returns', async ({
+  test("a double click on the sidebar toggle maximizes the left sidebar; Escape, the toggle's double click and its click leave it", async ({
     page,
   }) => {
     await page.goto(HOME);
-    await page.getByTestId('home-sidebar-fullscreen').click();
-    await expect(page).toHaveURL(/\/dashboard$/);
-    await expect(page.getByTestId('home-tree')).toHaveCount(0);
-    await page.goBack();
-    await expect(page).toHaveURL(new RegExp(`${HOME}$`));
-    await expect(page.getByTestId('home-tree')).toBeVisible();
+    const shell = page.getByTestId('home-page');
+    const toggle = page.getByTestId('task-details-left-sidebar-toggle');
+    await expect(page.getByTestId('left-sidebar-fullscreen')).toHaveCount(0);
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await expect(toggle).toHaveAttribute('data-maximized', '');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await page.keyboard.press('Escape');
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await toggle.dblclick();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await expect(page.getByTestId('left-sidebar')).toBeVisible();
+    // Maximized, a click hides it; shown again, it is at its normal width.
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await toggle.click();
+    await expect(page.getByTestId('left-sidebar')).toBeHidden();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await toggle.click();
+    await expect(page.getByTestId('left-sidebar')).toBeVisible();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+  });
+
+  test('a double click on the changes toggle maximizes the changes sidebar, and another restores it', async ({
+    page,
+  }) => {
+    await page.goto(HOME);
+    const shell = page.getByTestId('home-page');
+    const toggle = page.getByTestId('task-details-right-sidebar-toggle');
+    await expect(page.getByTestId('home-changes-fullscreen')).toHaveCount(0);
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'right');
+    await toggle.dblclick();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'right');
+    await expect(page.getByTestId('home-changes-sidebar')).toBeVisible();
   });
 
   test('the first message starts a Manager conversation and opens it', async ({ page }) => {
@@ -58,7 +89,7 @@ test.describe('home: the conversation page', () => {
     await expect(chat.locator('[data-role="manager"]')).toContainText('Fixture reply', {
       timeout: 10_000,
     });
-    const selected = page.locator('[data-node="conversation"][aria-current="page"]');
+    const selected = page.locator('[data-node="conversation"] [aria-current="page"]');
     await expect(selected).toContainText('Plan the home page demo');
   });
 

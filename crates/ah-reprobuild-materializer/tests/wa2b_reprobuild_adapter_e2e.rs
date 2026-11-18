@@ -112,6 +112,10 @@ async fn e2e_wa2b_materializer_conformance_reprobuild_adapter() {
             .collect(),
         watched_roots: vec![ws.base.join("remotes"), ws.dev.clone(), ws.pool.clone()],
         work_dir: work.clone(),
+        // Learned from the published layout; the adapter reports schema
+        // version 1, so the check is that the preparer refuses to send it a
+        // path selection.
+        path_prefix: None,
     };
     let report = run_conformance(
         &adapter(&ws, json!({})),
@@ -171,7 +175,7 @@ async fn e2e_wa2b_materializer_conformance_reprobuild_adapter() {
             Some(0),
             "the runner fails the adapter:\n{stdout}"
         );
-        assert!(stdout.contains("all 12 checks passed"), "{stdout}");
+        assert!(stdout.contains("all 13 checks passed"), "{stdout}");
     }
 
     // The two projects share the repo-set: planned together, `lib` and `util`

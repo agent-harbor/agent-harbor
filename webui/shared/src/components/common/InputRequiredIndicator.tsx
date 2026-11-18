@@ -25,6 +25,8 @@ export interface InputRequiredIndicatorProps {
   feedbackCount: number;
   /** The bell was clicked (the app lists the waiting items). */
   onActivate: () => void;
+  /** The status bar's size: a 24 x 20 px button instead of 32 px. */
+  compact?: boolean;
 }
 
 // =============================================================================
@@ -40,7 +42,7 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
       {/* Notification button */}
       <button
         onClick={props.onActivate}
-        class={`relative flex items-center justify-center w-8 h-8 rounded cursor-pointer transition-colors ${
+        class={`relative flex items-center justify-center ${props.compact ? 'h-5 w-6' : 'w-8 h-8'} rounded cursor-pointer transition-colors ${
           hasBlocked()
             ? 'text-amber-400 hover:bg-amber-500/10'
             : totalCount() > 0
@@ -55,7 +57,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
         data-testid="input-required-trigger"
       >
         {/* Bell icon */}
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <svg
+          class={props.compact ? 'h-3.5 w-3.5' : 'w-4 h-4'}
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+        >
           <path
             stroke-linecap="round"
             stroke-linejoin="round"

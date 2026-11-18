@@ -100,6 +100,77 @@ A starting-point definition names the starting point and states:
 
 Definitions live in the workspace's configuration source, so they are versioned with it. A definition resolves to the descriptor that WA3 defines (source revision, repository commit map, dependency closure, materializer and version, recipe, platform and toolchain, tenant); this document adds only the definition and its mapping to the descriptor's inputs.
 
+#### Schema (✓ NSP1)
+
+A definition is one `[starting-points.<name>]` table. Its JSON form is defined by [`Schemas/starting-point-definition.v1.schema.json`](Schemas/starting-point-definition.v1.schema.json), with golden documents in `Schemas/starting-point-definition.v1.golden/`; the Rust type is `ah_config_types::starting_point_definitions::StartingPointDefinitionBody`, validated by `ah_named_starting_points::definition`.
+
+```toml
+[starting-points.web]
+description = "The web application and what it needs"   # optional
+materializer = "plain-git"            # a registered materializer id; default plain-git
+
+[starting-points.web.source]
+workspace = "ws_01JC0000000000000000000000"   # the workspace whose configuration holds it
+repositories = ["app"]                # exactly one of: repositories, paths, subset
+# paths = { repository = "mono", prefixes = ["services/api", "libs/core"] }
+# subset = "web"                      # a plain-Git project of the membership file
+
+[starting-points.web.recipe]          # optional; empty means a clean clone
+commands = [["make", "-j8"]]
+environment = { CC = "clang" }
+toolchain = { rustc = "1.94.1" }      # identities the recipe's outputs depend on
+
+[starting-points.web.cache]           # optional
+mode = "composable"                   # or "whole-workspace" (the default)
+
+[starting-points.web.track]           # optional: repository id -> branches kept warm
+app = ["main"]
+```
+
+- **Name.** The table key: 1 to 128 letters, digits, `.`, `_` or `-`, starting with a letter or digit. The name is not part of the descriptor: two definitions that differ only in their name resolve to the same descriptor.
+- **Source.** `workspace` is a `ws_<ULID>` identity and must be the workspace whose configuration holds the definition; a definition naming another workspace is reported and never resolved, so one workspace's configuration cannot select another's repositories. Exactly one selection form is given; naming two is refused (`two-sources`), and an empty list or name is refused (`empty-selection`).
+  - `repositories`: repository ids of the workspace.
+  - `paths`: path prefixes of **one** repository (`repository`, `prefixes`). A prefix is relative to that repository's root, `/`-separated, with no empty, `.` or `..` component, no leading `/` and no `.git` component; one that could name a path outside the repository is refused (`path-outside-repository`), and one that names no directory of the repository at the resolved commit is refused when the selection is planned. A path-prefix selection is **focus-only** (NSP-AREQ11): the whole repository is present and the excluded paths stay readable. `paths.isolation` may be written only as `"focus-only"`; `"enforced"` is refused (`enforced-path-isolation`) with a reason naming this limit, because enforced isolation applies to whole repositories only.
+  - `subset`: the name of an externally defined subset. The plain Git adapter's projects (`[projects.<name>]` of the membership file) are the first source; the name is looked up in the catalog the materializer's `plan` reports at the resolved revision, so renaming a project in the file changes what the definition resolves to without editing it, and a name the catalog lacks is refused with the available names listed.
+- **Materializer.** The id of a registered materializer ([Workspace Repositories](Workspace-Repositories.md#project-materializer-protocol)); an id the registry does not hold is refused (`unknown-materializer`).
+- **Recipe.** `commands` (each an argv, run in order), `environment` and `toolchain`. They become the descriptor's recipe and the toolchain of its platform.
+- **Cache algebra.** `mode` is `composable` or `whole-workspace`; any other value is refused (`unknown-cache-mode`). Absent, the mode is whole-workspace (the safe default below).
+- **Tracked refs.** A map from repository id to branch names, each checked by the rules of the membership file's `track`. Absent, a definition keeps warm the branches the materializer's plan reports as each closure repository's `track`.
+- Any other key is refused, naming it. Each refusal names the field it concerns (`source.subset`, `cache.mode`, …) and its reason; a structural error (a wrong type) is reported as a schema violation of that field.
+
+**Where definitions are read.** Definitions are collected from two configuration layers only: the workspace file (the workspace's configuration source, [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)) and the DB workspace layer. A definition is taken whole from the highest-precedence of those layers that defines its name (the DB workspace layer above the workspace file); its fields are not merged across layers, because a definition decides what is built and a partial override would build something no layer states. A `[starting-points]` table in any other layer (system, user, repository scopes, the environment) is reported and ignored. The REST server reads the DB workspace layer (it has no checkout of the workspace file); the workspace file's definitions are read where the checkout is.
+
+#### Resolution to the descriptor (✓ NSP1)
+
+`ah_named_starting_points::resolve` maps a definition to WA3's descriptor through the materializer's operations, never by reading the membership itself:
+
+1. `describe` gives the materializer's version (and, for a path-prefix selection, its schema version; below).
+2. A resolution snapshot of the workspace source: `resolve` where the caller may fetch (the CLI in a checkout), or the snapshot the preparer recorded for the enrolled commit (the REST server, which never fetches; a commit nobody resolved yet is reported as unresolved).
+3. `plan` with no project gives the catalog. The selection then becomes the plan request: `subset` selects that project; `repositories` selects the catalog projects that hold them, narrowed to them; `paths` selects its repository the same way and passes the prefixes (below).
+4. The descriptor: the tenant (the organization), the source (`ws_<ULID>` and the snapshot's commit), the commit map and closure of the plan, the materializer's id, `describe` version and protocol version, the definition's recipe, and the host's OS and architecture with the definition's toolchain. A path-prefix selection is reported beside the descriptor as its **focus** (repository, prefixes, `isolation: focus-only`) and is not part of the descriptor: the prepared baseline holds the whole repository either way.
+
+#### Staleness (✓ NSP1)
+
+A prepared starting point records a **preparation stamp**: the definition's content digest (the canonical JSON of its body without `description`), the materializer id and version, the commit and path of every closure repository, and the commit of every tracked ref. A starting point is **stale** when the stamp of its current resolution differs from the recorded one, and the report names what changed (definition, materializer, repository commits, tracked refs). The workspace source's own commit is not part of the stamp: a commit that changes only files outside the selected repositories (a README of the membership repository) does not make a starting point stale, while editing a definition's selection or moving one of its tracked refs makes that starting point, and no other, stale. Stale is what triggers preparation (NSP3). The heads of tracked refs are read with `git ls-remote` against each repository's URL; on a server the workspace feed's records will supply them (NSP3).
+
+#### Command line and REST (✓ NSP1)
+
+The existing `ah starting-points` group serves named definitions when given `--workspace <ws_ULID>`; no second command group is added:
+
+```text
+ah starting-points list --workspace <WS> [--json]          # the definitions of a workspace
+ah starting-points show <NAME> --workspace <WS> [--json]   # one definition
+ah starting-points resolve <NAME> --workspace <WS> [--json] # its descriptor and cache key
+```
+
+They read through the REST server (the `--server`/`--remote-server` target options), whose read endpoints are scoped by the caller's team: another team's workspace is not found.
+
+| Endpoint                                                        | Answers                                                                                        |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET /api/v1/workspaces/{id}/starting-points`                   | every definition of the workspace, with its origin and diagnostics                             |
+| `GET /api/v1/workspaces/{id}/starting-points/{name}`            | one definition                                                                                 |
+| `GET /api/v1/workspaces/{id}/starting-points/{name}/resolution` | its descriptor, cache key and focus, planned from the recorded snapshot of the enrolled commit |
+
 ### Cache algebra (serves NSP-AREQ4)
 
 A cache backend implements a small contract that Agent Harbor uses without interpreting cache contents:
@@ -115,6 +186,91 @@ A cache backend implements a small contract that Agent Harbor uses without inter
 A backend declares one of two modes. **Composable**: `produce` per repository, `combine` into any selection. **Whole-workspace**: `produce` only over the exact selection; there is no `combine`, and `contract` always answers "rebuild". A workspace that declares nothing is whole-workspace (design default: the safe one).
 
 The artifact identity changes whenever anything that can change the cache's contents changes (revisions, configuration, toolchain, tenant) and never when only an incidental path changes. Artifact records store the identity, the starting-point name, the member repositories and revisions, and the parent artifacts a combined artifact came from; an identity is never reused for different contents ([Session Starting Points](Session-Starting-Points.md#artifact-identity-and-immutability)). Backends are versioned like the materializer protocol and have a conformance suite.
+
+The contract below is implemented by `crates/ah-cache-algebra` (✓ NSP2). Backends from other projects (the Reprobuild backend of NSP8) are held to the same wire form and conformance suite.
+
+#### The backend contract (✓ NSP2)
+
+The Rust form is the trait `ah_cache_algebra::CacheBackend`, one method per operation, each taking the operation's parameters and returning its result or a protocol error. The **wire form** is one JSON request on a backend process's stdin and one JSON response on its stdout, as for the materializer protocol: a request is `{ "protocol_version": 1, "operation": <name>, "params": {...} }`, a response is `{ "protocol_version": 1, "operation": <name>, "result": {...} }` or the same envelope with `"error"` in place of `"result"`. A backend process's state lives under a store directory it is given on its command line; the suite opens fresh backends over empty stores. The JSON Schema is [`Schemas/cache-backend.v1.schema.json`](Schemas/cache-backend.v1.schema.json), one definition per operation and direction plus the error response, with one golden document per definition in `Schemas/cache-backend.v1.golden/`; both sides validate every document against exactly its own definition (`ah_cache_algebra::schema`) before reading it.
+
+| Operation    | Parameters                                                          | Result                                                                                        |
+| ------------ | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `describe`   | none                                                                | `name`, `version`, `protocol_versions`, `schema_version`, `mode`                              |
+| `produce`    | `tenant`, `members`, `configuration`, `toolchain`, `workspace_root` | an artifact                                                                                   |
+| `combine`    | `artifacts` (identities, at least one)                              | an artifact; refused with `not-composable` by a whole-workspace backend                       |
+| `compatible` | `left`, `right` (identities)                                        | `compatible` and `explanation` (a list of differences, empty exactly when compatible)         |
+| `contract`   | `artifact`, `excluded` (repository ids)                             | `{ "outcome": "contracted", "artifact": … }` or `{ "outcome": "rebuild", "reason": … }`       |
+| `export`     | `artifacts`, `destination` (an absolute path that must not exist)   | `bundle` (the path written), `digest` (`sha256:<hex>` of its bytes), `artifacts` (identities) |
+| `import`     | `bundle`, `digest`                                                  | `artifacts`: the artifacts the bundle made available in this backend's store                  |
+
+- **Members** map a repository id to its `revision` and its `path` relative to the workspace root (the layout, as in the WA3 descriptor). The selection is the set of member ids.
+- **Configuration** is an object Agent Harbor passes through without interpreting it (the recipe's commands and environment, a backend's own settings). **Toolchain** maps a name to an identity, as the descriptor's toolchain. `workspace_root` is the absolute path of the materialized layout: an incidental path.
+- **An artifact** is `identity`, `members`, `content_digest` (`sha256:<hex>`, the backend's digest of its contents) and `parents`: for a combined artifact the per-repository artifacts it is made of (each `identity`, `members`, `content_digest`), and empty otherwise. Parents are the leaves, not the intermediate artifacts of the calls that built it, so the same combination reached by any grouping has the same parents, and an artifact produced over a selection by a composable backend has the parents its per-repository productions have.
+- **An identity** is backend-chosen and opaque, 1 to 200 characters of letters, digits, `.`, `_`, `:`, `+` and `-`, starting with a letter or digit, so it is safe as a file name and in logs.
+- **A difference** is `input` (`tenant`, `toolchain.<name>`, `selection`, `revision`, `path`, `configuration.<key>`, or a backend's own input name), the `repository` it concerns when there is one, and the `left` and `right` values. A build system that resolves its own settings per repository (Cargo's feature unification, a library built for a particular application) reports them under `configuration.<key>`: a library built with feature `fast` for one application and `verbose` for another differs in `configuration.features`. Agent Harbor never decides interchangeability itself; it shows the backend's explanation.
+- **Error codes**: `unsupported-protocol-version` (with `supported_versions`), `unknown-operation`, `invalid-request`, `unknown-artifact`, `unknown-repository`, `not-composable`, `incompatible` (with the `explanation` that `compatible` gives for the conflicting pair), `bundle-invalid`, `identity-conflict`, `build-failed`, `internal`.
+
+**Versioning.** The envelope carries `protocol_version`; version 1 is the only one, and a request or response in any other version (an older `0` or a newer `2`) is refused with `unsupported-protocol-version`, a message naming the version found and the versions spoken. An operation the version does not define is refused with `unknown-operation`, naming the operation and the protocol version. `describe` also reports `schema_version`, the revision of the version-1 schema (1 today), so that additive revisions can be added the way the materializer protocol added path prefixes ([Workspace Repositories](Workspace-Repositories.md#project-materializer-protocol)): when a later revision exists, a request needing it is refused by Agent Harbor for a backend that reports an earlier one; the conformance suite's `describe-conforms` refuses a backend reporting a revision it does not know.
+
+#### Laws (✓ NSP2)
+
+Every backend:
+
+- `produce` is deterministic: the same inputs give the same identity and content digest.
+- The identity changes when a member's revision, the configuration (any key, including a compile-time feature set), the toolchain or the tenant changes, and does not change when only `workspace_root` changes.
+- An identity is never reused for different contents: across everything a backend produces, combines, contracts and imports, one identity has one content digest and one set of parents.
+- The parents a combined artifact reports are artifacts of the backend (and of a backend that imported it), accepted by every operation. The suite checks this for a composable backend in `produce-equals-combined-productions`, and after an import in the content step of `contract-equals-produce-over-remaining`; a whole-workspace artifact has no parents.
+- `compatible(a, a)` is true with an empty explanation; `compatible` is symmetric; two artifacts of one repository built with different configurations are not compatible, and the explanation names the configuration key.
+- `export(artifacts)` produces a bundle that holds exactly the requested artifacts (with their parents' contents) and nothing else; `import` verifies the bundle against its digest and the backend's own validity check (each artifact's identity and content digest recomputed) before unpacking anything, refuses a bundle that fails either check with `bundle-invalid`, and makes exactly the exported artifacts available.
+
+A composable backend, additionally:
+
+- `combine` is independent of order and grouping: `combine([a, b])`, `combine([b, a])`, `combine([combine([a, b]), c])` and `combine([a, combine([b, c])])` have the identity of `combine([a, b, c])`.
+- `produce` over a selection equals `combine` over the per-repository productions (same identity, same content digest).
+- `contract(combine(…), excluded)` equals `produce` over the remaining selection, and no content derived from an excluded repository is in the contracted artifact.
+- `combine` of artifacts that are not compatible is refused with `incompatible` and the explanation.
+
+A whole-workspace backend, instead: `combine` is refused with `not-composable` and `contract` answers `rebuild`, always.
+
+#### Backends Agent Harbor ships (✓ NSP2)
+
+Both keep their artifacts in a store directory as **entries**: a directory of build outputs with a manifest of the inputs that keyed it (members, configuration, toolchain, tenant, builder). An artifact is one entry or a set of entries. The build itself is a pluggable **builder** (`ah_cache_algebra::reference::Builder`), so the backend never interprets what is built; the builder reports, per repository, the configuration it actually built with.
+
+- **Whole-workspace (the default)**: one entry per exact selection, keyed by the members, the configuration, the toolchain, the tenant and the builder. Its production builder (`RecipeBuilder`) copies the selected repositories' layout and runs the recipe's `commands` with its `environment` in the copy; the artifact is the result.
+- **Composable reference**: one entry per repository, keyed by that repository's revision and path and the configuration its builder reports for it; an artifact over several repositories is the set of their entries, and its identity is the digest of that set. The builder writes each repository's outputs under a directory named by the repository.
+
+Bundles of both are one file: a header naming the format, a JSON index of entries and files with their digests, then the files' bytes unencoded.
+
+#### Artifact records (✓ NSP2)
+
+Agent Harbor records each artifact it registers (`ah_cache_algebra::records`): the `identity`, the backend (`name`, `version`, `mode`), the `members`, the `content_digest`, the `parents` (identities, sorted) and the `starting_points` that use it. Everything but `starting_points` is immutable. Registering an identity the store lacks records it; registering one it holds with the same immutable fields succeeds without change, or adds the starting-point name when it is new (two starting points that differ only in their name have the same artifacts); registering one with a different content digest, different parents, different members or another backend is refused with the differing fields named, and the stored record is left byte-for-byte unchanged. The record store keeps one JSON file per identity and serializes registrations with a lock.
+
+#### Conformance suite (✓ NSP2)
+
+`ah_cache_algebra::conformance::run` checks a backend through the wire form, whether it runs in-process or as a process (`ah-cache-conformance -- <argv with {store}>`), against a fixture: at least three repositories each holding a unique marker string that its build outputs carry, an alternative revision of one, two configurations that differ in one key, two toolchains, two tenants and a relocated copy of the workspace root. Every law above is a named check; each is reported on its own, and a backend passes only when every check of its mode passes. Content properties are checked by content: the bundle of an artifact is imported into a fresh backend over an empty store, and every byte of that store is scanned for the excluded repositories' markers, with the requested repositories' markers required to be present (the vacuity guard).
+
+Without `--fixture` the suite generates a synthetic fixture: three plain directories, not Git repositories, with made-up 40-hex revisions, which suits a backend whose build copies its sources' bytes into its outputs. A backend that builds real sources (NSP8's) passes its own fixture file, a JSON object with `workspace_root` and `relocated_root` (absolute paths of two identical layouts), `repositories` (repository id → `path`, `revision`, `alternate_revision`, `marker`), `configuration` and `alternate_configuration` (objects), `toolchain` and `alternate_toolchain` (name → identity), and `tenant` and `alternate_tenant`. The repositories must be independent of each other, and the marker scan reads the imported store's files as they are, so a backend that compresses or encodes its store cannot pass the content checks as they stand (open for NSP8). The suite runs the backend process once per request with `{store}` replaced by a store directory, and exits 0 when every check of the backend's mode passed, 1 otherwise, 2 on a usage error.
+
+| Check                                    | Mode            |
+| ---------------------------------------- | --------------- |
+| `describe-conforms`                      | both            |
+| `unknown-protocol-version-refused`       | both            |
+| `unknown-operation-refused`              | both            |
+| `produce-is-deterministic`               | both            |
+| `identity-covers-semantic-inputs`        | both            |
+| `identity-ignores-incidental-paths`      | both            |
+| `identity-not-reused`                    | both            |
+| `compatible-explains-differences`        | both            |
+| `export-holds-exactly-the-requested`     | both            |
+| `import-verifies-the-bundle`             | both            |
+| `combine-is-order-independent`           | composable      |
+| `produce-equals-combined-productions`    | composable      |
+| `contract-equals-produce-over-remaining` | composable      |
+| `combine-refuses-incompatible`           | composable      |
+| `combine-refused-whole-workspace`        | whole-workspace |
+| `contract-answers-rebuild`               | whole-workspace |
+
+The suite is held to a standing set of deliberately broken variants of the composable reference backend, each of which it must reject naming the law it breaks: an order-dependent `combine` (`combine-is-order-independent`), a `contract` that keeps the excluded repository's entry (`contract-equals-produce-over-remaining`), an identity that omits the configuration (`identity-covers-semantic-inputs`, and as consequences the two laws that need two configurations told apart, `compatible-explains-differences` and `combine-refuses-incompatible`: the backend's store refuses the second configuration's build as an `identity-conflict`), and an `export` that includes artifacts not asked for (`export-holds-exactly-the-requested`; the content scan of `contract-equals-produce-over-remaining` transports an artifact, so it is reported as not run). A check that cannot run because a check it depends on failed is reported as not run, which is not a pass.
 
 ### Contraction (serves NSP-AREQ6)
 

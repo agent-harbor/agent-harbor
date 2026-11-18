@@ -21,8 +21,6 @@ name = "ah-vm-computer-use"
 path = "src/main.rs"
 
 [dependencies]
-# Structured error type for the codec + client.
-thiserror = { workspace = true }
 
 # RFB VNC-authentication (security type 2) is single-DES/ECB with an RFB-specific
 # per-byte bit-reversal of the password key. RustCrypto's `des` provides the
@@ -30,6 +28,8 @@ thiserror = { workspace = true }
 # `GenericArray` so we never hand-roll the S-boxes.
 cipher = { workspace = true }
 des = { workspace = true }
+# Structured error type for the codec + client.
+thiserror = { workspace = true }
 
 # Parse the `vnc://user:pass@host:port` URL that Tart prints. The `url` crate
 # handles userinfo + percent-decoding so the client never re-implements it.

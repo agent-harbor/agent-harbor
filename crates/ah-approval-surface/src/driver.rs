@@ -24,6 +24,14 @@ pub enum DriverError {
     /// The browser could not be reached.
     #[error("the surface's browser could not be reached: {0}")]
     Connect(String),
+    /// The browser is within reach of another process of the user (dumpable
+    /// or traced), so it is not driven (APR-AREQ6,
+    /// [`crate::nodump::confirm_surface_browser`]).
+    #[error(
+        "the surface's browser is not out of reach of the user's other processes (APR-AREQ6), \
+         so it is not driven: {0}"
+    )]
+    Exposed(String),
     /// The browser answered something the driver does not understand, or an
     /// error.
     #[error("the surface's browser failed: {0}")]

@@ -87,11 +87,33 @@ pub trait FeedLedger: Send + Sync {
 ///
 /// ☐ Fleet mode keeps the ledger in the fleet proxy's capture-session
 /// directory, which this does not read.
-pub struct CaptureDirLedger;
+pub struct CaptureDirLedger {
+    /// The launch's agent as its capture directory names it
+    /// ([`ah_domain_types::AgentSoftware::cli_arg`]).
+    agent: &'static str,
+}
+
+impl CaptureDirLedger {
+    /// The ledger of a Claude Code launch (`--agent claude`): the proxy-fed
+    /// baseline's.
+    pub fn claude() -> Self {
+        Self {
+            agent: ah_domain_types::AgentSoftware::Claude.cli_arg(),
+        }
+    }
+
+    /// The ledger of an `--agent acp` launch: the long-lived ACP host's,
+    /// whose launch's session is the Manager session.
+    pub fn acp() -> Self {
+        Self {
+            agent: ah_domain_types::AgentSoftware::Acp.cli_arg(),
+        }
+    }
+}
 
 impl FeedLedger for CaptureDirLedger {
     fn answered(&self, session: &str, conversation: &str, since_ms: u64) -> anyhow::Result<bool> {
-        let path = ah_domain_types::capture_dir::session_out_dir("claude", session)
+        let path = ah_domain_types::capture_dir::session_out_dir(self.agent, session)
             .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -264,6 +286,16 @@ impl ProxyFedBaselineHost {
         let turn =
             tokio::time::timeout(self.feed_timeout, turn_of(self.launcher.as_ref(), &session))
                 .await;
+        // A feed session that completed without parking and without text:
+        // a native `--resume S` launch exits right after its turn, and as
+        // S's transcript existed before the launch its recorder records no
+        // text. Its answer is the proxy's ledger record, checked below, not
+        // its reply. Read before it is ended, which may change its status.
+        let completed = matches!(turn, Ok(Err(_)))
+            && matches!(
+                self.launcher.status(&session).await,
+                Ok(Some(SessionStatus::Completed))
+            );
         // Ended whatever happened: an answered feed has nothing more to
         // do, and a failed one ends its baseline.
         self.launcher.end(&session).await;
@@ -273,6 +305,7 @@ impl ProxyFedBaselineHost {
                  its turn within {:?}",
                 self.feed_timeout
             ),
+            Ok(Err(_)) if completed => {}
             Ok(Err(error)) => anyhow::bail!(
                 "the feed session {session} of the Manager's baseline {conversation} failed: \
                  {error}"

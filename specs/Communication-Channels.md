@@ -956,7 +956,7 @@ A feedback request goes back **on the channel the task arrived on**. A user who 
 
 The origin is recorded, never inferred later:
 
-1. The surface that creates a task declares the channel in `CreateTaskRequest.origin` — a `ChannelOrigin` of `channel` plus, for a chat channel, `conversationId` and `threadId`. The server validates it and records it on the task (`tasks.origin`). A task created over REST without one arrived on the REST API channel and is recorded as `rest_api`.
+1. The surface that creates a task declares the channel in `CreateTaskRequest.origin` (the launcher, through an `origin` field on the control-socket RPC that the daemon records, operator 2026-11-18; web chat from the launcher goes through the daemon's REST chat-submit endpoint) — a `ChannelOrigin` of `channel` plus, for a chat channel, `conversationId` and `threadId`. The server validates it and records it on the task (`tasks.origin`). A task created over REST without one arrived on the REST API channel and is recorded as `rest_api`.
 2. When the task raises a feedback request, the server copies the task's origin onto the request (`feedback_requests.origin`) at creation. Delivery, the surface feeds and retraction read that stored value; a later change to the task does not move a request already raised.
 3. A request whose task has no recorded origin, and which names none itself (`CreateFeedbackRequest.origin`), is refused with `400`. It is not defaulted to some channel: a defaulted request is a guess about where the user is.
 

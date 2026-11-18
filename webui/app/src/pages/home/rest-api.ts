@@ -21,6 +21,7 @@ import type {
   ConversationList,
   ConversationSummary,
   Initiative,
+  InitiativeList,
   TreeSession,
   Turn,
 } from './types';
@@ -159,8 +160,7 @@ export function createRestHomeApi(opts: RestHomeApiOptions): RestHomeApi {
     listInitiatives: () =>
       listVia<Initiative[]>(
         'initiatives',
-        async () =>
-          (await call<{ items: Initiative[] }>('/initiatives?state=active', undefined, true)).items,
+        async () => (await call<InitiativeList>('/initiatives', undefined, true)).items,
         () => f.listInitiatives(),
       ),
     listSessions: () => {
