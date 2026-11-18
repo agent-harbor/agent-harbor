@@ -702,7 +702,8 @@ shows it beside the initiatives
 
 A Manager fork can start a new conversation with
 `ah agent conversation start --title <TITLE> [--reason event|schedule|split]
-[--split-from <CONVERSATION>] [--message <TEXT>]`
+[--why <TEXT>] [--split-from <CONVERSATION>] [--message <TEXT>]`, and answers in a
+conversation with `ah agent conversation reply`
 ([CLI/manager.md → ah agent conversation](CLI/manager.md#ah-agent-conversation)):
 
 - **on an external event** it judges the operator should discuss (a failing

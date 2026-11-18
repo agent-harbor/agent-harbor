@@ -202,15 +202,19 @@ DESCRIPTION
 do something, I typically mean having suitable `ah agent` commands and having
 corresponding instructions how to use them."). The requirements are
 [Manager-Agent.md → FM-AREQ41..FM-AREQ49](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
-this section owns the commands' syntax. They run inside a session; the
-mutating ones are refused (exit 2, naming the reason) outside a session of the
-workspace's Manager. Every command takes `--json`.
+this section owns the commands' syntax. They run inside a session. A
+Manager-only command is refused with exit 2, naming the reason, unless
+`AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
+(the label every Manager session's task carries:
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+Every command takes `--json`.
 
 ### ah agent conversation
 
 ```text
-ah agent conversation start --title <TITLE> [--reason event|schedule|split]
+ah agent conversation start --title <TITLE> [--reason event|schedule|split] [--why <TEXT>]
                             [--split-from <CONVERSATION>] [--message <TEXT>|--message-file <FILE>]
+ah agent conversation reply <CONVERSATION> (--message <TEXT>|--message-file <FILE>)
 ah agent conversation settle <CONVERSATION> [--note <TEXT>]
 ah agent conversation reopen <CONVERSATION>
 ah agent conversation list [--state active|settled|hidden|all]
@@ -220,7 +224,12 @@ ah agent conversation current
 
 - `start` creates a conversation (`FM-AREQ45`), posts the message as the
   Manager's first turn, records a journal entry, and prints the conversation id.
-  `--reason split` requires `--split-from`.
+  `--reason split` requires `--split-from`. `--why` records the origin reason
+  in the Manager's words (the event, the scheduled task's finding, or the topic
+  split off), shown with the conversation's origin.
+- `reply` posts the Manager's answer as a Manager turn of the conversation; the
+  turn carries the session id of the fork that wrote it (from `AH_SESSION_ID`),
+  so `history` and `ah session transcript` can find it.
 - `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
   `settle` is refused, naming them, while a proposed AREQ or an open feedback
   request belongs to the conversation).
@@ -229,6 +238,10 @@ ah agent conversation current
 - `current` prints the conversation the calling fork is serving, if any.
 - `reopen` and `current` are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator asked
   for starting and settling.
+- Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
+  subcommand except `list` and `show`.
+- `reply` and `start --why` are as implemented on the ux-ledger track
+  (nixos-ci-bare-002:ux-ledger, 2026-11-18).
 
 ### ah agent areq
 
