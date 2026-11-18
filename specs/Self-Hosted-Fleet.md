@@ -1425,6 +1425,48 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   original contract does not name it; the implementer chose it on 2026-11-03 so
   that the 1000 ms cap binds per address. **Pending operator confirmation.**
 
+### 3.11 Executors and clients of other builds
+
+#### Authoritative Requirements
+
+Decision of the operator, 2026-11-18:
+
+> we need to be smart about hub/client compatibility anyway because we cannot
+> guarantees that agent harbor users in the wild will use the latest agent
+> harbor version
+
+The protocol rules are in
+[REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)
+(HCC-AREQ1 to HCC-AREQ6); the order in which the operator's own fleet moves
+is [Live-Upgrades.md § Canary Rollout](Live-Upgrades.md#canary-rollout). This
+section states what they mean for a self-hosted fleet, where the hub and its
+executors are upgraded by one person, at different times.
+
+##### SHF-AREQ4: The hub shows each machine's build, and treats one outside the window as incompatible, not offline
+
+☐ Not met.
+
+The hub's executor list and its list of connected machines show each one's
+Agent Harbor version and API revision (HCC-AREQ2). An executor whose revision
+is outside the hub's window is listed `incompatible` with both versions and
+what to upgrade, not `offline`; placement skips it with that reason, and a
+session the operator asks for on it explicitly is refused with the same
+message. An executor inside the window is placed on as usual; a task needing a
+capability it lacks is placed elsewhere or refused, naming the capability.
+
+☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): the
+operator's own fleet moves in rings (Live-Upgrades.md § Canary Rollout), so a
+hub routinely serves executors one pin older or newer than itself; the window
+of HCC-AREQ1 is what makes that safe, and this requirement is how the
+operator sees it.
+
+- _Rationale:_ an executor the hub cannot use looks, today, like one that
+  is down, and the operator looks for the wrong cause.
+- _Observed:_ `ah executor list --server <hub>` on a fleet end-to-end
+  harness with an executor of a build below the hub's floor shows it
+  `incompatible` with both versions; a task with `fleet.requiredHosts`
+  naming it is refused with that reason.
+
 ## 4. Platform split
 
 Most of the work is OS-independent and is developed and tested on Linux. Only
