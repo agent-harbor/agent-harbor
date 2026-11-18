@@ -2337,3 +2337,65 @@
   Note for whoever takes it: =migration-promotion-gate= is *not* one of
   =dev='s ten required contexts, so none of this blocks the merge mechanically
   (see the section on the eleventh gate). The spec intends it to.
+
+* The platform-side patch this promotion may not carry, kept here so it is not lost
+
+  Operator item (11). =sha1_length_refusal='s positive control in
+  =platform/crates/ah-platform-api/src/third_party/bridge/transport.rs= hashes
+  =max - 1= bytes -- 512 MiB through a scalar SHA-1 -- which contradicts the
+  test's own doc comment ("a cost this crate declined to pay"). It measured
+  =PASS [ 35.659s]= on a quiet CI host and was killed at nextest's 60 s
+  =terminate-after= bound on a loaded one *twice in one run* (run 43884234831,
+  jobs 133393318396 and 133704755256).
+
+  The fix is to take the control on a short admissible slice. Nothing is lost:
+  the admissible boundary is already swept exactly and for free by
+  =sha1_length_refusal(MAX_SHA1_MESSAGE_BYTES - 1)= at the top of the same
+  test, and =sha1='s hashing of admissible input is arbitrated by the FIPS
+  180-1 / RFC 3174 vectors in the same module.
+
+  It is *deliberately not applied*: =platform= is a submodule, so applying it
+  means a commit in =agent-harbor/platform= plus a pointer bump here, and that
+  would move this promotion's frozen cut SHA, which the promotion spec fixes.
+  It belongs to the next promotion. Verified =git apply --check= clean against
+  the submodule at =14112e5=; not run (the change is a slice bound and a
+  comment, and the parent-side override already makes the slow version
+  harmless).
+
+  #+begin_src diff
+  diff --git a/crates/ah-platform-api/src/third_party/bridge/transport.rs b/crates/ah-platform-api/src/third_party/bridge/transport.rs
+  index 3669294..30433a0 100644
+  --- a/crates/ah-platform-api/src/third_party/bridge/transport.rs
+  +++ b/crates/ah-platform-api/src/third_party/bridge/transport.rs
+  @@ -2083,10 +2083,26 @@ mod tests {
+                   max: MAX_SHA1_MESSAGE_BYTES,
+               })
+           );
+  -        // The positive control, one variable apart: the same slice one byte
+  -        // shorter is NOT refused. Without it, "oversized is refused" is equally
+  -        // consistent with a `sha1` that refuses everything.
+  -        assert!(sha1(&oversized[..MAX_SHA1_MESSAGE_BYTES - 1]).is_ok());
+  +        // The positive control: `sha1` does not refuse everything. Without it,
+  +        // "oversized is refused" is equally consistent with a `sha1` that
+  +        // refuses every input.
+  +        //
+  +        // It is taken on a SHORT admissible slice, not on `max - 1`. The
+  +        // version that used `max - 1` contradicted this test's own doc comment
+  +        // above: hashing `max - 1` means pushing 512 MiB through this module's
+  +        // scalar SHA-1, which is exactly "a cost this crate declined to pay for
+  +        // the exercising route in the first place". The boundary in the
+  +        // admissible direction is already swept exactly and for free by the
+  +        // `sha1_length_refusal(MAX_SHA1_MESSAGE_BYTES - 1)` assertion at the top
+  +        // of this test, and `sha1`'s hashing of admissible input is arbitrated
+  +        // by the FIPS 180-1 / RFC 3174 vectors below, so nothing is lost.
+  +        //
+  +        // The cost was not theoretical: by inspection every other step in this
+  +        // test is constant work, and the test measured `PASS [ 35.659s]` on a
+  +        // quiet CI host and was killed at the 60 s `terminate-after` bound on a
+  +        // loaded one, twice in one run (agent-harbor run 43884234831, jobs
+  +        // 133393318396 and 133704755256).
+  +        assert!(sha1(&oversized[..64]).is_ok());
+       }
+   
+       /// `sec_websocket_accept`'s unreachability premise, asserted rather than
+  #+end_src
