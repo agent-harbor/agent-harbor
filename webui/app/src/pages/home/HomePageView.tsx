@@ -28,6 +28,7 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -164,6 +165,10 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         crumbs={
           <div class="flex min-w-0 items-center gap-2">
+            {/* The workspace switcher leads the crumbs, as on the task page. */}
+            <div class="flex flex-none items-center gap-1">
+              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
+            </div>
             <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
               {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
             </h1>

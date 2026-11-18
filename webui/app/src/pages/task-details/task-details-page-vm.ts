@@ -378,6 +378,10 @@ export interface TaskDetailsPageOptions {
   viewer?: TaskDetailsViewerState;
   taskListVisible?: boolean;
   filesVisible?: boolean;
+  /** The sidebar shown at the full width when the page opens (a story's wide Files view). */
+  expanded?: 'left' | 'right' | null;
+  /** Whether the Files view's file list opens pinned beside the diff. */
+  filesListPinned?: boolean;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -447,6 +451,15 @@ export function createTaskDetailsPageVM(
     const key = sidebarSessionKey();
     const value = typeof next === 'function' ? next(isFilesVisible()) : next;
     sidebars.update(key, { filesVisible: value });
+  };
+  // The sidebar widened to the full width (the shell's resizable mode, as on the
+  // home page): the Files view's diff then reflows to the page's width.
+  const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
+    options.expanded ?? null,
+  );
+  const toggleFilesFullWidth = () => {
+    if (expandedSidebar() !== 'right') setFilesVisible(true);
+    setExpandedSidebar(side => (side === 'right' ? null : 'right'));
   };
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
@@ -866,7 +879,7 @@ export function createTaskDetailsPageVM(
   // timeline uses (`subscribeToSession`), filtering for terminal-source
   // `link_spans` events — the panel does no path detection of its own. The
   // subscription lives at the route (not inside TerminalPanel) so spans keep
-  // arriving while the user is on the Activity view and are ready when they
+  // arriving while the user is on the Rich Text view and are ready when they
   // switch to Terminal.
   const [terminalLinkSpans, setTerminalLinkSpans] = createSignal<LinkSpan[]>([]);
   createEffect(() => {
@@ -1966,7 +1979,7 @@ export function createTaskDetailsPageVM(
 
   /**
    * TDP-AREQ7: follows a link of the strip's popup. A recorded moment seeks (read-only);
-   * a session opens that session; a commit, summary or question shows the Activity view,
+   * a session opens that session; a commit, summary or question shows the Rich Text view,
    * scrolled to the item when the feed carries an anchor for it.
    */
   const followActivityLink = (link: ActivityLink, event: ActivityEvent) => {
@@ -2427,6 +2440,8 @@ export function createTaskDetailsPageVM(
   return {
     answerQuestion,
     menuSections,
+    /** The breadcrumb's workspace switcher (its list and template picker). */
+    workspaceSwitcher: services.workspaceSwitcher,
     api: services.api,
     events: services.events,
     activeChatSession,
@@ -2509,6 +2524,11 @@ export function createTaskDetailsPageVM(
     sessionOptions,
     sessionTimelineData,
     setFilesVisible,
+    /** The sidebar at the full width, if one is; the right one is the Files view. */
+    expandedSidebar,
+    setExpandedSidebar,
+    toggleFilesFullWidth,
+    filesListPinned: options.filesListPinned ?? false,
     setFootprintOverride,
     setHistoryReadGeneration,
     setHistoryStepUp,

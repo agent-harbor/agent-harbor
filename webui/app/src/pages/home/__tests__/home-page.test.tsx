@@ -81,7 +81,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(groups.slice(0, 2)).toEqual(['conversations', 'initiatives']);
     await waitFor(() =>
       expect(
-        tree.querySelectorAll('[data-node="initiative"] [data-testid="progress-fill"]').length,
+        tree.querySelectorAll('[data-node="initiative"] [data-testid="initiative-progress-dot"]')
+          .length,
       ).toBe(2),
     );
   });
@@ -111,10 +112,10 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     setup({ api: { listInitiatives: async () => many } });
     const tree = await screen.findByTestId('home-tree');
     await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
-    // A lone plan is one row: its title once, its progress as the row's fill.
+    // A lone plan is one row: its title once, its progress as the row's pie dot.
     const first = tree.querySelector('[data-node="initiative"]')!;
     expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
-    expect(first.querySelectorAll('[data-testid="progress-fill"]')).toHaveLength(1);
+    expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
     fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
     expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
   });
@@ -127,28 +128,32 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
   });
 
-  it('draws progress as a faint fill behind the row, not as a bar below it', async () => {
+  it('draws progress as a pie in the status dot, with no fill or bar', async () => {
     setup();
     const tree = await screen.findByTestId('home-tree');
-    const row = await waitFor(() => {
-      const r = tree.querySelector(
-        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="progress-fill"]',
+    const pct = (e: Element) => Math.round(Number(e.getAttribute('data-fraction')) * 100);
+    const dot = await waitFor(() => {
+      const d = tree.querySelector(
+        '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="initiative-progress-dot"]',
       );
-      if (!r) throw new Error('no fill yet');
-      return r as HTMLElement;
+      if (!d) throw new Error('no dot yet');
+      return d;
     });
     // Manager UX: 9/19 + 12/16 = 21/35 milestones.
-    expect(row.style.width).toBe('60%');
+    expect(pct(dot)).toBe(60);
+    expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
+    expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
     expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
     fireEvent.click(
       tree.querySelector(
         '[data-node="initiative"][data-id="initiative:Manager UX"] [data-testid="tree-toggle"]',
       )!,
     );
-    const campaignFills = [
-      ...tree.querySelectorAll('[data-node="campaign"] [data-testid="progress-fill"]'),
-    ].map(e => (e as HTMLElement).style.width);
-    expect(campaignFills).toEqual(['47%', '75%']);
+    const campaignDots = [
+      ...tree.querySelectorAll('[data-node="campaign"] [data-testid="campaign-progress-dot"]'),
+    ];
+    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
   });
 
   it('expands an initiative down to its campaigns and sessions', async () => {

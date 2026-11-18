@@ -6,7 +6,8 @@
  * on their own: the task details page's configuration, and a minimal one for a
  * page that is not about one initiative (the home page's Manager
  * conversation), which leaves out the priority, the copy-branch and progress
- * buttons, share, open in IDE and the activity strip.
+ * buttons, share, open in IDE and the activity strip. Both lead their crumbs
+ * with the workspace switcher.
  *
  * The slots take ordinary components; these stories fill them with the same
  * components the task page uses, wired to local state.
@@ -35,6 +36,8 @@ import { getAppMenuSections } from '../../lib/nav-registry';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
+import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 
 const CAPABILITIES: PlatformCapabilities = {
   mode: 'local',
@@ -70,9 +73,15 @@ const events: ActivityEvent[] = [
   { id: 'c2', kind: 'commit', tMs: at(12), label: 'Commit 9b07d4e', commitId: '9b07d4e' },
 ];
 
-function Icon(props: { d: string }): JSX.Element {
+function Icon(props: { d: string; small?: boolean }): JSX.Element {
   return (
-    <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+    <svg
+      class={props.small ? 'h-3.5 w-3.5' : 'h-4 w-4'}
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.d} />
     </svg>
   );
@@ -80,6 +89,23 @@ function Icon(props: { d: string }): JSX.Element {
 const SHARE_ICON =
   'M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z';
 const IDE_ICON = 'M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4';
+const COPY_ICON =
+  'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z';
+
+/** A 24 px icon of the crumbs, as the copy-branch button. */
+function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JSX.Element {
+  return (
+    <button
+      type="button"
+      class="inline-flex h-6 w-6 flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-primary"
+      title={props.label}
+      aria-label={props.label}
+      onClick={() => props.onClick()}
+    >
+      <Icon d={props.d} small />
+    </button>
+  );
+}
 
 function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   return (
@@ -105,12 +131,16 @@ function Sides(props: { left: boolean; setLeft: (v: boolean) => void }): JSX.Ele
   );
 }
 
-/** The task details page: priority, workspace › task, copy branch, progress, icons, strip. */
+/**
+ * The task details page: the workspace switcher › task, then copy branch, share,
+ * IDE and priority as small icons, the progress; search on the right; the strip.
+ */
 function TaskPageBar(): JSX.Element {
   const [left, setLeft] = createSignal(true);
   const [right, setRight] = createSignal(true);
   const [priority, setPriority] = createSignal<SessionPriority>('high');
   const [last, setLast] = createSignal('');
+  const workspaces = createFakeWorkspaceSwitcher();
   return (
     <Frame note={last() || 'Hover the strip, press Ctrl+K, or click the icons.'}>
       <PageTopBar
@@ -118,28 +148,37 @@ function TaskPageBar(): JSX.Element {
         left={<Sides left={left()} setLeft={setLeft} />}
         crumbs={
           <>
-            <PriorityLight
-              priority={priority()}
-              onChange={async level => {
-                setPriority(level);
-                return level;
-              }}
-            />
+            <PageWorkspaceSwitcher services={workspaces} separator />
             <div class="min-w-0 flex-1">
               <SessionBreadcrumbs
-                workspaceName="core"
-                onWorkspaceClick={() => setLast('Workspace')}
                 sessionPath={[
                   { id: 's1', name: 'Implement OAuth2 authentication', isActive: true },
                 ]}
                 onNavigate={id => setLast(`Navigate to ${id}`)}
                 trailing={
-                  <span class="ml-0.5 inline-flex h-6 items-center gap-1.5 px-1.5 font-mono text-[10px] text-muted">
-                    <span class="h-1 w-12 overflow-hidden rounded-full bg-surface-hover">
-                      <span class="block h-full w-2/5 rounded-full bg-brand/60" />
+                  <>
+                    <CrumbIcon label="Copy branch" d={COPY_ICON} onClick={() => setLast('Copy')} />
+                    <CrumbIcon
+                      label="Share this session"
+                      d={SHARE_ICON}
+                      onClick={() => setLast('Share')}
+                    />
+                    <CrumbIcon label="Open in IDE" d={IDE_ICON} onClick={() => setLast('IDE')} />
+                    <PriorityLight
+                      compact
+                      priority={priority()}
+                      onChange={async level => {
+                        setPriority(level);
+                        return level;
+                      }}
+                    />
+                    <span class="ml-0.5 inline-flex h-6 items-center gap-1.5 px-1.5 font-mono text-[10px] text-muted">
+                      <span class="h-1 w-12 overflow-hidden rounded-full bg-surface-hover">
+                        <span class="block h-full w-2/5 rounded-full bg-brand/60" />
+                      </span>
+                      2/5
                     </span>
-                    2/5
-                  </span>
+                  </>
                 }
               />
             </div>
@@ -148,11 +187,8 @@ function TaskPageBar(): JSX.Element {
         actions={
           <>
             <TopBarSearch onOpen={() => setLast('Search opened')} />
-            <TopBarIconButton label="Share this session" onClick={() => setLast('Share')}>
-              <Icon d={SHARE_ICON} />
-            </TopBarIconButton>
-            <TopBarIconButton label="Open in IDE" onClick={() => setLast('Open in IDE')}>
-              <Icon d={IDE_ICON} />
+            <TopBarIconButton label="Files at the full width" onClick={() => setLast('Full width')}>
+              <Icon d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4" />
             </TopBarIconButton>
           </>
         }
@@ -195,6 +231,7 @@ function ConversationBar(): JSX.Element {
   const [left, setLeft] = createSignal(true);
   const [right, setRight] = createSignal(false);
   const [last, setLast] = createSignal('');
+  const workspaces = createFakeWorkspaceSwitcher();
   return (
     <Frame note={last() || 'The same bar with only the slots a conversation needs.'}>
       <PageTopBar
@@ -202,8 +239,7 @@ function ConversationBar(): JSX.Element {
         left={<Sides left={left()} setLeft={setLeft} />}
         crumbs={
           <nav class="flex min-w-0 items-center gap-1 text-xs" aria-label="Breadcrumb">
-            <span class="text-secondary">Home</span>
-            <span class="text-muted">›</span>
+            <PageWorkspaceSwitcher services={workspaces} separator />
             <span class="truncate font-medium text-brand">Manager · Plan the Q1 roadmap</span>
           </nav>
         }
@@ -221,7 +257,7 @@ function ConversationBar(): JSX.Element {
   );
 }
 
-/** The status bar the task page puts at the bottom. */
+/** The status bar the task page puts at the bottom: one line, informational only. */
 function StatusBar(): JSX.Element {
   return (
     <StorybookProviders>
@@ -229,11 +265,6 @@ function StatusBar(): JSX.Element {
         <PageStatusBar
           start={
             <>
-              <span class={`${STATUS_BAR_CHIP_CLASS} bg-surface-hover`}>
-                <span class="text-muted">Agent</span>
-                <span class="text-primary">Claude Code</span>
-              </span>
-              <StatusBarDivider />
               <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
             </>
           }

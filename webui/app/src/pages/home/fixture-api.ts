@@ -211,6 +211,7 @@ function seed(now: number) {
       inbox: 0,
       agent: 'claude',
       parentId: 'sess-fm-mgr',
+      progress: { completed: 3, total: 8 },
     },
     {
       id: 'sess-ux-changes',
@@ -227,6 +228,7 @@ function seed(now: number) {
       inbox: 0,
       agent: 'claude',
       parentId: 'sess-fm-mgr',
+      progress: { completed: 5, total: 6 },
     },
     {
       id: 'sess-ux-ledger-explore',
@@ -243,6 +245,7 @@ function seed(now: number) {
       status: 'paused',
       inbox: 1,
       agent: 'codex',
+      progress: { completed: 2, total: 5 },
     },
     {
       id: 'sess-capacity',

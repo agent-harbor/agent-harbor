@@ -106,6 +106,8 @@ export interface ShareControlProps {
   writeClipboard?: (text: string) => Promise<void>;
   /** Draw the trigger as a 28 px icon button (the page top bar); the label goes to its tooltip. */
   compact?: boolean;
+  /** With `compact`: 24 px, as the breadcrumb's small icons (the copy-branch button). */
+  small?: boolean;
 }
 
 // =============================================================================
@@ -459,7 +461,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         onClick={toggleMenu}
         class={
           props.compact
-            ? `relative inline-flex h-7 w-7 flex-none items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
+            ? `relative inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
                 hasActiveShare() || menuOpen()
                   ? 'bg-brand/10 text-brand hover:bg-brand/15'
                   : 'text-secondary hover:bg-surface-hover hover:text-heading'
@@ -477,7 +479,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         data-testid="share-button"
       >
         <svg
-          class={props.compact ? 'h-4 w-4' : 'h-3.5 w-3.5'}
+          class={props.compact && !props.small ? 'h-4 w-4' : 'h-3.5 w-3.5'}
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -506,7 +508,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
       <Show when={menuOpen()}>
         <div
-          class="absolute right-0 top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40"
+          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40`}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"

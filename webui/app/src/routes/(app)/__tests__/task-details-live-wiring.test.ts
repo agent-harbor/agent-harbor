@@ -81,19 +81,10 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('import { useModifiedFiles }');
     expect(source, `log: ${logPath}`).toContain('buildStandaloneSessionDagFromSessionList');
     expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointSummary',
-    );
-    expect(source, `log: ${logPath}`).toContain(
       '../../viewmodel/task-details-starting-point-summary-vm',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointMaintenanceStatus',
-    );
-    expect(source, `log: ${logPath}`).toContain(
       '../../viewmodel/task-details-starting-point-maintenance-vm',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '../../components/task-details/StartingPointImageGcStatus',
     );
     expect(source, `log: ${logPath}`).toContain(
       '../../viewmodel/task-details-starting-point-image-gc-vm',
@@ -116,11 +107,11 @@ describe('Task details live wiring', () => {
       'const startingPointImageGcStatus = createMemo(() =>',
     );
     expect(source, `log: ${logPath}`).toContain('session: task(),');
-    expect(source, `log: ${logPath}`).toContain(
-      '<StartingPointSummary summary={startingPointSummary()}',
-    );
-    expect(source, `log: ${logPath}`).toContain('<StartingPointMaintenanceStatus');
-    expect(source, `log: ${logPath}`).toContain('<StartingPointImageGcStatus');
+    // The starting-point chips left the status bar (operator, 2026-11-18: the
+    // chat timeline has that technical information); the page draws none.
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
     expect(source, `log: ${logPath}`).toContain(

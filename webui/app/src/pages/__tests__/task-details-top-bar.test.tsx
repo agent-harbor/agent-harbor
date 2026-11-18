@@ -79,17 +79,30 @@ function renderPage(
 }
 
 describe('the task details top bar', () => {
-  it('restores the workspace crumb, the copy-branch button and the milestone progress', async () => {
+  it('leads the crumbs with the workspace switcher, then the copy-branch button and the milestone progress', async () => {
     const writeText = vi.fn(async () => undefined);
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
-    const { navigated } = renderPage();
+    renderPage();
     const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
 
-    // The workspace crumb is the repository's name and leads home.
-    const workspace = await within(header).findByTestId('workspace-link');
-    expect(workspace.textContent).toContain('core');
-    fireEvent.click(workspace);
-    expect(navigated).toContain('/');
+    // The workspace switcher is the first crumb; it lists the services' workspaces and switches.
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    expect(
+      switcher.compareDocumentPosition(within(crumbs).getByTestId('session-breadcrumbs')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
+    expect(trigger.textContent).toContain('agent-harbor');
+    fireEvent.click(trigger);
+    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
+    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    fireEvent.click(within(list).getByText('Open Source'));
+    expect(trigger.textContent).toContain('Open Source');
+    // The services' template picker offers Create Workspace.
+    fireEvent.click(trigger);
+    expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
+    fireEvent.click(trigger);
 
     // The branch is copied.
     fireEvent.click(within(header).getByTestId('copy-branch-button'));
@@ -104,15 +117,31 @@ describe('the task details top bar', () => {
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
   });
 
-  it('has the search, share and IDE icons and the activity strip as its bottom edge', async () => {
+  it('ends the crumbs with share, IDE and priority after the copy icon; the search stays on the right', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
     expect(within(controls).getByTestId('semantic-search-toggle')).toBeTruthy();
-    await waitFor(() => expect(within(controls).getByTestId('share-button')).toBeTruthy());
-    expect(within(controls).getByTestId('open-ide-button').getAttribute('aria-label')).toBe(
-      'Open in IDE',
-    );
+    expect(within(controls).queryByTestId('share-button')).toBeNull();
+    expect(within(controls).queryByTestId('open-ide-button')).toBeNull();
+    expect(within(controls).queryByTestId('priority-light')).toBeNull();
+    const actions = await within(header).findByTestId('breadcrumb-actions');
+    await waitFor(() => expect(within(actions).getByTestId('share-button')).toBeTruthy());
+    const ide = within(actions).getByTestId('open-ide-button');
+    expect(ide.getAttribute('aria-label')).toMatch(/^Open in IDE/);
+    const light = within(actions).getByTestId('priority-light');
+    const copy = within(header).getByTestId('copy-branch-button');
+    // In order: copy, share, IDE, priority; all as small as the copy icon.
+    const order = [copy, within(actions).getByTestId('share-button'), ide, light];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    for (const control of order) expect(control.className).toContain('h-6');
+    // The editor stays reachable from the IDE icon's own caret.
+    fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
+    expect(within(actions).getByTestId('open-ide-editor-menu')).toBeTruthy();
     // The fixture's timeline draws the strip, with a marker per event.
     const strip = await within(header).findByTestId('task-details-activity-strip');
     await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
@@ -145,16 +174,24 @@ describe('the task details top bar', () => {
 });
 
 describe('the task details status bar', () => {
-  it('holds the informational chips and shows the health chips only when they count something', async () => {
+  it('is one line without the agent, priority, starting-point and editor chips; health only when counted', async () => {
     renderPage();
     const status = await screen.findByTestId('task-details-status-bar');
     const header = screen.getByTestId('task-details-header');
-    await waitFor(() =>
-      expect(within(status).getByTestId('task-details-starting-point-summary')).toBeTruthy(),
-    );
+    await within(status).findByTestId('inbox-item-strip');
+    // The agent is the chat's avatars, the priority the breadcrumb's light, the
+    // starting point the chat timeline's, the editor the IDE icon's caret.
+    for (const id of [
+      'task-details-agent-badge',
+      'priority-control',
+      'task-details-starting-point-summary',
+      'open-ide-preference',
+      'open-ide-editor-select',
+    ]) {
+      expect(within(status).queryByTestId(id)).toBeNull();
+    }
     expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
-    expect(within(status).getByTestId('priority-control')).toBeTruthy();
-    expect(within(status).getByTestId('open-ide-preference')).toBeTruthy();
+    expect(status.className).toContain('h-8');
     // No halts and no snapshots in the fixture: neither chip.
     expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
     expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();

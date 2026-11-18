@@ -28,6 +28,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
+import { FakeInboxProvider } from '../../stories/fixtures/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -67,10 +68,13 @@ async function renderAtRoute(
 }
 
 function routePage(): JSX.Element {
+  // The app gives the route an inbox (its InboxProvider); the stories give the fake one.
   return (
-    <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
-      <TaskDetailsRoute />
-    </TaskDetailsServicesProvider>
+    <FakeInboxProvider>
+      <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
+        <TaskDetailsRoute />
+      </TaskDetailsServicesProvider>
+    </FakeInboxProvider>
   );
 }
 

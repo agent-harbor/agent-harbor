@@ -189,8 +189,11 @@ vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
 }));
 
 vi.mock('../../../components/task-details/SessionBreadcrumbs', () => ({
-  SessionBreadcrumbs: (props: { currentSessionId: string }) => (
-    <div data-testid="session-breadcrumbs">current:{props.currentSessionId}</div>
+  SessionBreadcrumbs: (props: { currentSessionId: string; trailing?: unknown }) => (
+    <div data-testid="session-breadcrumbs">
+      current:{props.currentSessionId}
+      {props.trailing as never}
+    </div>
   ),
 }));
 
@@ -410,15 +413,17 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     const main = within(header).getByTestId('task-details-header-main');
     const controls = within(header).getByTestId('task-details-header-controls');
 
-    // The row, in order: sidebar toggle, menu, priority light, the one breadcrumb,
-    // the search, the IDE icon, the files toggle.
+    // The row, in order: sidebar toggle, menu, the workspace switcher, the one
+    // breadcrumb ending in the IDE icon and the priority light, the search, the
+    // files toggle.
     const order = [
       within(main).getByTestId('task-details-left-sidebar-toggle'),
       within(main).getByRole('button', { name: 'Menu' }),
-      within(main).getByTestId('priority-light'),
+      within(main).getByTestId('workspace-switcher'),
       within(main).getByTestId('session-breadcrumbs'),
+      within(main).getByTestId('open-ide-desktop-actions'),
+      within(main).getByTestId('priority-light'),
       within(controls).getByTestId('semantic-search-toggle'),
-      within(controls).getByTestId('open-ide-desktop-actions'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),
     ];
     for (let i = 0; i < order.length - 1; i++) {
@@ -434,14 +439,14 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     // The informational chips are in the status bar, below the page, not in the header.
     const status = screen.getByTestId('task-details-status-bar');
     expect(header.contains(status)).toBe(false);
-    expect(within(status).getByTestId('task-details-agent-badge')).toBeTruthy();
-    expect(within(header).queryByTestId('task-details-agent-badge')).toBeNull();
+    // No agent chip: the chat's avatars say who runs it.
+    expect(screen.queryByTestId('task-details-agent-badge')).toBeNull();
     // The downloads are on the view switch's line, not in the header.
     const bar = screen.getByTestId('center-view-bar');
     expect(within(bar).getByTestId('conversation-export-actions')).toBeTruthy();
     expect(within(header).queryByTestId('conversation-export-actions')).toBeNull();
-    // The priority select of the old inbox strip is in the status bar.
-    expect(within(status).getByTestId('priority-control')).toBeTruthy();
+    // The priority is the breadcrumb's light alone: no select in the status bar.
+    expect(within(status).queryByTestId('priority-control')).toBeNull();
     expect(screen.queryByTestId('priority-chip')).toBeNull();
   });
 

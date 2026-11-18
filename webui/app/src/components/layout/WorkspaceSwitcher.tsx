@@ -48,6 +48,12 @@ export interface WorkspaceSwitcherProps {
     loadTemplates: LoadTemplates;
     onSubmit: SubmitWorkspaceTemplate;
   };
+  /**
+   * The breadcrumb look: the page top bar's 28 px control height, a smaller
+   * avatar and no leading margin (the first crumb of the task, home and
+   * conversation pages).
+   */
+  compact?: boolean;
 }
 
 // =============================================================================
@@ -79,13 +85,16 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   };
 
   return (
-    <div class="relative ml-4">
+    <div
+      class={props.compact ? 'relative flex min-w-0 flex-none' : 'relative ml-4'}
+      data-testid="workspace-switcher"
+    >
       {/* Trigger button */}
       <button
         type="button"
         class={`
-          flex items-center gap-2 rounded-lg px-3 py-1.5
-          font-mono text-sm font-medium text-secondary
+          flex min-w-0 items-center rounded-lg font-mono font-medium text-secondary
+          ${props.compact ? 'h-7 gap-1.5 px-1.5 text-xs' : 'gap-2 px-3 py-1.5 text-sm'}
           transition-all duration-200
           hover:bg-surface-hover/50 hover:text-heading
           focus-visible:ring-2 focus-visible:ring-cyan-400
@@ -94,21 +103,27 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         onClick={() => setIsOpen(!isOpen())}
         aria-expanded={isOpen()}
         aria-haspopup="listbox"
+        title={`Workspace: ${props.currentWorkspace.name}`}
+        data-testid="workspace-switcher-trigger"
       >
         {/* Workspace initials avatar */}
         <span
-          class="flex h-6 w-6 items-center justify-center rounded bg-brand-primary/20 text-xs font-bold text-brand-primary"
+          class={`flex flex-none items-center justify-center rounded bg-brand-primary/20 font-bold text-brand-primary ${
+            props.compact ? 'h-5 w-5 text-[10px]' : 'h-6 w-6 text-xs'
+          }`}
           aria-hidden="true"
         >
           {getWorkspaceInitials(props.currentWorkspace.name)}
         </span>
 
-        <span>{props.currentWorkspace.name}</span>
+        <span class={props.compact ? 'hidden max-w-[10rem] truncate sm:inline' : ''}>
+          {props.currentWorkspace.name}
+        </span>
 
         {/* Dropdown chevron (only if multiple workspaces or create available) */}
         <Show when={hasMultiple()}>
           <svg
-            class={`h-4 w-4 transition-transform duration-200 ${isOpen() ? 'rotate-180' : ''}`}
+            class={`${props.compact ? 'h-3 w-3' : 'h-4 w-4'} flex-none transition-transform duration-200 ${isOpen() ? 'rotate-180' : ''}`}
             fill="none"
             viewBox="0 0 24 24"
             stroke="currentColor"

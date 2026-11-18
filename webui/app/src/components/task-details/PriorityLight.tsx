@@ -39,6 +39,8 @@ export interface PriorityLightProps {
   onChange: (level: SessionPriority) => Promise<SessionPriority>;
   /** Disables the control, e.g. while a session is not known yet. */
   disabled?: boolean;
+  /** 24 px tall, as the breadcrumb's small icons (the copy-branch button); 28 px otherwise. */
+  compact?: boolean;
 }
 
 const TONE_CLASS: Record<PriorityLightTone, string> = {
@@ -176,7 +178,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class="flex h-7 w-7 flex-col items-center justify-center rounded-md transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+        class={`flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none flex-col items-center justify-center rounded-md transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"

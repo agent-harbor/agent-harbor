@@ -302,6 +302,8 @@ export function createHomePageVM(
     deploymentNote: services.notice,
     /** The app menu, as the task page's top bar has it. */
     menuSections: services.menuSections,
+    /** The top bar's workspace switcher (its list and template picker). */
+    workspaceSwitcher: services.workspaceSwitcher,
     models: () => services.models?.() ?? [],
     changesSidebar: services.changesSidebar,
     /** Re-reads the tree and the open conversation now. */

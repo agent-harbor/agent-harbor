@@ -25,6 +25,7 @@ import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -81,6 +82,8 @@ export interface TaskDetailsServices {
    */
   contextBreakdown: ContextBreakdownServices;
   router: RouterService;
+  /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

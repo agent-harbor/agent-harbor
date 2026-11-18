@@ -12,6 +12,7 @@
 import type { Component } from 'solid-js';
 
 import type { NavSection } from '../../lib/nav-registry';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
@@ -69,4 +70,6 @@ export interface HomeServices {
   notice?: string;
   /** The app menu's sections, as the task page's top bar shows them; absent: no menu. */
   menuSections?: () => NavSection[];
+  /** The workspace switcher, the top bar's first crumb; absent: the default workspace alone. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
 }

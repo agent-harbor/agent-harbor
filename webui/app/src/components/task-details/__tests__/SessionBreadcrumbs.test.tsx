@@ -96,7 +96,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
 
       const dropdown = screen.getByTestId('breadcrumb-dropdown-vm-session-ah-agent-long-id');
       const nav = screen.getByTestId('session-breadcrumbs');
-      expect(nav.className).toContain('overflow-hidden');
+      // Clipped sideways only, so the crumbs' menus (share, editor, priority) open below it.
+      expect(nav.className).toContain('overflow-x-clip');
       expect(dropdown.className).toContain('min-w-0');
       expect(dropdown.className).toContain('sm:max-w-[22rem]');
       const label = dropdown.querySelector('span');

@@ -120,7 +120,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
   return (
     <nav
-      class="flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-sm"
+      class="flex min-w-0 max-w-full items-center gap-1 overflow-x-clip text-sm"
       aria-label="Session navigation"
       data-testid="session-breadcrumbs"
     >

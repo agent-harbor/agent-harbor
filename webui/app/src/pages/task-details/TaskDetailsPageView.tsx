@@ -30,12 +30,12 @@ import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
   TaskPriorityLight,
-  TaskPrioritySelect,
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
 import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
+  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
@@ -56,16 +56,14 @@ import { SemanticSearchPanel } from '../../components/task-details/SemanticSearc
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
 import { ShareControl } from '../../components/task-details/ShareControl';
+import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
-import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
 import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
 import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
-import { StartingPointMaintenanceStatus } from '../../components/task-details/StartingPointMaintenanceStatus';
-import { StartingPointImageGcStatus } from '../../components/task-details/StartingPointImageGcStatus';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -333,6 +331,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     api,
     answerQuestion,
     menuSections,
+    workspaceSwitcher,
+    expandedSidebar,
+    setExpandedSidebar,
+    toggleFilesFullWidth,
+    filesListPinned,
     events,
     activeChatSession,
     branchOptions,
@@ -348,7 +351,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filteredCodingTaskHistoryItems,
     filePreviews,
     filteredModifiedFiles,
-    focusedAgentLabel,
     focusedSessionHandle,
     focusedSessionId,
     focusedSessionIsTerminal,
@@ -426,9 +428,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sidebarChatHistoryItems,
     sidebarListStale,
     sidebarSearchQuery,
-    startingPointImageGcStatus,
-    startingPointMaintenanceStatus,
-    startingPointSummary,
     statusChips,
     contextBreakdown,
     sudoApprovals,
@@ -466,8 +465,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     stripViewingMs,
   } = props.vm;
 
-  // The focused session's priority: the light in the top bar and the select in
-  // the status bar show and set the same level.
+  // The focused session's priority: the breadcrumb's light shows and sets it.
   const priority = createSessionPriority(
     () => focusedSessionId(),
     () => task()?.priority,
@@ -507,28 +505,24 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <TaskDetailsSidebarToggleButton
                 side="left"
                 active={taskDetailsLayout().isTaskListVisible}
-                onClick={() => setTaskListVisible(visible => !visible)}
+                onClick={() => {
+                  if (expandedSidebar() === 'left') setExpandedSidebar(null);
+                  setTaskListVisible(visible => !visible);
+                }}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
             </>
           }
           crumbs={
             <>
-              <Present when={focusedSessionId()}>
-                {sessionId => (
-                  <TaskPriorityLight
-                    sessionId={sessionId()}
-                    priority={task()?.priority}
-                    active={active()}
-                    state={priority}
-                  />
-                )}
-              </Present>
+              {/* The workspace switcher is the first crumb (operator, 2026-11-18). */}
+              <PageWorkspaceSwitcher
+                services={workspaceSwitcher}
+                fallbackName={workspaceName()}
+                separator
+              />
               <div class="min-w-0 flex-1">
                 <SessionBreadcrumbs
-                  {...(workspaceName()
-                    ? { workspaceName: workspaceName(), onWorkspaceClick: () => navigate('/') }
-                    : {})}
                   sessionPath={[
                     {
                       id: focusedSessionId() ?? taskId() ?? 'task',
@@ -596,6 +590,51 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           </button>
                         )}
                       </Present>
+                      {/* Share, Open in IDE and the priority: small icons at the end of
+                          the crumbs, beside the copy icon (operator, 2026-11-18). */}
+                      <div class="flex flex-none items-center" data-testid="breadcrumb-actions">
+                        {/* Session-Sharing M7: Share control (mode/scope/TTL + Manage). */}
+                        <Show when={focusedSessionId()}>
+                          <ShareControl
+                            compact
+                            small
+                            sessionId={focusedSessionId()!}
+                            sessionCompleted={isSessionCompleted(task()?.status)}
+                            policy={sharingPolicy()}
+                            client={api}
+                            branchShare={{
+                              ...(focusedTaskSession()?.agentharborfsBranchId
+                                ? { branchId: focusedTaskSession()!.agentharborfsBranchId }
+                                : {}),
+                              ...(focusedTaskSession()?.headSnapshot?.id
+                                ? { snapshotId: focusedTaskSession()!.headSnapshot!.id }
+                                : {}),
+                            }}
+                          />
+                        </Show>
+                        <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">
+                          <OpenInIdeButton
+                            variant="icon"
+                            small
+                            controlId="open-ide-preference-top-bar"
+                            taskId={taskId() ?? ''}
+                            preferencesClient={api}
+                            session={task() ?? null}
+                            platformMode={capabilities().mode}
+                          />
+                        </div>
+                        <Present when={focusedSessionId()}>
+                          {sessionId => (
+                            <TaskPriorityLight
+                              compact
+                              sessionId={sessionId()}
+                              priority={task()?.priority}
+                              active={active()}
+                              state={priority}
+                            />
+                          )}
+                        </Present>
+                      </div>
                       <Present when={breadcrumbProgress()}>
                         {progress => (
                           <button
@@ -682,42 +721,43 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 {...(workspacePath() ? {} : { title: 'No workspace path available' })}
                 testId="semantic-search-toggle"
               />
-              {/* Session-Sharing M7: Share control (mode/scope/TTL + Manage). */}
-              <Show when={focusedSessionId()}>
-                <ShareControl
-                  compact
-                  sessionId={focusedSessionId()!}
-                  sessionCompleted={isSessionCompleted(task()?.status)}
-                  policy={sharingPolicy()}
-                  client={api}
-                  branchShare={{
-                    ...(focusedTaskSession()?.agentharborfsBranchId
-                      ? { branchId: focusedTaskSession()!.agentharborfsBranchId }
-                      : {}),
-                    ...(focusedTaskSession()?.headSnapshot?.id
-                      ? { snapshotId: focusedTaskSession()!.headSnapshot!.id }
-                      : {}),
-                  }}
-                />
-              </Show>
-              <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">
-                <OpenInIdeButton
-                  variant="icon"
-                  controlId="open-ide-preference-top-bar"
-                  taskId={taskId() ?? ''}
-                  preferencesClient={api}
-                  session={task() ?? null}
-                  platformMode={capabilities().mode}
-                />
-              </div>
             </>
           }
           right={
-            <TaskDetailsSidebarToggleButton
-              side="right"
-              active={taskDetailsLayout().isFilesVisible}
-              onClick={() => setFilesVisible(visible => !visible)}
-            />
+            <>
+              {/* The Files view at the full width, as the home page's changes
+                  sidebar: the diff and the pinned list reflow to the page's width. */}
+              <TopBarIconButton
+                label="Files at the full width"
+                pressed={expandedSidebar() === 'right'}
+                testId="task-details-files-fullscreen"
+                onClick={() => toggleFilesFullWidth()}
+              >
+                <svg
+                  class="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
+                  />
+                </svg>
+              </TopBarIconButton>
+              <TaskDetailsSidebarToggleButton
+                side="right"
+                active={taskDetailsLayout().isFilesVisible}
+                onClick={() => {
+                  // A hidden sidebar is not at the full width any more.
+                  if (expandedSidebar() === 'right') setExpandedSidebar(null);
+                  setFilesVisible(visible => !visible);
+                }}
+              />
+            </>
           }
           edge={
             /* TDP-AREQ7: the session timeline, the bottom edge of the top bar. */
@@ -755,10 +795,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           onClose={() => setShowSemanticSearch(false)}
           workspacePath={workspacePath()}
           indexStatus={semanticIndexStatus()}
+          getSemanticSearchStatus={path => api.getSemanticSearchStatus(path)}
+          semanticSearch={request => api.semanticSearch(request)}
         />
         <TaskDetailsShell
           class="flex-1"
           layout={taskDetailsLayout()}
+          resizable
+          expanded={expandedSidebar()}
+          onExpandedChange={setExpandedSidebar}
           taskList={
             <>
               <div class="space-y-2 border-b border-bdr-subtle p-2">
@@ -1011,9 +1056,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     focusedSessionStatus() !== undefined
                   }
                 >
-                  {/* M8 — the centre view switch (Activity | Terminal | LLM Traffic) and,
-                      right-aligned on the same line, the downloads of what is shown:
-                      the conversation as Markdown / HTML (/ PDF) in the Activity view,
+                  {/* M8 — the centre view switch (Rich Text | Terminal | LLM Traffic;
+                      the operator renamed Activity to Rich Text, 2026-11-18; the id
+                      stays `activity`) and, right-aligned on the same line, the
+                      downloads of what is shown: the conversation as Markdown / HTML
+                      (/ PDF) in the Rich Text view,
                       the terminal's text in the Terminal view (operator, 2026-11-18). */}
                   <div
                     class="flex h-9 min-w-0 flex-none items-center gap-2 border-b border-bdr bg-surface-card px-2"
@@ -1031,12 +1078,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           role="tab"
                           aria-selected={centerView() === 'activity'}
                           data-testid="center-view-tab-activity"
+                          title="Rich Text: the conversation and the agent's activity, rendered"
                           onClick={() => switchCenterView('activity')}
                           class={`${CENTER_TAB_CLASS} ${
                             centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
                           }`}
                         >
-                          Activity
+                          Rich Text
                         </button>
                         <button
                           type="button"
@@ -1317,6 +1365,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       "N files changed" list with its pin, one continuous diff). */}
                   <ChangedFilesPanel
                     scroll
+                    initialPinned={filesListPinned}
                     class="min-h-0 flex-1"
                     title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
                     {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
@@ -1372,48 +1421,37 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
         />
 
-        {/* The page status bar: what is informational about the focused session,
-            moved out of the top bar (operator, 2026-11-18). Left: who runs it and
-            where it stands in the inbox; right: its health (only when there is
-            something to say), starting point, cost and context, and the editor
-            the IDE button opens. */}
+        {/* The page status bar: ONE line of what is informational about the
+            focused session (operator, 2026-11-18). Left: its handle, upgrade
+            state and where it stands in the inbox, and the session and branch
+            selectors; right: its health (only when there is something to say),
+            feedback, cost and context. The agent is the chat's avatars, the
+            priority the breadcrumb's light, the starting point the chat
+            timeline's, and the editor the Open in IDE icon's own choice. */}
         <Show when={task()}>
           <PageStatusBar
             testId="task-details-status-bar"
             label="Session status"
             start={
               <>
-                <Show when={focusedAgentLabel()}>
-                  <span
-                    class={`${STATUS_BAR_CHIP_CLASS} bg-surface-hover`}
-                    title={`Agent: ${focusedAgentLabel()}`}
-                    data-testid="task-details-agent-badge"
-                  >
-                    <span class="text-muted">Agent</span>
-                    <span class="text-primary">{focusedAgentLabel()}</span>
-                  </span>
-                </Show>
-                {/* WSID-AREQ1: the handle the server sent, beside the agent label. */}
+                {/* WSID-AREQ1: the handle the server sent. */}
                 <Show when={focusedSessionHandle()}>
                   {handle => <SessionHandleChip handle={handle()} />}
                 </Show>
                 {/* Live Upgrades: the upgrade state and `reconnecting`, as the
                     session list shows them. */}
                 <SessionUpgradeBadges state={upgradeState()} class="text-[11px]" />
-                {/* Inbox Prioritization M5: the session's warmth, its inbox
-                    explanation while it waits, and its priority (the select of the
-                    old inbox strip; the light in the top bar sets the same level). */}
+                {/* Inbox Prioritization M5: the session's warmth and its inbox
+                    explanation while it waits (the breadcrumb's light sets its priority). */}
                 <Show when={focusedSessionId()} keyed>
                   {sessionId => (
                     <>
-                      <StatusBarDivider />
                       <InboxItemStrip
                         variant="inline"
                         sessionId={sessionId}
                         cacheWarmth={task()?.cacheWarmth}
                         active={active()}
                       />
-                      <TaskPrioritySelect state={priority} />
                     </>
                   )}
                 </Show>
@@ -1473,13 +1511,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
                   />
                 </Show>
-                <StartingPointSummary summary={startingPointSummary()} compact />
                 <ContextReconstructionHint
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                <StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} compact />
-                <StartingPointImageGcStatus status={startingPointImageGcStatus()} compact />
                 <Show when={semanticIndexStatus()?.exists}>
                   <span class={STATUS_BAR_CHIP_CLASS} data-testid="semantic-index-badge">
                     {semanticIndexStatus()!.documentCount ?? 0} docs
@@ -1498,16 +1533,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
                   preferenceError={statusChips.state().preferenceError}
                 />
-                <div class="hidden sm:contents" data-testid="open-ide-editor-preference">
-                  <StatusBarDivider />
-                  <OpenInIdeButton
-                    variant="editor"
-                    taskId={taskId() ?? ''}
-                    preferencesClient={api}
-                    session={task() ?? null}
-                    platformMode={capabilities().mode}
-                  />
-                </div>
               </>
             }
           />

@@ -13,6 +13,7 @@ import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
+import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
 import { createChangesSidebarSlot } from './changes-slot';
@@ -78,6 +79,8 @@ export function createLiveHomeServices(
     // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
     menuSections: () =>
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
+    // The workspace switcher, wired as the app's navbar wires it.
+    workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

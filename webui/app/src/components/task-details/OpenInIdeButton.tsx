@@ -41,6 +41,12 @@ export interface OpenInIdeButtonProps {
    * the chosen editor in step.
    */
   variant?: 'full' | 'icon' | 'editor';
+  /**
+   * With `icon`: 24 px, as the breadcrumb's small icons (the copy-branch
+   * button), with a narrow caret beside the icon that lists the editors, so
+   * the choice stays reachable without the status bar's select.
+   */
+  small?: boolean;
 }
 
 /** Tells the other instances on the page that the editor changed. */
@@ -65,6 +71,8 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
   // link says `ide=ask`, and the app asks once (AUL-AREQ3).
   const [ideChosen, setIdeChosen] = createSignal(props.initialIdePreference !== undefined);
   const [remoteInstructionsOpen, setRemoteInstructionsOpen] = createSignal(false);
+  const [editorMenuOpen, setEditorMenuOpen] = createSignal(false);
+  let root: HTMLDivElement | undefined;
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
   const [copyFeedback, setCopyFeedback] = createSignal<string | null>(null);
   const controlId = createMemo(() => props.controlId ?? 'open-ide-preference');
@@ -164,9 +172,35 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
     }
   };
 
+  // The editor menu closes on Escape and on a press outside the control.
+  onMount(() => {
+    if (typeof document === 'undefined') return;
+    const onDown = (event: PointerEvent) => {
+      if (editorMenuOpen() && root && !root.contains(event.target as Node))
+        setEditorMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && editorMenuOpen()) {
+        event.preventDefault();
+        setEditorMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    });
+  });
+
+  const editorLabel = () =>
+    ideChosen() ? (OPEN_IDE_OPTIONS.find(option => option.id === selectedIde())?.label ?? '') : '';
+  const iconTitle = () => (editorLabel() ? `Open in IDE (${editorLabel()})` : 'Open in IDE');
+
   return (
     <div
-      class="relative flex items-center gap-1"
+      ref={root}
+      class={`relative flex items-center ${props.small ? 'gap-0' : 'gap-1'}`}
       // The status bar's editor select and the top bar's icon are on one page: distinct ids.
       data-testid={variant() === 'editor' ? 'open-ide-editor-select' : 'open-ide-control'}
     >
@@ -204,11 +238,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           type="button"
           class={
             variant() === 'icon'
-              ? 'inline-flex h-7 w-7 flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60'
+              ? `inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`
               : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
           }
-          title={variant() === 'icon' ? 'Open in IDE' : undefined}
-          aria-label={variant() === 'icon' ? 'Open in IDE' : undefined}
+          title={variant() === 'icon' ? iconTitle() : undefined}
+          aria-label={variant() === 'icon' ? iconTitle() : undefined}
           onClick={handleOpenClick}
           data-testid="open-ide-button"
           aria-haspopup={isLocalConnectionMode(props.platformMode) ? undefined : 'dialog'}
@@ -243,7 +277,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           >
             {/* Code brackets: "open the code". */}
             <svg
-              class="h-4 w-4"
+              class={props.small ? 'h-3.5 w-3.5' : 'h-4 w-4'}
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -263,11 +297,71 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         </button>
       </Show>
 
+      {/* The small icon's editor choice: a caret listing the editors. */}
+      <Show when={variant() === 'icon' && props.small}>
+        <button
+          type="button"
+          class="inline-flex h-6 w-3 flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          title="The editor Open in IDE opens"
+          aria-label="Choose the editor Open in IDE opens"
+          aria-haspopup="listbox"
+          aria-expanded={editorMenuOpen()}
+          data-testid="open-ide-editor-toggle"
+          onClick={() => setEditorMenuOpen(open => !open)}
+        >
+          <svg
+            class="h-2.5 w-2.5"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="3"
+              d="M19 9l-7 7-7-7"
+            />
+          </svg>
+        </button>
+        <Show when={editorMenuOpen()}>
+          <div
+            class="absolute left-0 top-full z-50 mt-1 w-44 rounded-lg border border-bdr bg-surface-card py-1 shadow-lg shadow-black/40"
+            role="listbox"
+            aria-label="Editor"
+            data-testid="open-ide-editor-menu"
+          >
+            <For each={OPEN_IDE_OPTIONS}>
+              {option => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={ideChosen() && selectedIde() === option.id}
+                  class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-secondary hover:bg-surface-hover hover:text-heading"
+                  data-testid={`open-ide-editor-option-${option.id}`}
+                  onClick={() => {
+                    persistIdePreference(option.id);
+                    setEditorMenuOpen(false);
+                  }}
+                >
+                  <span>{option.label}</span>
+                  <Show when={ideChosen() && selectedIde() === option.id}>
+                    <span class="text-brand" aria-hidden="true">
+                      ✓
+                    </span>
+                  </Show>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+      </Show>
+
       <Show when={remoteInstructionsOpen()}>
         <div
           role="dialog"
           aria-label="Remote IDE instructions"
-          class="absolute right-0 top-8 z-20 w-96 max-w-[calc(100vw-2rem)] rounded border border-bdr bg-surface-card p-3 shadow-xl"
+          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-8 z-20 w-96 max-w-[calc(100vw-2rem)] rounded border border-bdr bg-surface-card p-3 shadow-xl`}
           data-testid="open-ide-remote-instructions"
         >
           <div class="mb-2 flex items-center justify-between gap-3">

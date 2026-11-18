@@ -3,9 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
- * discreet activity strip, the bottom edge of the task header. One thin track
- * over the session's span: active time in a soft brand tint, idle time a faint
- * hatch. Events are small dots on the track, tinted by kind.
+ * discreet activity strip, the bottom edge of the task header. One hairline
+ * track over the session's span: active time in a faint brand tint, idle time
+ * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
+ * At rest the strip stays in the background ("the timeline can be more
+ * subtle, both the line itself and the events", operator, 2026-11-18); the
+ * line thickens and the dots take their full colour only while the pointer is
+ * over the strip or it has the keyboard focus.
  *
  * The interactions come from the earlier session timeline scrubber: a dot
  * grows under the pointer or the keyboard and a tooltip anchored at it gives
@@ -250,7 +254,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 top-1/2 h-[3px] -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-surface-hover/60 transition-[height] duration-200 group-hover/strip:h-[5px] focus-visible:h-[5px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-surface-hover/40 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -265,8 +269,8 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               <div
                 class={`absolute inset-y-0 transition-colors duration-200 ${
                   segment.kind === 'active'
-                    ? 'bg-brand/35 group-hover/strip:bg-brand/50'
-                    : 'text-text-muted/50 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)]'
+                    ? 'bg-brand/20 group-hover/strip:bg-brand/45 group-focus-within/strip:bg-brand/45'
+                    : 'text-text-muted/25 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted/50 group-focus-within/strip:text-text-muted/50'
                 }`}
                 style={{ left: `${segment.startPct}%`, width: `${segment.widthPct}%` }}
                 data-testid={`activity-strip-${segment.kind}`}
@@ -313,10 +317,12 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                 }}
               >
                 <span
-                  class={`block rounded-full ring-1 ring-surface-page transition-transform duration-200 ease-out ${
+                  class={`block rounded-full transition-[transform,opacity] duration-200 ease-out ${
                     DOT_CLASS[marker.kind]
-                  } ${branchPoint ? 'h-1.5 w-1.5 outline outline-1 outline-offset-1 outline-brand/40' : 'h-[5px] w-[5px]'} ${
-                    current() ? 'scale-[1.8]' : 'scale-100 group-hover/strip:scale-125'
+                  } ${branchPoint ? 'h-[5px] w-[5px] outline outline-1 outline-offset-1 outline-brand/20 group-hover/strip:outline-brand/40' : 'h-1 w-1'} ${
+                    current()
+                      ? 'scale-[2] opacity-100 ring-1 ring-surface-page'
+                      : 'scale-100 opacity-45 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
                   }`}
                   data-testid={`activity-strip-tick-${marker.id}`}
                   data-kind={marker.kind}

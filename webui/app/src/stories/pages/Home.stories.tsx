@@ -8,7 +8,9 @@
  * state the operator reviews: a new and an open conversation, loading,
  * empty, a server error, a missing conversation, the mock banner, the
  * deployment note, a real workspace's number of initiatives, and the changes
- * sidebar mounted.
+ * sidebar's placeholder. Every story mounts ux-changes' changes sidebar over
+ * its mock, a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
+ * workspace switcher, as the /home demo shows them.
  */
 
 import { createSignal } from 'solid-js';
@@ -24,6 +26,8 @@ import type { HomeApi, HomeServices } from '../../pages/home/services';
 import type { Initiative } from '../../pages/home/types';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
+import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import { LOCAL_CAPABILITIES } from './task-details-mock-services';
 
 const meta = {
@@ -40,7 +44,14 @@ interface PageOptions {
   api?: Partial<HomeApi>;
   mocked?: string[];
   notice?: string;
-  changesSidebar?: HomeServices['changesSidebar'];
+  /** `null`: no changes sidebar (the placeholder); absent: ux-changes' over its mock. */
+  changesSidebar?: HomeServices['changesSidebar'] | null;
+}
+
+/** ux-changes' changes sidebar in the right column, over its own mock (WHOME-AREQ6). */
+function mockChangesSidebar(): NonNullable<HomeServices['changesSidebar']> {
+  const api = resolveChangesApi('?mock=1');
+  return props => <ChangesSidebar api={api} scope={props.scope} class="min-h-0 flex-1" />;
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -61,15 +72,20 @@ function page(opts: PageOptions = {}) {
       // The same menu the app's top bar shows, over the task page stories' capabilities.
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       ...(opts.notice ? { notice: opts.notice } : {}),
-      ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+      ...(opts.changesSidebar === null
+        ? {}
+        : { changesSidebar: opts.changesSidebar ?? mockChangesSidebar() }),
+      workspaceSwitcher: createFakeWorkspaceSwitcher(),
     },
     { conversationId },
   );
   return (
     <StorybookProviders>
-      <AppFrame>
-        <HomePageView vm={vm} />
-      </AppFrame>
+      <FakeInboxProvider>
+        <AppFrame>
+          <HomePageView vm={vm} />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
@@ -172,13 +188,10 @@ export const ManyInitiatives: Story = {
 
 /** ux-changes' changes sidebar in the right column, over its own mock (WHOME-AREQ6). */
 export const WithChangesSidebar: Story = {
-  render: () => {
-    const api = resolveChangesApi('?mock=1');
-    return page({
-      conversationId: 'conv-areq-ledger',
-      changesSidebar: props => (
-        <ChangesSidebar api={api} scope={props.scope} class="min-h-0 flex-1" />
-      ),
-    });
-  },
+  render: () => page({ conversationId: 'conv-areq-ledger' }),
+};
+
+/** No changes sidebar supplied: the right column's placeholder. */
+export const NoChangesSidebar: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger', changesSidebar: null }),
 };

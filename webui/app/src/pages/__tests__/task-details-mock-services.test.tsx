@@ -15,10 +15,10 @@
  * point is that nothing needs it.
  */
 
-import { cleanup, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense } from 'solid-js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
@@ -144,9 +144,7 @@ describe('TaskDetailsPageView over fake services', () => {
   it('wsid_areq1_a_session_without_a_handle_shows_no_chip_and_not_its_id', async () => {
     renderPage();
     const status = await screen.findByTestId('task-details-status-bar');
-    await waitFor(() =>
-      expect(within(status).getByTestId('task-details-agent-badge')).toBeTruthy(),
-    );
+    await within(status).findByTestId('inbox-item-strip');
     expect(within(status).queryByTestId('task-details-handle')).toBeNull();
   });
 
@@ -272,5 +270,61 @@ describe('TaskDetailsPageView over fake services', () => {
     await screen.findByTestId('task-details');
     expect(screen.queryByTestId('session-upgrade-state')).toBeNull();
     expect(screen.queryByTestId('session-reconnecting')).toBeNull();
+  });
+
+  it(
+    'the_files_view_load_full_file_shows_the_files_text_from_the_stand_in',
+    { timeout: 20_000 },
+    async () => {
+      // jsdom's Blob has no text(); a browser's does (the page reads the file with it).
+      const polyfilled = typeof Blob.prototype.text !== 'function';
+      if (polyfilled) {
+        Object.defineProperty(Blob.prototype, 'text', {
+          configurable: true,
+          value(this: Blob) {
+            return new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(reader.error);
+              reader.readAsText(this);
+            });
+          },
+        });
+      }
+      onTestFinished(() => {
+        if (polyfilled) delete (Blob.prototype as { text?: unknown }).text;
+      });
+      renderPage();
+      const button = await screen.findByTestId(
+        'load-full-file-src-config-ts',
+        {},
+        { timeout: 5000 },
+      );
+      fireEvent.click(button);
+      const text = await screen.findByTestId('file-preview-text', {}, { timeout: 5000 });
+      // The head's text, rebuilt from the diff: the added lines, not the removed one.
+      expect(text.textContent).toContain('export interface AuthConfig {');
+      expect(text.textContent).toContain('storePath: string;');
+      const preview = screen.getByTestId('file-preview-src-config-ts');
+      expect(within(preview).getByTestId('file-preview-kind').textContent).toBe('text');
+      expect(within(preview).getByTestId('file-preview-content-type').textContent).toBe(
+        'text/typescript',
+      );
+    },
+  );
+
+  it('the_files_view_load_full_file_of_a_binary_file_shows_the_binary_preview', async () => {
+    renderPage();
+    const button = await screen.findByTestId(
+      'load-full-file-docs-oauth2-flow-png',
+      {},
+      { timeout: 5000 },
+    );
+    fireEvent.click(button);
+    const binary = await screen.findByTestId('file-preview-binary', {}, { timeout: 5000 });
+    expect(binary.textContent).toContain('snap-head');
+    const preview = screen.getByTestId('file-preview-docs-oauth2-flow-png');
+    expect(within(preview).getByTestId('file-preview-content-type').textContent).toBe('image/png');
+    expect(within(preview).queryByTestId('file-preview-text')).toBeNull();
   });
 });
