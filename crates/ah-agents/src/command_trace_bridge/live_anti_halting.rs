@@ -7044,8 +7044,17 @@ mod tests {
             .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
             .expect("spawn a real stand-in command");
         let pid = child.id();
+        // The timeout has to outlast this test's own setup. `conclude` polls
+        // with `check()` until the command concludes -- tens of milliseconds
+        // when the host is idle, seconds when it is not -- and with a 200ms
+        // timeout the tree expired *during* that polling, so the adoption
+        // this half is about had already been undone before it was asserted
+        // (run 44375024563, job 135062900914: "the tree is adopted", left 0,
+        // right 1). Two seconds is longer than the setup and still far short
+        // of the first half's 600s, which is what separates the halves.
+        let timeout = Duration::from_secs(2);
         let interactive = InteractiveBackgroundSettings {
-            timeout: Duration::from_millis(200),
+            timeout,
             ..InteractiveBackgroundSettings::default()
         };
         let (mut live, _queue) =
@@ -7061,13 +7070,21 @@ mod tests {
         conclude(&mut live);
         assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        live.check();
-        assert_eq!(
-            live.background.taken_over_count(),
-            0,
-            "the expired tree is no longer managed"
-        );
+        // And the wait for expiry is a bound, not a guess: the tick that
+        // terminates the tree comes after the timeout, whenever the host gets
+        // round to it.
+        let expired = Instant::now() + timeout + Duration::from_secs(30);
+        loop {
+            live.check();
+            if live.background.taken_over_count() == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < expired,
+                "the expired tree is no longer managed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
             eventually_terminated(pid).await,
             "the monitor's tick must terminate the expired taken-over tree (pid {pid})"

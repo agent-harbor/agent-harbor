@@ -2914,3 +2914,20 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # submodule pointer `291e140`.
 filter = 'package(=ah-platform-api) & kind(lib)'
 slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-rest-server`'s session-delivery lib tests drive the delivery store
+# against the suite's ephemeral PostgreSQL: they register subscribers, write
+# durable operations, drain inboxes and read watermarks back, so each one is
+# a sequence of round trips rather than a computation. The default 60 s kill
+# (30 s x 2) terminated two of them at 60.179 s and 60.263 s on a runner
+# finishing 22142 tests beside them, with no indication of a hang -- they
+# were still making progress (run 44375024563, job 135062900914:
+# `nonhuman_delivery_retains_log_and_participant_role_precedence` and
+# `delivery_routes_stable_persisted_statuses_once_for_controller_owner`).
+#
+# 300 s (60 s x 5) is the allowance. It is a bound on a wedged connection,
+# not a latency claim: these tests assert what was delivered and what was
+# not, and every one of those assertions is unchanged.
+filter = 'package(=ah-rest-server) & kind(lib) & test(/^session_delivery::/)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }

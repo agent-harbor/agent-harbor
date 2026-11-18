@@ -1834,17 +1834,32 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
                 "{name}: L2 delivered no stacks; this host can{} read kernel stacks",
                 if stacks_readable { "" } else { "not" }
             ));
+            // Either L2 ran and could not sample, or the ladder never got
+            // there: on a busy runner the engine's whole budget can expire at
+            // L1, and then there is no L2 record to find and the reason reads
+            // "the 5000 ms diagnosis budget ran out at L1 (detailed)" instead
+            // of "L2 unavailable" (run 44375024563, job 135062900914, which
+            // is how this arrived). What this gate is for is unchanged -- a
+            // missing-stacks verdict must say *why*, because one that says
+            // nothing is a broken L2 rather than a restricted or busy host --
+            // so it accepts both answers and still refuses silence.
+            let out_of_budget =
+                bundle.degradation_reasons.iter().any(|note| note.contains("budget ran out"));
             assert!(
-                bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
-                "{name}: L2 is recorded in the bundle: {:?} {log}",
-                bundle.levels
+                out_of_budget
+                    || bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
+                "{name}: L2 is recorded in the bundle, or the budget expired before it: \
+                 {:?} {:?} {log}",
+                bundle.levels,
+                bundle.degradation_reasons
             );
             assert!(
                 bundle.degraded
                     && bundle
                         .degradation_reasons
                         .iter()
-                        .any(|note| note.contains("L2 unavailable")),
+                        .any(|note| note.contains("L2 unavailable")
+                            || note.contains("budget ran out")),
                 "{name}: the bundle records why L2 could not sample: {:?} {log}",
                 bundle.degradation_reasons
             );

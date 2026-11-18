@@ -126,10 +126,20 @@ fn owner(log: &UnitLog) -> Result<(), String> {
         linux_cgroup,
         reaper: reaper.clone(),
     };
+    // 30s was not enough for the reaper to confirm retirement on a runner
+    // finishing 21194 tests while this test holds the process's descriptor
+    // table at its limit -- the one condition under which every step the
+    // reaper takes (open the cgroup, walk it, report) is itself competing for
+    // descriptors (run 44375024563, job 135062897450: "the reaper did not
+    // confirm retirement within the timeout", and the owner then failed).
+    // The bound exists so a reaper that never confirms fails this test rather
+    // than hanging it; what the test asserts is that the shortage was
+    // transient and the launch recovered, and those assertions are unchanged.
+    let retire_timeout = Duration::from_secs(180);
     let retire = |launched: Result<Launched, LaunchError>| -> Result<(), String> {
         if let Ok(launched) = launched {
             runtime
-                .block_on(launched.tree.retire(Duration::from_secs(30)))
+                .block_on(launched.tree.retire(retire_timeout))
                 .map_err(|e| format!("retiring a launched child: {e}"))?;
         }
         Ok(())

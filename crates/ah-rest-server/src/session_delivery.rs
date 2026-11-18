@@ -3791,8 +3791,16 @@ mod tests {
             .expect("read rejected durable operation");
         let subscribers = ah_core::structured_prompt::PromptSubscriberRegistry::new();
         let (_subscriber_id, mut requests) = subscribers.register(session_id.clone()).await;
+        // The bound is here so a drain that *resends* -- the regression this
+        // test exists for -- fails instead of hanging on the request channel;
+        // it is not a claim that the drain takes under 250ms. On a runner
+        // finishing 22142 tests it did not, and the test read
+        // "registration drain must finish without resending: Err(Elapsed(()))"
+        // (run 44375024563, job 135062900914). A resend still fails this,
+        // because `requests.try_recv()` below is what proves nothing was
+        // sent, and that assertion is unchanged.
         let drain = tokio::time::timeout(
-            Duration::from_millis(250),
+            Duration::from_secs(30),
             drain_registered_session_inbox(
                 store.clone(),
                 subscribers.clone(),
