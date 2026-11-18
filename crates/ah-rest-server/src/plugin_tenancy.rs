@@ -29,12 +29,27 @@
 //! sets `extensions.<plugin>.enabled` ([`set_plugin_enabled_in_config`]) and, on
 //! reload, the host file is regenerated FROM the merged configuration
 //! ([`regenerate_host_file_from_config`]), so enablement survives restart.
+//!
+//! **Plugin options (protocol 1.2, PMON-M2).** The projection also carries each
+//! enabled plugin's configured option values, `extensions.<plugin>.options`,
+//! per tenant: the file gains `options: { <tenant>: { <plugin>: { <key>: <value> } } }`
+//! beside `tenants`, which the host resolves against the plugin's declared
+//! options at every (re)spawn. A configuration reload re-projects them
+//! ([`reload_plugin_options`]) and, for each `(tenant, plugin)` whose values
+//! changed, sends the running host a `plugin/options` notification instead of
+//! reloading it (a reload restarts every worker and loses every plugin's state).
+//! The values are projected unresolved: the host is their one interpreter
+//! (`js-libs/plugin-host/src/plugin-options.ts`), checking them against the
+//! manifest, filling in defaults and reporting `plugin_option_invalid` /
+//! `plugin_option_missing`. A plugin's secrets never travel here: they stay in
+//! the `secrets` capability.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
+use ah_plugin_protocol::messages::PluginOptionsParams;
 use axum::{
     Extension, Json, Router,
     http::StatusCode,
@@ -42,7 +57,7 @@ use axum::{
     routing::post,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use tracing::info;
 
 /// The process-wide per-tenant enablement registry: `tenant → { plugin ids }`.
@@ -73,10 +88,52 @@ fn current_plugin_db() -> Option<Arc<Database>> {
     PLUGIN_DB.read().ok()?.as_ref()?.upgrade()
 }
 
+/// One tenant's configured option values: `plugin -> { key -> value }`.
+pub type TenantPluginOptions = BTreeMap<String, Map<String, Value>>;
+
 /// The on-disk shape the supervised host reads (`serve.ts` `loadEnablement`).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 struct EnablementFile {
     tenants: BTreeMap<String, Vec<String>>,
+    /// Protocol 1.2: each tenant's configured option values for its enabled
+    /// plugins (`extensions.<plugin>.options`), unresolved. Omitted when empty,
+    /// so a file without options is byte-identical to the pre-1.2 one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    options: BTreeMap<String, TenantPluginOptions>,
+}
+
+/// Serializes every read-modify-write of the host enablement file, so a
+/// configuration reload and an enablement change never interleave and lose
+/// each other's half.
+static HOST_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Read the host enablement file at `path`; absent or unreadable is empty.
+fn read_host_file(path: &std::path::Path) -> EnablementFile {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Read-modify-write the host enablement file under [`HOST_FILE_LOCK`]: `edit`
+/// sees the file as it is on disk (what the running host last read, plus every
+/// `plugin/options` already sent) and returns a value handed back to the
+/// caller. A no-op without a configured file.
+fn update_host_file<T>(edit: impl FnOnce(&mut EnablementFile) -> T) -> std::io::Result<Option<T>> {
+    let Some(path) = enablement_file_path() else {
+        return Ok(None);
+    };
+    let _guard = HOST_FILE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut file = read_host_file(&path);
+    let out = edit(&mut file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&file).expect("serialize enablement"),
+    )?;
+    Ok(Some(out))
 }
 
 /// Resolve the enablement file the host reads from (`AH_PLUGIN_HOST_ENABLEMENT_FILE`).
@@ -86,26 +143,22 @@ fn enablement_file_path() -> Option<PathBuf> {
 
 /// Serialize the current registry to the host enablement file (if one is
 /// configured), so the next host (re)spawn discovers the up-to-date enablement.
+///
+/// The configured option values already in the file are kept (the in-memory
+/// registry holds enablement only); a tenant no longer enabled anywhere loses
+/// its entry.
 pub fn sync_to_host_file() -> std::io::Result<()> {
-    let Some(path) = enablement_file_path() else {
-        return Ok(());
-    };
-    let file = {
+    let tenants: BTreeMap<String, Vec<String>> = {
         let map = ENABLEMENT.lock().expect("plugin enablement registry");
-        EnablementFile {
-            tenants: map
-                .iter()
-                .map(|(t, plugins)| (t.clone(), plugins.iter().cloned().collect()))
-                .collect(),
-        }
+        map.iter()
+            .map(|(t, plugins)| (t.clone(), plugins.iter().cloned().collect()))
+            .collect()
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&file).expect("serialize enablement"),
-    )
+    update_host_file(|file| {
+        file.options.retain(|tenant, _| tenants.contains_key(tenant));
+        file.tenants = tenants;
+    })
+    .map(|_| ())
 }
 
 /// Enable `plugin` for `tenant` in the registry (idempotent). Does not itself
@@ -192,7 +245,7 @@ async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: boo
     // transaction. This preserves restart recovery for the touched org without
     // exposing the worker-only cross-org enumeration primitive to HTTP state.
     let org_ids = [org.to_string()];
-    let projected = match projected_enablement(db, &org_ids).await {
+    let (projected, projected_options) = match project_config(db, &org_ids).await {
         Ok(projected) => projected,
         Err(err) => {
             return (
@@ -208,6 +261,16 @@ async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: boo
         if let Some(enabled) = projected.get(org) {
             enablement.insert(org.to_string(), enabled.iter().cloned().collect());
         }
+    }
+    // The host this reload spawns reads the org's option values from the file
+    // too, so they are re-projected with its enablement.
+    if let Err(err) = update_host_file(|file| {
+        file.options.remove(org);
+        if let Some(options) = projected_options.get(org) {
+            file.options.insert(org.to_string(), options.clone());
+        }
+    }) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
 
     if let Err(err) = apply_and_reload().await {
@@ -294,6 +357,29 @@ pub async fn projected_enablement(
     db: &Database,
     org_ids: &[String],
 ) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    Ok(project_config(db, org_ids).await?.0)
+}
+
+/// Project each org's configured option values for its enabled plugins: the
+/// `extensions.<plugin>.options` object of every plugin in the org's
+/// [`projected_enablement`] set that has one, unresolved (the host checks them
+/// against the manifest). An org with none is absent.
+pub async fn projected_options(
+    db: &Database,
+    org_ids: &[String],
+) -> anyhow::Result<BTreeMap<String, TenantPluginOptions>> {
+    Ok(project_config(db, org_ids).await?.1)
+}
+
+/// Resolve each org's merged configuration once and project both halves of
+/// the host file from it: the enabled plugins and their configured options.
+async fn project_config(
+    db: &Database,
+    org_ids: &[String],
+) -> anyhow::Result<(
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, TenantPluginOptions>,
+)> {
     // Only the database `extensions` fragment layers feed this projection; point the
     // file layers at non-existent paths so no stray on-disk config participates.
     let paths = config_core::paths::Paths {
@@ -304,6 +390,7 @@ pub async fn projected_enablement(
         cli_config: None,
     };
     let mut out = BTreeMap::new();
+    let mut options_out = BTreeMap::new();
     for org_id in org_ids {
         let selectors = crate::config::DbLayerSelectors {
             org_id,
@@ -314,15 +401,93 @@ pub async fn projected_enablement(
         let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
         let enabled: Vec<String> =
             ah_extras::fragment::effective_enabled_set(&resolved.json).into_iter().collect();
+        let options = plugin_options_of(&resolved.json, &enabled);
+        if !options.is_empty() {
+            options_out.insert(org_id.clone(), options);
+        }
         if !enabled.is_empty() {
             out.insert(org_id.clone(), enabled);
         }
     }
-    Ok(out)
+    Ok((out, options_out))
+}
+
+/// The `extensions.<plugin>.options` objects of the `enabled` plugins in a
+/// merged configuration. A plugin with no options table (or an empty one, or a
+/// value that is not a table) contributes nothing.
+fn plugin_options_of(merged: &Value, enabled: &[String]) -> TenantPluginOptions {
+    enabled
+        .iter()
+        .filter_map(|plugin| {
+            let options = merged
+                .get("extensions")?
+                .get(plugin)?
+                .get("options")?
+                .as_object()
+                .filter(|o| !o.is_empty())?;
+            Some((plugin.clone(), options.clone()))
+        })
+        .collect()
+}
+
+/// Apply a configuration reload to the running plugins' options (protocol 1.2,
+/// `specs/Plugin-Framework.md` § Plugin Options): re-project each org's
+/// configured option values, and for every plugin the host runs for that org
+/// (the file's `tenants`) whose values changed, send the host one
+/// `plugin/options` notification, instead of reloading it. The host file is
+/// updated in the same step, so a later (re)spawn reads the same values and the
+/// next reload diffs against what the host now has. A reload that changes
+/// nothing sends nothing. Enablement changes are not applied here: they take
+/// the enablement endpoints' reload path.
+///
+/// Returns the notifications sent (to the registered supervisor, when one is
+/// up; with none, only the file is updated).
+pub async fn reload_plugin_options(
+    db: &Database,
+    org_ids: &[String],
+) -> anyhow::Result<Vec<PluginOptionsParams>> {
+    let (_, projected) = project_config(db, org_ids).await?;
+    let changes = update_host_file(|file| {
+        let mut changes = Vec::new();
+        for org in org_ids {
+            let new = projected.get(org).cloned().unwrap_or_default();
+            let old = file.options.remove(org).unwrap_or_default();
+            let running = file.tenants.get(org).cloned().unwrap_or_default();
+            for plugin in running {
+                let before = old.get(&plugin);
+                let after = new.get(&plugin);
+                if before != after {
+                    changes.push(PluginOptionsParams {
+                        plugin: plugin.clone(),
+                        tenant: org.clone(),
+                        options: after.cloned().unwrap_or_default(),
+                        extra: Map::new(),
+                    });
+                }
+            }
+            if !new.is_empty() {
+                file.options.insert(org.clone(), new);
+            }
+        }
+        changes
+    })?
+    .unwrap_or_default();
+    if let Some(sup) = crate::plugin_install::current_supervisor() {
+        for change in &changes {
+            info!(
+                tenant = %change.tenant,
+                plugin = %change.plugin,
+                "plugin options changed; notifying the plugin host"
+            );
+            sup.send_plugin_options(change);
+        }
+    }
+    Ok(changes)
 }
 
 /// Regenerate the host enablement file (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) FROM
-/// the merged configuration (see [`projected_enablement`]). Called on host
+/// the merged configuration (see [`projected_enablement`] and
+/// [`projected_options`]). Called on host
 /// reload so the file the supervised host reads is always a fresh projection of
 /// the durable `extensions` fragment — enablement therefore survives restart even
 /// though the in-memory [`ENABLEMENT`] registry does not.
@@ -330,18 +495,11 @@ pub async fn regenerate_host_file_from_config(
     db: &Database,
     org_ids: &[String],
 ) -> anyhow::Result<()> {
-    let Some(path) = enablement_file_path() else {
+    if enablement_file_path().is_none() {
         return Ok(());
-    };
-    let tenants = projected_enablement(db, org_ids).await?;
-    let file = EnablementFile { tenants };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&file).expect("serialize enablement"),
-    )?;
+    let (tenants, options) = project_config(db, org_ids).await?;
+    update_host_file(|file| *file = EnablementFile { tenants, options })?;
     Ok(())
 }
 

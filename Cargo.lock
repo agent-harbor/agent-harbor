@@ -3510,6 +3510,7 @@ name = "ah-plugin-protocol"
 version = "0.6.17"
 dependencies = [
  "ah-analytics",
+ "ah-config-types",
  "ah-rest-api-contract",
  "anyhow",
  "hex",
