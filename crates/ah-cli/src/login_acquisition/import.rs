@@ -335,28 +335,21 @@ impl CookieBackend for RookieCookieBackend {
         // table can be read under `trusted_schema = OFF`; a writer of the
         // original cannot swap the file between that validation and rookie's
         // read. The copy is deleted when `snapshot` drops.
-        let snapshot =
-            PrivateSnapshot::validated_copy(cookie_store_path, "cookies").with_context(|| {
-                format!(
-                    "validate Chromium cookie store {} before decryption",
-                    cookie_store_path.display()
-                )
-            })?;
+        // The copy and rookie's read both parse the store, so in a process that
+        // must not parse a foreign file (the daemon, SDS3) they run in the
+        // foreign-database helper (`ah_foreign_helper`).
         let rookie_name = rookie_name_for_browser(browser_id);
-        let config = get_browser_config(rookie_name);
-        let cookies = rookie::chromium_based(
-            config,
-            snapshot.path().to_path_buf(),
-            Some(domains.iter().map(|domain| (*domain).to_string()).collect()),
+        ah_foreign_helper::run_or_inline(
+            ROOKIE_CHROMIUM_READ_OPERATION,
+            (
+                rookie_name.to_owned(),
+                cookie_store_path.to_path_buf(),
+                domains.iter().map(|domain| (*domain).to_string()).collect::<Vec<_>>(),
+            ),
+            |(rookie_name, path, domains): (String, std::path::PathBuf, Vec<String>)| {
+                rookie_chromium_read_in_process(&rookie_name, &path, domains)
+            },
         )
-        .map_err(|error| anyhow::anyhow!("{error}"))
-        .with_context(|| {
-            format!(
-                "rookie read failed for {rookie_name} at {}",
-                cookie_store_path.display()
-            )
-        })?;
-        Ok(cookies.into_iter().map(convert_rookie_cookie).collect())
     }
 
     fn read_safari_cookies(
@@ -600,7 +593,65 @@ fn validate_cookie_store_format(path: &Path, scheme: &CookieStoreScheme) -> Resu
     }
 }
 
+/// The `ah foreign-helper` operation of the rookie fallback in
+/// `RookieCookieBackend::read_chromium_cookies`.
+pub(crate) const ROOKIE_CHROMIUM_READ_OPERATION: &str = "rookie-chromium-read";
+
+/// The `ah foreign-helper` operation of [`validate_sqlite_cookie_store`].
+pub(crate) const VALIDATE_COOKIE_STORE_OPERATION: &str = "validate-cookie-store";
+
+/// The rookie fallback in this process: what the helper runs.
+///
+/// `rookie` opens the store itself (`file:…?mode=ro&immutable=1`, with none of
+/// the untrusted-database settings) and cannot be handed a hardened
+/// connection. It therefore reads a private copy that has passed the hardened
+/// open and `quick_check`, and whose `cookies` table can be read under
+/// `trusted_schema = OFF`; a writer of the original cannot swap the file
+/// between that validation and rookie's read. The copy is deleted when
+/// `snapshot` drops.
+pub(crate) fn rookie_chromium_read_in_process(
+    rookie_name: &str,
+    cookie_store_path: &Path,
+    domains: Vec<String>,
+) -> Result<Vec<Cookie>> {
+    let snapshot =
+        PrivateSnapshot::validated_copy(cookie_store_path, "cookies").with_context(|| {
+            format!(
+                "validate Chromium cookie store {} before decryption",
+                cookie_store_path.display()
+            )
+        })?;
+    let config = get_browser_config(rookie_name);
+    let cookies = rookie::chromium_based(config, snapshot.path().to_path_buf(), Some(domains))
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .with_context(|| {
+            format!(
+                "rookie read failed for {rookie_name} at {}",
+                cookie_store_path.display()
+            )
+        })?;
+    Ok(cookies.into_iter().map(convert_rookie_cookie).collect())
+}
+
+/// Check that `path` is a well-formed SQLite cookie store with `table_name`.
+/// In a process that must not parse a foreign file the check runs in the
+/// foreign-database helper ([`VALIDATE_COOKIE_STORE_OPERATION`]).
 fn validate_sqlite_cookie_store(path: &Path, table_name: &str, label: &str) -> Result<()> {
+    ah_foreign_helper::run_or_inline(
+        VALIDATE_COOKIE_STORE_OPERATION,
+        (path.to_path_buf(), table_name.to_owned(), label.to_owned()),
+        |(path, table_name, label): (std::path::PathBuf, String, String)| {
+            validate_sqlite_cookie_store_in_process(&path, &table_name, &label)
+        },
+    )
+}
+
+/// [`validate_sqlite_cookie_store`] in this process: what the helper runs.
+pub(crate) fn validate_sqlite_cookie_store_in_process(
+    path: &Path,
+    table_name: &str,
+    label: &str,
+) -> Result<()> {
     // A browser's store is a foreign file: open it with the untrusted-database
     // hardening, whose `quick_check` rejects a malformed file before the
     // importer reads anything from it (see `ah-foreign-sqlite`). The check

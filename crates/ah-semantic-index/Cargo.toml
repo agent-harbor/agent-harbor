@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 [dependencies]
 # SDS2: a Dash/Zeal docset (`docSet.dsidx`) is a SQLite database downloaded
 # from a third party, so it is opened with the untrusted-database hardening.
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 fastembed = { version = "5", optional = true }
 rusqlite = { workspace = true }

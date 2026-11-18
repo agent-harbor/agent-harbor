@@ -77,13 +77,20 @@ const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Where a popup sits: under its chip, kept inside the viewport. */
-function popupPosition(anchor: HTMLElement): { top: number; left: number; width: number } {
+function popupPosition(anchor: HTMLElement): PopupPosition {
   const rect = anchor.getBoundingClientRect();
   const viewport = typeof window === 'undefined' ? POPUP_WIDTH_PX : window.innerWidth;
+  const viewportHeight = typeof window === 'undefined' ? 0 : window.innerHeight;
   const width = Math.min(POPUP_WIDTH_PX, Math.max(0, viewport - 2 * EDGE_GAP_PX));
   const left = Math.min(Math.max(rect.left, EDGE_GAP_PX), viewport - width - EDGE_GAP_PX);
+  // A chip in the bottom half (the page status bar) opens its popup upward.
+  if (viewportHeight > 0 && rect.top > viewportHeight / 2) {
+    return { bottom: viewportHeight - rect.top + 4, left, width };
+  }
   return { top: rect.bottom + 4, left, width };
 }
+
+type PopupPosition = { top?: number; bottom?: number; left: number; width: number };
 
 /** The sparkline's polyline points in a `width` x `height` box; a flat history is a flat line. */
 export function sparklinePoints(history: readonly number[], width: number, height: number): string {
@@ -363,7 +370,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
   const popupId = (kind: PopupKind) => `${id}-${kind}-popup`;
 
   const [open, setOpen] = createSignal<{ kind: PopupKind; chip: StatusChipId } | null>(null);
-  const [position, setPosition] = createSignal({ top: 0, left: 0, width: POPUP_WIDTH_PX });
+  const [position, setPosition] = createSignal<PopupPosition>({
+    top: 0,
+    left: 0,
+    width: POPUP_WIDTH_PX,
+  });
   const chipRefs = new Map<StatusChipId, HTMLButtonElement>();
   let popupRef: HTMLDivElement | undefined;
 
@@ -495,7 +506,8 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                 data-testid={`${current.kind}-popup`}
                 class="fixed z-50 max-h-[70vh] overflow-y-auto rounded-lg border border-bdr bg-surface-overlay p-3 text-xs shadow-2xl focus:outline-none"
                 style={{
-                  top: `${position().top}px`,
+                  top: position().top !== undefined ? `${position().top}px` : undefined,
+                  bottom: position().bottom !== undefined ? `${position().bottom}px` : undefined,
                   left: `${position().left}px`,
                   width: `${position().width}px`,
                 }}

@@ -23,7 +23,7 @@
  *
  * Read-only: no branch-creation or reclamation is wired. The scrubber flags no
  * moment as a branch point and no `onCreateBranch` handler is passed; the
- * full-tree browser is mounted `readOnly` (its per-snapshot "Create Branch"
+ * full-tree browser is mounted `readOnly` (its per-snapshot "Create fork"
  * button is suppressed) with no `onReclaim`/`onFootprintChange`/`recordedChanges`
  * data, so the shared viewer gains no write action.
  */

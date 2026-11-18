@@ -17,7 +17,7 @@ use crate::middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access
 use crate::state::AppState;
 use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TeamContext};
 use ah_rest_api_contract::FilterQuery;
-use ah_semantic_index::{DocType, QueryOptions, RankedResult, SemanticIndex, SqliteSemanticIndex};
+use ah_semantic_index::{DocType, QueryOptions, RankedResult};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -248,10 +248,6 @@ pub async fn search(
         }));
     }
 
-    let index = SqliteSemanticIndex::open(&path)
-        .await
-        .map_err(|e| ServerError::Internal(format!("Failed to open semantic index: {e}")))?;
-
     let doc_types: Option<Vec<DocType>> = request
         .doc_types
         .as_ref()
@@ -263,15 +259,17 @@ pub async fn search(
         ..Default::default()
     };
 
-    let results = index
-        .query(&request.query, &options)
-        .await
-        .map_err(|e| ServerError::Internal(format!("Semantic search query failed: {e}")))?;
-
-    let document_count = index
-        .document_count()
-        .await
-        .map_err(|e| ServerError::Internal(format!("Failed to get document count: {e}")))?;
+    // The index lives in a workspace an agent can write: in the daemon the
+    // read runs in the foreign-database helper (`query_index`, SDS3).
+    let answer = ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
+        db_path: path.clone(),
+        query: Some(request.query.clone()),
+        options,
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("Semantic search failed: {e}")))?;
+    let results = answer.results;
+    let document_count = answer.document_count;
 
     debug!(
         hits = results.len(),
@@ -306,10 +304,14 @@ pub async fn status(
     let exists = path.exists();
 
     let document_count = if exists {
-        match SqliteSemanticIndex::open(&path).await {
-            Ok(index) => index.document_count().await.ok(),
-            Err(_) => None,
-        }
+        ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
+            db_path: path.clone(),
+            query: None,
+            options: QueryOptions::default(),
+        })
+        .await
+        .ok()
+        .map(|answer| answer.document_count)
     } else {
         None
     };

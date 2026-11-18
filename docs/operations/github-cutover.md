@@ -29,9 +29,9 @@ An AH server reachable from GitHub at a stable HTTPS URL. Verify:
     GitHub"; minted by the App's settings page).
   - `github_oauth_client_secret` — paired secret.
   - `github_webhook_secret` — App-level webhook signing secret
-    (configured on the App's "Webhook" section; same value is reused
-    as the per-install signing-secret seed when the install-callback
-    handler stores it in `chat_org_installs.install_metadata`).
+    (configured on the App's "Webhook" section). The server verifies
+    every delivery's `X-Hub-Signature-256` against it before reading
+    anything else; without it every GitHub delivery is refused `401`.
 - The OAuth redirect URI on the AH server matches the one configured
   in the GitHub app:
   - `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback` (App
@@ -43,7 +43,7 @@ An AH server reachable from GitHub at a stable HTTPS URL. Verify:
   for the current ranges). Test via:
   ```sh
   curl -i https://<ah-instance>/api/v1/chat/github/webhook/test
-  # → 404 (no install with secret "test") is OK; non-2xx-non-4xx means egress issue
+  # → 401 (unsigned delivery) is OK; non-2xx-non-4xx means egress issue
   ```
 - `chat_org_installs`, `chat_user_bindings`, `chat_project_bindings`,
   `chat_webhook_deliveries`, and `start_token_uses` migrations have
@@ -68,11 +68,14 @@ at `https://<ghes-host>/settings/apps` for GHES).
 5. **Webhook.**
    - Active: yes.
    - Webhook URL: `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/webhook/${WEBHOOK_SECRET}`.
-     `${WEBHOOK_SECRET}` is OUR routing token — GitHub does not
-     validate it. The canonical signature gate is
-     `X-Hub-Signature-256` (HMAC-SHA256 over the raw body with the
-     install's `signing_secret`), enforced by the AH server BEFORE
-     the dispatcher runs.
+     A GitHub App has ONE webhook URL for every installation, so this
+     URL is set once here and never changes per install.
+     `${WEBHOOK_SECRET}` is any fixed value chosen now; the server does
+     not read it. The gate is `X-Hub-Signature-256` (HMAC-SHA256 over
+     the raw body with the App's webhook secret below), verified by the
+     AH server before it reads anything else; the install is then
+     resolved by the signed payload's `installation.id` (see
+     Appendix A).
    - Webhook secret: generate a strong random string (32+ bytes
      base64) and paste it here AND configure it in the AH server's
      `github_webhook_secret` config.
@@ -173,8 +176,10 @@ that blocks the cutover.
 
    You should see one new row whose `platform_org_id` matches the
    test org's login, `revoked_at IS NULL`, and `install_metadata` is
-   a JSON object containing `webhook_secret`, `signing_secret`,
-   `installation_id`, `account_type`, and `repos: [...]`.
+   a JSON object containing `installation_id`, `account_type`, and
+   `repos: [...]` (no per-install webhook or signing secret: deliveries
+   are verified with the App's webhook secret and routed by
+   `installation_id`).
 
 4. **Sign in via OAuth.** POST to
    `https://<ah-instance>/api/v1/chat/start-tokens` with body:
@@ -278,8 +283,8 @@ WHERE  channel_type = 'github'
 ```
 
 After updating the row, the next inbound webhook for that install
-will return a 404 (the dispatcher resolves only active installs via
-`find_by_webhook_secret`). Reverse the rollback by setting
+will return a 404 (the handler resolves only active installs, via
+`find_for_github_delivery`). Reverse the rollback by setting
 `revoked_at = NULL`.
 
 ## 6. GitHub Enterprise Server variant
@@ -365,18 +370,40 @@ mitigation is one of:
 
 ## Appendix A: Webhook URL conventions
 
-The webhook URL embeds a per-install secret:
+A GitHub App has a single App-level webhook URL; GitHub delivers every
+installation's events to it (GitHub's REST API exposes only
+`GET`/`PATCH /app/hook/config`, with no per-installation URL). The URL
+set in §2 step 5 is therefore the only one:
 
 ```
 ${AH_PUBLIC_BASE_URL}/api/v1/chat/github/webhook/${WEBHOOK_SECRET}
 ```
 
-The `${WEBHOOK_SECRET}` portion is minted on install and persisted
-in `chat_org_installs.install_metadata.webhook_secret`. This is OUR
-routing token — GitHub does not validate it. The canonical signature
-gate is `X-Hub-Signature-256` (HMAC-SHA256 over the raw body with
-the install's `signing_secret`), enforced by the AH server BEFORE
-the dispatcher runs.
+`${WEBHOOK_SECRET}` is a fixed value chosen at App registration. The
+server does not read it, and no value is minted per install (installs
+made before 2026-11-18 still carry `webhook_secret` and
+`signing_secret` keys in `install_metadata`; nothing reads them). Each
+delivery is handled as follows:
+
+1. `X-Hub-Signature-256` (HMAC-SHA256 over the raw body with the App's
+   webhook secret, the server's `github_webhook_secret`) is verified
+   in constant time before anything else is read; a missing or wrong
+   signature is answered `401`.
+2. The install is the one active `chat_org_installs` row whose
+   `install_metadata.installation_id` is the signed payload's
+   `installation.id`. No such row, or more than one organization's
+   row naming the same installation, answers `404`.
+
+The same flow serves the hosted (multi-tenant PostgreSQL) deployment:
+the route is exempt from the tenant middleware, and the install is
+resolved through the `chat_install_for_github_installation` SECURITY
+DEFINER resolver. The App's webhook URL does not change for it.
+
+Operator steps that stay external: subscribe the App to the
+`pull_request` event (§2 step 7) so merges reach the telemetry-badge
+confirmation, and, for GitLab, re-register existing hooks to the
+per-install URL `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+(the webhook rescue does it) — see `docs/operations/gitlab-cutover.md`.
 
 ## Appendix B: Acceptance criteria summary
 
@@ -387,8 +414,9 @@ Re-run the canary whenever any of the following change:
 - The GitHub App's permissions / event subscriptions (registration
   edits).
 - The webhook signature verification logic.
-- The `find_by_webhook_secret` / `find_by_installation_id`
-  install-resolution chains.
+- The `find_for_github_delivery` / `find_by_installation_id`
+  install-resolution chains (and the hosted
+  `chat_install_for_github_installation` resolver).
 - Any DB migration touching `chat_org_installs`,
   `chat_user_bindings`, `chat_project_bindings`, or
   `chat_webhook_deliveries`.

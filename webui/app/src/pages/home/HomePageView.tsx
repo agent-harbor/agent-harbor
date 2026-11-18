@@ -2,22 +2,31 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the tree
- * on the left, the Manager conversation as a chat in the middle with an input
+ * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the left
+ * sidebar (the task page's own, `WorkspaceSidebar`), the Manager conversation as a chat in the middle with an input
  * that names no model or repository, and the changes sidebar on the right
  * (WHOME-AREQ1..WHOME-AREQ6, TDP-AREQ17). Renders only from its ViewModel and
  * from components (WTA-AREQ3).
  */
 
 import { Title } from '@solidjs/meta';
-import { Dynamic } from 'solid-js/web';
 import { For, Show, createEffect, on, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import { HomeTree } from '../../components/home/HomeTree';
-import { Markdown } from '../../components/markdown/Markdown';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
+import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
+import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+} from '../../components/task-details/TaskDetailsShell';
+import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -27,37 +36,34 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   system: 'System',
 };
 
+/** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
 function Turn(props: { turn: TurnRecord }) {
-  const mine = () => props.turn.author === 'operator';
   return (
     <div
-      class={`flex ${mine() ? 'justify-end' : 'justify-start'}`}
       data-turn={props.turn.seq}
       data-role={props.turn.author}
       data-pending={props.turn.seq < 0 ? '' : undefined}
     >
-      <div
-        class={`max-w-[80%] rounded-lg border px-3 py-2 text-sm ${
-          mine()
-            ? 'border-brand/30 bg-brand/10 text-primary'
-            : 'border-bdr bg-surface-overlay text-primary'
-        }`}
-      >
-        <div class="mb-1 flex items-center gap-2 text-[10px] text-muted">
-          <span class="font-bold">{AUTHOR_LABEL[props.turn.author]}</span>
-          <span>{new Date(props.turn.at).toLocaleTimeString()}</span>
+      <ConversationTurnCard
+        speaker={AUTHOR_LABEL[props.turn.author]}
+        role={props.turn.author}
+        mine={props.turn.author === 'operator'}
+        content={props.turn.text}
+        timestamp={new Date(props.turn.at).toLocaleTimeString()}
+        meta={
           <Show when={props.turn.forkSessionId}>
-            <a
-              class="font-mono hover:text-primary"
-              href={`/tasks/${encodeURIComponent(props.turn.forkSessionId!)}`}
-              title="The fork that served this turn"
-            >
-              {props.turn.forkSessionId}
-            </a>
+            {fork => (
+              <a
+                class="font-mono hover:text-primary"
+                href={`/tasks/${encodeURIComponent(fork())}`}
+                title="The fork that served this turn"
+              >
+                {fork()}
+              </a>
+            )}
           </Show>
-        </div>
-        <Markdown source={props.turn.text} />
-      </div>
+        }
+      />
     </div>
   );
 }
@@ -84,12 +90,12 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
   });
   return (
     <aside
-      class="hidden w-96 shrink-0 flex-col overflow-hidden border-l border-bdr bg-surface-page lg:flex"
+      class="flex h-full min-h-0 flex-col overflow-hidden"
       aria-label="Changes"
       data-testid="home-changes-sidebar"
     >
       <Show
-        when={props.vm.changesSidebar}
+        when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
@@ -100,7 +106,15 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           </div>
         }
       >
-        {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
+        {api => (
+          <ReviewSidebar
+            api={api()}
+            scope={scope()}
+            onOpenConversation={props.vm.openConversation}
+            onOpenSession={props.vm.openSession}
+            class="min-h-0 flex-1"
+          />
+        )}
       </Show>
     </aside>
   );
@@ -133,44 +147,48 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   });
 
   return (
-    <div class="flex h-full min-h-0" data-testid="home-page">
+    <div class="flex h-full min-h-0 flex-col">
       <Title>
         {vm.conversation()?.title ? `${vm.conversation()!.title} — Agent Harbor` : 'Agent Harbor'}
       </Title>
-      <aside class="w-72 shrink-0 border-r border-bdr bg-surface-page">
-        <HomeTree
-          tree={vm.tree()}
-          selectedConversationId={vm.conversationId()}
-          isExpanded={vm.isExpanded}
-          onToggle={vm.toggle}
-          historyOpen={vm.historyOpen()}
-          onToggleHistory={vm.toggleHistory}
-          onNewConversation={vm.newConversation}
-          onOpenConversation={vm.openConversation}
-          onOpenSession={vm.openSession}
-          onFullScreen={vm.openFullScreen}
-        />
-      </aside>
-
-      <section
-        class="flex min-w-0 flex-1 flex-col"
-        aria-label="Conversation"
-        data-testid="home-chat"
-      >
-        <Show when={vm.conversationId()}>
-          <header class="flex items-center gap-3 border-b border-bdr px-4 py-2">
-            <h1 class="min-w-0 flex-1 truncate text-sm font-bold text-heading">
-              {vm.conversation()?.title ?? '…'}
+      {/* The task page's top bar (PageTopBar), so the home and conversation pages
+          and the task page share one header; the app's own navbar is not drawn
+          above it (routes/(app).tsx). */}
+      <PageTopBar
+        testId="home-top-bar"
+        left={
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="left"
+              label="Toggle the conversations and branches sidebar"
+              active={vm.layout().isTaskListVisible}
+              onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
+            />
+            <Show when={vm.menuSections}>
+              {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
+            </Show>
+          </>
+        }
+        crumbs={
+          <div class="flex min-w-0 items-center gap-2">
+            {/* The workspace switcher leads the crumbs, as on the task page. */}
+            <div class="flex flex-none items-center gap-1">
+              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
+            </div>
+            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
+              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
             </h1>
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
-              <span class="text-[10px] text-muted uppercase">
+              <span class="shrink-0 text-[10px] text-muted uppercase">
                 started by the Manager ({vm.conversation()!.origin})
               </span>
             </Show>
             <Show when={vm.conversation()?.currentSessionId}>
               {fork => (
                 <a
-                  class="font-mono text-[10px] text-secondary hover:text-heading"
+                  class="shrink-0 font-mono text-[10px] text-secondary hover:text-heading"
                   href={`/tasks/${encodeURIComponent(fork())}`}
                   title="The fork serving the current turn: its terminal and activity"
                   data-testid="home-live-fork"
@@ -179,13 +197,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </a>
               )}
             </Show>
+          </div>
+        }
+        actions={
+          <>
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
                 fallback={
                   <button
                     type="button"
-                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
+                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -195,7 +217,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
+                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
@@ -203,106 +225,149 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-          </header>
-        </Show>
-
-        <Show when={vm.mocked().length > 0}>
-          <div
-            class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
-            data-testid="home-mock-badge"
+          </>
+        }
+        right={
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            label="Toggle the changes sidebar"
+            active={vm.layout().isFilesVisible}
+            onClick={() => vm.toggleChanges()}
+            maximized={vm.fullWidth() === 'right'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
+          />
+        }
+      />
+      {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
+          sidebars and toggles, with the left sidebar and the changes sidebar in them. */}
+      <TaskDetailsShell
+        class="min-h-0 flex-1"
+        layout={vm.layout()}
+        testId="home-page"
+        taskListAlwaysVisible
+        filesAlwaysVisible
+        resizable
+        expanded={vm.fullWidth()}
+        onExpandedChange={vm.setFullWidth}
+        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
+        center={
+          <section
+            class="flex min-h-0 min-w-0 flex-1 flex-col"
+            aria-label="Conversation"
+            data-testid="home-chat"
           >
-            Fixture data (the server has no route yet): {vm.mocked().join(', ')}
-          </div>
-        </Show>
-        <Show when={vm.error()}>
-          <div
-            class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
-            role="alert"
-          >
-            {vm.error()}
-          </div>
-        </Show>
-
-        <div
-          ref={scroller}
-          onScroll={onScroll}
-          class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
-        >
-          <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
-            <Show when={vm.missing()}>
+            <Show when={vm.deploymentNote}>
               <div
-                class="mx-auto mt-8 max-w-md text-center text-sm text-secondary"
-                data-testid="home-conversation-missing"
+                class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
+                role="note"
+                data-testid="home-deployment-note"
               >
-                This conversation does not exist, or no longer does. Start a new one from the tree.
+                {vm.deploymentNote}
               </div>
             </Show>
-            <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
-              <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
-              <Show when={vm.awaitingReply()}>
-                <div class="text-xs text-muted italic" data-testid="home-awaiting-reply">
-                  The Manager is working on it…
+            <Show when={vm.mocked().length > 0}>
+              <div
+                class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
+                data-testid="home-mock-badge"
+              >
+                Fixture data (the server has no route yet): {vm.mocked().join(', ')}
+              </div>
+            </Show>
+            <Show when={vm.error()}>
+              <div
+                class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
+                role="alert"
+              >
+                {vm.error()}
+              </div>
+            </Show>
+
+            <div
+              ref={scroller}
+              onScroll={onScroll}
+              class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
+            >
+              <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
+                <Show when={vm.missing()}>
+                  <div
+                    class="mx-auto mt-8 max-w-md text-center text-sm text-secondary"
+                    data-testid="home-conversation-missing"
+                  >
+                    This conversation does not exist, or no longer does. Start a new one from the
+                    tree.
+                  </div>
+                </Show>
+                <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
+                  <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
+                  <Show when={vm.awaitingReply()}>
+                    <div class="text-xs text-muted italic" data-testid="home-awaiting-reply">
+                      The Manager is working on it…
+                    </div>
+                  </Show>
                 </div>
               </Show>
             </div>
-          </Show>
-        </div>
 
-        <div class="mx-auto w-full max-w-3xl px-4 pb-4">
-          <Show when={vm.notice()}>
-            <p class="mb-2 text-xs text-amber-300" role="status">
-              {vm.notice()}
-            </p>
-          </Show>
-          <Show when={vm.sendTo()}>
-            {target => (
-              <div
-                class="mb-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
-                data-testid="home-send-to-chip"
-              >
-                <span>
-                  Send to: {sendToLabel(target())}
-                  {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
-                </span>
-                <button
-                  type="button"
-                  class="text-muted hover:text-heading"
-                  aria-label="Clear Send to"
-                  data-testid="home-send-to-clear"
-                  onClick={() => vm.clearSendTo()}
-                >
-                  ✕
-                </button>
-              </div>
-            )}
-          </Show>
-          {/* Keyed on the draft: a message that could not be sent comes back
+            <div class="mx-auto w-full max-w-3xl px-4 pb-4">
+              <Show when={vm.notice()}>
+                <p class="mb-2 text-xs text-amber-300" role="status">
+                  {vm.notice()}
+                </p>
+              </Show>
+              <Show when={vm.sendTo()}>
+                {target => (
+                  <div
+                    class="mb-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
+                    data-testid="home-send-to-chip"
+                  >
+                    <span>
+                      Send to: {sendToLabel(target())}
+                      {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      class="text-muted hover:text-heading"
+                      aria-label="Clear Send to"
+                      data-testid="home-send-to-clear"
+                      onClick={() => vm.clearSendTo()}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+              </Show>
+              {/* Keyed on the draft: a message that could not be sent comes back
               into a fresh input instead of being lost. */}
-          <Show keyed when={vm.draft()}>
-            {draft => (
-              <InstructionsCard
-                initialText={draft.text}
-                onSubmit={text => vm.send(text)}
-                showModelSelector={false}
-                onOptionsClick={() => vm.openSettings()}
-                placeholder={
-                  vm.conversationId()
-                    ? 'Reply to the Manager… (Ctrl+Enter)'
-                    : 'Message the Manager… (Ctrl+Enter)'
-                }
-                disabled={vm.sending()}
-                registerPromptTextarea={el => {
-                  input = el;
-                  // A message given back lands in a fresh input: keep the focus there.
-                  if (draft.text) queueMicrotask(() => el.focus());
-                }}
-              />
-            )}
-          </Show>
-        </div>
-      </section>
-
-      <ChangesSidebar vm={vm} />
+              <Show keyed when={vm.draft()}>
+                {draft => (
+                  <InstructionsCard
+                    initialText={draft.text}
+                    onSubmit={text => vm.send(text)}
+                    showModelSelector={false}
+                    onOptionsClick={() => vm.openSettings()}
+                    placeholder={
+                      vm.conversationId()
+                        ? 'Reply to the Manager… (Ctrl+Enter)'
+                        : 'Message the Manager… (Ctrl+Enter)'
+                    }
+                    disabled={vm.sending()}
+                    registerPromptTextarea={el => {
+                      input = el;
+                      // A message given back lands in a fresh input: keep the focus there.
+                      if (draft.text) queueMicrotask(() => el.focus());
+                    }}
+                  />
+                )}
+              </Show>
+            </div>
+          </section>
+        }
+        files={<ChangesSidebar vm={vm} />}
+      />
+      {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
+          Next › at its right end (operator, 2026-11-18); the inbox draws
+          nothing without the app's InboxProvider (tests). */}
+      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal

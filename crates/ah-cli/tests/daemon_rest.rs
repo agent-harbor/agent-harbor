@@ -1344,13 +1344,7 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
             started_at: chrono::Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
             rest: Some(stale_rest_endpoint),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .context("write stale daemon PID file")?;

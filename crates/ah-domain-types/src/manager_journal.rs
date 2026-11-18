@@ -226,7 +226,7 @@ mod tests {
     ///    split-page and refinement-ledger fixtures (each also in a CRLF
     ///    variant). The schema must reproduce every schema-owned diagnostic —
     ///    rule ID, severity, line and message — in the same order.
-    /// 2. Query and lossless mutation through oq-core on a milestones fixture
+    /// 2. Query and lossless mutation through `oq_core` on a milestones fixture
     ///    and a journal entry fixture, with exact parsed properties and lines.
     /// 3. An `--ah-lib-overlay` copy of each schema adds a rule and a
     ///    subsection prefix; the overlay is resolved by `ah-lib-loader` at run

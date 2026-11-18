@@ -1275,7 +1275,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::milestone::run(args, &repo_root, &config_result.config).await
+            ah_cli::milestone::run(args, &repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
@@ -1301,6 +1301,7 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
+        Some(Commands::ForeignHelper(args)) => args.run(),
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,

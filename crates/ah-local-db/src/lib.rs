@@ -17,6 +17,7 @@ pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
+pub mod chat_install_resolvers;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -55,6 +56,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod llm_proxy_usage_bindings;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
@@ -136,6 +138,12 @@ pub enum Error {
     /// write changed nothing; callers map it to a conflict, not a failure.
     #[error("Conflict: {0}")]
     Conflict(String),
+    /// A member transaction was refused because the user no longer holds an
+    /// active membership of an active organization (FSA12, manager decision
+    /// 2026-11-17: the member transaction re-checks membership as the vault's
+    /// transaction does).
+    #[error("tenant membership is no longer active")]
+    MembershipInactive,
 
     /// SDS7: the session's data-source governing set refuses the write (a
     /// data-source read or an account binding outside a source's allowed
@@ -248,6 +256,9 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
+/// hub restart").
+pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
@@ -330,6 +341,14 @@ pub use binding_budgets::{BUDGET_UNITS, BindingBudgets, StoredBindingBudget};
 /// against. It is a locator only — cleanup authority stays in
 /// `resource_intents`.
 pub use branch_workspaces::{BranchWorkspace, BranchWorkspaceStore, NewBranchWorkspace};
+pub use chat_install_resolvers::{
+    HOSTED_CHAT_INSTALL_RESOLVER_POLICY, HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+    HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH, HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITHUB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION, HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITLAB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+};
 /// CFG7 database virtual-files source: named-file store keyed by
 /// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
 /// file-reference points at (a reviewer prompt, an org constraints spec, a
@@ -871,8 +890,8 @@ pub use chat_history::{
 /// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
 /// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
 pub use chat_history::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
-    hosted_history_owner_predicate,
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
+    SYNC_STATE_TABLES, hosted_history_owner_predicate,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store

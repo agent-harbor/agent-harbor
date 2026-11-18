@@ -71,8 +71,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
-#[cfg(not(target_os = "linux"))]
-use std::process::Command;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
@@ -3112,10 +3110,21 @@ fn select_live_codex_session_file(
         .map(|candidate| candidate.path)
 }
 
+/// `ps -axo command=`, which lists every process's command line where there is
+/// no /proc to read. It is the server's child, so it inherits none of the
+/// server's secrets (ah_core::server_secrets).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn agent_record_ps_command() -> std::process::Command {
+    let mut command = std::process::Command::new("ps");
+    ah_core::server_secrets::scrub_std(&mut command);
+    command.args(["-axo", "command="]);
+    command
+}
+
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return false;
     };
     if !output.status.success() {
@@ -3131,7 +3140,7 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return None;
     };
     if !output.status.success() {
@@ -3147,7 +3156,7 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_session_ids_impl() -> HashSet<String> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return HashSet::new();
     };
     if !output.status.success() {
@@ -22035,5 +22044,19 @@ mod tests {
 
         let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
         assert_eq!(owner, rendered, "None must leave the export unchanged");
+    }
+}
+
+#[cfg(test)]
+mod agent_record_ps_tests {
+    use super::*;
+
+    /// The `ps` listing used where there is no /proc inherits none of the
+    /// server's secrets; built on every platform so this runs on Linux too.
+    #[test]
+    fn the_process_listing_inherits_no_server_secret() {
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            &agent_record_ps_command()
+        ));
     }
 }

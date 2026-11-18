@@ -34,6 +34,14 @@
   Earlier, on 2026-11-16, the same test failed in two full =just
   test-rust-package llm-api-proxy= runs and passed in 4 of 5 solo runs.
 
+  Observed again on 2026-11-18 on nixos-ci-bare-002 (load average 50 to 99):
+  on a clean detached worktree of =agents= at =9cbef1ad0c=, =just
+  test-rust-package-focused llm-api-proxy -E 'binary(device_relay)'= failed
+  this test with the same assertion (=device_relay.rs:1502=, "one request under
+  A, five under B"), 8 of 9 passing. It also failed in two full package runs of
+  the EWS8 step-3 tree (=40862eae8b= and its parent branch), whose proxy source
+  changes are comments only.
+
 * Expected
 
   [[file:../ah-lib/guides/Testing-Architecture.md][Testing-Architecture.md]] ("Flaky tests are worse than no tests"): a test that

@@ -1,10 +1,10 @@
 ---
 title: SSH Remote Sessions
 status: Draft
-last_updated: 2026-11-17
+last_updated: 2026-11-18
 ---
 
-<!-- cspell:ignore agentharborfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace -->
+<!-- cspell:ignore agentharborfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace connectx -->
 
 # SSH Remote Sessions
 
@@ -31,8 +31,12 @@ those hooks. The Node connect shim honours the same variable, so a Node agent
 (qwen, gemini, cursor) cannot open a `net.Socket` TCP connection to such a host
 either; UDP and native addons are outside it. A non-Node subprocess of a Node
 agent carries the native shim, which propagates from the capture wrapper to
-every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
-not run yet (it runs on the host SRS-AREQ3 names). The in-test socket poller is in place: every real-agent cell and
+every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14) and on
+Linux (`nixos-ci-bare-001`, 2026-11-18, `a997a163b39`): `node_connect_redirect`
+6 of 6, `connect_redirect` 6 of 6 (its two `connectx` cases are macOS-only),
+`connect_redirect_mitm` 4 of 4, and 4 of 4 again with
+`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1` set on the whole run, and the
+command-trace shim's `net_redirect` unit tests 3 of 3. The in-test socket poller is in place: every real-agent cell and
 every native-TUI cell runs its `ah agent record` chain under
 `crates/ah-cli/tests/common/socket_watcher.rs`, which samples, every 200 ms,
 the internet sockets of that process and its descendants, and of the cell's
@@ -45,15 +49,42 @@ unspecified, naming the process, the endpoint and the time, and on any
 sample that could not be taken. It polls, so a connection
 opened and closed between two samples is not seen, nor is the destination of
 an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
-and the poller a backstop. Its Linux path is covered by unit tests on fixture
-text only (not run on Linux yet; SRS-AREQ3 names the host). The macOS trust
+and the poller a backstop. Its Linux path passes live on Linux
+(`nixos-ci-bare-001`, 2026-11-18, `a997a163b39`): the nine
+`socket_watcher::tests` of `remote_agent_matrix`, among them the live test that
+finds, through `/proc`, a grandchild's UDP socket connected to TEST-NET-1 and
+ignores an unrelated process, and every mock cell of the matrix, which runs
+under it (the whole matrix: 40 run, 25 exercised and passing, 15 real-agent
+cells returning with their tracked skip, below). The macOS trust
 path for the platform-verifier agents is in place (SRS-AREQ4), and the goose
 and codex ACP cells pass on macOS through the capture (m3, 2026-11-17), so
 `real_agent_launch_is_hermetic` now lists the grok, cursor, goose and codex
-ACP launches on macOS. Not yet done: the refusal for processes outside both
-shims (the static grok, and images that drop the preload, such as
-SIP-protected macOS binaries), and the per-agent runs that would extend
-`real_agent_launch_is_hermetic` to the other agents and to Linux. Each `remote_agent_matrix` cell that runs a real
+ACP launches on macOS. Every real-agent ACP cell also checks both capture
+shims' connect logs (`AH_CMDTRACE_CONNECT_REDIRECT_LOG` and the Node shim's
+log, `crates/ah-cli/tests/common/connect_redirect_log.rs`): it fails on any
+refused connect and on any connect that left the host without a redirect
+(cursor's cells keep npm offline, so the `npx` that starts its TypeScript
+language server makes no registry connect), and unless its agent reaches the capture through proxy variables (grok) it must
+show its provider connects redirected. On Linux (`nixos-ci-bare-001`,
+2026-11-18) the gate is open for the cursor, goose, codex and claude ACP
+launches: their cells passed under an external sandbox (a network namespace
+with only loopback, the developer's agent directories and the session's
+runtime directory covered by empty mounts), with every connect in the shims'
+logs redirected, the capture log answered by the scripted backend and a clean
+socket watcher, and again in a normal run of the whole matrix (45 run, all
+passing: the cursor consent cell, both goose cells, both codex `native_exec`
+cells and the claude marker cell exercised, 9 real-agent cells returning
+with their tracked skip). The macOS cursor, goose, codex and grok ACP cells
+pass with the connect-log check too (m3, 2026-11-18;
+`e2e_grok_question_round_trip` took its own tracked skip on the ACP client
+watchdog, as before). Not yet done: the refusal for processes outside both
+shims (the static grok, which stays gated on Linux, and images that drop the
+preload, such as SIP-protected macOS binaries), qwen on Linux (its connects
+meet the bar once its usage statistics are off, but inside the external
+sandbox its marker cell's routed command finds the remote command-exec
+socket refused, though the cell passes outside it), and the per-agent
+runs for the other agents and for claude on macOS; the issue records each
+reason. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
 TLS MITM with the per-session CA
@@ -84,8 +115,11 @@ names the issue.
 
 ### SRS-AREQ2: The mock native-TUI cell makes a scripted model turn `[status:approved]`
 
-◐ Implemented; passes on macOS (2026-11-14, m3), Linux not run yet (it runs
-on the host SRS-AREQ3 names). The mock
+✓ Implemented; passes on macOS (2026-11-14, m3) and on Linux
+(`nixos-ci-bare-001`, 2026-11-18, `a997a163b39`, SRS-AREQ3): both
+`remote_agent_matrix_native_tui_command_lands_on_real_remote_fs` and
+`remote_agent_matrix_native_tui_routing_is_decisive`, the mock finding the
+command-trace shim in `/proc/self/maps` before it dials. The mock
 is `mock-native-agent` (`crates/mock-agent/src/bin/mock-native-agent.rs`),
 launched as the codex binary inside the production capture wrapper against the
 scripted `llm-api-proxy test-server` backend; the companion negative cell
@@ -120,20 +154,48 @@ shows the marker command allowed by the allowlist. The companion
 `remote_agent_matrix_native_tui_routing_is_decisive` still fails the
 positive assertions when the shim is disabled.
 
-### SRS-AREQ3: The open Linux runs of this matrix run on `nixos-ci-bare-001`, under its shared heavy-build lock `[status:approved]`
+### SRS-AREQ3: The open Linux runs of this matrix run on `nixos-ci-bare-001`, at normal parallelism `[status:approved]`
 
-☐ Not yet run. Operator decision of 2026-11-17. The Linux runs SRS-AREQ1 and
-SRS-AREQ2 still lack (the Node connect shim's tests, the socket poller's Linux
-path, the mock native-TUI cell and the real-agent cells), and the Linux
-sandbox checks of the same campaign that have not run yet, all run on `nixos-ci-bare-001`, a
-shared heavy-build host with about 31 GiB of RAM. On that host:
+✓ In effect; the open runs ran on 2026-11-18 at `a997a163b39`. Code pushed
+from the session's machine over SSH into the agent's own work directory on the
+host; the repository's dev shell (`nix develop`); each run `cargo nextest run
+-p <package> --test <binary>` (or `--lib -E <filter>`) through
+`scripts/run-test-suite.sh`, `scripts/with-ephemeral-postgres.sh` and
+`scripts/rust-test-binary-env.sh`, as `just test-rust-package-focused` runs
+it, at normal parallelism, under a host load average of 40 to 100. The
+results are recorded in SRS-AREQ1, SRS-AREQ2 and SRS-AREQ4, in
+[Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md) §5.2
+and in the issues they concern. What did not run on Linux until 2026-11-18:
+the real-agent cells, gated until then (SRS-AREQ1, which records the runs
+that opened the gate for four of them and why the others stay gated). Two
+pieces of the host's own configuration still reached the runs: its
+per-account managed file (`/etc/agent-harbor/users/<account>.toml`, from the
+host's NixOS configuration) declares a server to enroll in, which the launcher tests'
+private daemons loaded until `ah-test-private-daemon`'s `private_daemon_env`
+named an absent `AH_MANAGED_CONFIG` (2026-11-18; `launcher_muse_basic_scenario`
+caught the daemon dialling that server; the same
+`ah_test_private_daemon::no_managed_config` now also covers `ah-cli`'s test
+harnesses and the `launcher_empty_start` fixture), and `launcher_muse_basic_scenario`
+ran the `muse` of the host's user profile, which the dev shell does not
+provide.
 
-- every cargo build or test runs under the host's shared lock, `flock
-~/.promote-heavy.lock <command>`, in the account the host gives the agent;
-- parallelism is capped at 4: `-j 4` for the build, and `--test-threads 4`
-  for libtest or `-j 4` for nextest;
-- the runs use a lean Nix shell and plain cargo, in the agent's own workspace
-  directory on the host, not a checkout another session uses;
+Operator decision of 2026-11-17, corrected by the manager on 2026-11-17
+(guide `3c74d07`). The Linux runs SRS-AREQ1 and SRS-AREQ2 still lacked (the
+Node connect shim's tests, the socket poller's Linux path, the mock native-TUI
+cell and the real-agent cells), and the Linux sandbox checks of the same
+campaign that had not run, all run on `nixos-ci-bare-001`, a shared Linux host
+with 62 GiB of RAM. On that host:
+
+- cargo builds and tests run at normal parallelism: no shared `flock` and no
+  `-j 4` cap. The shared heavy-build lock (`flock ~/.promote-heavy.lock`) and
+  the cap of 4 belong to `nixos-ci-bare-004`, not to this host;
+- the runs use the repository's own Nix dev shell (`nix develop`), in the
+  agent's own work directory on the host, not a checkout another session
+  uses; a lean Nix shell with the pinned toolchain and plain cargo is the
+  fallback when the dev shell cannot be entered, and the result says which
+  was used;
+- the code reaches the host from the session's machine (a push over SSH or a
+  bundle), so no credential of the operator is copied there;
 - a run kills only the PIDs it started, never other processes by name.
 
 The host is reached over its LAN lease address, from a session that has LAN
@@ -142,23 +204,26 @@ the tests. When the host stops answering at the address in hand, the agent
 asks the operator for the current one; it does not scan the LAN for it.
 
 Rationale: the campaign's Linux checks were not run for want of a Linux
-host that a session may load with a full cargo build. The shared lock and the
-cap of 4 keep one session's build or test run from starving the other users
-of a 31 GiB host, and plain cargo in a lean shell keeps the run from building
-what the full dev shell carries. Killing by PID and not by name keeps one
-session from ending another's run. Asking instead of scanning keeps a session
-from probing a LAN it was not pointed at.
+host that a session may load with a full cargo build. This host has the
+memory for one at normal parallelism, so the lock and the cap, which protect
+the smaller `nixos-ci-bare-004`, would only slow the runs. Dependencies come
+from the repository's dev shell, as on every other host, so a result does not
+depend on the host's own configuration. Killing by PID and not by name keeps
+one session from ending another's run. Asking instead of scanning keeps a
+session from probing a LAN it was not pointed at.
 
 Observed when it holds: each Linux result recorded for SRS-AREQ1, SRS-AREQ2
-or the sandbox checks names `nixos-ci-bare-001` and the command it ran, which
-starts with the `flock` and carries the cap of 4; no recorded run used another
-Linux host or a scan of the LAN. The test-suite resource guidance
+or the sandbox checks names `nixos-ci-bare-001`, the date, the commit tested
+and the command it ran; no recorded run used another Linux host or a scan of
+the LAN. The test-suite resource guidance
 ([AH-Test-Resource-Profile.md](AH-Test-Resource-Profile.md)) refers here for
 this host.
 
 ### SRS-AREQ4: On macOS, goose and codex reach the capture through an explicit proxy and a CA file before any SecTrust hook `[status:approved]`
 
-◐ Implemented on macOS through the CA-file route; Linux not run. **No `SecTrust`
+◐ Implemented on macOS through the CA-file route. On Linux the goose and
+codex ACP cells run since 2026-11-18 (SRS-AREQ1) and pass through the same
+production capture (`nixos-ci-bare-001`). **No `SecTrust`
 hook was built**: the CA files were enough for every goose and codex cell,
 so nothing was left for a hook to cover. Each agent gets its own CA-file
 variable naming the per-session CA, because neither platform verifier reads
@@ -183,7 +248,8 @@ agents are dynamic executables the native shim loads into, so the
 transparent connect redirect already carries their connections to the
 capture, and proxy variables would not change which CA a verifier trusts.
 The explicit proxy described below remains only a fallback, for a goose or
-codex build the connect redirect cannot carry. Linux not run (SRS-AREQ3).
+codex build the connect redirect cannot carry. On Linux the cells run and
+pass (SRS-AREQ1, SRS-AREQ3).
 
 Operator decision of 2026-11-17, on the macOS trust
 path that SRS-AREQ1 leaves open for the agents that verify TLS with the

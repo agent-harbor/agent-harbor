@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use ah_core::resident::autostart::{
     AutostartEngine, AutostartError, AutostartPaths, AutostartPlatform, AutostartSpec,
     AutostartState, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP,
-    LingerState, StartScope, WINDOWS_RUN_KEY_PATH, parse_macos_plist_argv,
+    LingerState, RealHostGuard, StartScope, WINDOWS_RUN_KEY_PATH, parse_macos_plist_argv,
 };
 use ah_core::resident::{ModeStatus, ModeUnavailable};
 
@@ -2136,6 +2136,164 @@ fn test_graphical_session_registration_binds_to_the_session_or_falls_back() {
     assert!(
         !daemon_runner.ran_any("graphical-session.target"),
         "the daemon must not probe the session; {}",
+        log.hint()
+    );
+}
+
+// =============================================================================
+// a_test_process_cannot_change_the_real_hosts_login_registration
+// =============================================================================
+
+/// Every file under `root`, relative to it, sorted: what a refused mutation
+/// must leave exactly as it found it.
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk(&path, root, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// The engine for the real host refuses, from a test process whose home is
+/// not redirected by `_AH_TEST_HOME`, to register or remove the login
+/// registration — and refuses before it writes a file or runs a supervisor
+/// command, naming the remedy.
+///
+/// Regression: a REST test drove the real onboarding backend's
+/// `autostart disable`, which reached `AutostartEngine::for_current_host` and
+/// wrote an enabled `agent-harbor-daemon.service` into the developer's own
+/// `~/.config/systemd/user`, its `ExecStart` naming the test executable in a
+/// cargo target directory. The guard is driven here over a per-test path root
+/// (the injectable seam `with_real_host_guard`), so a broken guard writes into
+/// the temporary directory this test inspects, never into a real home.
+#[test]
+fn a_test_process_cannot_change_the_real_hosts_login_registration() {
+    let mut log = TestLog::create("a_test_process_cannot_change_the_real_hosts_login_registration");
+    let unredirected_test = RealHostGuard {
+        under_test: true,
+        home_redirected: false,
+    };
+    for platform in BACKENDS {
+        let fixture = Fixture::new();
+        let before = files_under(&fixture.root);
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501)
+            .with_real_host_guard(unredirected_test);
+
+        for (operation, result) in [
+            ("register", engine.enable(&fixture.spec())),
+            ("remove", engine.disable(&fixture.spec())),
+        ] {
+            log.record(format!("{platform:?} {operation}: {result:?}"));
+            let err = result.expect_err("a test's change to the real host must be refused");
+            assert!(
+                matches!(err, AutostartError::RealHostUnderTest { .. }),
+                "{platform:?} {operation}: refused as a test isolation error, got {err:?}; {}",
+                log.hint()
+            );
+            let message = err.to_string();
+            for remedy in ["_AH_TEST_HOME", "AutostartPaths::for_test", operation] {
+                assert!(
+                    message.contains(remedy),
+                    "{platform:?}: the refusal names {remedy:?}: {message}; {}",
+                    log.hint()
+                );
+            }
+        }
+
+        // NOTHING happened: no file, no directory, no supervisor command, no
+        // Run-key value.
+        let after = files_under(&fixture.root);
+        log.record(format!(
+            "{platform:?}: files before {before:?} after {after:?} commands {:?}",
+            runner.recorded()
+        ));
+        assert_eq!(
+            before,
+            after,
+            "{platform:?}: a refused mutation writes nothing; {}",
+            log.hint()
+        );
+        assert!(
+            runner.recorded().is_empty(),
+            "{platform:?}: a refused mutation runs no supervisor command; {}",
+            log.hint()
+        );
+        assert_eq!(runner.run_key_len(), 0, "{platform:?}; {}", log.hint());
+    }
+
+    // The guard refuses only that case: a redirected test, and any process
+    // that is not a test (the real `ah`), register as before.
+    for allowed in [
+        RealHostGuard {
+            under_test: true,
+            home_redirected: true,
+        },
+        RealHostGuard {
+            under_test: false,
+            home_redirected: false,
+        },
+    ] {
+        for platform in BACKENDS {
+            let fixture = Fixture::new();
+            let runner = FakeSupervisor::default().with_linger(false);
+            let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+                .with_uid(501)
+                .with_real_host_guard(allowed);
+            let outcome = engine.enable(&fixture.spec());
+            log.record(format!("{allowed:?} {platform:?}: {outcome:?}"));
+            let outcome = outcome.unwrap_or_else(|err| {
+                panic!(
+                    "{allowed:?} {platform:?} must register: {err}; {}",
+                    log.hint()
+                )
+            });
+            assert!(
+                outcome.status.registration.is_some(),
+                "{allowed:?} {platform:?}: registered; {}",
+                log.hint()
+            );
+            engine.disable(&fixture.spec()).unwrap_or_else(|err| {
+                panic!(
+                    "{allowed:?} {platform:?} must remove: {err}; {}",
+                    log.hint()
+                )
+            });
+        }
+    }
+}
+
+/// The engine for the real host carries the guard, built from this process:
+/// under the test runner it knows it is a test, and it is redirected exactly
+/// when `_AH_TEST_HOME` is set. Only inspected, never mutated: calling
+/// `enable` on it here is what the guard exists to prevent.
+#[test]
+fn the_real_hosts_engine_is_guarded_from_the_process_it_runs_in() {
+    let mut log = TestLog::create("the_real_hosts_engine_is_guarded_from_the_process_it_runs_in");
+    let engine = AutostartEngine::for_current_host(DAEMON_APP).expect("the real host's engine");
+    let guard = engine.real_host_guard();
+    log.record(format!("guard {guard:?}"));
+    let redirected = std::env::var_os(ah_core::user_home::AH_TEST_HOME_ENV)
+        .is_some_and(|value| !value.is_empty());
+    assert_eq!(
+        guard,
+        Some(RealHostGuard {
+            under_test: true,
+            home_redirected: redirected,
+        }),
+        "this test executable is a test process; {}",
         log.hint()
     );
 }

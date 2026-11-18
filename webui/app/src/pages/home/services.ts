@@ -9,7 +9,10 @@
  * supplies the fixture alone.
  */
 
-import type { Component } from 'solid-js';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
+import type { NavSection } from '../../lib/nav-registry';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
@@ -50,14 +53,28 @@ export interface ChangesSidebarScope {
 
 export interface HomeServices {
   api: HomeApi;
+  /** The left sidebar's services, the same as the task page's. */
+  sidebar: WorkspaceSidebarServices;
   /** The reads served by the fixture because the server lacks their route. */
   mocked: () => string[];
-  /** Navigates; `state` rides in the history entry (the full-screen mode's way back). */
+  /** Navigates; `state` rides in the history entry. */
   navigate: (path: string, state?: Record<string, unknown>) => void;
-  /** How often the tree and the open conversation are re-read; 0 never. */
+  /** How often the open conversation is re-read; 0 never (the sidebar polls on its own). */
   pollMs: number;
   /** Models the Advanced Launch Task dialog offers. */
   models?: () => string[];
-  /** The changes sidebar (ux-changes); absent: an empty slot. */
-  changesSidebar?: Component<{ scope: ChangesSidebarScope }>;
+  /**
+   * The changes sidebar's reads and writes (the AREQ ledger, the Manager's
+   * branches, the milestones they change); absent: the sidebar's placeholder.
+   */
+  changes?: ChangesApi;
+  /**
+   * A note the deployment puts on the page, e.g. that its ledger is a demo's
+   * (`VITE_HOME_DEMO_NOTE`); absent: none.
+   */
+  notice?: string;
+  /** The app menu's sections, as the task page's top bar shows them; absent: no menu. */
+  menuSections?: () => NavSection[];
+  /** The workspace switcher, the top bar's first crumb; absent: the default workspace alone. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
 }

@@ -825,4 +825,4 @@ synthetic-load probe is rerun, and the M33 + M37 statuses move from
 - `.config/nextest.toml` — the empirical scheduling table this document codifies.
 - `scripts/run-test-suite.sh` — the canonical workspace wrapper (cgroup limit + worktree-isolated tmux socket).
 - `scripts/check-test-resource-guard.sh` — the `nextest` setup-script that enforces the wrapper-only invocation contract.
-- [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ3 — the shared Linux heavy-build host `nixos-ci-bare-001` and how a cargo build or test runs on it (its shared `flock`, parallelism capped at 4).
+- [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ3 — the shared Linux test host `nixos-ci-bare-001` (62 GiB) and how a cargo build or test runs on it: the repository's dev shell at normal parallelism (the shared `flock` and the cap of 4 apply to `nixos-ci-bare-004` only).

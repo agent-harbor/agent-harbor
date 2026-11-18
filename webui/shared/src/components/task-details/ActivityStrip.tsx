@@ -3,11 +3,25 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
- * discreet activity strip, the bottom edge of the task header. One thin bar
- * over the session's span: active time solid, idle time hatched. Events are
- * ticks above the bar. Hovering or focusing the strip opens a popup with the
- * nearest event, the state at that instant and the links to what the event is
- * about. The strip never carries text of its own.
+ * discreet activity strip, the top edge of the task header (flush with the
+ * top of the viewport). One hairline
+ * track over the session's span: active time in a faint brand tint, idle time
+ * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
+ * At rest the strip stays in the background ("the timeline can be more
+ * subtle, both the line itself and the events", operator, 2026-11-18); the
+ * line thickens and the dots take their full colour only while the pointer is
+ * over the strip or it has the keyboard focus.
+ *
+ * The interactions come from the earlier session timeline scrubber: a dot
+ * grows under the pointer or the keyboard and a tooltip anchored at it gives
+ * its label, its time and, for a moment with a snapshot, that it is a branch
+ * point; a click (or Enter / Space on a dot) jumps to what the event is about
+ * (its first link: a recorded moment seeks); a right-click on a branch point
+ * offers Fork here. While the operator views a past moment, a bright
+ * marker with a knob shows where; a running session ends in a soft pulse.
+ * Hovering anywhere on the strip still opens the popup with the nearest event
+ * and the state (active or idle) at that instant. The strip carries no text of
+ * its own.
  *
  * A pure view: every decision (idle spans, nearest event, links, whether a
  * branch can start from a moment) is `viewmodel/activity-strip-vm.ts`; this
@@ -16,7 +30,7 @@
  */
 
 import { Present } from '../common/Present';
-import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from 'solid-js';
 
 import {
   canCreateBranch,
@@ -43,21 +57,30 @@ export interface ActivityStripProps {
   viewingMs?: number;
   /** The clock for "N min ago"; the caller's, so a story or test can pin it. */
   nowMs: number;
-  /** The operator followed a link of an event. */
+  /** The session still runs: the strip's right end pulses softly. */
+  live?: boolean;
+  /**
+   * Where the popup opens. The page's strip is the header's top edge, at the
+   * top of the viewport, so the default is below it, over the bar and the
+   * content; `above` suits a strip at the bottom of a surface.
+   */
+  placement?: 'above' | 'below';
+  /** The operator followed a link of an event (a click on its dot follows its first link). */
   onLink?: (link: ActivityLink, event: ActivityEvent) => void;
   /** The operator asked to start a new session from a moment that has a snapshot. */
   onCreateBranch?: (event: ActivityEvent) => void;
 }
 
-const TICK_CLASS: Record<ActivityEvent['kind'], string> = {
-  session_started: 'bg-cyan-300',
-  session_ended: 'bg-cyan-300',
-  compaction: 'bg-violet-400',
-  commit: 'bg-green-400',
-  question: 'bg-amber-400',
-  sub_agent_started: 'bg-sky-400',
-  turn_end: 'bg-gray-400',
-  moment: 'bg-cyan-400',
+/** The dot of each kind, in the design tokens' tones (they flip with the theme). */
+const DOT_CLASS: Record<ActivityEvent['kind'], string> = {
+  session_started: 'bg-text-muted',
+  session_ended: 'bg-text-muted',
+  compaction: 'bg-violet-400/90',
+  commit: 'bg-status-success',
+  question: 'bg-status-warning',
+  sub_agent_started: 'bg-brand-hover',
+  turn_end: 'bg-status-neutral',
+  moment: 'bg-brand',
 };
 
 /** "3 min ago" / "2 h ago", for the popup's relative time. */
@@ -74,10 +97,13 @@ const clockTime = (ms: number): string =>
 
 export function ActivityStrip(props: ActivityStripProps): JSX.Element {
   let bar: HTMLDivElement | undefined;
+  let popup: HTMLDivElement | undefined;
+  let menu: HTMLDivElement | undefined;
   const [pointerMs, setPointerMs] = createSignal<number | null>(null);
   const [pointerPct, setPointerPct] = createSignal(0);
   const [focusedEvent, setFocusedEvent] = createSignal<ActivityEvent | null>(null);
   const [open, setOpen] = createSignal(false);
+  const [menuEvent, setMenuEvent] = createSignal<ActivityEvent | null>(null);
 
   const totalMs = () => props.endMs - props.startMs;
   const sortedEvents = createMemo(() => [...props.events].sort((a, b) => a.tMs - b.tMs));
@@ -102,11 +128,19 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
     return current ? eventLinks(current) : [];
   });
   const state = createMemo(() => stateAt(props.idleSpans, atMs()));
-  const popupLeftPct = () => (focusedEvent() ? pct(focusedEvent()!.tMs) : pointerPct());
+  // The popup is anchored at the event it speaks about, else at the pointer.
+  const popupLeftPct = () => {
+    const current = event();
+    return current ? pct(current.tMs) : pointerPct();
+  };
+  const below = () => (props.placement ?? 'below') === 'below';
 
   const visible = () => totalMs() > 0 || props.events.length > 0;
 
   const onPointerMove = (e: PointerEvent) => {
+    // Moving over the popup or the menu (children of the strip) keeps what they show.
+    const target = e.target as Node | null;
+    if (target && (popup?.contains(target) || menu?.contains(target))) return;
     if (!bar) return;
     const rect = bar.getBoundingClientRect();
     if (rect.width === 0) return;
@@ -143,6 +177,12 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
     props.onLink?.(link, linked);
   };
 
+  /** A dot's click: jump to what the event is about (its first link), when it has one. */
+  const jump = (target: ActivityEvent) => {
+    const first = eventLinks(target)[0];
+    if (first) follow(first, target);
+  };
+
   const onKeyDown = (e: KeyboardEvent) => {
     switch (e.key) {
       case 'ArrowRight':
@@ -171,10 +211,40 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
     }
   };
 
+  // The Fork here menu closes on Escape and on a press outside it.
+  createEffect(() => {
+    if (!menuEvent() || typeof document === 'undefined') return;
+    const onDown = (e: PointerEvent) => {
+      if (menu && e.target instanceof Node && menu.contains(e.target)) return;
+      setMenuEvent(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMenuEvent(null);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    onCleanup(() => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+    });
+  });
+
+  const createBranch = (target: ActivityEvent) => {
+    setMenuEvent(null);
+    props.onCreateBranch?.(target);
+  };
+
+  /** Keeps a tooltip or menu at least half its width from the strip's ends. */
+  const anchored = (leftPct: number, halfRem: number) =>
+    `clamp(${halfRem}rem, ${leftPct}%, calc(100% - ${halfRem}rem))`;
+
   return (
     <Show when={visible()}>
       <div
-        class="relative h-4 w-full"
+        class="group/strip relative h-2.5 w-full"
         data-testid="activity-strip"
         // The popup is a child, so the pointer moving into it is still inside the strip.
         onPointerLeave={close}
@@ -185,7 +255,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 bottom-0 h-1.5 cursor-crosshair overflow-hidden rounded-sm bg-surface-hover/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400"
+          class="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-surface-hover/40 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -198,10 +268,10 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
           <For each={segments()}>
             {segment => (
               <div
-                class={`absolute inset-y-0 ${
+                class={`absolute inset-y-0 transition-colors duration-200 ${
                   segment.kind === 'active'
-                    ? 'bg-cyan-400/80'
-                    : 'bg-[repeating-linear-gradient(135deg,rgba(148,163,184,0.55)_0_2px,transparent_2px_5px)]'
+                    ? 'bg-brand/20 group-hover/strip:bg-brand/45 group-focus-within/strip:bg-brand/45'
+                    : 'text-text-muted/25 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted/50 group-focus-within/strip:text-text-muted/50'
                 }`}
                 style={{ left: `${segment.startPct}%`, width: `${segment.widthPct}%` }}
                 data-testid={`activity-strip-${segment.kind}`}
@@ -209,92 +279,195 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               />
             )}
           </For>
-          <Show when={props.viewingMs !== undefined}>
-            <div
-              class="absolute inset-y-0 w-0.5 bg-white"
-              style={{ left: `${pct(props.viewingMs!)}%` }}
-              data-testid="activity-strip-viewing"
-            />
-          </Show>
         </div>
 
-        {/* Event ticks sit above the bar and take no pointer input of their own. */}
+        {/* The event dots: each a button that grows under the pointer or focus. */}
         <For each={sortedEvents()}>
-          {tick => (
-            <div
-              class={`pointer-events-none absolute bottom-1.5 h-1.5 w-px ${TICK_CLASS[tick.kind]} ${
-                event()?.id === tick.id ? 'h-2.5 w-0.5' : ''
-              }`}
-              style={{ left: `${pct(tick.tMs)}%` }}
-              data-testid={`activity-strip-tick-${tick.id}`}
-              data-kind={tick.kind}
-            />
-          )}
+          {marker => {
+            const branchPoint = canCreateBranch(marker);
+            const current = () => event()?.id === marker.id || menuEvent()?.id === marker.id;
+            return (
+              <button
+                type="button"
+                tabIndex={-1}
+                class="absolute top-1/2 z-10 flex h-3 w-3 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full focus:outline-none"
+                style={{ left: `${pct(marker.tMs)}%` }}
+                aria-label={`${marker.label}, ${clockTime(marker.tMs)}${branchPoint ? ', fork point' : ''}`}
+                data-testid={`activity-strip-marker-${marker.id}`}
+                data-branch-point={branchPoint ? 'true' : undefined}
+                onClick={() => jump(marker)}
+                onFocus={() => {
+                  setFocusedEvent(marker);
+                  setOpen(true);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    jump(marker);
+                  }
+                }}
+                onKeyUp={e => {
+                  // Space activates a button on key up; it was handled on key down.
+                  if (e.key === ' ') e.preventDefault();
+                }}
+                onContextMenu={e => {
+                  if (!branchPoint) return;
+                  e.preventDefault();
+                  setOpen(false);
+                  setMenuEvent(marker);
+                }}
+              >
+                <span
+                  class={`block rounded-full transition-[transform,opacity] duration-200 ease-out ${
+                    DOT_CLASS[marker.kind]
+                  } ${branchPoint ? 'h-[5px] w-[5px] outline outline-1 outline-offset-1 outline-brand/20 group-hover/strip:outline-brand/40' : 'h-1 w-1'} ${
+                    current()
+                      ? 'scale-[2] opacity-100 ring-1 ring-surface-page'
+                      : 'scale-100 opacity-45 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
+                  }`}
+                  data-testid={`activity-strip-tick-${marker.id}`}
+                  data-kind={marker.kind}
+                  data-current={current() ? 'true' : undefined}
+                />
+              </button>
+            );
+          }}
         </For>
 
-        <Show when={open()}>
+        <Show when={props.viewingMs !== undefined}>
           <div
-            class="absolute bottom-full z-40 mb-0.5 w-64 -translate-x-1/2 rounded-md border border-bdr bg-surface-card p-2 text-xs shadow-lg"
-            style={{ left: `clamp(8rem, ${popupLeftPct()}%, calc(100% - 8rem))` }}
+            class="pointer-events-none absolute top-1/2 z-20 flex h-4 -translate-x-1/2 -translate-y-1/2 flex-col items-center"
+            style={{ left: `${pct(props.viewingMs!)}%` }}
+            data-testid="activity-strip-viewing"
+          >
+            <span class="h-1.5 w-1.5 rounded-full bg-brand shadow-[0_0_6px_var(--brand-glow)]" />
+            <span class="w-px flex-1 bg-brand" />
+          </div>
+        </Show>
+
+        <Show when={props.live}>
+          <span
+            class="pointer-events-none absolute right-0 top-1/2 flex h-1.5 w-1.5 -translate-y-1/2 translate-x-1/2"
+            data-testid="activity-strip-live"
+            aria-hidden="true"
+          >
+            <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand/60" />
+            <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand" />
+          </span>
+        </Show>
+
+        <Show when={open() && !menuEvent()}>
+          <div
+            ref={popup}
+            class={`absolute z-40 w-64 -translate-x-1/2 ${below() ? 'top-full pt-1.5' : 'bottom-full pb-1.5'}`}
+            style={{ left: anchored(popupLeftPct(), 8) }}
             role="dialog"
             aria-label="Session activity details"
             data-testid="activity-strip-popup"
           >
-            <Present
-              when={event()}
-              fallback={
-                <div class="text-secondary" data-testid="activity-strip-state">
-                  {describeState(state())}
-                </div>
-              }
-            >
-              {current => (
-                <>
-                  <div class="font-medium text-primary" data-testid="activity-strip-event-label">
-                    {current().label}
-                  </div>
-                  <div class="text-muted" data-testid="activity-strip-event-time">
-                    {clockTime(current().tMs)} · {relativeTime(current().tMs, props.nowMs)}
-                  </div>
-                  <div class="mt-1 text-secondary" data-testid="activity-strip-state">
+            <div class="rounded-lg border border-bdr bg-surface-overlay/95 px-3 py-2 text-xs shadow-xl shadow-black/30 backdrop-blur-sm">
+              <Present
+                when={event()}
+                fallback={
+                  <div class="text-secondary" data-testid="activity-strip-state">
                     {describeState(state())}
                   </div>
-                  <ul class="mt-1.5 flex flex-col gap-1">
-                    <For each={links()}>
-                      {link => (
-                        <li>
-                          <button
-                            type="button"
-                            class="text-cyan-400 hover:underline focus-visible:underline"
-                            data-testid={`activity-strip-link-${link.kind}`}
-                            onClick={() => follow(link, current())}
-                          >
-                            {link.label}
-                          </button>
-                        </li>
-                      )}
-                    </For>
-                  </ul>
-                  <Show when={canCreateBranch(current())}>
-                    <div class="mt-1.5 border-t border-bdr pt-1.5">
-                      <button
-                        type="button"
-                        class="rounded bg-cyan-500/20 px-2 py-0.5 text-cyan-300 hover:bg-cyan-500/30"
-                        data-testid="activity-strip-create-branch"
-                        onClick={() => props.onCreateBranch?.(current())}
+                }
+              >
+                {current => (
+                  <>
+                    <div class="flex items-center gap-1.5">
+                      <span
+                        class={`h-1.5 w-1.5 flex-none rounded-full ${DOT_CLASS[current().kind]}`}
+                        aria-hidden="true"
+                      />
+                      <span
+                        class="min-w-0 truncate font-medium text-primary"
+                        data-testid="activity-strip-event-label"
                       >
-                        Create Branch
-                      </button>
-                      <p class="mt-1 text-muted">
-                        Starts a new session from this moment’s files and conversation.
-                      </p>
+                        {current().label}
+                      </span>
                     </div>
-                  </Show>
-                </>
-              )}
-            </Present>
+                    <div
+                      class="mt-0.5 tabular-nums text-muted"
+                      data-testid="activity-strip-event-time"
+                    >
+                      {clockTime(current().tMs)} · {relativeTime(current().tMs, props.nowMs)}
+                    </div>
+                    <div class="mt-1 text-secondary" data-testid="activity-strip-state">
+                      {describeState(state())}
+                    </div>
+                    <Show when={links().length > 0}>
+                      <ul class="mt-1.5 flex flex-col gap-1">
+                        <For each={links()}>
+                          {link => (
+                            <li>
+                              <button
+                                type="button"
+                                class="text-brand hover:underline focus-visible:underline focus-visible:outline-none"
+                                data-testid={`activity-strip-link-${link.kind}`}
+                                onClick={() => follow(link, current())}
+                              >
+                                {link.label}
+                              </button>
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </Show>
+                    <Show when={canCreateBranch(current())}>
+                      <div class="mt-1.5 border-t border-bdr pt-1.5">
+                        <div
+                          class="mb-1 text-[11px] text-brand/80"
+                          data-testid="activity-strip-branch-point"
+                        >
+                          Fork point · right-click the dot
+                        </div>
+                        <button
+                          type="button"
+                          class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-brand transition-colors hover:bg-brand/20"
+                          data-testid="activity-strip-create-branch"
+                          onClick={() => props.onCreateBranch?.(current())}
+                        >
+                          Fork here
+                        </button>
+                        <p class="mt-1 text-muted">
+                          Starts a new session from this moment’s files and conversation.
+                        </p>
+                      </div>
+                    </Show>
+                  </>
+                )}
+              </Present>
+            </div>
           </div>
         </Show>
+
+        <Present when={menuEvent()}>
+          {target => (
+            <div
+              ref={menu}
+              class={`absolute z-50 -translate-x-1/2 ${below() ? 'top-full mt-1.5' : 'bottom-full mb-1.5'}`}
+              style={{ left: anchored(pct(target().tMs), 4) }}
+              role="menu"
+              aria-label={`Moment ${target().label}`}
+              data-testid="activity-strip-context-menu"
+            >
+              <div class="rounded-lg border border-bdr bg-surface-overlay/95 p-1 shadow-xl shadow-black/30 backdrop-blur-sm">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="whitespace-nowrap rounded px-2.5 py-1 text-xs font-medium text-brand transition-colors hover:bg-brand/10 focus-visible:bg-brand/10 focus-visible:outline-none"
+                  data-testid="activity-strip-context-create-branch"
+                  ref={element => queueMicrotask(() => element.focus())}
+                  onClick={() => createBranch(target())}
+                >
+                  Fork here
+                </button>
+              </div>
+            </div>
+          )}
+        </Present>
       </div>
     </Show>
   );

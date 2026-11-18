@@ -389,6 +389,48 @@ pub(crate) fn browser_session_minter_for(
     })
 }
 
+/// `AH_MANAGER_WORKSPACE_ROOT`: the workspace root repository a Manager is
+/// seeded from (`specs/Manager-Agent.md` § The seed). Set, the server starts
+/// its Manager on the fresh-spawn mechanism with the default Manager context
+/// (`[manager_agent.context]`) and journal window, so Manager conversations
+/// get answers; unset, it starts none.
+pub const MANAGER_WORKSPACE_ROOT_ENV: &str = "AH_MANAGER_WORKSPACE_ROOT";
+
+/// The fresh-spawn Manager's settings from [`MANAGER_WORKSPACE_ROOT_ENV`], or
+/// `None` (logged) when it is unset or unusable. Its sessions' working
+/// directory and the proxy-fed feed state sit beside the daemon database,
+/// outside any git repository, as the fresh spawn requires.
+fn manager_spawn_from_env(
+    daemon_db_path: &std::path::Path,
+) -> Option<ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig> {
+    let root = std::env::var_os(MANAGER_WORKSPACE_ROOT_ENV).filter(|v| !v.is_empty())?;
+    let role_prompt = match ah_lib_loader::AhLib::embedded().agent_prompt("Manager-Agent") {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            warn!(%err, "no Manager role prompt; no Manager is started");
+            return None;
+        }
+    };
+    let workdir = daemon_db_path.with_file_name("manager-workdir");
+    let feed_state = daemon_db_path.with_file_name("manager-feed-state");
+    for dir in [&workdir, &feed_state] {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            warn!(path = %dir.display(), %err, "could not create a Manager directory; no Manager is started");
+            return None;
+        }
+    }
+    Some(ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig {
+        seed: std::sync::Arc::new(ah_manager_agent::spawn::ManagerContextSource {
+            root: std::path::PathBuf::from(root),
+            context: ah_config_types::manager::ManagerContextConfig::default(),
+            role_prompt,
+            window: ah_manager_agent::seed::JournalWindow::default(),
+        }),
+        workdir,
+        feed_state,
+    })
+}
+
 /// Removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -922,17 +964,35 @@ fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolat
 }
 
 /// Whether this daemon was given a state root of its own: a non-empty
-/// `AH_HOME` or `AH_SOCKET_DIR`. Such a daemon's sockets default into that
-/// root, so a live socket at the path it is about to bind is someone else's,
-/// and it refuses to take it over ([`remove_stale_socket_file`]). A dev-mode
-/// worktree is not one here: on Unix its task-manager socket is still the
-/// per-user path (`specs/Local-State-Channels.md` § State roots names an
-/// `ah-dev/<checkout>` one, not implemented yet), so refusing would keep every
-/// dev-shell daemon from starting beside the user's.
+/// `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree of a `dev` build.
+/// Such a daemon's sockets default into that root (a dev-mode worktree's
+/// task-manager socket into `ah-dev/<checkout>/`,
+/// `specs/Local-State-Channels.md` § State roots), so a live socket at the
+/// path it is about to bind is someone else's, and it refuses to take it over
+/// ([`remove_stale_socket_file`]).
 fn daemon_has_own_state_root() -> bool {
+    has_own_state_root(
+        |name| std::env::var_os(name),
+        ah_domain_types::workspace::get_worktree_suffix,
+    )
+}
+
+/// The decision behind [`daemon_has_own_state_root`], with the environment
+/// and the worktree suffix passed in so it can be tested.
+///
+/// Dev mode counts as it applies to paths (the worktree suffix), not as the
+/// raw `AH_DEV_MODE`: a `release` build ignores `AH_DEV_MODE` and uses the
+/// user's own paths, so a release daemon started from a dev shell is the
+/// user's daemon and still reclaims them. `worktree_suffix` is asked only when
+/// the environment does not already decide.
+fn has_own_state_root(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    worktree_suffix: impl FnOnce() -> Option<String>,
+) -> bool {
     ["AH_HOME", "AH_SOCKET_DIR"]
         .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+        || worktree_suffix().is_some()
 }
 
 /// Whether this daemon's environment gives it state of its own, apart from the
@@ -1019,25 +1079,35 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
-/// Install the session writer helper of this build's `ah` (`AH_BIN`, else
-/// this executable) for this process
-/// (`ah_agents::session_writer_helper::install_for_process`). A daemon whose
-/// executable cannot be located keeps the writers in-process and says so.
-fn install_session_writer_helper() {
+/// Make this process one that never parses a foreign database itself, and
+/// install the helpers that do it instead: the session writer helper
+/// (`ah_agents::session_writer_helper`) and the generic foreign-database
+/// helper (`ah_foreign_helper`), both this build's `ah` (`AH_BIN`, else
+/// this executable).
+///
+/// Isolation is declared first and unconditionally, so a daemon whose
+/// executable cannot be located fails every foreign-database operation
+/// instead of running it next to the history key (SDS3, "Foreign opens leave
+/// the daemon").
+fn install_foreign_database_helpers() {
+    ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
         None => std::env::current_exe(),
     };
     match program {
         Ok(program) => {
+            ah_foreign_helper::install_for_process(ah_foreign_helper::ForeignHelper::with_program(
+                program.clone(),
+            ));
             ah_agents::session_writer_helper::install_for_process(
                 ah_agents::session_writer_helper::SessionWriterHelper::with_program(program),
             );
         }
-        Err(error) => warn!(
+        Err(error) => tracing::error!(
             error = %error,
-            "could not locate this ah executable; the goose and opencode session writers run \
-             in the daemon process"
+            "could not locate this ah executable; operations on foreign databases (the goose \
+             and opencode session writers, cookie stores, Cursor's state) will fail"
         ),
     }
 }
@@ -1058,7 +1128,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // must never share a process with such a parse (the SDS2 isolation rule),
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
-    install_session_writer_helper();
+    install_foreign_database_helpers();
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);
@@ -1089,11 +1159,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
     // creates daemon-held surface ends) rather than done for every daemon: no
     // core dump when it crashes, no debugger or profiler attach without root,
-    // and the same-user `/proc` introspection of the daemon falls to its
-    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
-    // count, `ah_server::current_build::runs_this_package`,
-    // `daemon::upgrade::predecessor_path_env`,
-    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // and the same-user `/proc` introspection of the daemon is refused while
+    // it runs. The PID file publishes the executable identity, runtime root,
+    // activation store and `PATH` that
+    // `ah_server::current_build::runs_this_package`,
+    // `daemon::activate::daemon_runs_installed_version` and
+    // `daemon::upgrade::predecessor_path_env` read instead; `ah daemon
+    // footprint` measures a daemon it starts itself and reports an fd count
+    // it is refused as an error. `debugging_pipe` makes any
     // process that creates the ends non-dumpable regardless, so a daemon
     // started without the setting still never holds one dumpable.
     #[cfg(target_os = "linux")]
@@ -1794,17 +1867,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
+            // Opt-in: a Manager seeded from `AH_MANAGER_WORKSPACE_ROOT`
+            // answers Manager conversations (FM-AREQ47). Unset, no Manager
+            // session is made, as before.
+            manager_spawn: manager_spawn_from_env(&daemon_db_path),
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),
-                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
                 },
             ),
             manager_conversations: std::sync::Arc::new(
                 ah_rest_server::manager_conversations::ConversationStore::open(
-                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                    crate::areq_ledger_settings::configured_conversations(
                         manager_conversations_dir,
-                    )),
+                    ),
                 ),
             ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
@@ -1874,11 +1951,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
+        let mut per_host_database_path: Option<String> = None;
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The machine's own SQLite file keeps the per-host state: the
+            // notification inbox and the agent-notification queue
+            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
+            // mode"). The routing store is in PostgreSQL.
+            per_host_database_path = Some(lease_db_path.clone());
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -1892,11 +1975,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-            server_config.clone(),
-            cloud_vm_image_backend.clone(),
-        )
-        .await
+        let deps = match per_host_database_path {
+            Some(per_host_database_path) => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                    per_host_database_path,
+                )
+                .await
+            }
+            None => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                )
+                .await
+            }
+        }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -3527,6 +3622,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // § 4.2): the build's commit when it embeds one, and the log file.
         commit: crate::daemon::own_build_commit(),
         log_file: crate::daemon::own_log_file(),
+        // The executable and runtime root a client compares to tell whether
+        // this daemon runs its own package. It reads them from
+        // `/proc/<pid>/{exe,environ}`, which the kernel refuses for a
+        // non-dumpable daemon (APR-AREQ6), and reads these instead
+        // (`ah_server::current_build::runs_this_package`).
+        executable: ah_server::pidfile::ExecutableIdentity::of_current_process(),
+        runtime_root: ah_server::current_build::own_runtime_root(),
+        // The activation store and `PATH`, read from the same refused
+        // `/proc/<pid>/environ` by the activation keep rule
+        // (`daemon::activate`) and a hand-over successor
+        // (`daemon::upgrade::predecessor_path_env`).
+        activation_store: ah_server::current_build::own_activation_store(),
+        path_env: std::env::var("PATH").ok(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4454,6 +4562,39 @@ mod tests {
         assert!(!path.exists(), "the stray file is removed");
     }
 
+    /// A dev-mode worktree's daemon has its own task-manager socket, so it
+    /// refuses a live one at its path rather than unlink it, as an `AH_HOME`
+    /// daemon does. The user's own daemon (no root, no suffix: a `release`
+    /// build in a dev shell has none) still reclaims its default paths.
+    #[test]
+    fn a_dev_mode_worktree_daemon_has_its_own_state_root() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let suffix = || Some("agent-harbor-0123abcd".to_string());
+        let no_suffix = || None;
+
+        assert!(has_own_state_root(env(&[]), suffix), "a dev-mode worktree");
+        assert!(
+            !has_own_state_root(env(&[]), no_suffix),
+            "the user's own daemon"
+        );
+        assert!(has_own_state_root(env(&[("AH_HOME", "/tmp/h")]), no_suffix));
+        assert!(has_own_state_root(
+            env(&[("AH_SOCKET_DIR", "/tmp/s")]),
+            no_suffix
+        ));
+        assert!(
+            !has_own_state_root(env(&[("AH_HOME", ""), ("AH_SOCKET_DIR", "")]), no_suffix),
+            "an empty variable is no root"
+        );
+    }
+
     #[test]
     fn only_the_primary_daemon_holds_the_machine_reverse_stream() {
         let default = Path::new("/run/user/1000/agent-harbor/acp.sock");
@@ -4801,13 +4942,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

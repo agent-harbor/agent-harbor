@@ -21,9 +21,6 @@ export const HOME_IS_ROOT = false;
 /** Where the conversation page lives. */
 export const HOME_PATH = HOME_IS_ROOT ? '/' : '/home';
 
-/** The sidebar's full-screen mode: the existing dashboard (WHOME-AREQ3). */
-export const DASHBOARD_PATH = '/dashboard';
-
 /** A Manager conversation's page under the home layout (TDP-AREQ17). */
 export const conversationPath = (id: string) => `/c/${encodeURIComponent(id)}`;
 
@@ -34,6 +31,13 @@ export const conversationPath = (id: string) => `/c/${encodeURIComponent(id)}`;
  * fallback (Q16).
  */
 export const DEFAULT_SEND_TO = 'auto' as const;
+
+/**
+ * How many initiatives the tree shows before "Show all": a workspace can have
+ * hundreds (every milestones plan is one until plans name an `:initiative:`),
+ * and "Show all" lists them all (the widened sidebar shows them as cards).
+ */
+export const INITIATIVES_SHOWN = 12;
 
 /** Q18 (a): History is a collapsed group at the bottom of the tree. */
 export const HISTORY_IN_TREE = true;

@@ -1479,7 +1479,7 @@ mod tests {
     //! Unit tests of the Workspace Index generator over real temporary
     //! directory trees. No mocks: discovery, rendering and publication run
     //! against the real filesystem, and the standing state is validated by the
-    //! shipped `ah-lib/specs/manager-journal.schema.toml` through oq-core.
+    //! shipped `ah-lib/specs/manager-journal.schema.toml` through `oq_core`.
 
     use super::*;
     use ah_config_types::manager::ManagerContextConfig;

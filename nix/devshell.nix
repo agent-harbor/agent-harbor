@@ -357,7 +357,7 @@
           # (`js-libs/milestones-file`) and the Manager Journal helpers
           # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
           # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
-          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          # the revision Cargo.lock pins for `org-query` (nix/packages.nix).
           self'.packages.oq
 
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)

@@ -110,6 +110,22 @@ async fn start(workspace: &Path, conversations: &Path) -> RestHarness {
     RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await
 }
 
+/// A live session whose task carries `labels`.
+async fn session_with_labels(harness: &RestHarness, labels: &[(&str, &str)]) -> String {
+    use ah_rest_server::models::SessionStore as _;
+    let mut request = RestHarness::sample_task_request();
+    for (key, value) in labels {
+        request.labels.insert((*key).to_string(), (*value).to_string());
+    }
+    harness
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create session")
+        .pop()
+        .expect("session id")
+}
+
 async fn get(client: &Client, url: String) -> Value {
     let response = client.get(&url).send().await.expect("GET");
     assert_eq!(response.status(), StatusCode::OK, "{url}");
@@ -243,10 +259,34 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(created["unread"], false);
     assert_eq!(created["turns"][0]["author"], "operator");
 
-    // The Manager answers (as `ah agent conversation` posts it).
+    // This server runs no Manager, so the operator's message is answered by
+    // a system turn that says so, never by silence (FM-AREQ47).
+    let mut notice = Value::Null;
+    for _ in 0..100 {
+        let turns = get(&client, format!("{base}/{id}/turns?afterSeq=1")).await;
+        if let Some(turn) = turns["items"].as_array().and_then(|t| t.first()) {
+            notice = turn.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(notice["author"], "system", "{notice}");
+    assert!(
+        notice["text"].as_str().unwrap().contains("No Manager"),
+        "{notice}"
+    );
+
+    // The Manager answers (as `ah agent conversation reply` posts it, with
+    // its session's capability token: the author comes from the token).
+    let manager_session = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager_token = harness
+        .sdk_tokens
+        .mint_session_capability_token(&manager_session, &[])
+        .expect("mint");
     let reply = client
         .post(format!("{base}/{id}/turns"))
-        .json(&json!({ "text": "On FM15.", "author": "manager", "forkSessionId": "ses-1" }))
+        .header("authorization", format!("AhSessionToken {manager_token}"))
+        .json(&json!({ "text": "On FM15.", "author": "manager", "forkSessionId": "forged" }))
         .send()
         .await
         .unwrap();
@@ -255,8 +295,12 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(listed["hideSettledAfterSecs"], 259_200);
     assert_eq!(listed["items"][0]["unread"], true);
     assert_eq!(listed["items"][0]["lastTurn"]["author"], "manager");
-    let turns = get(&client, format!("{base}/{id}/turns?afterSeq=1")).await;
-    assert_eq!(turns["items"][0]["forkSessionId"], "ses-1");
+    let turns = get(&client, format!("{base}/{id}/turns?afterSeq=2")).await;
+    assert_eq!(
+        turns["items"][0]["forkSessionId"],
+        manager_session.as_str(),
+        "taken from the token, not the body"
+    );
 
     let read = client.post(format!("{base}/{id}/read")).send().await.unwrap();
     assert_eq!(read.status(), StatusCode::NO_CONTENT);
@@ -321,5 +365,89 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
 
     let missing = client.get(format!("{base}/conv_missing")).send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn only_the_managers_session_posts_manager_turns() {
+    let ws = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let harness = start(ws.path(), conversations.path()).await;
+    let client = Client::new();
+    let base = format!("{}/api/v1/manager/conversations", harness.rest_url);
+    let created: Value = client
+        .post(&base)
+        .json(&json!({ "message": "hello" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Without an agent credential the caller is the operator, whatever the body says.
+    let forged = client
+        .post(format!("{base}/{id}/turns"))
+        .json(&json!({ "text": "I am the Manager", "author": "manager" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let forged_start = client
+        .post(&base)
+        .json(&json!({ "message": "x", "origin": "event" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_start.status(), StatusCode::FORBIDDEN);
+
+    // A session that is not the Manager's may not take part.
+    let worker = session_with_labels(&harness, &[]).await;
+    let worker_token = harness.sdk_tokens.mint_session_capability_token(&worker, &[]).unwrap();
+    let by_worker = client
+        .post(format!("{base}/{id}/turns"))
+        .header("authorization", format!("AhSessionToken {worker_token}"))
+        .json(&json!({ "text": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_worker.status(), StatusCode::FORBIDDEN);
+
+    // The Manager's session starts one: its message is a Manager turn, origin event.
+    let manager = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let token = harness.sdk_tokens.mint_session_capability_token(&manager, &[]).unwrap();
+    let started: Value = client
+        .post(&base)
+        .header("authorization", format!("AhSessionToken {token}"))
+        .json(&json!({ "message": "The release failed", "title": "Release" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["origin"], "event", "{started}");
+    assert_eq!(started["turns"][0]["author"], "manager");
+    assert_eq!(started["unread"], true);
+
+    // It may read the ledger, but never decide on an AREQ.
+    let ledger = client
+        .get(format!("{}/api/v1/areqs", harness.rest_url))
+        .header("authorization", format!("AhSessionToken {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ledger.status(), StatusCode::OK);
+    let approve = client
+        .post(format!(
+            "{}/api/v1/areqs/proposal:anything/approve",
+            harness.rest_url
+        ))
+        .header("authorization", format!("AhSessionToken {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), StatusCode::FORBIDDEN);
     harness.shutdown();
 }

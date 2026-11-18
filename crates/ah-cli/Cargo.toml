@@ -490,6 +490,7 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 # SDS2: the cookie importer opens browser stores with the untrusted-database
 # hardening and hands `rookie` only a validated private copy.
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
@@ -520,6 +521,7 @@ ah-logging = { workspace = true }
 ah-manager-agent = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
+ah-named-starting-points = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
 # executor launch. Depended on here because `ah agent start` is the production
 # path that unlocks the device vault in order to hand credential material to a
@@ -659,7 +661,7 @@ nucleo-matcher = "0.3"
 once_cell = "1.19"
 # `ah lint` evaluates the declarative milestone-file and Manager Journal
 # schemas (ah-lib/specs/*.schema.toml) with the oq engine.
-oq-core = { workspace = true }
+org-query = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`
@@ -841,6 +843,10 @@ ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by
 # `ah-git-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
+# `tests/common/private_daemon.rs` and the other test harnesses keep the
+# host's managed configuration file away from the `ah` they run
+# (`ah_test_private_daemon::no_managed_config`).
+ah-test-private-daemon = { workspace = true }
 # Agent Notification Channel M10: the live `ah agent record` tests tear down
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.

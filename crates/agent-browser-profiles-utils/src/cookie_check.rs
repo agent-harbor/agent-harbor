@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use tracing::debug;
 
 /// Result of verifying cookies for a single service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CookieVerification {
     /// Session cookies were found for this service.
     Verified,
@@ -217,7 +217,43 @@ fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieV
 ///
 /// Returns a vec of `(service_name, verification_result)` for each service
 /// that was checked.
+///
+/// The profile's cookie store is a foreign file, so in a process that must not
+/// parse one (the daemon, SDS3) the check runs in the foreign-database helper
+/// ([`VERIFY_PROFILE_COOKIES_OPERATION`]). If the helper cannot run it, every
+/// requested service reports [`CookieVerification::CookieDbError`], as an
+/// unreadable store does.
 pub fn verify_profile_cookies(
+    profile_path: &Path,
+    services: &[&str],
+) -> Vec<(String, CookieVerification)> {
+    let owned: Vec<String> = services.iter().map(|s| (*s).to_owned()).collect();
+    match ah_foreign_helper::run_or_inline(
+        VERIFY_PROFILE_COOKIES_OPERATION,
+        (profile_path.to_path_buf(), owned.clone()),
+        |(profile_path, services): (std::path::PathBuf, Vec<String>)| {
+            let services: Vec<&str> = services.iter().map(String::as_str).collect();
+            Ok::<_, String>(verify_profile_cookies_in_process(&profile_path, &services))
+        },
+    ) {
+        Ok(results) => results,
+        Err(error) => owned
+            .into_iter()
+            .map(|service| {
+                (
+                    service,
+                    CookieVerification::CookieDbError(error.to_string()),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The `ah foreign-helper` operation of [`verify_profile_cookies`].
+pub const VERIFY_PROFILE_COOKIES_OPERATION: &str = "verify-profile-cookies";
+
+/// [`verify_profile_cookies`] in this process: what the helper runs.
+pub fn verify_profile_cookies_in_process(
     profile_path: &Path,
     services: &[&str],
 ) -> Vec<(String, CookieVerification)> {

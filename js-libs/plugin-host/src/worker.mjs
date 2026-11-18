@@ -42,11 +42,20 @@ const pendingSubscribes = new Map();
 const consumerSinks = new Map();
 /** Live provider unsubscribes, keyed by host-minted subId (F3). */
 const providerUnsubs = new Map();
+/** The plugin's `onOptionsChanged` handlers, in registration order (protocol 1.2). */
+const optionsHandlers = [];
 let seq = 0;
+
+/** An empty, frozen options object: what a worker sees when the host passes none. */
+const NO_OPTIONS = Object.freeze({});
 
 async function run() {
   const { pluginDir, main, pluginId, clock, secrets, tenant, scope } = workerData;
   const ownSecrets = secrets ?? {};
+  // Protocol 1.2: the host resolved this worker's options (configured value or
+  // default per declared key) and froze them; the activation context exposes
+  // them as `ctx.options`, replaced on every `optionsChanged`.
+  let currentOptions = freezeOptions(workerData.options);
 
   const modUrl = pathToFileURL(join(pluginDir, main)).href;
   const mod = await import(modUrl);
@@ -67,6 +76,12 @@ async function run() {
     // pre-X9b behavior) simply runs per tenant.
     tenant,
     scope: scope ?? 'tenant',
+    get options() {
+      return currentOptions;
+    },
+    onOptionsChanged(handler) {
+      if (typeof handler === 'function') optionsHandlers.push(handler);
+    },
     registerPanel(panel) {
       parentPort.postMessage({ type: 'registerPanel', pluginId, panel });
       return `${pluginId}:${panel.id}`;
@@ -157,6 +172,18 @@ async function run() {
   parentPort.on('message', msg => {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
+      case 'optionsChanged': {
+        // Replace `ctx.options` first, so a handler (or any later read) sees the
+        // new values, then tell the plugin. The worker keeps running.
+        currentOptions = freezeOptions(msg.options);
+        const snapshot = currentOptions;
+        for (const handler of optionsHandlers) {
+          Promise.resolve()
+            .then(() => handler(snapshot))
+            .catch(reportError);
+        }
+        break;
+      }
       case 'event':
         if (typeof eventHandler === 'function') {
           Promise.resolve()
@@ -273,6 +300,23 @@ async function run() {
 
   await activate(ctx);
   parentPort.postMessage({ type: 'ready' });
+}
+
+/**
+ * Freeze an options object the host passed (deeply: a `json` value is an object
+ * too), or return the empty one. Structured cloning across the thread boundary
+ * drops the host's freeze, so the worker applies its own.
+ */
+function freezeOptions(options) {
+  if (!options || typeof options !== 'object') return NO_OPTIONS;
+  const freeze = value => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      for (const v of Object.values(value)) freeze(v);
+      Object.freeze(value);
+    }
+    return value;
+  };
+  return freeze(options);
 }
 
 function reportError(err) {

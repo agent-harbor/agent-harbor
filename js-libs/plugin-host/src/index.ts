@@ -11,6 +11,7 @@
 export * from './protocol.js';
 export * from './plugin-api.js';
 export * from './panel-span.js';
+export * from './plugin-options.js';
 export * from './host.js';
 export * from './morph.js';
 export * from './client-runtime.js';

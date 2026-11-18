@@ -20,21 +20,30 @@
  * to each subscriber, as the SSE manager would deliver them.
  */
 
+import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import {
+  createBranchSessionFixture,
+  createMockChangesApi,
+  type MockChangesFixture,
+} from '../../components/changes-sidebar/changes-mock';
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  MilestoneProgressResponse,
   Session,
   SessionEvent,
+  SessionFileDocument,
+  SessionFileMetadata,
+  SessionTimelineResponse,
   SessionUsageSummary,
+  ShareGrant,
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
 import { ApiClientError } from '@agent-harbor/rest-client';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { createSessionListStore } from '../../state/session-list-store';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
-import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
@@ -48,7 +57,6 @@ import {
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
-  mockTaskList,
 } from '../fixtures/task-details';
 
 /** Everything a story varies: the task, its sessions, its events and its neighbours. */
@@ -63,8 +71,6 @@ export interface TaskDetailsFixture {
   events: SessionEvent[];
   /** The unified diff of each modified file, by path. */
   fileDiffs: Record<string, string>;
-  /** The left sidebar's other sessions. */
-  sidebar: ChatHistorySessionItemDto[];
   /** Which centre view opens. */
   centerView: CenterView;
   /** Capabilities of the deployment. */
@@ -78,9 +84,241 @@ export interface TaskDetailsFixture {
   contextBreakdown?: ContextBreakdown;
   /** The stored `show_real_cost` preference; unset reads as on. */
   showRealCost?: boolean;
+  /** The recorded timeline (the activity strip under the top bar); none draws no strip. */
+  timeline?: SessionTimelineResponse;
+  /** The task's milestone plan (the breadcrumb's "2/5" progress); none hides it. */
+  milestones?: MilestoneProgressResponse;
+  /** The terminal's text as the recording replays it (the Terminal view's .txt download). */
+  terminalLines?: string[];
+  /**
+   * Each file's full text at the session's head (the Files view's Load Full
+   * File); a file without one is rebuilt from its diff's context and added lines.
+   */
+  fileContents?: Record<string, string>;
+  /** Files that are binary at the head: their type and bytes (the binary preview). */
+  binaryFiles?: Record<string, { contentType: string; bytes: Uint8Array }>;
+  /** The right sidebar's data (the changes sidebar); none: the OAuth2 branch's. */
+  changes?: MockChangesFixture;
 }
 
-const LOCAL_CAPABILITIES: PlatformCapabilities = {
+/** The head snapshot every file read of the fixture names. */
+export const FIXTURE_HEAD_SNAPSHOT = {
+  kind: 'snapshot',
+  id: 'snap-head',
+  contentId: 'content-head',
+} as const;
+
+const FIXTURE_BASE_SNAPSHOT = {
+  kind: 'snapshot',
+  id: 'snap-base',
+  contentId: 'content-base',
+} as const;
+
+/** A file's text at the head, rebuilt from a unified diff: its context and added lines. */
+export function textFromDiff(diff: string): string {
+  return diff
+    .split('\n')
+    .filter(line => !line.startsWith('@@') && !line.startsWith('-') && !line.startsWith('+++'))
+    .filter(line => !line.startsWith('diff --git') && !line.startsWith('index '))
+    .map(line => (line.startsWith('+') || line.startsWith(' ') ? line.slice(1) : line))
+    .join('\n');
+}
+
+/** A 1x1 PNG, the fixture's binary file. */
+export const FIXTURE_PNG = Uint8Array.from(
+  atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  ),
+  c => c.charCodeAt(0),
+);
+
+/** The text type of a path, by its extension. */
+function textContentType(path: string): string {
+  if (/\.(ts|tsx)$/.test(path)) return 'text/typescript';
+  if (/\.(js|mjs)$/.test(path)) return 'text/javascript';
+  if (/\.md$/.test(path)) return 'text/markdown';
+  return 'text/plain';
+}
+
+/** What the fixture says about one file at the head, as `GET /sessions/{id}/files/{path}`. */
+function fileMetadata(fixture: TaskDetailsFixture, path: string): SessionFileMetadata {
+  const binary = fixture.binaryFiles?.[path];
+  const text = fixture.fileContents?.[path] ?? textFromDiff(fixture.fileDiffs[path] ?? '');
+  const diff = fixture.fileDiffs[path] ?? '';
+  const lines = diff.split('\n');
+  return {
+    path,
+    status: /^@@ -0,0 /.test(diff) || binary ? 'added' : 'modified',
+    linesAdded: lines.filter(line => line.startsWith('+') && !line.startsWith('+++')).length,
+    linesRemoved: lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length,
+    binary: binary !== undefined,
+    sizeBytes: binary ? binary.bytes.byteLength : new TextEncoder().encode(text).byteLength,
+    contentType: binary ? binary.contentType : textContentType(path),
+    sessionId: fixture.session.id,
+    baseSnapshot: { ...FIXTURE_BASE_SNAPSHOT },
+    snapshot: { ...FIXTURE_HEAD_SNAPSHOT },
+  };
+}
+
+/** One file's bytes at the head, honouring a `bytes=a-b` range, as `readSessionFile` returns them. */
+function fileDocument(
+  fixture: TaskDetailsFixture,
+  path: string,
+  range: string | undefined,
+): SessionFileDocument {
+  const metadata = fileMetadata(fixture, path);
+  const bytes =
+    fixture.binaryFiles?.[path]?.bytes ??
+    new TextEncoder().encode(
+      fixture.fileContents?.[path] ?? textFromDiff(fixture.fileDiffs[path] ?? ''),
+    );
+  const match = range ? /^bytes=(\d+)-(\d*)$/.exec(range) : null;
+  const start = match ? Number(match[1]) : 0;
+  const end =
+    match && match[2] ? Math.min(Number(match[2]), bytes.byteLength - 1) : bytes.byteLength - 1;
+  const slice = bytes.slice(start, end + 1);
+  const partial = start > 0 || end < bytes.byteLength - 1;
+  const contentType = metadata.contentType ?? 'application/octet-stream';
+  return {
+    blob: new Blob([slice], { type: contentType }),
+    status: partial ? 206 : 200,
+    contentType,
+    contentLength: slice.byteLength,
+    ...(partial ? { contentRange: `bytes ${start}-${end}/${bytes.byteLength}` } : {}),
+    acceptRanges: 'bytes',
+    sessionId: fixture.session.id,
+    snapshotId: FIXTURE_HEAD_SNAPSHOT.id,
+    path,
+    headers: new Headers({ 'content-type': contentType }),
+  };
+}
+
+const MIN_MS = 60_000;
+
+/**
+ * A recorded timeline over the last 95 minutes: a start, a commit, a question
+ * the operator answered after a wait, a snapshot moment (a branch point), a
+ * compaction, a sub-agent and a turn end. Relative to now so the running
+ * session's strip reaches the present.
+ */
+export function recentTimeline(
+  sessionId: string,
+  nowMs: number = Date.now(),
+): SessionTimelineResponse {
+  const at = (minutesAgo: number) => nowMs - minutesAgo * MIN_MS;
+  const moment = (
+    id: string,
+    minutesAgo: number,
+    label: string,
+    extra: Partial<SessionTimelineResponse['moments'][number]> = {},
+  ): SessionTimelineResponse['moments'][number] => ({
+    id,
+    ts: at(minutesAgo),
+    label,
+    kind: 'event',
+    type: 'event',
+    ...extra,
+  });
+  return {
+    sessionId,
+    durationSec: 95 * 60,
+    currentTime: 95 * 60,
+    moments: [
+      moment('m-start', 95, 'Session started', { fsSnapshotId: 'snap-start' }),
+      moment('m-commit-1', 78, 'Orchestration commit', {
+        description: 'Commit 3f9a2c1: OAuth2 client scaffolding',
+      }),
+      moment('m-question', 64, 'Orchestration agent_question', {
+        description: 'Which token store should refresh tokens use?',
+      }),
+      moment('m-resumed', 52, 'Orchestration session_resumed'),
+      moment('m-before-refresh', 41, 'Before the refresh-token rewrite', {
+        fsSnapshotId: 'snap-41',
+      }),
+      moment('m-compaction', 30, 'Orchestration compaction'),
+      moment('m-sub-agent', 22, 'Orchestration sub_agent_started', {
+        description: 'security reviewer',
+      }),
+      moment('m-commit-2', 12, 'Orchestration commit', {
+        description: 'Commit 9b07d4e: refresh tokens with rotation',
+      }),
+      moment('m-tests', 5, 'Tests pass', { fsSnapshotId: 'snap-5' }),
+    ],
+    fsSnapshots: [],
+  };
+}
+
+/** The OAuth2 task's plan: two of five milestones done, the third under way. */
+export const oauth2Milestones: MilestoneProgressResponse = {
+  taskId: 'task-oauth2',
+  pendingFeedback: [],
+  files: [
+    {
+      path: 'specs/OAuth2.milestones.org',
+      title: 'OAuth2 authentication',
+      status: 'in_progress',
+      currentMilestone: 'M2',
+      milestones: [
+        {
+          id: 'M0',
+          title: 'Environment setup',
+          status: 'completed',
+          deliverables: { done: 3, total: 3 },
+          verifications: { passing: 2, failing: 0, pending: 0 },
+        },
+        {
+          id: 'M1',
+          title: 'OAuth2 client and token exchange',
+          status: 'completed',
+          deliverables: { done: 4, total: 4 },
+          verifications: { passing: 5, failing: 0, pending: 0 },
+        },
+        {
+          id: 'M2',
+          title: 'Refresh tokens with rotation',
+          status: 'in_progress',
+          deliverables: { done: 2, total: 5 },
+          verifications: { passing: 3, failing: 1, pending: 2 },
+        },
+        {
+          id: 'M3',
+          title: 'Session revocation',
+          status: 'planned',
+          deliverables: { done: 0, total: 3 },
+          verifications: { passing: 0, failing: 0, pending: 3 },
+        },
+        {
+          id: 'M4',
+          title: 'Security review',
+          status: 'planned',
+          deliverables: { done: 0, total: 2 },
+          verifications: { passing: 0, failing: 0, pending: 1 },
+        },
+      ],
+      summary: {
+        totalMilestones: 5,
+        completedMilestones: 2,
+        progressPercent: 40,
+        currentMilestoneTitle: 'Refresh tokens with rotation',
+      },
+    },
+  ],
+};
+
+const terminalTranscript = [
+  '$ claude --continue',
+  '╭─ Claude Code ─────────────────────────────────╮',
+  '│ Implement OAuth2 authentication               │',
+  '╰───────────────────────────────────────────────╯',
+  '> Running the auth tests',
+  '$ npx vitest run tests/auth.test.ts',
+  ' ✓ tests/auth.test.ts (12 tests) 412ms',
+  '',
+  ' Test Files  1 passed (1)',
+  '      Tests  12 passed (12)',
+];
+
+export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   mode: 'local',
   auth: false,
   billing: false,
@@ -89,19 +327,25 @@ const LOCAL_CAPABILITIES: PlatformCapabilities = {
   pdfExport: false,
 };
 
-/** A sidebar item for a coding session, as the history API lists it. */
-function sidebarItem(id: string, title: string, createdAt: string): ChatHistorySessionItemDto {
-  return {
-    id,
-    sessionKind: 'coding',
-    provider: 'agent-harbor',
-    externalId: id,
-    title,
-    createdAt,
-    updatedAt: createdAt,
-    turnCount: 0,
-    encryptedAtRest: false,
-  };
+/** The default fixture's binary file: the flow diagram the agent added. */
+export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
+const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
+
+/** The events with the binary file's edit after the last file edit. */
+function withBinaryFileEdit(events: SessionEvent[], sessionId: string): SessionEvent[] {
+  let last = -1;
+  events.forEach((event, index) => {
+    if (event.type === 'file_edit') last = index;
+  });
+  const edit = {
+    type: 'file_edit',
+    sessionId,
+    file_path: BINARY_FIXTURE_PATH,
+    lines_added: 0,
+    lines_removed: 0,
+    ts: '2026-01-26T10:24:03Z',
+  } as SessionEvent;
+  return [...events.slice(0, last + 1), edit, ...events.slice(last + 1)];
 }
 
 /** The default fixture: the OAuth2 task of the Storybook design, running. */
@@ -111,7 +355,11 @@ export function defaultTaskDetailsFixture(
   const sessionId = mockSession.id;
   return {
     taskId: 'task-oauth2',
-    session: mockSession,
+    // The checkout's path: the search (Ctrl+K) and Open in IDE need it.
+    session: {
+      ...mockSession,
+      workspace: { snapshotProvider: 'agentharborfs', mountPath: '/workspaces/core' },
+    } as Session,
     sessions: {
       task_id: 'task-oauth2',
       total: 1,
@@ -125,15 +373,14 @@ export function defaultTaskDetailsFixture(
         },
       ],
     } as TaskSessionsResponse,
-    events: mockEvents,
-    fileDiffs: mockFileDiffs,
-    sidebar: mockTaskList
-      .filter(entry => entry.sessionId !== sessionId)
-      .map(entry =>
-        sidebarItem(entry.sessionId ?? entry.prompt, entry.prompt, '2026-01-26T09:00:00Z'),
-      ),
+    events: withBinaryFileEdit(mockEvents, sessionId),
+    fileDiffs: { ...mockFileDiffs, [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF },
+    binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
+    timeline: recentTimeline(sessionId),
+    milestones: oauth2Milestones,
+    terminalLines: terminalTranscript,
     ...overrides,
   };
 }
@@ -150,12 +397,40 @@ function notProvided(name: string): () => Promise<never> {
  * The fake REST client. Every method the page or its hooks call is answered
  * from the fixture; any other method rejects (see the module comment).
  */
-function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
+function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDetailsApi {
   const sessionId = fixture.session.id;
+  // What the page's own actions change: the session's status, the sessions a
+  // branch adds, the shares minted, the feedback answered, the reclaimed snapshots.
+  // The fixture's records are read on every call (a test may change them);
+  // what the page's own actions did is laid over them.
+  let stopped = false;
+  const added: TaskSessionsResponse['sessions'] = [];
+  const currentSession = (): Session =>
+    stopped ? ({ ...fixture.session, status: 'cancelled' } as Session) : fixture.session;
+  const currentSessions = (): TaskSessionsResponse =>
+    added.length === 0
+      ? fixture.sessions
+      : ({
+          ...fixture.sessions,
+          total: fixture.sessions.total + added.length,
+          sessions: [...fixture.sessions.sessions, ...added],
+        } as TaskSessionsResponse);
+  let branchCount = 0;
+  let shareCount = 0;
+  const shares: ShareGrant[] = [];
+  const now = () => new Date().toISOString();
+  const momentSnapshot = (momentId: string | undefined) =>
+    fixture.timeline?.moments.find(moment => moment.id === momentId)?.snapshotId ??
+    `snap-${momentId ?? 'head'}`;
+  const snapshotRef = (id: string) => ({
+    kind: 'snapshot' as const,
+    id,
+    contentId: `content-${id}`,
+  });
   const answers: Record<string, (...args: never[]) => unknown> = {
-    getTaskSessions: async () => fixture.sessions,
-    getSession: async () => fixture.session,
-    listSessions: async () => ({ items: [fixture.session], total: 1 }),
+    getTaskSessions: async () => currentSessions(),
+    getSession: async () => currentSession(),
+    listSessions: async () => ({ items: [currentSession()], total: 1 }),
     // The traffic button's check: no report, so the button stays the link to the traffic page.
     getLlmTrafficAvailability: async () => ({
       state: 'unknown',
@@ -164,20 +439,76 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
       sources: [],
     }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
-    getSessionTimeline: async () => ({ sessionId, moments: [], durationSec: 0 }),
+    getSessionTimeline: async () =>
+      fixture.timeline ?? {
+        sessionId,
+        moments: [],
+        durationSec: 0,
+        currentTime: 0,
+        fsSnapshots: [],
+      },
+    // The Terminal view's .txt download replays the recording to now.
+    getTerminalAt: async () => ({
+      anchorByte: 0,
+      cols: 80,
+      rows: 24,
+      grid: fixture.terminalLines ?? [],
+    }),
     listSessionFsSnapshots: async () => ({
       snapshots: [],
       footprint: { snapshotCount: 0, totalNominalBytes: 0 },
     }),
-    getTaskMilestones: async () => ({ files: [] }),
+    getTaskMilestones: async () => fixture.milestones ?? { files: [] },
     listFeedback: async () => ({ items: [] }),
     listSessionFiles: async () => ({ items: [] }),
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
     }),
+    // The Files view's Load Full File: the head's metadata, then its first bytes.
+    getSessionFileMetadata: async (_id: string, path: string) => fileMetadata(fixture, path),
+    readSessionFile: async (_id: string, path: string, options?: { range?: string }) =>
+      fileDocument(fixture, path, options?.range),
     diffAgentHarborFsBranch: async () =>
       ({ diff: '', files: [], stat: '' }) as unknown as AgentHarborFsBranchDiffResponse,
-    getSemanticSearchStatus: async () => ({ exists: false }),
+    // The search (Ctrl+K): an index over the fixture's files, matched by their words.
+    getSemanticSearchStatus: async () => ({
+      exists: true,
+      documentCount: Object.keys(fixture.fileDiffs).length,
+      dbPath: '/workspaces/core/.ah/semantic.db',
+    }),
+    semanticSearch: async (request: { query: string; limit?: number }) => {
+      const words = request.query.toLowerCase().split(/\s+/).filter(Boolean);
+      const results = Object.keys(fixture.fileDiffs)
+        .filter(path => !fixture.binaryFiles?.[path])
+        .map(path => {
+          const text = fixture.fileContents?.[path] ?? textFromDiff(fixture.fileDiffs[path] ?? '');
+          const haystack = `${path}\n${text}`.toLowerCase();
+          const hits = words.filter(word => haystack.includes(word)).length;
+          const line =
+            text.split('\n').find(l => words.some(word => l.toLowerCase().includes(word))) ?? '';
+          return {
+            document: {
+              id: path,
+              sourcePath: path,
+              docType: path.includes('test') ? 'test' : 'code',
+              title: path.split('/').pop() ?? path,
+              lastModified: fixture.session.updatedAt,
+              tags: [],
+            },
+            score: words.length > 0 ? hits / words.length : 0,
+            snippet: line.trim(),
+            matchType: 'keyword',
+          };
+        })
+        .filter(result => result.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, request.limit ?? 10);
+      return {
+        results,
+        query: request.query,
+        documentCount: Object.keys(fixture.fileDiffs).length,
+      };
+    },
     getStartingPointBranchMaintenanceStatus: async () => mockBranchMaintenanceStatus,
     getStartingPointImageGcStatus: async () => mockStartingPointImageGcStatus,
     getUserPreferences: async () => ({}),
@@ -191,9 +522,178 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
     // URLs are built, not fetched.
     getSessionTerminalWsUrl: (id: string) => `ws://mock.invalid/api/v1/sessions/${id}/terminal`,
     getSessionEventsUrl: (id: string) => `/api/v1/sessions/${id}/events`,
-    // Actions a story may trigger; they succeed and change nothing.
-    promptSession: async () => ({ accepted: true }),
-    stopSession: async () => ({}),
+    // An instruction appears in the timeline, and the agent acknowledges it.
+    promptSession: async (id: string, text: string) => {
+      bus.emit({
+        type: 'user_input',
+        sessionId: id,
+        content: text,
+        input_type: 'text',
+        user_name: 'You',
+        ts: now(),
+      } as SessionEvent);
+      setTimeout(
+        () =>
+          bus.emit({
+            type: 'thinking',
+            sessionId: id,
+            thought: `Picking up the new instruction: ${text.slice(0, 120)}`,
+            ts: now(),
+          } as SessionEvent),
+        600,
+      );
+      return { sessionId: id, accepted: true };
+    },
+    // Stop: the session stops, then ends, as the server reports it.
+    stopSession: async (id: string) => {
+      bus.emit({ type: 'status', sessionId: id, status: 'stopping', ts: now() } as SessionEvent);
+      setTimeout(() => {
+        stopped = true;
+        bus.emit({ type: 'status', sessionId: id, status: 'cancelled', ts: now() } as SessionEvent);
+      }, 800);
+      return { status: 'stopping' };
+    },
+    // A timeline moment: seeking mounts its snapshot read-only.
+    seekSession: async (id: string, request: { momentId?: string }) => {
+      const snapshotId = momentSnapshot(request.momentId);
+      return {
+        seekTime: 0,
+        fsSnapshotId: snapshotId,
+        snapshotId,
+        mountPath: `/mnt/ah/${id}/${snapshotId}`,
+        playerPaused: true,
+        workspaceView: 'readonly',
+        snapshot: snapshotRef(snapshotId),
+      };
+    },
+    // Fork here: a new session from the moment, added to the task's sessions.
+    branchSessionFromMoment: async (id: string, request: { momentId?: string; name?: string }) => {
+      branchCount += 1;
+      const snapshotId = momentSnapshot(request.momentId);
+      const branchSessionId = `${id}-branch-${branchCount}`;
+      added.push({
+        id: branchSessionId,
+        role: 'implementation',
+        status: 'running',
+        started_at: now(),
+        prompt: request.name ?? `Branch ${branchCount}`,
+      } as TaskSessionsResponse['sessions'][number]);
+      return {
+        id: branchSessionId,
+        name: request.name,
+        parentSessionId: id,
+        parentSessionIds: [id],
+        ...(request.momentId ? { momentId: request.momentId } : {}),
+        snapshotId,
+        branchId: `branch-${branchCount}`,
+        baseSnapshot: snapshotRef(snapshotId),
+        headSnapshot: snapshotRef(snapshotId),
+        workspaceMount: `/mnt/ah/${branchSessionId}`,
+        status: 'running',
+      };
+    },
+    // The downloads: the conversation as the format asked, built from the fixture.
+    exportConversationDocument: async (id: string, format: string) => {
+      const lines = [...fixture.events]
+        .filter(event => event.type === 'user_input' || event.type === 'thinking')
+        .map(event =>
+          event.type === 'user_input'
+            ? `**${(event as { user_name?: string }).user_name ?? 'Operator'}:** ${(event as { content: string }).content}`
+            : `_${(event as { thought: string }).thought}_`,
+        );
+      const markdown = `# ${currentSession().prompt ?? id}\n\n${lines.join('\n\n')}\n`;
+      const html = `<!doctype html><title>${id}</title><pre>${markdown.replace(/</g, '&lt;')}</pre>`;
+      const contentType =
+        format === 'html' ? 'text/html' : format === 'pdf' ? 'application/pdf' : 'text/markdown';
+      return {
+        blob: new Blob([format === 'html' ? html : markdown], { type: contentType }),
+        contentType,
+        filename: `${id}.${format === 'markdown' ? 'md' : format}`,
+        sessionId: id,
+        format,
+      };
+    },
+    // An agent question answered: the answer appears in the timeline.
+    answerQuestion: async (id: string, _request: string, answer: unknown) => {
+      bus.emit({
+        type: 'user_input',
+        sessionId: id,
+        content: typeof answer === 'string' ? answer : JSON.stringify(answer),
+        input_type: 'text',
+        user_name: 'You',
+        ts: now(),
+      } as SessionEvent);
+    },
+    respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => ({
+      id: feedbackId,
+      taskId,
+      status: 'answered',
+      response: body.response,
+    }),
+    reclaimSessionFsSnapshots: async (_id: string, request: { snapshotIds: string[] }) => ({
+      deleted: request.snapshotIds,
+      rejected: [],
+      footprint: { snapshotCount: 0, totalNominalBytes: 0 },
+    }),
+    // Share: minted links are listed until revoked; the roster is the owner.
+    listShares: async () => ({ shares: shares.filter(share => share.revokedAt === undefined) }),
+    mintShare: async (id: string, request: Pick<ShareGrant, 'mode' | 'scope' | 'expiresAt'>) => {
+      shareCount += 1;
+      const grant: ShareGrant = {
+        id: `grant-${shareCount}`,
+        sessionId: id,
+        tenantId: 'tenant-story',
+        createdBy: 'you',
+        mode: request.mode,
+        scope: request.scope,
+        ...(request.expiresAt !== undefined ? { expiresAt: request.expiresAt } : {}),
+        createdAt: Math.floor(Date.now() / 1000),
+      };
+      shares.push(grant);
+      return {
+        grant,
+        token: `tok-${shareCount}`,
+        permalink: `https://harbor.example/s/${id}?grant=${grant.id}`,
+        preview: {
+          scope: request.scope,
+          redactionForced: false,
+          summary: 'Viewers see the conversation and the files; secrets stay redacted.',
+          redactedCategories: ['secrets'],
+        },
+      };
+    },
+    revokeShare: async (_id: string, grantId: string) => {
+      const grant = shares.find(share => share.id === grantId);
+      if (grant) grant.revokedAt = Math.floor(Date.now() / 1000);
+    },
+    listParticipants: async (id: string) => ({
+      session_id: id,
+      participants: [
+        {
+          participant_id: 'owner',
+          kind: 'owner',
+          display_name: 'You',
+          trust: 'trusted',
+          state: 'active',
+        },
+      ],
+    }),
+    removeParticipant: async () => undefined,
+    downgradeParticipant: async (_id: string, participantId: string) => ({
+      participant_id: participantId,
+      display_name: participantId,
+      kind: 'collaborator',
+      trust: 'untrusted',
+      state: 'active',
+    }),
+    createAgentHarborFsShare: async (request: { branchId?: string; snapshotId?: string }) => ({
+      tokenId: `fs-token-${shareCount + 1}`,
+      token: 'fs-token',
+      identifier: request.branchId ?? 'branch',
+      scope: 'branch',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      url: `agent-harbor://fs/${request.branchId ?? 'branch'}/${request.snapshotId ?? 'head'}`,
+    }),
   };
   return new Proxy({} as TaskDetailsApi, {
     get(_target, property) {
@@ -206,19 +706,41 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
 }
 
 /** The fake event subscription: replays the fixture's events once, asynchronously. */
-function createMockEvents(fixture: TaskDetailsFixture): SessionEvents {
-  return (_sessionId, callback) => {
+/**
+ * The session's live event stream: the fixture's events replayed to each
+ * subscriber, then whatever the page's own actions cause (an instruction sent,
+ * a stop), delivered to every subscriber and replayed to later ones, as the
+ * server's stream would.
+ */
+interface MockEventBus {
+  subscribe: SessionEvents;
+  emit: (event: SessionEvent) => void;
+}
+
+function createMockEventBus(fixture: TaskDetailsFixture): MockEventBus {
+  const emitted: SessionEvent[] = [];
+  const listeners = new Set<(event: SessionEvent) => void>();
+  const subscribe: SessionEvents = (_sessionId, callback) => {
     let active = true;
+    const deliver = (event: SessionEvent) => {
+      if (active) callback(event);
+    };
     const timer = setTimeout(() => {
-      for (const event of fixture.events) {
-        if (!active) return;
-        callback(event);
-      }
+      for (const event of [...fixture.events, ...emitted]) deliver(event);
+      listeners.add(deliver);
     }, 0);
     return () => {
       active = false;
+      listeners.delete(deliver);
       clearTimeout(timer);
     };
+  };
+  return {
+    subscribe,
+    emit: event => {
+      emitted.push(event);
+      for (const listener of listeners) listener(event);
+    },
   };
 }
 
@@ -248,17 +770,19 @@ export function createMockTaskDetailsServices(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
   navigated: string[] = [],
 ): TaskDetailsServices {
+  const bus = createMockEventBus(fixture);
   return {
-    api: createMockApi(fixture),
-    events: createMockEvents(fixture),
+    api: createMockApi(fixture, bus),
+    events: bus.subscribe,
     history: {
-      facets: async () => emptyHistoryFacets(),
       detail: async () => ({ detail: null, stepUp: null }),
     },
-    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async () => ({
-      ok: true,
-      items: fixture.sidebar,
-    })),
+    // The left sidebar's stand-in, the very one the home page's stories inject.
+    sidebar: createStandInWorkspaceSidebarServices({
+      navigate: path => {
+        navigated.push(path);
+      },
+    }),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],
@@ -286,5 +810,14 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
+    // The breadcrumb's workspace switcher: three workspaces and the template picker.
+    workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
+    // (approve, reword, reject and comments change what later reads return).
+    changes: createMockChangesApi({
+      fixture:
+        fixture.changes ??
+        createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
+    }),
   };
 }

@@ -1,0 +1,59 @@
+#+TITLE: Two onboard_api_test vault_sync tests seed Chrome under XDG_CONFIG_HOME/google-chrome and fail on macOS, where that path is not a Chrome profile location
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b35f6468a0 (on `agents`; also its parent 5f0641f387)
+  :area: crates/ah-rest-server/tests/onboard_api_test.rs (vault_sync::test_browser_profiles_reports_already_synced_for_each_service, vault_sync::test_onboarding_import_and_cookie_migration_seal_into_vault)
+  :END:
+
+* Observed
+
+  On macOS both tests fail:
+
+  #+begin_example
+  vault_sync::test_browser_profiles_reports_already_synced_for_each_service
+    panicked at crates/ah-rest-server/tests/onboard_api_test.rs:1056:32:
+    the seeded Chrome profile is reported: {"profiles":[]}
+
+  vault_sync::test_onboarding_import_and_cookie_migration_seal_into_vault
+    panicked at crates/ah-rest-server/tests/onboard_api_test.rs:972:9:
+    assertion `left == right` failed: {"results":[{"source":".../home/.config/google-chrome/Default",
+      "cookies_written":0,"cookies_skipped":0,"warnings":["Migration failed: browser
+      profile path must match a currently discovered local browser profile"]}]}
+      left: Number(0)
+     right: 1
+  #+end_example
+
+  Each test writes its Chrome cookie store at
+  =xdg_config.join("google-chrome/Default")= (the Linux location) and sets
+  =HOME= and =XDG_CONFIG_HOME=, without a =cfg= gate. On macOS profile
+  discovery looks under =~/Library/Application Support= (see
+  =crates/browser-credentials-migration/src/locations.rs=,
+  =crates/ah-browser-detect/src/macos.rs=), so the seeded profile is not
+  discovered and the import refuses its path.
+
+* Expected
+
+  Not specified. Proposed: the tests seed the profile where the platform's
+  discovery looks (the macOS =Library/Application Support/Google/Chrome=
+  layout under the test's =HOME= on macOS), or are gated to the platforms
+  whose layout they seed with the reason stated.
+
+* Evidence
+
+  macOS arm64, debug build, a clean detached worktree of =origin/agents= at
+  =b35f6468a0=, own target directory, after =yarn install --immutable=:
+
+  #+begin_example
+  env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-rest-server --no-fail-fast --test onboard_api_test
+  #+end_example
+
+  Both fail the same way at =b35f6468a0^= (=5f0641f387=). The cause above
+  is read from the test and the discovery sources, not measured with a
+  patched test.
+
+* Related
+
+  None.
