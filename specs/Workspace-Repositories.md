@@ -355,8 +355,15 @@ path-prefix selections of a monorepo:
   reports schema version 2 or more, it plans the fixture's path selection and
   checks the focus-only `path_selection` and the unchanged closure, and that a
   prefix the repository lacks is refused with `unknown-path`; with one that
-  reports schema version 1, it checks that the preparer refuses to send it
-  `paths` with `UnsupportedSchemaVersion` naming version 1.
+  reports schema version 1 (or no `schema_version`), it checks that the
+  preparer refuses to send it `paths` with `UnsupportedSchemaVersion` naming
+  version 1, before invoking it, and that the materializer itself refuses a
+  `plan` carrying `paths` when one is sent to it directly (a schema-version-1
+  materializer must refuse the field, never plan the whole selection and
+  ignore it). The check passes only when both refusals happen.
+- The Reprobuild adapter (WA2b) reports schema version 1 and refuses `paths`:
+  path-prefix selections of a Reprobuild-defined workspace wait for a later
+  milestone.
 
 **Isolation of each operation.** `describe` and `plan` run in the Linux session
 sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only

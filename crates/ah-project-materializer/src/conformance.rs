@@ -71,9 +71,10 @@ pub mod checks {
     /// Path-prefix selections (schema version 2): a materializer that reports
     /// schema version 2 or later plans a prefix of a materialized
     /// repository focus-only with the closure unchanged, and refuses a prefix
-    /// the repository lacks with `unknown-path`; one that reports schema
-    /// version 1 is never sent a path selection (the preparer refuses with
-    /// `UnsupportedSchemaVersion` naming the version).
+    /// the repository lacks with `unknown-path`; for one that reports schema
+    /// version 1 the preparer refuses a path selection with
+    /// `UnsupportedSchemaVersion` naming the version, and the materializer
+    /// itself refuses one sent to it directly.
     pub const PATH_PREFIX_PLAN: &str = "path-prefix-plan";
 
     /// Every check.
@@ -492,6 +493,17 @@ async fn plan_paths(
             .await
             .map(|planned| planned.plan);
     }
+    plan_paths_directly(preparer, snapshot, fixture, paths).await
+}
+
+/// Send `plan` with `paths` straight to the materializer, as a plain process
+/// in a throwaway directory, past the preparer's schema-version check.
+async fn plan_paths_directly(
+    preparer: &ProjectMaterializerPreparer,
+    snapshot: &ResolutionSnapshot,
+    fixture: &ConformanceFixture,
+    paths: &PathSelection,
+) -> Result<Plan, Error> {
     let cwd = fresh_dir(&fixture.work_dir, "path-prefix-plan")
         .map_err(|e| Error::io("cannot create", &fixture.work_dir, e))?;
     let params = PlanParams {
@@ -516,9 +528,19 @@ async fn path_prefix_plan(
     pure: bool,
 ) -> Result<(), String> {
     let described = preparer.describe().await.map_err(|e| e.to_string())?.result;
-    let Some((repository, prefix)) =
-        fixture.path_prefix.clone().or_else(|| first_directory(plan, destination))
-    else {
+    let chosen = fixture.path_prefix.clone().or_else(|| first_directory(plan, destination));
+    let Some((repository, prefix)) = (match chosen {
+        Some(chosen) => Some(chosen),
+        // A materializer below schema version 2 is never sent the selection:
+        // the preparer refuses before invoking it, so any prefix of a closure
+        // repository exercises that refusal, whether or not the repository
+        // has directories.
+        None if described.schema_version() < PATH_SELECTION_SCHEMA_VERSION => plan
+            .repositories
+            .first()
+            .map(|repo| (repo.id.clone(), "ah-conformance-prefix".to_string())),
+        None => None,
+    }) else {
         return Err(format!(
             "no repository of the materialized closure under {} has a directory to select",
             destination.display()
@@ -530,15 +552,27 @@ async fn path_prefix_plan(
     };
     let planned = plan_paths(preparer, snapshot, fixture, &selection(&prefix), pure).await;
     if described.schema_version() < PATH_SELECTION_SCHEMA_VERSION {
-        return match planned {
+        // A materializer that predates path-prefix selections: the preparer
+        // refuses to send it one, naming the version it reports ...
+        match planned {
             Err(Error::UnsupportedSchemaVersion { reported, .. })
-                if reported == described.schema_version() =>
-            {
-                Ok(())
+                if reported == described.schema_version() => {}
+            other => {
+                return Err(format!(
+                    "a path selection was not refused for a materializer reporting schema \
+                     version {}: {other:?}",
+                    described.schema_version()
+                ));
             }
+        }
+        // ... and the materializer itself refuses one sent past that check,
+        // so a caller that skips the preparer never gets a plan that ignores
+        // the selection (it would hold the whole repository, unfocused).
+        return match plan_paths_directly(preparer, snapshot, fixture, &selection(&prefix)).await {
+            Err(Error::Refused { .. }) => Ok(()),
             other => Err(format!(
-                "a path selection was not refused for a materializer reporting schema version \
-                 {}: {other:?}",
+                "a materializer reporting schema version {} did not refuse a path selection \
+                 sent to it directly: {other:?}",
                 described.schema_version()
             )),
         };
