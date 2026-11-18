@@ -2013,3 +2013,148 @@
    Exercised again against the real roots on this workstation after both
    fixes: 2334 files, no hidden directory anywhere in the tree, and every path
    of the form =aht-<hash>/run-<pid>/<test>.log=.
+
+* The =e507a8490f= draw: 8 of 10, and both reds are a budget, not a bug
+
+  Head =e507a8490f=, runs 44164801831 (CI), 44164801840 (Nix CI), 44164802543
+  (Deploy sites). Eight of the ten required contexts went green, including the
+  three that had never been green together before.
+
+  | required context                | verdict | why                                                          |
+  |---------------------------------+---------+--------------------------------------------------------------|
+  | Build devshell \vert aarch64-darwin  | SUCCESS | 1 min on m3-agent-harbor-001                                 |
+  | Build devshell \vert x86_64-linux    | SUCCESS | 21 min on a GARM runner                                      |
+  | Build package \vert aarch64-darwin   | SUCCESS | 161 min on m3-agent-harbor-002, a 14-runner host             |
+  | Deploy Docs site                | SUCCESS |                                                              |
+  | Deploy WebUI                    | SUCCESS |                                                              |
+  | Deploy Website                  | SUCCESS | a warm runner this time; see item (16)                       |
+  | lint                            | SUCCESS | 190 min on gpu-server-002, against 240 it missed last draw   |
+  | webui                           | SUCCESS |                                                              |
+  | Build package \vert x86_64-linux     | FAILURE | exit 137 at 29 min, six crate derivations compiling at once  |
+  | Rust tests                      | FAILURE | two shards, two different budgets, zero failing product code |
+
+  The two reds are the subject of the rest of this section. Neither is a
+  verdict on the change, and neither is luck either: both are a number that
+  was chosen for a different machine than the one running the job.
+
+** The linux shard passed 22147 tests and then ran out of disk
+
+   Job 134368303809 on gpu-server-002-agent-harbor-002, three hours. The
+   complete =--lib= shard ran: *22147 tests, 0 failures*, which is the first
+   time this campaign has had that sentence to write. The four clock-free
+   rewrites from =3d302ebbd3= all held.
+
+   The job then failed in the step *after* it:
+
+   #+begin_example
+   disk-preflight: Cargo target directory=.../cargo-target/28263008dde3237e free=15GiB required=20GiB
+   ERROR: refusing to start the test suite — not enough free disk space.
+   error: Recipe `test-rust-package-focused` failed on line 1188 with exit code 78
+   #+end_example
+
+   The whole timeline is in the job log, and it is monotone:
+
+   | 21:40 | disk-floor-guard  | 71 GiB free after the incremental sweep (floor 40) |
+   | 21:41 | shard pre-flight  | free=71GiB required=20GiB                          |
+   | 23:51 | a later suite     | free=29GiB                                         |
+   | 00:40 | session-inspection pre-flight | free=15GiB required=20GiB, exit 78     |
+
+   So the suite itself consumes ~56 GiB, and the in-job floor guard cannot
+   help: it runs *before* the suite, and the space goes *during* it. The 20
+   GiB default is sized for the shard -- a whole-workspace build of ~1500 test
+   binaries. The two steps behind it compile one integration target each and
+   run 96 tests between them. They now set =AH_TEST_MIN_FREE_DISK_GB=8=, the
+   same judgement =benchmarks.yml= (5) and =gui-tests.yml= (1) already make,
+   and echo the free figure so the number that mattered is in the log.
+
+** The darwin shard ran at last, and =sample(1)= did not
+
+   Job 134368303917 on m3-agent-harbor-001, 101 minutes: *21199 tests, 10
+   failures*. The disk pre-flight that killed the previous three darwin legs
+   was clear this time. Every one of the ten failures is the same cause.
+
+   On macOS L2 of the diagnostic ladder *is* =sample(1)=: there is no
+   unentitled equivalent of Linux's =/proc/<pid>/task/*/stack=. =sample= spends
+   one second sampling and the rest symbolicating, and production allows L2 3
+   s in all. The bundle this suite writes says what happened, and it is now
+   readable from the artifact because of the collection fix in =e507a8490f=
+   (=test-logs-aarch64-darwin-1=,
+   =aht-5de313cf/run-44640/ah-hang-diag-test-logs/...=):
+
+   #+begin_example
+   "L2 unavailable: sample(1) did not finish within 2.999998666s and was killed;
+    classification rests on L0/L1 evidence"
+   levels: L0 0.5 -> L1 0.6 -> L2 0.6 (3019 ms of a 3000 ms budget) -> L3 0.6
+   #+end_example
+
+   with =WaitingForEvent= where =DeadlockOrContention= was required, and
+   =confidence 0.70000005= where 0.9 was. Three other tests call the sampler
+   directly with a 5 s budget and reported =Timeout(5s)=.
+
+   Measured on m3 itself at load average 87 (2026-11-18 03:10Z), with no other
+   sampler on the host: three =/usr/bin/sample <pid> 1 10 -mayDie= runs -- two
+   against a live =/bin/sleep=, one against the measuring shell -- each sat
+   *blocked with 0.00 s of CPU* and produced nothing. Two were still blocked
+   after nine minutes; one was killed by =timeout 25=. Whatever =sample= waits
+   for on a Mac carrying 14 runners, it is not the CPU, and no budget outlasts
+   it.
+
+   The product is right: it degrades, and it records why. The tests were
+   wrong, in two ways, and both are fixed:
+
+   1. They gave the engine production's 3 s and then asserted what only the
+      stacks can prove. They now give L2 30 s (=TEST_L2_BUDGET=, with the run
+      that bought the number in its doc comment) so the real path is reachable
+      on a loaded runner.
+   2. Where even that delivers nothing, the expectations now drop to what
+      L0/L1 evidence supports alone -- the fixture's category or the honest
+      =WaitingForEvent=, at L0's own confidence -- keyed to the predicate the
+      *engine* keys its behaviour to: the =L2 unavailable= reason in its own
+      bundle. A bundle with no stacks and no recorded reason is a broken L2
+      and still fails. That is the same shape the Linux legs already use for a
+      host without =CAP_SYS_ADMIN=.
+
+   =ah-command-trace-server='s ladder test had the Linux half of exactly that
+   gate and =let stacks_readable = true= for every other platform; it now
+   reads the fact off the bundle on all platforms.
+
+** =Build package | x86_64-linux=: the eighth draw, and the first on an ephemeral runner
+
+   Job 134327858184 on =garm-yx9xw5bb6ugc=, killed at 29 minutes with *exit
+   137* while six of this repository's crate derivations compiled at once:
+   =agentharborfs-daemon=, =agentharborfs-fuse=,
+   =agentharborfs-interpose-shim=, =agent-harbor-daemon=,
+   =agent-harbor-background=, =ah-command-trace-shim= -- each one a cargo
+   build with =cores= rustc processes inside it.
+
+   This settles one of the three options in operator item (6)/(13). "Keep the
+   package build off gpu-server-001" is disproven: draws 1-6 were that host,
+   draw 7 was nixos-ci-bare-002's storage pool guard, and draw 8 is an
+   ephemeral GARM runner on a different host again. The failure travels with
+   the job, not the host.
+
+   It cannot be left to the host either. infra's
+   =services/garm-incus-runners.nix= records that the incus backend "emits
+   neither =memory_mb= nor =vcpus= to the provider", so a Linux GARM runner
+   has *no memory reservation* and sees the whole machine; =max-jobs = auto=
+   then plans for a machine the job does not have to itself.
+
+   So the job now bounds itself. =scripts/nix-pkg-build.sh= learns three
+   optional variables -- =AH_NIX_BUILD_HOST_SHARE= (use 1/N of the host's
+   CPUs), =AH_NIX_BUILD_MAX_JOBS=, =AH_NIX_BUILD_CORES= -- and bounds nothing
+   unless one is set, so developer builds and every other caller are
+   unchanged. =nix-ci.yml= sets =HOST_SHARE=4= for the x86_64-linux leg only:
+   4 is the runner count a CI host here co-schedules. =jobs x cores= is the
+   invariant that matters, since that product is the number of compilers that
+   can run at once, so the derivation is a quarter of the CPUs, at most two
+   derivations wide, the cores split between them (24 threads -> 2 x 3).
+
+   The macOS leg sets nothing. It is the one that passes.
+
+** The collection fix is verified end to end
+
+   Both shards uploaded =test-logs-temp-root/aht-<hash>/run-<pid>/...= this
+   time: 4679 files (3.2 MB) from darwin, 2425 (2.6 MB) from linux, against
+   157 and no temp root last draw. The log path named in the darwin shard's
+   first failure message is in the artifact, byte for byte, which is how the
+   =sample(1)= cause above was found without shell access to the runner.
