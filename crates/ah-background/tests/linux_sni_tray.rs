@@ -37,6 +37,10 @@ use zbus::{
     zvariant::{OwnedValue, Value},
 };
 
+/// The dbusmenu `GetLayout` reply: the revision and the root item
+/// (id, properties, children). Named so the type stays readable.
+type DbusMenuLayout = (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>));
+
 /// The registrations the watcher received: `(sender, argument)`.
 #[derive(Clone, Default)]
 struct Registrations(Arc<Mutex<Vec<(String, String)>>>);
@@ -313,10 +317,8 @@ async fn e2e_linux_status_notifier_item_appears_with_menu() {
         )
         .await
         .expect("GetLayout on the item's menu");
-    let (_revision, (_root_id, _root_properties, children)): (
-        u32,
-        (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>),
-    ) = reply.body().deserialize().expect("a dbusmenu layout reply");
+    let (_revision, (_root_id, _root_properties, children)): DbusMenuLayout =
+        reply.body().deserialize().expect("a dbusmenu layout reply");
     let mut entries = Vec::new();
     for child in &children {
         collect_menu(child, &mut entries);
