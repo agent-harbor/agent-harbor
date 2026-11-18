@@ -443,6 +443,37 @@ fn with_target(days: f64, tau_days: f64) -> PolicyWeights {
     }
 }
 
+/// The `X14` grid's target `N` and time constant `τ`, in days.
+const GRID_TARGETS_DAYS: [f64; 3] = [1.0, 2.0, 3.0];
+const GRID_TAUS_DAYS: [f64; 3] = [0.5, 1.0, 2.0];
+
+/// The label of the shipped defaults of the boost, `N 2 d, tau 0.5 d` today,
+/// read from [`PolicyWeights::default`] so the grid follows the default.
+fn shipped_label() -> String {
+    let shipped = PolicyWeights::default();
+    format!(
+        "N {} d, tau {} d",
+        shipped.overdue_target_seconds / DAY,
+        shipped.overdue_tau_seconds / DAY
+    )
+}
+
+/// The offset of the shipped defaults within one block of the grid (after
+/// that block's boost-neutral run): the shipped `N` and `τ` must be grid
+/// points, so the grid always reports the shipped configuration.
+fn shipped_grid_offset() -> usize {
+    let shipped = PolicyWeights::default();
+    let position = |values: &[f64], seconds: f64| {
+        values
+            .iter()
+            .position(|v| (v * DAY - seconds).abs() < 1e-6)
+            .expect("the shipped default is a grid point")
+    };
+    let n = position(&GRID_TARGETS_DAYS, shipped.overdue_target_seconds);
+    let tau = position(&GRID_TAUS_DAYS, shipped.overdue_tau_seconds);
+    1 + n * GRID_TAUS_DAYS.len() + tau
+}
+
 fn header(backtest: &Backtest) -> String {
     let mut text = String::new();
     let trace = &backtest.trace;
@@ -545,9 +576,11 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
 #[test]
 fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     let backtest = load_backtest();
+    // The shipped defaults, followed wherever the grid names them.
+    let (shipped, offset) = (shipped_label(), shipped_grid_offset());
     let mut runs = vec![measure(&backtest, "boost neutral", boost_neutral())];
-    for days in [1.0, 2.0, 3.0] {
-        for tau in [0.5, 1.0, 2.0] {
+    for days in GRID_TARGETS_DAYS {
+        for tau in GRID_TAUS_DAYS {
             runs.push(measure(
                 &backtest,
                 &format!("N {days} d, tau {tau} d"),
@@ -567,8 +600,8 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         "no cap, boost neutral",
         uncapped(boost_neutral()),
     ));
-    for days in [1.0, 2.0, 3.0] {
-        for tau in [0.5, 1.0, 2.0] {
+    for days in GRID_TARGETS_DAYS {
+        for tau in GRID_TAUS_DAYS {
             runs.push(measure(
                 &backtest,
                 &format!("no cap, N {days} d, tau {tau} d"),
@@ -585,8 +618,8 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         "admission, cap 25, boost neutral",
         &interactive(boost_neutral()),
     ));
-    for days in [1.0, 2.0, 3.0] {
-        for tau in [0.5, 1.0, 2.0] {
+    for days in GRID_TARGETS_DAYS {
+        for tau in GRID_TAUS_DAYS {
             runs.push(measure_with(
                 &backtest,
                 &format!("admission, cap 25, N {days} d, tau {tau} d"),
@@ -608,7 +641,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     ] {
         for (name, weights) in [
             ("boost neutral", boost_neutral()),
-            ("N 2 d, tau 1 d", PolicyWeights::default()),
+            (shipped.as_str(), PolicyWeights::default()),
         ] {
             runs.push(measure_with(
                 &backtest,
@@ -651,8 +684,8 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         &gated_label("boost neutral"),
         &interactive(boost_neutral()),
     ));
-    for days in [1.0, 2.0, 3.0] {
-        for tau in [0.5, 1.0, 2.0] {
+    for days in GRID_TARGETS_DAYS {
+        for tau in GRID_TAUS_DAYS {
             runs.push(measure_on(
                 &backtest,
                 &gated,
@@ -681,7 +714,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     for cap in [25, 50, 100] {
         for (name, weights) in [
             ("boost neutral", boost_neutral()),
-            ("N 2 d, tau 1 d", PolicyWeights::default()),
+            (shipped.as_str(), PolicyWeights::default()),
         ] {
             let mut config = interactive(weights);
             config.weights.max_concurrent_per_account = cap;
@@ -710,7 +743,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     ] {
         runs.push(measure_with(
             &backtest,
-            &format!("control: no admission, cap 25{label}, N 2 d, tau 1 d"),
+            &format!("control: no admission, cap 25{label}, {shipped}"),
             &SimConfig {
                 telemetry: Telemetry::UntilUsed,
                 weekly_gate: gate,
@@ -766,7 +799,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
             run.outcome.rebinds,
         );
     }
-    for run in [&runs[0], &runs[5], &runs[20], &runs[25]] {
+    for run in [&runs[0], &runs[offset], &runs[20], &runs[20 + offset]] {
         let _ = writeln!(text, "per account, {}:", run.label);
         for (fit, totals) in backtest.trace.fits.iter().zip(&run.outcome.accounts) {
             let _ = writeln!(
@@ -808,9 +841,9 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
             window.reset_at,
             window.end_utilization,
             end_of(&runs[0]),
-            end_of(&runs[5]),
+            end_of(&runs[offset]),
             end_of(&runs[20]),
-            end_of(&runs[25])
+            end_of(&runs[20 + offset])
         );
     }
     let log = write_log("ews6-x14-grid", &text);
