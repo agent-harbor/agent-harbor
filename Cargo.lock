@@ -1093,6 +1093,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "ah-auth"
 version = "0.0.1"
 dependencies = [
@@ -1387,6 +1403,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -3976,6 +3993,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",

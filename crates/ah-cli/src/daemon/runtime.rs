@@ -1552,6 +1552,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let webui_passkey_path =
             ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
+        // The AREQ ledger's stage clock and the Manager conversation registry
+        // (Manager-Agent.md FM-AREQ40, FM-AREQ45..48) are state beside the
+        // database too. The registry's directory is created now, before any
+        // session starts, so the sandboxes hide it like the rest of this
+        // state (a sandbox hides only paths that exist when it starts).
+        let areq_stage_clock_path = daemon_db_path.with_file_name("areq-stage-clock.json");
+        let manager_conversations_dir = daemon_db_path.with_file_name("manager-conversations");
+        if let Err(err) = std::fs::create_dir_all(&manager_conversations_dir) {
+            warn!(
+                path = %manager_conversations_dir.display(),
+                %err,
+                "could not create the Manager conversation directory"
+            );
+        }
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
@@ -1721,6 +1735,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
+            areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
+                ah_rest_server::areq_ledger::AreqLedgerSettings {
+                    clock_path: Some(areq_stage_clock_path),
+                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                },
+            ),
+            manager_conversations: std::sync::Arc::new(
+                ah_rest_server::manager_conversations::ConversationStore::open(
+                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                        manager_conversations_dir,
+                    )),
+                ),
+            ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),

@@ -1,0 +1,325 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The AREQ ledger, initiatives and Manager conversations over REST
+//! (`specs/REST-Service/API.md` § AREQ Ledger and Manager Conversations;
+//! FM15, FM17 of `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`).
+//!
+//! The real server runs on a loopback port through [`RestHarness`], its
+//! ledger reading a real git repository in a temporary workspace, and its
+//! conversations kept in a temporary directory. No mocks: the records are
+//! written by the same `ah_areq_ledger::ops` the `ah agent areq` commands
+//! call.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use ah_areq_ledger::ops::{self, Proposal};
+use ah_areq_ledger::source::RepoRoles;
+use ah_process_output::ReliableOutput;
+use ah_rest_server::ServerConfig;
+use ah_rest_server::areq_ledger::{AreqLedgerService, AreqLedgerSettings};
+use ah_rest_server::manager_conversations::{ConversationSettings, ConversationStore};
+use common::rest_harness::RestHarness;
+use common::test_controller::TestTaskController;
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A workspace with one repository, `product` (`dev` and `agents`), holding
+/// one spec with one AREQ and one plan citing it.
+fn workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("product");
+    std::fs::create_dir_all(repo.join("specs")).unwrap();
+    std::fs::create_dir_all(repo.join("milestones")).unwrap();
+    git(&repo, &["init", "-q", "-b", "dev"]);
+    for (key, value) in [
+        ("user.email", "fixture@example.invalid"),
+        ("user.name", "Fixture"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    std::fs::write(
+        repo.join("specs/Product.md"),
+        "# P\n\n### P-AREQ1: Ledger works\n\nText.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("milestones/Plan.milestones.org"),
+        "#+TITLE: Ledger Plan Milestones\n* Document\n  :PROPERTIES:\n  :initiative: Manager UX\n  :END:\n* Milestones\n** M1: Build it\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Delivers =P-AREQ1=.\n** M2: Ship it\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(&repo, &["branch", "agents"]);
+    dir
+}
+
+async fn start(workspace: &Path, conversations: &Path) -> RestHarness {
+    // The fixed roles stand in for `repro ws branch-roles`, which the
+    // fixture has no `repro` workspace for.
+    let roles = vec![RepoRoles {
+        name: "product".into(),
+        path: workspace.join("product"),
+        mainline: "dev".into(),
+        unstable: Some("agents".into()),
+        has_latest: false,
+    }];
+    let config = ServerConfig {
+        areq_ledger: AreqLedgerService::with_roles(
+            AreqLedgerSettings {
+                workspace_root: Some(workspace.to_path_buf()),
+                ..Default::default()
+            },
+            roles,
+        ),
+        manager_conversations: Arc::new(ConversationStore::open(ConversationSettings {
+            dir: Some(conversations.to_path_buf()),
+            ..Default::default()
+        })),
+        // Ephemeral loopback ports, as `RestHarness::start` sets them.
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
+            ..Default::default()
+        },
+        ..ServerConfig::default()
+    };
+    RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await
+}
+
+async fn get(client: &Client, url: String) -> Value {
+    let response = client.get(&url).send().await.expect("GET");
+    assert_eq!(response.status(), StatusCode::OK, "{url}");
+    response.json().await.expect("json")
+}
+
+#[tokio::test]
+async fn ledger_lists_filters_and_approves_over_rest() {
+    let ws = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let harness = start(ws.path(), conversations.path()).await;
+    let client = Client::new();
+    let base = format!("{}/api/v1", harness.rest_url);
+
+    let ledger = get(&client, format!("{base}/areqs")).await;
+    assert_eq!(ledger["complete"], true, "{ledger}");
+    let p1 = &ledger["items"][0];
+    assert_eq!(p1["key"], "product:P-AREQ1");
+    assert_eq!(p1["stage"], "planned");
+    assert_eq!(p1["milestones"][0]["id"], "M1");
+    assert_eq!(ledger["counts"]["undelivered"], 1);
+
+    // A proposal written as `ah agent areq propose` writes it, then a
+    // refresh: it is in the ledger at once.
+    ops::propose(
+        ws.path(),
+        Proposal {
+            repo: "product".into(),
+            spec: "specs/Product.md".into(),
+            title: "Ledger in the TUI".into(),
+            text: "The TUI shows it.".into(),
+            conversation: Some("conv_x".into()),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let proposed = get(&client, format!("{base}/areqs?stage=proposed&refresh=true")).await;
+    assert_eq!(proposed["items"].as_array().unwrap().len(), 1);
+    let key = proposed["items"][0]["key"].as_str().unwrap().to_string();
+    assert_eq!(key, "proposal:ledger-in-the-tui");
+
+    // Unknown filters are refused.
+    let bad = client.get(format!("{base}/areqs?stage=nope")).send().await.unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Reword, then approve as reworded in one click.
+    let reworded = client
+        .patch(format!("{base}/areqs/{key}"))
+        .json(&json!({ "text": "The TUI shows the AREQ ledger." }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reworded.status(), StatusCode::OK);
+    // An agent session's credential is refused, whatever role the local
+    // deployment grants: approval is the operator's (P3).
+    let by_agent = client
+        .post(format!("{base}/areqs/{key}/approve"))
+        .header(
+            "authorization",
+            format!(
+                "{} not-a-real-token",
+                ah_rest_server::data_auth::SESSION_TOKEN_SCHEME
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            by_agent.status(),
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ),
+        "{}",
+        by_agent.status()
+    );
+    let still = get(&client, format!("{base}/areqs/{key}")).await;
+    assert_eq!(still["stage"], "proposed");
+
+    let approved: Value = client
+        .post(format!("{base}/areqs/{key}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["stage"], "approved", "{approved}");
+    assert_eq!(approved["text"], "The TUI shows the AREQ ledger.");
+    assert_eq!(approved["approval"]["assignedId"], "P-AREQ2");
+    assert_eq!(approved["approval"]["landing"]["state"], "pending");
+    let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    let missing = client.get(format!("{base}/areqs/proposal:nope")).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Initiatives: the plan's `:initiative:` groups it, with its progress.
+    let initiatives = get(&client, format!("{base}/initiatives")).await;
+    let initiative = &initiatives["items"][0];
+    assert_eq!(initiative["id"], "initiative:Manager UX");
+    assert_eq!(initiative["state"], "running");
+    let campaign = &initiative["campaigns"][0];
+    assert_eq!(campaign["title"], "Ledger Plan");
+    assert_eq!(campaign["milestonesCompleted"], 1);
+    assert_eq!(campaign["milestonesTotal"], 2);
+    assert_eq!(campaign["currentMilestone"], "M1");
+    assert_eq!(campaign["branch"], "agents");
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn conversations_start_reply_settle_and_reopen_over_rest() {
+    let ws = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let harness = start(ws.path(), conversations.path()).await;
+    let client = Client::new();
+    let base = format!("{}/api/v1/manager/conversations", harness.rest_url);
+
+    let created = client
+        .post(&base)
+        .json(&json!({ "message": "Where is the ledger?\nDetails follow." }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["title"], "Where is the ledger?");
+    assert_eq!(created["origin"], "operator");
+    assert_eq!(created["unread"], false);
+    assert_eq!(created["turns"][0]["author"], "operator");
+
+    // The Manager answers (as `ah agent conversation` posts it).
+    let reply = client
+        .post(format!("{base}/{id}/turns"))
+        .json(&json!({ "text": "On FM15.", "author": "manager", "forkSessionId": "ses-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::CREATED);
+    let listed = get(&client, base.clone()).await;
+    assert_eq!(listed["hideSettledAfterSecs"], 259_200);
+    assert_eq!(listed["items"][0]["unread"], true);
+    assert_eq!(listed["items"][0]["lastTurn"]["author"], "manager");
+    let turns = get(&client, format!("{base}/{id}/turns?afterSeq=1")).await;
+    assert_eq!(turns["items"][0]["forkSessionId"], "ses-1");
+
+    let read = client.post(format!("{base}/{id}/read")).send().await.unwrap();
+    assert_eq!(read.status(), StatusCode::NO_CONTENT);
+
+    // A proposed AREQ of the conversation blocks settling it.
+    ops::propose(
+        ws.path(),
+        Proposal {
+            repo: "product".into(),
+            spec: "specs/Product.md".into(),
+            title: "Blocks settle".into(),
+            text: "t".into(),
+            conversation: Some(id.clone()),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let _ = get(
+        &client,
+        format!("{}/api/v1/areqs?refresh=true", harness.rest_url),
+    )
+    .await;
+    let badge = get(&client, format!("{base}/{id}")).await;
+    assert_eq!(badge["waiting"]["proposedAreqs"], 1);
+    let refused = client.post(format!("{base}/{id}/settle")).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    ops::withdraw(
+        ws.path(),
+        &ops::record_key("proposal:blocks-settle").unwrap(),
+        None,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let _ = get(
+        &client,
+        format!("{}/api/v1/areqs?refresh=true", harness.rest_url),
+    )
+    .await;
+
+    let settled: Value = client
+        .post(format!("{base}/{id}/settle"))
+        .json(&json!({ "note": "answered" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settled["state"], "settled", "{settled}");
+    assert!(settled["hidesAt"].is_string());
+
+    let reopened: Value = client
+        .post(format!("{base}/{id}/reopen"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopened["state"], "active");
+
+    let missing = client.get(format!("{base}/conv_missing")).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    harness.shutdown();
+}
