@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "contract",
+  "result": {
+    "outcome": "rebuild",
+    "reason": "a whole-workspace backend cannot remove repositories from an artifact; produce over the remaining selection"
+  }
+}

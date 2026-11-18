@@ -8,7 +8,7 @@
  *  - the breadcrumb has its workspace crumb, the copy-branch button and the
  *    milestone progress that opens the progress viewer again (the April design,
  *    `c09a6c019:webui/app/src/stories/Pages.stories.tsx`);
- *  - the session's activity strip is the bar's bottom edge;
+ *  - the session's activity strip is the bar's top edge, above the row;
  *  - the informational chips are in the status bar, the health chips only when
  *    they have something to count;
  *  - the Terminal view downloads the terminal's text, built in the browser.
@@ -195,6 +195,14 @@ describe('the task details top bar', () => {
     // The fixture's timeline draws the strip, with a marker per event.
     const strip = await within(header).findByTestId('task-details-activity-strip');
     await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+    // Flush with the top of the page: the bar's first child, above the row.
+    const edge = within(header).getByTestId('task-details-header-edge');
+    expect(edge.getAttribute('data-placement')).toBe('top');
+    expect(header.firstElementChild).toBe(edge);
+    expect(
+      edge.compareDocumentPosition(within(header).getByTestId('task-details-header-main')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("offers Sign out in the menu only while signed in to a hub, as the app's Navbar", async () => {
@@ -223,24 +231,37 @@ describe('the task details top bar', () => {
   });
 });
 
-describe("the task page's left sidebar at the full width", () => {
-  it('widens in place from its full-width button and narrows back: no navigation, the URL stays', async () => {
+describe("the task page's sidebars at the full width", () => {
+  it("maximizes the left sidebar in place from its toggle's double click and restores it: no navigation, the URL stays", async () => {
     const { navigated, history } = renderPage();
-    const button = await screen.findByTestId('left-sidebar-fullscreen');
+    const toggle = await screen.findByTestId('task-details-left-sidebar-toggle');
     const shell = screen.getByTestId('task-details-shell');
     const before = history.get();
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(button);
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('left');
     // Widened, the sidebar shows the dashboard's cards.
     expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
-    fireEvent.click(button);
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(button);
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+    fireEvent.dblClick(toggle);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(navigated).toEqual([]);
     expect(history.get()).toBe(before);
+  });
+
+  it('maximizes the Files view from the right toggle (Shift+Enter), with no full-width button', async () => {
+    renderPage();
+    const toggle = await screen.findByTestId('task-details-right-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    expect(screen.queryByTestId('task-details-files-fullscreen')).toBeNull();
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
   });
 });
 

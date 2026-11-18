@@ -8,7 +8,7 @@
  * chips here from its header, which keeps only controls (operator,
  * 2026-11-18: "the header has gone overcrowded").
  *
- *   [start ......................................] [end]
+ *   [start ..............................] [end] [trailing]
  *
  * The row never wraps: on a narrow screen it scrolls sideways. Chips placed
  * here should be compact (one line, details in their tooltip or popup), and a
@@ -22,6 +22,13 @@ export interface PageStatusBarProps {
   start?: JSX.Element;
   /** Right-aligned items: health, cost, context, preferences. */
   end?: JSX.Element;
+  /**
+   * The last item at the right end, after `end`: the inbox's ‹ Prev, bell and
+   * Next › (operator, 2026-11-18: "Let's try placing the prev <inbox> next
+   * buttons in the bottom status bar, right aligned"), on every page with
+   * the bar. Its popups open upward and outside the bar (which clips).
+   */
+  trailing?: JSX.Element;
   /** The accessible name of the row. */
   label?: string;
   testId?: string;
@@ -43,9 +50,14 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
       <div class="flex flex-none items-center gap-1.5" data-testid="page-status-bar-start">
         {props.start}
       </div>
-      <Show when={props.end}>
+      <Show when={props.end || props.trailing}>
         <div class="ml-auto flex flex-none items-center gap-1.5" data-testid="page-status-bar-end">
           {props.end}
+          <Show when={props.trailing}>
+            <div class="flex flex-none items-center" data-testid="page-status-bar-trailing">
+              {props.trailing}
+            </div>
+          </Show>
         </div>
       </Show>
     </div>

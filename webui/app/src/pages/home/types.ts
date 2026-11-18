@@ -120,6 +120,17 @@ export interface TreeSession {
   /** Milestones done of the session's plan, when it works through one: its dot draws a pie. */
   progress?: { completed: number; total: number };
   /**
+   * The workspace branch the session works on (`vcs.branch`), and its
+   * repository (`vcs.repo_url`, or a plan's repo name): the sidebar groups
+   * live sessions under their branch.
+   */
+  branch?: string;
+  repo?: string;
+  /** Where a session with no known branch works (its mount path, else its host). */
+  workdir?: string;
+  /** When the session last changed (`updatedAt`): the branches' order. */
+  lastActivityAt?: string;
+  /**
    * The session's REST record, which the dashboard's session card draws when
    * the sidebar is wide enough for cards (WHOME-AREQ3). Absent (a fixture
    * session): the card is drawn from the fields above.

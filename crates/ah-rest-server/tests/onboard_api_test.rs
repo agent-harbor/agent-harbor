@@ -793,6 +793,10 @@ mod vault_sync {
         let _env = EnvGuard::set(&[
             ("AH_HOME", ah_home.clone().into()),
             ("HOME", home.clone().into()),
+            // The real onboarding backend probes (and on a mode switch would
+            // write) the login registration, which resolves the REAL user
+            // home unless this redirects it.
+            (ah_core::user_home::AH_TEST_HOME_ENV, home.clone().into()),
             ("XDG_CONFIG_HOME", home.join(".config").into()),
             ("AGENT_BROWSER_PROFILES_DIR", profiles.clone().into()),
             ("AH_VAULT_PASSPHRASE", PASS.into()),
@@ -902,6 +906,10 @@ mod vault_sync {
         let _env = EnvGuard::set(&[
             ("AH_HOME", ah_home.clone().into()),
             ("HOME", home.clone().into()),
+            // The real onboarding backend probes (and on a mode switch would
+            // write) the login registration, which resolves the REAL user
+            // home unless this redirects it.
+            (ah_core::user_home::AH_TEST_HOME_ENV, home.clone().into()),
             ("XDG_CONFIG_HOME", xdg_config.clone().into()),
             ("CODEX_HOME", codex_home.clone().into()),
             ("AGENT_BROWSER_PROFILES_DIR", profiles.clone().into()),
@@ -1013,6 +1021,10 @@ mod vault_sync {
         let _env = EnvGuard::set(&[
             ("AH_HOME", ah_home.clone().into()),
             ("HOME", home.clone().into()),
+            // The real onboarding backend probes (and on a mode switch would
+            // write) the login registration, which resolves the REAL user
+            // home unless this redirects it.
+            (ah_core::user_home::AH_TEST_HOME_ENV, home.clone().into()),
             ("XDG_CONFIG_HOME", xdg_config.clone().into()),
             ("AGENT_BROWSER_PROFILES_DIR", profiles.clone().into()),
         ]);

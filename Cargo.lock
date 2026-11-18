@@ -1389,6 +1389,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cache-algebra"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-process-output",
+ "clap",
+ "jsonschema 0.29.1",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.6.17"
 dependencies = [
@@ -3359,6 +3374,7 @@ dependencies = [
 name = "ah-named-starting-points"
 version = "0.6.17"
 dependencies = [
+ "ah-cache-algebra",
  "ah-config-types",
  "ah-domain-types",
  "ah-process-output",
@@ -3568,6 +3584,7 @@ name = "ah-plugin-protocol"
 version = "0.6.17"
 dependencies = [
  "ah-analytics",
+ "ah-config-types",
  "ah-rest-api-contract",
  "anyhow",
  "hex",

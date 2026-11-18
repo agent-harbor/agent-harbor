@@ -42,9 +42,29 @@ export function forestHas(nodes: readonly SessionNode[], id: string | undefined)
   return nodes.some(node => node.id === id || forestHas(node.children, id));
 }
 
-/** Every session of a campaign, of every campaign of an initiative. */
+/** Every session of a branch's row: its campaigns' and its own. */
 export function initiativeSessions(initiative: InitiativeNode): SessionNode[] {
-  return initiative.campaigns.flatMap(campaign => campaign.sessions);
+  return [
+    ...initiative.campaigns.flatMap(campaign => campaign.sessions),
+    ...(initiative.sessions ?? []),
+  ];
+}
+
+/**
+ * The progress of a plan-less branch's sessions, summed over those that report
+ * one (`null`: none does, and the row draws no pie).
+ */
+export function sessionsProgress(
+  nodes: readonly SessionNode[],
+): { completed: number; total: number } | null {
+  const reporting = flattenSessions(nodes)
+    .map(entry => entry.node.progress)
+    .filter((p): p is { completed: number; total: number } => !!p && p.total > 0);
+  if (reporting.length === 0) return null;
+  return reporting.reduce(
+    (sum, p) => ({ completed: sum.completed + p.completed, total: sum.total + p.total }),
+    { completed: 0, total: 0 },
+  );
 }
 
 /** The forest as the progress popup's session graph draws it. */

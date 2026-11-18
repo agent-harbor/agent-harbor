@@ -76,7 +76,7 @@ describe('momentIndexToTimeline', () => {
     // Labels: real label kept, else a stable fallback.
     expect(timeline.moments[1]!.label).toBe('wrote src/main.rs');
     expect(timeline.moments[0]!.label).toBe('Moment 1');
-    // Read-only: no branch points (no "Create Branch" affordance).
+    // Read-only: no branch points (no "Fork here" affordance).
     expect(timeline.moments.every(m => m.isBranchPoint === false)).toBe(true);
     // Duration spans first→last moment; default position is the tail.
     expect(timeline.totalDuration).toBe(3);

@@ -108,7 +108,7 @@ describe('ActivityStrip', () => {
     );
   });
 
-  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Create Branch needs a snapshot', () => {
+  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Fork here needs a snapshot', () => {
     const { onCreateBranch } = mount();
     hoverAt(0.5);
     fireEvent.click(screen.getByTestId('activity-strip-create-branch'));

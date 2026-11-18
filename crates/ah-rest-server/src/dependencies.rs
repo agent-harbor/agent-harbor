@@ -182,7 +182,8 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
-/// tokens, device revocations and registrations: their routes are mounted on
+/// tokens, device revocations, registrations and usage bindings
+/// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
@@ -214,7 +215,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "agents",
     "runtimes",
     "operations",
@@ -226,6 +227,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "llm_proxy_usage_bindings",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",

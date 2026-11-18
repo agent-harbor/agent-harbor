@@ -1194,19 +1194,29 @@ async fn link_or_insert_seeded(
 
 /// The stored session a write updates.
 #[derive(Debug, Clone)]
-pub(super) struct ExistingSession {
-    pub(super) session_id: String,
-    pub(super) origin_kind: String,
-    pub(super) in_agent_shell: i64,
-    pub(super) incognito: i64,
-    pub(super) ahr_session_id: Option<String>,
-    pub(super) ahr_path: Option<String>,
-    pub(super) has_source: bool,
-    pub(super) content_hash: Vec<u8>,
+pub(crate) struct ExistingSession {
+    pub(crate) session_id: String,
+    pub(crate) origin_kind: String,
+    pub(crate) in_agent_shell: i64,
+    pub(crate) incognito: i64,
+    pub(crate) ahr_session_id: Option<String>,
+    pub(crate) ahr_path: Option<String>,
+    pub(crate) has_source: bool,
+    pub(crate) content_hash: Vec<u8>,
 }
 
-const EXISTING_COLUMNS: &str = "session_id, origin_kind, in_agent_shell, incognito, ahr_session_id, ahr_path, \
-     content_hash, CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
+/// The columns [`existing_from_row`] reads, over a `chat_sessions` table whose
+/// source capture is in the column `source_column` (`encrypted_source_blob`
+/// in `daemon.sqlite`; `source_frame` in the SDS3 `history.sqlite`).
+fn existing_columns(source_column: &str) -> String {
+    format!(
+        "session_id, origin_kind, in_agent_shell, incognito, ahr_session_id, ahr_path, \
+         content_hash, CASE WHEN {source_column} IS NULL THEN 0 ELSE 1 END AS has_source"
+    )
+}
+
+/// The source-capture column of `daemon.sqlite`'s `chat_sessions`.
+pub(crate) const SEALED_SOURCE_COLUMN: &str = "encrypted_source_blob";
 
 fn existing_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<ExistingSession> {
     Ok(ExistingSession {
@@ -1251,17 +1261,17 @@ pub(super) async fn resolve_alias(
 }
 
 /// What a write is about, for [`resolve_write_target`].
-pub(super) struct WriteIdentity<'a> {
-    pub(super) session_id: &'a str,
-    pub(super) provider: &'a str,
-    pub(super) profile_name: &'a str,
-    pub(super) provider_conversation_id: Option<&'a str>,
+pub(crate) struct WriteIdentity<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) provider: &'a str,
+    pub(crate) profile_name: &'a str,
+    pub(crate) provider_conversation_id: Option<&'a str>,
     /// The write is a chat session (not a coding session).
-    pub(super) is_chat: bool,
+    pub(crate) is_chat: bool,
     /// The account the write belongs to (spec §4.1). Required for a chat
     /// session of a sync provider; the callers refuse such a write without
     /// one before they get here.
-    pub(super) account_key: Option<&'a str>,
+    pub(crate) account_key: Option<&'a str>,
 }
 
 /// Find the stored session a write updates (spec §6.4).
@@ -1280,6 +1290,35 @@ pub(super) async fn resolve_write_target(
     scope: &HistoryScope,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<Option<ExistingSession>> {
+    let target_id = if write_is_keyed(write) {
+        resolve_alias(conn, scope, write.session_id).await?
+    } else {
+        write.session_id.to_string()
+    };
+    resolve_write_target_in(conn, write, &target_id, SEALED_SOURCE_COLUMN).await
+}
+
+/// Whether a write is matched by its account ([`resolve_write_target`]): a
+/// chat session of a sync provider with a conversation id and an account.
+pub(crate) fn write_is_keyed(write: &WriteIdentity<'_>) -> bool {
+    write.provider_conversation_id.is_some()
+        && write.account_key.is_some()
+        && write.is_chat
+        && is_sync_provider(write.provider)
+}
+
+/// [`resolve_write_target`] over the `chat_sessions` table `conn` holds, for a
+/// keyed write whose session id (or the session its alias names) is
+/// `target_id`. The SDS3 chat-session store calls this on `history.sqlite`,
+/// whose aliases it resolves in `daemon.sqlite` first; `source_column` names
+/// the table's source-capture column.
+pub(crate) async fn resolve_write_target_in(
+    conn: &mut AnyConnection,
+    write: &WriteIdentity<'_>,
+    target_id: &str,
+    source_column: &str,
+) -> ChatHistoryResult<Option<ExistingSession>> {
+    let existing_columns = existing_columns(source_column);
     let (conversation, account_key) = match (write.provider_conversation_id, write.account_key) {
         (Some(c), Some(key)) if write.is_chat && is_sync_provider(write.provider) => (c, key),
         _ => {
@@ -1287,7 +1326,7 @@ pub(super) async fn resolve_write_target(
                 match write.provider_conversation_id {
                     Some(conversation) => {
                         sqlx::query(&format!(
-                            "SELECT {EXISTING_COLUMNS} FROM chat_sessions \
+                            "SELECT {existing_columns} FROM chat_sessions \
                      WHERE (provider = ? AND profile_name = ? AND provider_conversation_id = ?) \
                      OR session_id = ? LIMIT 1"
                         ))
@@ -1299,7 +1338,7 @@ pub(super) async fn resolve_write_target(
                         .await?
                     }
                     None => sqlx::query(&format!(
-                        "SELECT {EXISTING_COLUMNS} FROM chat_sessions WHERE session_id = ? LIMIT 1"
+                        "SELECT {existing_columns} FROM chat_sessions WHERE session_id = ? LIMIT 1"
                     ))
                     .bind(write.session_id)
                     .fetch_optional(&mut *conn)
@@ -1308,10 +1347,9 @@ pub(super) async fn resolve_write_target(
             return row.as_ref().map(existing_from_row).transpose();
         }
     };
-    let target_id = resolve_alias(conn, scope, write.session_id).await?;
     let bare = sync_conversation_id(write.provider, conversation);
     let rows = sqlx::query(&format!(
-        "SELECT {EXISTING_COLUMNS} FROM chat_sessions \
+        "SELECT {existing_columns} FROM chat_sessions \
          WHERE account_key = ? AND ( \
                (provider = ? AND session_kind = 'chat' AND provider_conversation_id IS NOT NULL \
                 AND {BARE_CONVERSATION_ID_SQL} = ?) \
@@ -1321,7 +1359,7 @@ pub(super) async fn resolve_write_target(
     .bind(account_key)
     .bind(write.provider)
     .bind(&bare)
-    .bind(&target_id)
+    .bind(target_id)
     .fetch_all(&mut *conn)
     .await?;
     let mut candidates =
@@ -1346,7 +1384,7 @@ pub(super) async fn resolve_write_target(
 /// through this one check, so a dry run reports exactly what the real import
 /// does. (HBR8 removed the profile-keyed unique index of `chat_sessions`,
 /// which was the other way to collide.)
-pub(super) async fn unmatched_write_collides(
+pub(crate) async fn unmatched_write_collides(
     conn: &mut AnyConnection,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<bool> {
@@ -1358,7 +1396,7 @@ pub(super) async fn unmatched_write_collides(
 }
 
 /// How a session write updates the sync state (spec §6.4).
-pub(super) enum SyncWriteMode<'a> {
+pub(crate) enum SyncWriteMode<'a> {
     /// Any writer: the session gets its sync row if it has none.
     Generic,
     /// A bundle import that replaced the body: the next listing compares again.
@@ -1370,7 +1408,7 @@ pub(super) enum SyncWriteMode<'a> {
 /// After a chat session of a sync provider was written: make the sync state
 /// match (in the write's transaction). `account_key` is the session's account.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn update_sync_after_write(
+pub(crate) async fn update_sync_after_write(
     conn: &mut AnyConnection,
     scope: &HistoryScope,
     mode: &SyncWriteMode<'_>,
@@ -1699,7 +1737,7 @@ pub(super) async fn record_account_sighting_in(
 /// stored row keeps its own label. An `archived:<n>` key makes an archive
 /// row (spec §4.1.4), which only a bundle carrying such an account creates
 /// outside the one-time migration.
-pub(super) async fn ensure_account_row_in(
+pub(crate) async fn ensure_account_row_in(
     conn: &mut AnyConnection,
     scope: &HistoryScope,
     provider: &str,
