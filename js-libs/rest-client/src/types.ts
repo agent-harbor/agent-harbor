@@ -735,6 +735,49 @@ export interface BudgetPauseState {
   suggestedTopUp: number;
 }
 
+/** The budget approval a `budget_approval_required` inbox item waits on. */
+export interface InboxBudgetApproval {
+  pause: BudgetPauseState;
+  campaignId?: string;
+  /** Every session paused on the cap, earliest first. */
+  pausedSessions: string[];
+  /** Seconds left at `generatedAt` before the prompt cache expires. */
+  cacheExpiresInSecs?: number;
+  /** What consumed the tripped window, from the spend ledger. */
+  spend?: InboxBudgetSpend;
+}
+
+/**
+ * The spend recorded in a tripped window: its tokens by category, and the
+ * sessions and models that spent most of it (most first, at most five; by
+ * cost for a `usd` cap, by tokens otherwise).
+ */
+export interface InboxBudgetSpend {
+  tokens: BudgetTokenBreakdown;
+  /** The priced turns' API-equivalent cost, microdollars. */
+  costMicrodollars: number;
+  /** Turns recorded with no price. */
+  unpricedTurns: number;
+  topSessions: BudgetSpendShare[];
+  topModels: BudgetSpendShare[];
+}
+
+/** A window's tokens by category (`cacheWrite` sums every cache lifetime). */
+export interface BudgetTokenBreakdown {
+  uncachedInput: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+/** One session's or one model's part of a window's spend. */
+export interface BudgetSpendShare {
+  /** The session id, or the model id. */
+  id: string;
+  tokens: number;
+  costMicrodollars: number;
+}
+
 /**
  * The body of `POST /api/v1/sessions/{id}/approve-budget` and
  * `POST /api/v1/tasks/{taskId}/approve-budget`
@@ -770,6 +813,17 @@ export interface ApproveBudgetResponse {
   resumed: BudgetResumedSession[];
 }
 
+/** The refusal codes of a budget approval (`SpendApprovalErrorBody.error`). */
+export type SpendApprovalErrorCode =
+  | 'spend_approval_forbidden'
+  | 'spend_envelope_exceeded'
+  | 'not_paused_by_budget'
+  | 'spend_approval_ambiguous'
+  | 'spend_pause_already_approved'
+  | 'session_paused_by_budget'
+  | 'spend_top_up_invalid'
+  | (string & {});
+
 /** The next role of the `spend.approve` escalation chain. */
 export interface SpendNextApprover {
   role: string;
@@ -783,7 +837,7 @@ export interface SpendNextApprover {
  * `session_paused_by_budget` (409), `spend_top_up_invalid` (422).
  */
 export interface SpendApprovalErrorBody {
-  error: string;
+  error: SpendApprovalErrorCode;
   detail: string;
   nextApprover?: SpendNextApprover;
 }
@@ -1263,14 +1317,7 @@ export interface InboxItem {
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
   /** The budget approval of a `budget_approval_required` item. */
-  budget?: {
-    pause: BudgetPauseState;
-    campaignId?: string;
-    /** Every session paused on the cap, earliest first. */
-    pausedSessions: string[];
-    /** Seconds left at `generatedAt` before the prompt cache expires. */
-    cacheExpiresInSecs?: number;
-  };
+  budget?: InboxBudgetApproval;
   /**
    * The connected server the item lives on, on a daemon that merges its
    * fleet's inboxes; absent for the daemon's own items. With `id`, it

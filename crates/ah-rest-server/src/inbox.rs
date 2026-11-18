@@ -1170,8 +1170,17 @@ async fn ranked_inbox(
         );
     }
     let now = state.cache_warmth.clock().now();
-    for members in budget_groups.into_values() {
-        let (candidate, context) = budget_item(state, members, now);
+    for mut members in budget_groups.into_values() {
+        sort_budget_members(&mut members);
+        // What consumed the tripped window: read once per item, for the
+        // session that stands for it.
+        let spend = match members.first() {
+            Some(first) => {
+                crate::budget_pause::window_spend(state, &first.session, &first.pause).await
+            }
+            None => None,
+        };
+        let (candidate, context) = budget_item(state, members, now, spend);
         contexts.insert(candidate.session_id.clone(), context);
         candidates.push(candidate);
     }
@@ -1204,11 +1213,10 @@ fn budget_item(
     state: &AppState,
     mut members: Vec<BudgetMember>,
     now: DateTime<Utc>,
+    spend: Option<ah_rest_api_contract::InboxBudgetSpend>,
 ) -> (InboxCandidate, ItemContext) {
     use ah_domain_types::SessionPriority;
-    members.sort_by(|a, b| {
-        (a.waiting.since, a.session.id.as_str()).cmp(&(b.waiting.since, b.session.id.as_str()))
-    });
+    sort_budget_members(&mut members);
     let priority =
         if members.iter().any(|member| member.session.priority == SessionPriority::Urgent) {
             SessionPriority::Urgent
@@ -1254,9 +1262,18 @@ fn budget_item(
             campaign_id: first.campaign,
             paused_sessions,
             cache_expires_in_secs,
+            spend,
         }),
     };
     (candidate, context)
+}
+
+/// The sessions of one budget item, earliest paused first (the session that
+/// stands for the item), by session id within the same instant.
+fn sort_budget_members(members: &mut [BudgetMember]) {
+    members.sort_by(|a, b| {
+        (a.waiting.since, a.session.id.as_str()).cmp(&(b.waiting.since, b.session.id.as_str()))
+    });
 }
 
 /// An item's title: the session's description, else its prompt's title,
