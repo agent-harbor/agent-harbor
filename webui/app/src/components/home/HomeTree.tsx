@@ -11,6 +11,9 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { MilestoneProgressBar } from '../task-details/MilestoneProgress';
+import { TaskListItem } from '../task-details/TaskListItem';
+import { campaignAsMilestoneProgress, taskListStatus } from '../../pages/home/home-tree';
 import type {
   CampaignNode,
   ConversationNode,
@@ -124,13 +127,17 @@ function ConversationRow(props: { node: ConversationNode; selected: boolean; onO
   );
 }
 
+/**
+ * A session in the tree: the task page's `TaskListItem`, indented by depth,
+ * with the tree's expand toggle and inbox badge around it.
+ */
 function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreeProps }): JSX.Element {
   const open = () => props.tree.isExpanded(props.node.id);
   return (
     <>
       <div
-        class="flex items-center gap-1.5 rounded-md py-1 pr-3 text-xs text-primary hover:bg-surface-hover"
-        style={{ 'padding-left': `${12 + props.depth * 14}px` }}
+        class={`flex items-center gap-1 pr-2 ${props.node.kind === 'observed' ? 'italic' : ''}`}
+        style={{ 'padding-left': `${4 + props.depth * 14}px` }}
         data-node="session"
         data-id={props.node.id}
         data-kind={props.node.kind ?? 'session'}
@@ -142,21 +149,15 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
             label={`Sub-sessions of ${props.node.title}`}
           />
         </Show>
-        <span
-          class={`h-1.5 w-1.5 shrink-0 rounded-full ${dot(props.node.status)}`}
-          title={props.node.status}
-        />
-        <button
-          type="button"
-          class={`min-w-0 flex-1 truncate text-left ${props.node.kind === 'observed' ? 'italic text-secondary' : ''}`}
-          title={props.node.title}
-          onClick={() => props.tree.onOpenSession(props.node.id)}
-        >
-          {props.node.title}
-        </button>
-        <Show when={props.node.agent}>
-          <span class="shrink-0 text-[9px] text-muted">{props.node.agent}</span>
-        </Show>
+        <div class="min-w-0 flex-1">
+          <TaskListItem
+            sessionId={props.node.id}
+            prompt={props.node.title}
+            status={taskListStatus(props.node.status)}
+            {...(props.node.agent ? { agentName: props.node.agent } : {})}
+            onClick={id => props.tree.onOpenSession(id)}
+          />
+        </div>
         <Badge count={props.node.inbox} label="Waiting on you" />
       </div>
       <Show when={open()}>
@@ -168,30 +169,19 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
   );
 }
 
+/** A campaign's progress: the task page's `MilestoneProgressBar`, under its name when it has one. */
 function CampaignProgress(props: { campaign: CampaignNode; named: boolean }) {
-  const pct = () =>
-    props.campaign.total > 0
-      ? Math.round((props.campaign.completed / props.campaign.total) * 100)
-      : 0;
   return (
     <div
-      class="flex items-center gap-2"
       data-testid="campaign-progress"
       title={`${props.campaign.title}: ${props.campaign.completed}/${props.campaign.total} milestones, ${props.campaign.state}${
         props.campaign.currentMilestone ? ` — ${props.campaign.currentMilestone}` : ''
       }`}
     >
       <Show when={props.named}>
-        <span class="w-24 shrink-0 truncate text-[10px] text-secondary">
-          {props.campaign.title}
-        </span>
+        <span class="block truncate text-[10px] text-secondary">{props.campaign.title}</span>
       </Show>
-      <div class="h-1 flex-1 overflow-hidden rounded-full bg-surface-hover">
-        <div class={`h-full ${dot(props.campaign.state)}`} style={{ width: `${pct()}%` }} />
-      </div>
-      <span class="w-9 shrink-0 text-right font-mono text-[9px] text-muted">
-        {props.campaign.completed}/{props.campaign.total}
-      </span>
+      <MilestoneProgressBar data={campaignAsMilestoneProgress(props.campaign)} />
     </div>
   );
 }

@@ -116,6 +116,16 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
   });
 
+  it("renders sessions with the task page's TaskListItem and campaigns with its MilestoneProgressBar", async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() =>
+      expect(tree.querySelector('[data-testid="task-list-item-sess-typeahead"]')).toBeTruthy(),
+    );
+    const bar = tree.querySelector('[data-testid="campaign-progress"] .milestone-progress-bar');
+    expect(bar?.textContent).toContain('9/19 milestones');
+  });
+
   it('expands an initiative down to its campaigns and sessions', async () => {
     setup();
     const tree = await screen.findByTestId('home-tree');
