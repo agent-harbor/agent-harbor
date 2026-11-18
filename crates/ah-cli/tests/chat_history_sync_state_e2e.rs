@@ -128,6 +128,9 @@ impl Device {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("AGENT_BROWSER_PROFILES_DIR", self.profiles_dir())
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")

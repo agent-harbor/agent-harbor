@@ -162,8 +162,22 @@ export interface Deliverable {
   /** Description of the deliverable */
   description: string;
 
-  /** Whether the deliverable has been completed */
+  /**
+   * Whether the row's checkbox is ticked: the row is addressed. A ticked row
+   * is implemented unless it carries an `addressed:` line.
+   */
   completed: boolean;
+
+  /**
+   * The value of the row's `addressed:` line, after `addressed:` and trimmed:
+   * `<status> (decided <YYYY-MM-DD> by <decider>) <reason>` for a ticked row
+   * addressed without being implemented (ah-lib/specs/Milestones-Files.md
+   * "Deliverable Rows"). Absent when the row has none. Only a named human
+   * decides one, so tooling never adds it; the schema rule
+   * `deliverables.addressed` judges its grammar and reports through the
+   * parser's diagnostics.
+   */
+  addressed?: string;
 }
 
 /**

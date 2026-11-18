@@ -59,7 +59,12 @@ DESCRIPTION
   checks in sequence:
   1. Structural lint (delegates to `ah lint`; its `spec-changes.record`
      warnings are not printed, because gate 4 judges those records)
-  2. Completed milestones have all deliverable checkboxes checked
+  2. Completed milestones have every deliverable row addressed (ticked
+     `[x]`), with every `addressed:` line well formed. Rows addressed
+     without being implemented (`finding`, `not-applicable`) are listed per
+     milestone as "addressed, not implemented: N", each with its status,
+     decider, date and reason, whether the gate passes or fails. See
+     Milestones-Files.md "Deliverable Rows"
   3. Verification criteria for completed milestones are met
   4. Completed milestones satisfy the per-entry specification approval policy
 
@@ -103,6 +108,11 @@ DESCRIPTION
   ONLY if every gate passes does it flip the
   milestone's `:status:` to `completed`. If any gate fails it exits non-zero,
   prints the failing gate, and leaves `:status:` unchanged.
+
+  A ticked row that carries an `addressed:` line (a `finding` or
+  `not-applicable` row, decided by a named human) satisfies the deliverable
+  gate. The gate prints every such row of the target, and the closing message
+  gives their count. Nothing more is required for them.
 
   Use this as the boundary gate in every orchestrator instead of trusting an
   agent to hand-edit `:status:`, because agents given only prompt instructions
