@@ -35,6 +35,16 @@
   the connection reached it before the idle timeout is not shown; that it
   shut down while a command was being routed to it is.
 
+  A later review run (2026-11-19 00:32-00:38 local, load average rising
+  from 68 to 137) failed two more tests the same way, each past the 60 s
+  idle timeout: =remote_agent_matrix_all_agents_ssh_localhost= (63.5 s,
+  "remote command read failed after retries: connect: Connection refused")
+  and =remote_agent_matrix_claude_real_agent_over_ssh= (69.6 s, the
+  agent's routed command: "Failed to connect to remote command-exec socket
+  /tmp/ah-remote-session-…/command-exec.sock … Connection refused"). The
+  same binary passed all 47 tests in three other full runs that night at
+  load 50-90 (about 250-280 s each).
+
 * Expected
 
   =specs/SSH-Remote-Sessions.md= §4.5: the agent's launched command is
