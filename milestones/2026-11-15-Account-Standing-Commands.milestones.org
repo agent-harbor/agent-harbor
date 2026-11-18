@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: ASC1 (the spec text) and ASC2 (the record and its sync) are on agents; ASC3 (the verbs, the shown standing and the audit event) is committed on the driver's agents branch, reviewed, not yet pushed. One driver, `acc-a@selection-and-accounts`, runs ASC4 next on a Linux host the manager picks after `fleet-campaign capacity`. The manager then does ASC5 (landing through infra and agent-upgrades, and the operator-supervised data fix for the two accounts).
+  :next_steps: ASC1 to ASC4 are completed; ASC2, ASC3 and ASC4 (the restore, `enable --from-vault`) are on agents once the driver lands branch `acc-a` through the landing queue. ASC5 is the manager's: landing through infra and agent-upgrades, the operator-supervised data fix for the two accounts, and telling MRP16 the record exists.
   :last_updated: 2026-11-17
-  :current_milestone: ASC4
+  :current_milestone: ASC5
   :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `account-A` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `account-B` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
   :END:
 
@@ -221,34 +221,107 @@
       =payment_expired= overflows it; the live-read check of =enable= reads the record before
       =set_standing= takes the registry lock, so an automatic read written in between is
       overridden without =--force= (MRP16 writes the automatic sources).
+    - Review follow-up (2026-11-17): both residual concerns above are resolved.
+      - The =enable= race: the decision moved into the library, under the registry lock it
+        writes under. =ah_credentials::standing::enable_standing= (the operator's =enable=)
+        and =set_standing= share one write path (the private =edit_standing=, which runs a
+        decision on the record read inside =storage::edit_registry_document=); over a live
+        automatic read without =force= it refuses with the typed
+        =Error::LiveAutomaticRead(LiveAutomaticRead)= and writes nothing, with =force= it
+        records =detail = "forced over <state>"=, and an active account is a no-op as before.
+        The CLI calls it and maps that error to exit =2= with the same message; the audit
+        event is unchanged (appended by the one write path for a real change).
+        =clear_standing= stays unconditional, for an automatic source's =active= answer.
+        Tests (=crates/ah-credentials/tests/account_standing_concurrency.rs=):
+        =standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorded= (the refusal leaves
+        =accounts.toml= and the event log byte-for-byte; the forced record and its event; the
+        no-op; a read older than the window) and, on Linux,
+        =standing_enable_decides_on_the_record_written_while_it_waited_for_the_lock=: the test holds
+        the registry lock, starts the enable, waits until the enable holds its own descriptor
+        of the lock file (=/proc/self/fd=), lands the automatic write and releases the lock;
+        the enable must refuse. Mutation: a pre-lock =load_registry= check in
+        =enable_standing= (the old shape) turns it red (the enable overrides =suspended=).
+      - The list column: =ah accounts list= sizes each text column to its widest cell
+        (=accounts::list_lines=, never narrower than the old 32/10), so =payment_expired= and
+        =credential_revoked= rows stay aligned. =test_standing_shown_by_list_show_and_json=
+        adds a =credential_revoked= account and asserts the three columns start at the same
+        place on every row; the fixed =10= width turns it red.
 
 ** ASC4: =enable --from-vault=, the restore of an account in the vault and in no registry (OB11)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: ASC3
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] =ah accounts enable <label> --from-vault [--dry-run]= (and the =ah credentials=
+    - [X] =ah accounts enable <label> --from-vault [--dry-run]= (and the =ah credentials=
       alias): with the vault unlocked (passphrase from the prompt or =AH_VAULT_PASSPHRASE=,
       never a flag) it reads the sealed account and credential objects of the name and writes the
       registry entry with the provider and kind they state, =state = active=, =source = restore=,
       =detail = "restored from vault"=; no secret printed.
-    - [ ] Refusals (exit 2): no object of that name (names =ah credentials pull=), a retired
+    - [X] Refusals (exit 2): no object of that name (names =ah credentials pull=), a retired
       object, an identity from the object's claims that differs from an existing entry; a locked
       vault is asked to unlock and never guessed.
-    - [ ] =ah credentials pull= and =--from-vault= share the registration code.
+    - [X] =ah credentials pull= and =--from-vault= share the registration code.
+    - [X] (ASC3 review) =live_automatic_read= no longer treats an automatic =unknown= as live.
 
 *** Verification
     - test_name: test_enable_from_vault_registers_a_sealed_unlisted_account
       file: crates/ah-cli/tests/accounts_standing.rs
       description: ASC-T-8 and ASC-T-9: a temp vault with a sealed account and credential object in the shape of acct_account-A_claude.json (generated, no real secret) and no registry entry is re-registered by --from-vault; no secret in any output; a missing, a retired and an identity-mismatched object are refused; a locked vault does not guess; --dry-run changes nothing.
-      status: pending
+      status: passing 2026-11-17 (`just test-rust-package-focused ah-cli -E 'binary(accounts_standing) & test(test_enable_from_vault)'`: 1 passed; then `just test-rust-package ah-cli -E 'binary(accounts_standing) | binary(credentials_sync_policy_m21) | binary(held_login_custody_e2e) | binary(vault_sync_e2e) | binary(vault_account_credentials_e2e) | binary(fleet_credentials_m7) | (binary_id(ah-cli) & (test(/standing_cmd/) | test(/vault_bridge/) | test(/vault_accounts/)))'`: 86 passed, so pull's own tests pass through the shared registration. Mutations applied, run and reverted: ASC-MUT-5a (the restore writes `Account::new(name, agent)` without calling the registration that reads the object) red at `credentialKind` (null, not `long-lived-issued-token`); ASC-MUT-5b (the retired check removed) red at "a retired object: the registry is unchanged"; review 2026-11-18, after the alias fix: the same test passing, the same 86 passing, and both mutations re-applied, red at the same assertions, and reverted)
       allowed_mocks: none
       falsifying_mutation: ASC-MUT-5 (the entry is written without reading the object, or a retired object is accepted) turns it red.
       vacuity_guard: the fixture is unlisted before the command and listed with the right provider after.
+    - test_name: standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorded (extended), a_live_automatic_read_is_recent_automatic_and_not_active (extended)
+      file: crates/ah-credentials/tests/account_standing_concurrency.rs, crates/ah-credentials/src/standing.rs
+      description: the ASC3 review's fix: a fresh automatic =unknown= read does not refuse =enable= (it proceeds without --force and records no =forced over= detail); each of the four refusing states still does.
+      status: passing 2026-11-17 (`just test-rust-package-focused ah-credentials standing`: 11 passed; `just test-rust-package ah-credentials`: 830 of 836, the 6 failures all `enrollment_m17`, each failing to launch Chromium over CDP ("the browser exited"), code this change does not touch)
+      allowed_mocks: none
+
+*** Notes
+    - Design: =--from-vault= is =crates/ah-cli/src/credentials/standing_cmd/restore.rs=, a
+      submodule of the ASC3 verbs, so it reuses their failure output, =StandingExit=, the vault seal
+      and the hub exchange. The registration is pull's: the per-object step of
+      =vault_bridge::materialize_into_registry= is now the public
+      =vault_bridge::register_account_object= (a rename and a doc comment; pull loops over it as
+      before), and the restore calls it for the one object and then =vault_accounts::refresh_view=,
+      the two calls pull makes. A live envelope becomes a new entry from
+      =RegistryVaultPayload::to_account= (name, agent, kind, aliases, at-rest encryption, standing)
+      with its credential written to the key file; an account whose secrets are elsewhere is listed
+      by the view as a metadata entry. The standing is then written by =set_standing= (=active=,
+      =restore=, =restored from vault=, empty actor), which appends the audit event, sealed into the
+      account's vault entry with the already-unlocked vault (=seal_into_unlocked_vault=, split from
+      ASC3's =seal_into_vault= so a terminal operator is asked once), and shared with the hub.
+      =--from-vault --force= and =--dry-run= without =--from-vault= are usage errors (=1=).
+    - ASC3 review fix: =live_automatic_read= now refuses only over the four refusing states
+      (=StandingState::OPERATOR_REASONS=); an automatic =unknown= no longer blocks =enable=.
+    - Spec amended (=specs/Account-Onboarding.md=): § Restore from the vault gains a "Decided while
+      implementing ASC4" block: the unlock order and that a locked vault, a wrong passphrase and a
+      store with no vault exit =2= changing nothing (the spec was silent on the locked vault's
+      code); a removed or merged object is refused like a retired one; a name under several agents is
+      a usage error; how the two identities are read and that only two claimed identities that
+      differ refuse; an existing entry with no conflict is a no-op (=0=, =changed: false=), so a
+      repeated restore writes nothing; the registration is pull's; the restore's actor is empty; the
+      flag combinations; the =--json= =restore= object and the =--dry-run= output. § =enable=: the
+      live automatic read is one of the four refusing states, not any non-active one. § Exit codes:
+      =2= includes the other =--from-vault= refusals. =specs/CLI/credentials.md= § disable / enable:
+      the passphrase is never a flag (unlike =pull='s =--passphrase=), the shared registration and
+      the usage errors.
+    - The test fixture: =ah credentials init= and =ah credentials mint= through the binary, then
+      the library's =vault_bridge::seal_account= and =vault_accounts::publish= (what =push= runs,
+      here without a relay, so nothing is uploaded and no mock is needed) record the =cred_= objects
+      and the two-level account entry, and =ah credentials retire= retires one account. The registry
+      entries and key files are then deleted, leaving the vault's objects.
+    - Review fix: the label names the vault's object as the other verbs name a registry entry
+      (=<agent>:<name>=, a name or an alias the object records; a name is matched before an alias),
+      so =enable <alias> --from-vault= restores like =enable <alias>=; the test restores
+      =via-credentials= by its sealed alias. Spec amended in the same "Decided while implementing
+      ASC4" block, and the § CLI synopsis gains =--dry-run=.
+    - The =restore-me= label shape stands in for the operator's account; ASC5's data fix on the
+      operator's Mac is the manager's.
 
 ** ASC5: Land, pin, apply and the supervised data fix (the manager's)
    :PROPERTIES:

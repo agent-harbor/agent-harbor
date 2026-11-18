@@ -13,6 +13,7 @@
  */
 
 import type { Milestone, StatusFile } from '../types.js';
+import { formatDeliverableLines } from './deliverables.js';
 
 // =============================================================================
 // Types
@@ -208,9 +209,7 @@ export function buildContextSection(options: CoordinatorPromptOptions): string {
   const progressPercent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
   // Format deliverables status
-  const deliverables = milestone.deliverables
-    .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
-    .join('\n');
+  const deliverables = formatDeliverableLines(milestone);
 
   return `# ===============================================================================
 # CONTEXT SECTION

@@ -62,10 +62,12 @@ Notes on the table:
   1.46 s, n = 1). The run was then stopped under the operator's terms,
   because with the model loaded macOS grew its swap, and nothing was
   exported. The operator accepted "not measured" as the local row (decided
-  2026-11-17 by Zahary Karadjov). Proposal SP9
-  ([findings-spec-proposals.md](findings-spec-proposals.md)) keeps the
-  measurement as a requirement before a local live responder is offered;
-  it is not approved. Earlier benches left `local` out: on m4 nothing
+  2026-11-17 by Zahary Karadjov). SP9
+  ([findings-spec-proposals.md](findings-spec-proposals.md)), approved
+  2026-11-17 by Zahary Karadjov, keeps the measurement as a requirement
+  before a local live responder is offered, in
+  [Voice-Backend-System.md](../../specs/Voice-Backend-System.md), "Local
+  Backend Guarantee". Earlier benches left `local` out: on m4 nothing
   served it (VMP-M2), and the m1-mini runs pointed `--local-talker` at a
   closed port on purpose (`ws://127.0.0.1:9`, VMP-M3).
 - **gpu, the talker's figure** is the VMP-M3 talker on m1-mini
@@ -96,8 +98,17 @@ Notes on the table:
   m1-mini (brain export). On Grok, a message typed into voice mode joined the
   conversation and was answered aloud within 4.0 s (one check, 2026-11-17,
   m1-mini; plan VMP-M7); that is Grok answering a question, not Grok
-  speaking a finding. On ChatGPT that check failed: no text box was visible
-  after the spoken reply (2026-11-17).
+  speaking a finding. On ChatGPT a question typed into voice mode's "Type"
+  box after the spoken reply was answered aloud with voice mode kept on (the
+  second check, 2026-11-17, m1-mini; the first had looked only at a hidden
+  copy of the box); the page shows no transcript during voice mode, so
+  whether the message joined the conversation cannot be read from it.
+- **cloud, the brain's answer spoken: attempted, not measured.** The brain
+  bench with the Gemini Live talker (`brain_bench.py --cloud gemini`,
+  2026-11-17, m1-mini) stopped after its first of six runs: Agent Harbor's
+  account selection gave the brain an account whose organization refuses
+  Claude Code (`oauth_org_not_allowed`), so no valid run was made and
+  nothing was exported. How to finish it is the operator's decision.
 - **Where "first audible" is taken.** The conductor paths (gpu, cloud) time
   it at the input of the conductor's playback and run our own turn detection
   (Silero VAD and Smart Turn). The browser paths time it where the page
@@ -197,9 +208,10 @@ Notes on the table:
 
 Each choice names the finding above that supports it, and the sections of
 [specs/Voice-Channel.md](../../specs/Voice-Channel.md) it affects. The
-proposed spec text, SP1-SP9, is in
-[findings-spec-proposals.md](findings-spec-proposals.md). Every proposal
-there is awaiting the operator's approval; none is approved or applied.
+spec changes drawn from it, SP1-SP9, were approved 2026-11-17 by Zahary
+Karadjov and applied to the two voice specs;
+[findings-spec-proposals.md](findings-spec-proposals.md) lists each with the
+text it replaced, the finding behind it and its commit.
 
 | Choice                                                                                                                                                                                                                                                                      | Supported by                                                                                                                                          | Voice-Channel.md sections                                                                                                                   |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -226,7 +238,9 @@ What the evidence does not decide:
   no gain without facts, and no run measured them against late with facts.
 - **How a finding should reach the user while the talker is still
   speaking**: cutting the talker's reply, keeping holding replies to one
-  sentence, or something else. None was measured.
+  sentence, or something else. None was measured. The operator chose
+  holding replies of one short sentence, so the finding follows quickly
+  without cutting anything (decided 2026-11-17 by Zahary Karadjov; SP4).
 - **How to stop the talker from inventing facts.** Only the instruction was
   tested.
 - **Turn end on real speech.** Smart Turn was measured on `say` speech only.

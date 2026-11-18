@@ -389,7 +389,6 @@ vault-tpm = ["ah-vault/tpm"]
 test-mock = []
 
 [dependencies]
-ah-process-output = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
@@ -415,17 +414,27 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
+
+# UI and TUI dependencies
+ah-agent-activity = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+# `otel`: the token and cost instruments of `ah telemetry test-export`.
+ah-analytics = { workspace = true, features = ["otel"] }
 # The approval surface browser's command line and debugging pipe (APR-AREQ6).
 ah-approval-surface = { workspace = true }
+ah-areq-ledger = { workspace = true }
 ah-authenticator = { workspace = true }
 # Human cadence on the GuiAssert desktop substrate (use_cmd/desktop/substrate_pacing.rs)
 # and the account-limits browser collector's run pacing (milestone AL13).
 ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
+# `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
+# protocol they speak, the key sequences they render, and the crash-recovery
+# sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
+ah-background-proc = { workspace = true }
 # `ah ask --deep-research` identifies the briefs it records with its session
 # (Public-Telemetry-Badges).
 ah-badge-attribution = { workspace = true }
@@ -457,16 +466,6 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
-ah-org-context = { workspace = true }
-ah-recovery-capability = { workspace = true }
-# SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
-# CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
-ah-screen-activity = { workspace = true }
-# Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
-# anything else that must be unpredictable.
-rand = { version = "0.8", features = ["std", "std_rng"] }
-# M23 CM5: the forwarding-playbook CLI holds API tokens in `Zeroizing`.
-zeroize = "1.6"
 
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }
@@ -494,43 +493,31 @@ ah-followerd = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
+# WA2: the plain Git project materializer `ah` serves as its built-in
+# `plain-git` (`ah __project-materializer plain-git`).
+ah-git-materializer = { workspace = true }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
 # `HangEvidenceBundle` (Agent Notification Channel M7, class 1).
 ah-hang-diag = { workspace = true }
+# SDS9: `ah history sync` reports and the Apple Messages store reader.
+ah-history-adapters = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
 # SDS21: `ah health` reports the Tier-1 key-custody protection level and the
 # budget it tightens to (`health::key_custody`).
 ah-key-custody = { workspace = true }
 ah-lib-loader = { workspace = true }
+ah-llm-cost = { workspace = true }
+# `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
 ah-manager-agent = { workspace = true }
-# Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
-# shared with the REST server (Enabled-Practices EP2).
-ah-prompt-assembly = { workspace = true }
-
-# UI and TUI dependencies
-ah-agent-activity = { workspace = true }
-# `otel`: the token and cost instruments of `ah telemetry test-export`.
-ah-analytics = { workspace = true, features = ["otel"] }
-# `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
-# protocol they speak, the key sequences they render, and the crash-recovery
-# sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
-ah-background-proc = { workspace = true }
-# WA2: the plain Git project materializer `ah` serves as its built-in
-# `plain-git` (`ah __project-materializer plain-git`).
-ah-git-materializer = { workspace = true }
-# SDS9: `ah history sync` reports and the Apple Messages store reader.
-ah-history-adapters = { workspace = true }
-ah-llm-cost = { workspace = true }
-# `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
-ah-llm-traffic = { workspace = true }
-# The live usage records (LRC-AREQ1): built, read and de-duplicated.
-ah-llm-usage = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -542,6 +529,7 @@ ah-native-root = { workspace = true }
 # per-session event queue this crate owns (queue, event shape, and the
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
+ah-org-context = { workspace = true }
 # `[telemetry.otel]`: vendor presets, exporter installation and status
 # (`ah telemetry`).
 ah-otel = { workspace = true }
@@ -554,8 +542,16 @@ ah-plugin-host = { workspace = true }
 # `process_tree`: stopping what an agent leaves in its branch view
 # (`branch_context::leftovers`).
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-project-materializer = { workspace = true }
+# Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
+# shared with the REST server (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
+
+# HTTP client
+ah-proxy-ca-custody = { workspace = true }
 ah-recorder = { workspace = true }
+ah-recovery-capability = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
 # orchestrator (M4).
 ah-remote-exec = { workspace = true }
@@ -574,6 +570,9 @@ ah-scenario-format = { workspace = true }
 # M7 predictive warm pool: reads the Scheduled-Tasks queue + the injectable
 # Clock to pre-warm capacity ahead of a scheduled task's fire time.
 ah-scheduled-tasks-runtime = { workspace = true }
+# SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
+# CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
+ah-screen-activity = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-server = { workspace = true }
 ah-snapshot-service = { workspace = true }
@@ -605,7 +604,6 @@ blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
-urlencoding = "2.1"
 
 # Time handling
 chrono = { workspace = true }
@@ -639,9 +637,6 @@ fs2 = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
 glob = { workspace = true }
-
-# HTTP client
-ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
 # `ah spec bootstrap-index` honours each repository's Git ignore rules
@@ -681,6 +676,9 @@ png = "0.18"
 # pseudo-terminal (milestone AL19); the version `ah-recorder` already uses.
 portable-pty = "0.8"
 quinn = { workspace = true }
+# Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
+# anything else that must be unpredictable.
+rand = { version = "0.8", features = ["std", "std_rng"] }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
 rand_core = { version = "0.6.4", features = ["getrandom"] }
@@ -741,6 +739,7 @@ tracing-subscriber = { workspace = true }
 unicode-width = "0.2"
 ureq = "2.9"
 url = { workspace = true }
+urlencoding = "2.1"
 
 # UUID generation
 uuid = { workspace = true }
@@ -751,6 +750,8 @@ which = "6.0"
 # URI-SAN to bind the connection's executor identity (see
 # `executor_identity_from_peer_cert` in agent/access_point.rs).
 x509-parser = "0.16"
+# M23 CM5: the forwarding-playbook CLI holds API tokens in `Zeroizing`.
+zeroize = "1.6"
 
 [dev-dependencies]
 # `e2e_import_resolves_names_emails_and_unlocks_the_keystore_once` encrypts the
@@ -825,7 +826,10 @@ ah-remote-session-daemon = { workspace = true }
 ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
 # test-support null task manager, for the thin client to talk to.
-ah-server = { workspace = true, features = ["test-support"] }
+ah-server = { workspace = true, features = [
+  "test-support",
+  "test-daemon-primary-switch",
+] }
 # `session_supervision_registry_single_source` checks the capability report
 # against the recovery capability registry.
 ah-session-supervision = { path = "../ah-session-supervision" }

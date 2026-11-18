@@ -549,6 +549,37 @@ pub struct AcpClientConfig {
     /// When specified, CoreSessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager.
     pub task_manager_socket: Option<PathBuf>,
+    /// Hand the agent this process's stdin and stdout instead of driving
+    /// it: the ACP stream then passes straight between this process's
+    /// parent and the agent (`ah agent start --acp-stdio`, the Manager's
+    /// long-lived ACP host). No prompt, viewer or command tracing.
+    pub stdio_bridge: bool,
+}
+
+/// `--stdio-bridge`: run the agent with this process's stdin and stdout, so
+/// this process's caller is its ACP client (`ah agent start --acp-stdio`).
+/// The agent gets the session home as `HOME`, as a driven agent does; the
+/// command-trace bridge and the viewer are for a driven session, so neither
+/// runs. Fails when the agent exits unsuccessfully, so the launch reports it.
+async fn run_stdio_bridge(config: &AcpClientConfig) -> anyhow::Result<()> {
+    if config.task_manager_socket.is_some() {
+        tracing::warn!(
+            "--stdio-bridge does not forward session events to the task manager socket: \
+             the caller records the session from the ACP stream"
+        );
+    }
+    let env_vars = agent_env_vars_with_session_home(Vec::new(), config.session_home.as_deref());
+    let mut init = ah_agents::agent_init::AgentInitConfig::new().env_vars(env_vars);
+    init.working_dir = Some(std::env::current_dir().context("read the working directory")?);
+    let status =
+        ah_agents::agent_init::run_agent_with_inherited_stdio(&config.acp_command, &init).await?;
+    if !status.success() {
+        anyhow::bail!(
+            "the ACP agent {} exited with {status}",
+            config.acp_command.to_command_string()
+        );
+    }
+    Ok(())
 }
 
 /// Derive a concise display name for the ACP agent bridged by `cmd`, for the
@@ -3231,6 +3262,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         );
     }
 
+    if config.stdio_bridge {
+        return run_stdio_bridge(&config).await;
+    }
+
     // Test/watchdog helper: when set, hard-exit after the given duration to
     // prevent harness timeouts while we stabilize ACP client lifecycle inside
     // the recorder. This is only enabled in tests via an explicit env var.
@@ -5687,6 +5722,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5715,6 +5751,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5753,6 +5790,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: Some(home.path().to_path_buf()),
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5789,6 +5827,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)

@@ -42,6 +42,22 @@ one. The `ah server` group is removed, and no subcommand exists under both
 | `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
 | `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
 
+**The on-demand spawn, already in effect** (operator decision, 2026-11-17,
+[Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
+Every internal spawner of the per-user daemon runs the hidden
+`ah daemon serve --daemon-child`, which `ah daemon start` keeps. `ah daemon
+serve` no longer appears in `ah daemon --help`. Run by a person, it prints that
+it is deprecated, to stderr and to the daemon's log. Run with
+`--daemon-child`, the hidden flag that every internal spawner passes and no
+person needs, it prints nothing of the kind. The flag is the only signal. It
+is part of the argv, so a process listing shows a spawned daemon for what it
+is, and the daemon's own children do not inherit it, as they would an
+environment variable. The per-user startup service and a hot upgrade's
+successor are not on-demand spawns: they still run `ah server start
+--no-access-point-loop` until `ah daemon start` exists. Neither does the
+daemon a VM or devcontainer session starts with `--fleet-listen`, a listener
+`ah daemon serve` does not host.
+
 The commands that act on this machine (its daemon, its service units, its
 enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
 machine plays, executor host and VM included (operator decision, 2026-11-04).
@@ -462,14 +478,17 @@ OPTIONS (developer aids)
                               and exit. Useful for publishing the API
                               spec or for client codegen.
 
-OPTIONS (hidden / internal — used by the auto-daemonization spawner)
+OPTIONS (hidden / internal — used by the per-user daemon's starters)
   --no-access-point-loop      Skip the ACP+fleet listener loops; run
                               only the daemon-style services (REST +
                               control socket + recording aggregator +
-                              ACP-bridge socket + PID file). Set by the
-                              auto-daemonization spawn target so the
-                              spawned process behaves identically to
-                              the pre-SC2 `ah daemon serve`.
+                              ACP-bridge socket + PID file), as
+                              `ah daemon serve` does. Set by the
+                              per-user startup service, a hot
+                              upgrade's successor and a VM session's
+                              daemon (`--fleet-listen`). The on-demand spawn
+                              runs `ah daemon serve --daemon-child`
+                              instead (Planned Changes, above).
   --idle-timeout <SECS>       Idle-shutdown timer of the per-user
                               daemon (`--no-access-point-loop`);
                               overrides `daemon.idle-timeout-secs`
@@ -502,9 +521,10 @@ BEHAVIOR:
   pass `--fleet-listen <addr>` explicitly.
 - The auto-daemonization spawner (used by `ah webui`, `ah tui`,
   REST-backed `ah session` commands, and the ACP fallback path) invokes
-  `ah server start --no-access-point-loop` to opt into the legacy daemon
-  shape — REST + control socket + recording aggregator + ACP-bridge socket,
-  no fleet QUIC.
+  the hidden `ah daemon serve --daemon-child`, the daemon shape that
+  `ah server start --no-access-point-loop` also runs — REST + control
+  socket + recording aggregator + ACP-bridge socket, no fleet QUIC
+  ([Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
 - The PID file's canonical name is `server.pid` (SC2 (B)). A
   backward-compatible `daemon.pid` shim is written next to it with
   identical contents and removed atomically on graceful shutdown so
@@ -2075,6 +2095,8 @@ OPTIONS
   --llm-api-key <KEY>           API key for custom LLM API
   --llm-api-proxy-url <URL>     LLM API proxy URL
   --acp-agent-cmd <CMD>         When --agent acp: command to launch an ACP agent (env: AH_ACP_AGENT_CMD)
+  --acp-stdio                   When --agent acp: hand the agent's ACP stdio to the caller
+                                 instead of driving it (no --prompt; local launches only)
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
@@ -2287,6 +2309,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
@@ -2653,7 +2676,8 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     is unaffected; the parent sees the signal without the core flag. Under
     `ah agent record` the command supervisor reports a signal death as
     `128 + N`, and the recorder reports a non-zero code as
-    `Process exited with non-zero status: N` and exits 1 itself.
+    `Process exited with non-zero status: N` and exits 1 itself, unless the
+    recorder was asked to stop the run (REC-AREQ1, below).
   - **The agent dies with the launch.** On Linux the agent is spawned with
     `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
     exited, so killing the launch outright (`SIGKILL`) kills the agent, as
@@ -2705,6 +2729,46 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
     Seatbelt profile, leaves the row to the startup sweep
     (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+
+##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
+
+Decision of the operator, 2026-11-17. When `ah session stop` reaches a
+session's recorder over its task-manager connection (a
+`TaskManagerMessage::Signal`), `ah agent record` reports the run as
+interrupted and exits with the conventional status of the signal the stop
+carried: `128 + N`, 143 for `SIGTERM` (what `ah session stop` sends), 129 for
+`SIGHUP`, 137 for `SIGKILL`, and 130 for a `SIGINT`. It prints
+`Process interrupted by a requested stop (SIGTERM): exit status 143` (with
+that signal's name and code) on stderr. Before the decision it exited 0
+whatever the launch exited with, and no spec said what it exits with.
+
+- **The code is the stop signal's, not the agent's.** An agent may trap the
+  signal and exit with a code of its own, 0 included, or be killed by the
+  supervisor's `SIGKILL` when its 2 s grace runs out; neither says why the run
+  ended. The first signal of the request decides: a `SIGTERM` that the task
+  manager escalates to `SIGKILL` is still 143. Today a `SIGINT` from the task
+  manager is the dashboard's Stop button, which the recorder types into the
+  agent's terminal as Ctrl-C rather than stopping the run, so it does not
+  reach this rule.
+- **An exit is still required.** A recorder that never saw its agent exit
+  reports `Process did not exit cleanly` (exit 1), as before; a person who
+  closed the recorder (`Esc` after the agent exited) still ends it with 0.
+- **The session's status is not decided by the code.** An operator's `stopped`
+  is kept ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), and the recorder's own terminal status for a requested stop
+  stays `stopped`. A launch that settles its row after its recorder returns
+  reads the requested stop as no failure of its own: the stop's message is
+  not the run's failure cause.
+- **Scope.** The native recorder (`ah agent record` without
+  `--passthrough --headless`). The passthrough recorder takes no stop over a
+  task-manager connection; a `SIGINT` to its own process (a person's Ctrl-C)
+  reports the agent's exit as before.
+
+Check: `requested_stop_reports_the_stop_signals_conventional_code` and
+`requested_stop_still_requires_an_observed_exit` (`crates/ah-tui/src/record.rs`),
+`a_requested_stop_is_no_failure_of_the_run` (`crates/ah-cli/src/detach.rs`),
+and `e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop`
+(`tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs`).
 
 **Examples:**
 
@@ -3113,6 +3177,7 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 - **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
+- **Exit status**: 0 when the recorded command exits 0; 1, with `Process exited with non-zero status: N` on stderr, when it exits non-zero; and `128 + N` when the recorder was asked to stop the run with signal `N` over its task-manager connection (`ah session stop`: 143), whatever the command then exited with ([REC-AREQ1](#rec-areq1-a-recorder-asked-to-stop-its-run-exits-as-interrupted-with-the-stop-signals-conventional-code-statusapproved), operator decision of 2026-11-17).
 
 ### ah show-sandbox-execution
 

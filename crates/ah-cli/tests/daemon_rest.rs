@@ -2239,11 +2239,12 @@ fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
 /// user + PID namespace (the shape of every Linux sandbox) that asks the
 /// control socket for a UI credential is refused, with no secret on the wire.
 ///
-/// The history key is kept away from this host's real stores: the session bus
-/// and runtime directory are pointed at an empty temporary directory and the
-/// key file at a temporary path, so the daemon's loader finds no Secret
-/// Service and the response is `200` (file key) or `503 history-unavailable`;
-/// both mean the request passed authentication. No token or code is printed.
+/// The history key is kept away from this host's real stores: the daemon
+/// runs in this process, which injects its keys from a temporary directory
+/// (`ah_local_db::TEST_INJECTED_KEYS_DIR_ENV`), and the session bus and
+/// runtime directory are pointed at an empty temporary directory as well. The
+/// response is `200` (injected key) or `503 history-unavailable`; both mean
+/// the request passed authentication. No token or code is printed.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(env)]
@@ -2255,9 +2256,9 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
 
     let env = TestEnv::new();
     let isolated = tempfile::tempdir().expect("isolated key dir");
-    let _key_file = EnvVarGuard::set(
-        "AH_CHAT_HISTORY_KEY_FILE",
-        &isolated.path().join("chat-history.master.key").to_string_lossy(),
+    let _keys = EnvVarGuard::set(
+        ah_local_db::TEST_INJECTED_KEYS_DIR_ENV,
+        &isolated.path().join("test-keys").to_string_lossy(),
     );
     let _bus = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
     let _runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", &isolated.path().to_string_lossy());

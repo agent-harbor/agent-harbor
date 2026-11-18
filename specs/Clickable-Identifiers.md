@@ -16,7 +16,7 @@
 ## Summary
 
 Agents and people constantly print identifiers: file paths, milestone and issue IDs, authoritative
-requirement IDs, git commits, session IDs, URLs. This spec defines one behavior shared by the terminal
+requirement IDs, git commits, session IDs, URLs, and the terms the glossary defines. This spec defines one behavior shared by the terminal
 SessionViewer (its native-TUI view and its Agent Activity view) and the WebUI Task Details page:
 **every unique identifier Agent Harbor knows is visibly marked, and clicking it opens what it names.**
 
@@ -52,7 +52,10 @@ scanning or rendering code per kind):
 - **session identifiers**: session ids (full and short), session names, and the `<host>:<name>`
   session handles of [Session-Handles.md](Session-Handles.md);
 - **URLs** (`http` and `https`), which are not Agent Harbor identifiers but are links the WebUI
-  terminal makes and must keep making.
+  terminal makes and must keep making;
+- **glossary terms**: the terms (and their listed aliases) that the project glossary defines. They
+  are marked like the other kinds and, in addition, explain themselves on hover
+  ([CLK-AREQ10](#clk-areq10-hovering-a-glossary-term-shows-its-definition-after-a-short-delay)).
 
 Only text that is a real, currently known identifier becomes a link; plausible-looking text that
 resolves to nothing stays inert. An identifier that resolves to several things (a bare `M6` in a
@@ -138,6 +141,18 @@ clickable and no kind needs its own per-surface scanning code. _Why:_ one implem
 correct and fast, and parity between surfaces by construction. _Observed:_ a test that feeds the
 same content through each source and asserts all surfaces receive the same marks; a review check that
 no viewer contains its own identifier detection.
+
+### CLK-AREQ10: Hovering a glossary term shows its definition after a short delay
+
+A glossary term is highlighted wherever it appears, in the same marking mechanism as every other
+kind, and holding the pointer over it for a short, configurable delay shows a tooltip with the
+term's definition. Moving the pointer away dismisses the tooltip, and a pointer that passes over
+the term without resting shows none. The glossary is a data file with an enforced schema, so what
+the registry loads from it, and what a tooltip shows, is checked by a tool rather than by reading.
+_Why:_ a reader meeting a project term in a session should not have to leave the session to learn
+what it means. _Observed:_ per surface, a scenario prints a term, a hover shorter than the delay
+shows nothing and a hover that rests for the delay shows the definition; a malformed glossary file
+fails the schema check.
 
 ## Key implementation files and integration tests
 
@@ -260,6 +275,7 @@ times per token:
 | commit                        | a hashed fixed-length prefix: each object name filed under its first 7 hex digits, the bucket then compared digit by digit                                                       |
 | session                       | the same prefix structure on the id's first 8 hex digits, and an exact-key table of the name and handle spellings that link                                                      |
 | URL                           | none: recognized by shape                                                                                                                                                        |
+| glossary term                 | one exact-key table of the case-folded spellings of every term and alias, probed once per word run of up to the longest term's word count (a fixed number per token start)       |
 
 The component-suffix table is what keeps a cited relative path at one probe. Looking the basename up
 and filtering its files by the cited directories, as a basename index does, costs time proportional
@@ -281,7 +297,7 @@ _Serves: CLK-AREQ2._
 
 A token is offered to the kinds in this order, and the first kind that knows it marks it: URL,
 session name or held handle, file, requirement, milestone, issue, commit, session id, superseded
-handle. A held session handle claims its whole extent ahead of a file name its host reads as
+handle, glossary term. A held session handle claims its whole extent ahead of a file name its host reads as
 (`mac-mini.local`), and a handle that resolves only to the session that held it last comes after
 every other kind, as TLINK-AREQ9 requires, so `Cargo.toml:dependencies` stays a file. The other
 kinds' shapes barely overlap (a path has a `/` or an extension, a requirement id ends in
@@ -335,6 +351,7 @@ registry's **generation** on each change.
 | spec headings   | `### <NS>-AREQ<n>:` headings of Markdown specs             | a scan of the workspace's spec files                                                                 | re-parsing a spec when the file index reports it changed                                                                                                                                                                     |
 | commits         | object names of the session repository's commits           | `git rev-list --all` at session start                                                                | the repository's ref changes (a commit, fetch, rebase or branch deletion re-reads the reachable set; unreachable commits are removed)                                                                                        |
 | session store   | ids, names and handle spellings of the sessions in scope   | the broker's session list for the principal the session runs as                                      | the broker's session events: a session started, ended, renamed (SH-AREQ8) or its handle moved (SH-AREQ5)                                                                                                                     |
+| glossary        | the terms and aliases of `specs/Glossary.org`              | parsing the glossary file at the viewed snapshot                                                     | re-parsing the file when the file index reports it changed                                                                                                                                                                   |
 
 **A source changing while a session runs.** An added entry is marked in text already shown as well
 as in text shown later, because agents commonly name a file in a thought and then create it
@@ -424,7 +441,7 @@ A map entry is a `(kind, span, targets)` triple:
 - **kind** selects the style and the default open command.
 - **targets**: one or more kind-specific targets (for a file `{ path, exists, is_dir,
 modified_in_session, line?, col? }`; for a commit its hash and repository; for a session its id,
-  display handle and short id), each with a **target key** (`<kind>:<id>`, the id being the path,
+  display handle and short id; for a glossary term the term, its definition text and its anchor), each with a **target key** (`<kind>:<id>`, the id being the path,
   the commit's object name, the session id or the document identifier) that a retraction names.
 
 **On the wire** the map extends the file kind's contract (`crates/ah-rest-api-contract/src/link_map.rs`,
@@ -541,6 +558,37 @@ TLINK-AREQ3 to TLINK-AREQ9 and takes the links from the stage's spans instead of
 The matcher cases of the panel's own recognition, which the stage's spans replace (`terminal-link-tokens`,
 the recognition of `terminal-buffer-text`, `session-link-directory`), become cases of the registry's and the stage's tests
 with the same inputs and expected results (CLK7).
+
+### Glossary terms and tooltips
+
+_Serves: CLK-AREQ2, CLK-AREQ10._
+
+**The glossary is an org document.** `specs/Glossary.org` is the glossary, in the same family as the
+issue and milestone files: an org document whose structure is fixed by a schema
+(`ah-lib/specs/Glossary-Files.md`) and checked by `ah lint`, so the registry can load it without
+guessing and a malformed entry is a lint failure. One heading per term; a property drawer on it
+carries the optional `:aliases:` (other spellings that mark the same entry) and the section it
+belongs to; the first paragraph of the entry is its **definition**, the text a tooltip shows. The
+registry's glossary source reads only this file.
+
+**Marking.** A term is matched on whole-word boundaries, case-insensitively for the spelling the
+glossary gives (a term and its listed aliases only, with no stemming), and a glossary term is
+offered a token last in [kind precedence](#kind-precedence), so a word inside a file path, URL,
+commit or any other identifier is never marked as a term. The longest term wins when terms
+overlap. The kind has its own entry in the style table, subdued next to the identifier kinds (a
+dotted underline in the terminal where it can draw one), because terms are common words and a
+page of loud marks would hide the identifiers.
+
+**The tooltip.** A mark carries its glossary target `{ term, definition, anchor }` in the source
+map, `definition` being the entry's first paragraph cut at a sentence boundary to at most 400
+characters, so a client shows the tooltip without a request. A pointer resting on a term mark for
+the **tooltip delay** (500 ms by default, [Configuration](#configuration)) shows the tooltip next
+to the term; moving off the mark dismisses it; and a click still follows the kind's open command
+(default: the glossary file at the term's entry, in the default placement). The WebUI shows it as a
+tooltip element; the terminal viewer draws it as a small box over the screen, on the next frame
+after the delay elapses, and removes it on the next pointer movement off the mark. Like every
+mark, a tooltip's term is placed by the displayed text (CLK-AREQ6), so a scroll or redraw that
+moves the term moves or dismisses the tooltip.
 
 ### Marking style
 
@@ -728,16 +776,17 @@ When a mark carries more than one target, the candidates are already in the map 
 
 ## Configuration
 
-_Serves: CLK-AREQ3, CLK-AREQ7, CLK-AREQ8._
+_Serves: CLK-AREQ3, CLK-AREQ7, CLK-AREQ8, CLK-AREQ10._
 
-| Key                                   | Values                                    | Default              | Meaning                                                                                                |
-| ------------------------------------- | ----------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
-| `editor`                              | program name/path                         | platform `$EDITOR`   | Editor program; the default file command derives from it                                               |
-| `open.<kind>.command`                 | command template                          | per-kind default     | What runs to open a `<kind>` (`file`, `commit`, `milestone`, `issue`, `requirement`, `session`, `url`) |
-| `open.<kind>.placement`               | `side-split`, `new-window`, `full-screen` | `side-split`         | Where it opens                                                                                         |
-| `session-viewer.side-split-direction` | `horizontal`, `vertical`, `auto`          | `default-split-mode` | Direction of the side split's subdivisions (reuses the dashboard `SplitMode` values)                   |
-| `session-viewer.view-switcher`        | `on`, `off`                               | `on`                 | Status-bar switcher between session views and opened views                                             |
-| `session-viewer.click-to-open`        | `on`, `off`                               | `on`                 | Master toggle for marks and clicks in the terminal viewer                                              |
+| Key                                   | Values                                    | Default              | Meaning                                                                                                            |
+| ------------------------------------- | ----------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `editor`                              | program name/path                         | platform `$EDITOR`   | Editor program; the default file command derives from it                                                           |
+| `open.<kind>.command`                 | command template                          | per-kind default     | What runs to open a `<kind>` (`file`, `commit`, `milestone`, `issue`, `requirement`, `session`, `url`, `glossary`) |
+| `open.<kind>.placement`               | `side-split`, `new-window`, `full-screen` | `side-split`         | Where it opens                                                                                                     |
+| `session-viewer.side-split-direction` | `horizontal`, `vertical`, `auto`          | `default-split-mode` | Direction of the side split's subdivisions (reuses the dashboard `SplitMode` values)                               |
+| `session-viewer.view-switcher`        | `on`, `off`                               | `on`                 | Status-bar switcher between session views and opened views                                                         |
+| `session-viewer.click-to-open`        | `on`, `off`                               | `on`                 | Master toggle for marks and clicks in the terminal viewer                                                          |
+| `session-viewer.tooltip-delay-ms`     | integer, 0 to 5000                        | `500`                | How long the pointer rests on a glossary term before its tooltip shows (the WebUI uses the same value)             |
 
 All keys follow the standard configuration precedence and origin tracking in
 [Configuration.md](Configuration.md).
@@ -768,6 +817,11 @@ first, plus a higher-layer test at the user boundary):
 - **Split routine tests**: layout arithmetic; the same open sequence under real tmux, real zellij and
   the built-in multiplexer leaves the anchor's size unchanged; no consumer splits directly.
 - **Style test**: both viewers read the same style table.
+- **Glossary tests** (CLK-AREQ10): the schema accepts a conforming `Glossary.org` and rejects each
+  malformed entry (no definition, duplicate term, alias that is another entry's term); a term inside
+  a path or URL is not marked; a hover shorter than the delay shows no tooltip and one that rests for
+  it shows the definition, on every surface that has a pointer, with the tooltip dismissed by moving
+  off or by the term leaving the screen.
 - **Spec lint**: every design section names the requirements it serves, and every requirement is
   served (`crates/ah-cli/tests/spec_areq_coverage.rs`).
 - **Real-agent E2E (highest layer)**: real agents (LLM mocked through the LLM API Proxy) driven through

@@ -110,11 +110,41 @@ case ":$PATH:" in
   *) export PATH="$PATH:$CARGO_HOME_BIN" ;;
 esac
 
+# The cargo subcommand of an invocation: the first word that is not a
+# `+toolchain` selector, a global option, or the value of a global option that
+# takes one as a separate word (`--color`, `--config`, `-C`, `-Z`,
+# `--explain`). Reading only `$1` let `cargo +nightly test` and
+# `cargo -q test` past the block below and run tests without the test
+# snapshots daemon. Global options:
+# https://doc.rust-lang.org/cargo/commands/cargo.html#options
+cargo_subcommand() {
+  local skip_value=0 word
+  for word in "$@"; do
+    if [[ "$skip_value" == 1 ]]; then
+      skip_value=0
+      continue
+    fi
+    case "$word" in
+      --color | --config | -C | -Z | --explain) skip_value=1 ;;
+      +* | -*) ;;
+      *)
+        printf '%s\n' "$word"
+        return
+        ;;
+    esac
+  done
+}
+
 # Intercept `cargo test` (and `cargo t` shorthand).
 # Allow if AH_TEST_RESOURCE_GUARD=1 is set (i.e. run-test-suite.sh is active).
-case "${1:-}" in
+case "$(cargo_subcommand "$@")" in
   test|t)
     if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
+      # A test run selects the checkout's test snapshots daemon itself; the
+      # dev shell does not (specs/FS-Snapshots/FS-Snapshots-Overview.md
+      # § "Development Mode"). `cargo test` runs no nextest setup script, so
+      # this is where a hand-typed `cargo test` selects it.
+      export AH_DEV_MODE=1
       exec "$REAL_CARGO" "$@"
     fi
     echo ""

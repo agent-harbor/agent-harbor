@@ -263,7 +263,25 @@ async fn test_session_supervision_capability_revision_round_trip_requires_migrat
                 current,
             }) => {
                 assert_eq!(from, &current_id);
-                assert_eq!(current, &bumped_id);
+                // The refusal lists the current revision of every Claude Code
+                // entry, one per tested range, in registry order: the bumped
+                // revision of the entry the record's range selects, and no
+                // longer the recorded one.
+                let listed: Vec<&str> = current.split(", ").collect();
+                let expected: Vec<String> = bumped
+                    .entries_of(AgentSoftware::Claude, Backend::NativeCli)
+                    .iter()
+                    .map(|entry| entry.revision_id())
+                    .collect();
+                assert_eq!(listed, expected);
+                assert!(
+                    listed.contains(&bumped_id.as_str()),
+                    "{current} does not list {bumped_id}"
+                );
+                assert!(
+                    !listed.contains(&current_id.as_str()),
+                    "{current} still lists the recorded {current_id}"
+                );
             }
             other => panic!("a bumped recipe recovered without a migration: {other:?}"),
         }

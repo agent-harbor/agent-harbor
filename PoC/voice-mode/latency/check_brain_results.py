@@ -30,9 +30,10 @@ It fails (exit 1, one line per problem) unless:
   facts;
 - every answering turn has model telemetry, and its model, tool, hook and
   other times add up to its wall time;
-- no run's brain turn is a provider usage-limit refusal
-  (brain_bench.run_limit, by way of brain_bench.measurement_reasons): such a
-  run failed outright, it is not an unanswered result;
+- no run's brain turn is a provider refusal, for its usage limit or for
+  the account (brain_bench.run_limit, by way of
+  brain_bench.measurement_reasons): such a run failed outright, it is not
+  an unanswered result;
 - an export whose brain route (brain_bench.brain_route) is
   brain_bench.AH_ACP_ROUTE, Agent Harbor's ACP server, records how: the
   brain agent argv (`brain_agent_argv`, carrying --ah-acp-server, and every
@@ -59,6 +60,18 @@ brain_bench.plan's alternating order (each question's variants back to
 back, the first rotating by repeat), and the markdown must carry
 guard.EVERYDAY_LABEL and a row per run with both hosts' load. Without the
 option (m4, the default) nothing changes, and an m1-mini export fails.
+
+With --cloud gemini (brain_bench.py --cloud; VMP-M11, Q2, decided
+2026-11-17 by Zahary Karadjov) the export must name that cloud talker, and
+every run must declare it in its configuration (guard.cloud_spec_of) and
+carry its guard.cloud_talker() records, which guard's thresholds then check
+in place of the talker host's load and client count. Without --cloud a
+cloud export, and any run that declares a cloud talker, fails; with it, so
+does a run that does not. --variants (comma-separated) names the variants
+the export ran, each over both questions, in place of all of
+brain_bench.VARIANTS; the export's recorded `cases` (an export without them
+ran all of brain_bench.CASES) must be exactly those, and the repeats, the
+order and the summary are checked over them.
 
 Standard library only (brain_bench, bench and guard need nothing else at
 import time).
@@ -184,7 +197,15 @@ def check_threshold(doc: dict, host_mode: str = "m4") -> tuple[guard.IdleThresho
     return guard.IdleThreshold(load_fraction=CONTROL_FRACTION), problems
 
 
-def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold) -> list[str]:
+def cases_for(variants=None) -> list[tuple[str, str]]:
+    """The cases a check requires: `variants` (all of brain_bench.VARIANTS
+    when None) × every question, in brain_bench.CASES's order."""
+    return [(v, u) for v, u in brain_bench.CASES if variants is None or v in variants]
+
+
+def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold, cases=None,
+               cloud: str | None = None) -> list[str]:
+    cases = brain_bench.CASES if cases is None else cases
     problems = []
     seen = {}
     for r in doc.get("runs", []):
@@ -192,15 +213,22 @@ def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold) -> list[s
         if key in seen:
             problems.append(f"{r.get('name')}: repeat {key} appears twice")
         seen[key] = r
-    for variant, utt in brain_bench.CASES:
+    for variant, utt in cases:
         for k in range(1, repeat + 1):
             if (variant, utt, k) not in seen:
                 problems.append(f"missing run {variant}/{utt} r{k}")
     for key, r in seen.items():
         name = r.get("name")
-        if (key[0], key[1]) not in brain_bench.CASES or not 1 <= (key[2] or 0) <= repeat:
-            problems.append(f"{name}: not a case of brain_bench.CASES × {repeat} repeats")
+        if (key[0], key[1]) not in cases or not 1 <= (key[2] or 0) <= repeat:
+            problems.append(f"{name}: not a case of the checked cases × {repeat} repeats")
             continue
+        # The talker the run declares decides which talker checks guard
+        # applies (guard.cloud_spec_of), so it must be the one checked for:
+        # a gpu run in a cloud export, or a cloud run in a gpu one, would
+        # otherwise be judged by the other path's rules.
+        if guard.cloud_spec_of(r) != cloud:
+            problems.append(f"{name}: declares the talker {guard.cloud_spec_of(r) or 'gpu'}, checked as "
+                            f"{cloud or 'gpu'}")
         if not r.get("accepted") or r.get("rejected"):
             problems.append(f"{name}: not accepted ({r.get('rejected')})")
         meta = {"talker_clients_max": r.get("talker_clients_max"), "feed_lag_max": r.get("feed_lag_max")}
@@ -248,12 +276,12 @@ def check_breakdown(name: str, m: dict) -> list[str]:
     return []
 
 
-def check_order(doc: dict, repeat: int) -> list[str]:
+def check_order(doc: dict, repeat: int, cases=None) -> list[str]:
     """m1-mini: the accepted runs ran in brain_bench.plan's alternating order
     (by their start, load_before.at)."""
     runs = sorted(doc.get("runs") or [], key=lambda r: (r.get("load_before") or {}).get("at") or 0)
     got = [(r.get("variant"), r.get("utt"), r.get("repeat")) for r in runs]
-    want = brain_bench.plan(repeat, brain_bench.CASES, alternate=True)
+    want = brain_bench.plan(repeat, brain_bench.CASES if cases is None else cases, alternate=True)
     if got != want:
         return [f"the runs did not alternate the variants (brain_bench.plan): ran {got[:6]}..., expected "
                 f"{want[:6]}..."]
@@ -292,8 +320,16 @@ def check_route(doc: dict) -> list[str]:
     return problems
 
 
-def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
+def check_doc(doc: dict, repeat: int, host_mode: str = "m4", cloud: str | None = None,
+              variants=None) -> list[str]:
     problems = []
+    cases = cases_for(variants)
+    if doc.get("cloud") != cloud:
+        problems.append(f"the export's talker is {doc.get('cloud') or 'gpu'}, checked as {cloud or 'gpu'} "
+                        "(--cloud)")
+    recorded = [tuple(c) for c in doc["cases"]] if isinstance(doc.get("cases"), list) else brain_bench.CASES
+    if recorded != cases:
+        problems.append(f"the export ran the cases {recorded}, checked for {cases} (--variants)")
     if doc.get("host_mode", "m4") != host_mode:
         problems.append(f"the export is an {doc.get('host_mode')} export, checked with --host-mode {host_mode}")
     if doc.get("schema") != brain_bench.SCHEMA:
@@ -308,9 +344,9 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     threshold, more = check_threshold(doc, host_mode)
     problems += more
     problems += check_route(doc)
-    problems += check_runs(doc, repeat, threshold)
+    problems += check_runs(doc, repeat, threshold, cases, cloud)
     if host_mode == "m1-mini":
-        problems += check_order(doc, repeat)
+        problems += check_order(doc, repeat, cases)
     if doc.get("summary") != brain_bench.summary(doc.get("runs", [])):
         problems.append("the summary does not match a recomputation from the runs")
     return problems
@@ -357,12 +393,14 @@ def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> 
     return out
 
 
-def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4") -> list[str]:
+def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4", cloud: str | None = None,
+          variants=None) -> list[str]:
     try:
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return [f"{path}: {e}"]
-    return check_doc(doc, repeat, host_mode) + check_markdown(doc, path.with_suffix(".md"), readme, host_mode)
+    return check_doc(doc, repeat, host_mode, cloud, variants) + check_markdown(doc, path.with_suffix(".md"),
+                                                                             readme, host_mode)
 
 
 def main(argv=None) -> int:
@@ -373,8 +411,16 @@ def main(argv=None) -> int:
     ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
                     help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
                          "guard.EverydayThreshold)")
+    ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
+                    help="the export's talker is this cloud talker (brain_bench.py --cloud)")
+    ap.add_argument("--variants", help="the variants the export ran (comma-separated; default all of "
+                                       "brain_bench.VARIANTS)")
     args = ap.parse_args(argv)
-    problems = check(args.results, args.repeat, args.readme, args.host_mode)
+    variants = args.variants.split(",") if args.variants else None
+    for v in variants or []:
+        if v not in brain_bench.VARIANTS:
+            ap.error(f"unknown variant {v!r} (one of {', '.join(brain_bench.VARIANTS)})")
+    problems = check(args.results, args.repeat, args.readme, args.host_mode, args.cloud, variants)
     for p in problems:
         print(f"FAIL {p}")
     if problems:
@@ -387,11 +433,14 @@ def main(argv=None) -> int:
     print("first useful event, s from the true end of speech (median; answered/runs):")
     for utt in brain_bench.UTTERANCES:
         cells = [f"{v} {brain_bench.fmt(by[(v, utt)]['first_useful_median'])} "
-                 f"({by[(v, utt)]['answered']}/{by[(v, utt)]['runs']})" for v in brain_bench.VARIANTS]
+                 f"({by[(v, utt)]['answered']}/{by[(v, utt)]['runs']})" for v in brain_bench.VARIANTS
+                 if (v, utt) in by]
         print(f"  {utt}: " + ", ".join(cells))
-    print(f"ok: {len(doc['runs'])} accepted runs ({len(brain_bench.CASES)} cases × {args.repeat}), "
+    print(f"ok: {len(doc['runs'])} accepted runs ({len(cases_for(variants))} cases × {args.repeat}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, load fraction "
           f"{doc['threshold']['load_fraction']}{' (load control passed)' if doc.get('load_control') else ''}")
+    if args.cloud:
+        print(f"talker: the cloud talker {args.cloud} ({guard.CLOUD_TALKERS[args.cloud]})")
     if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE:
         build = doc["ah_build"]
         print(f"brain route: {brain_bench.AH_ACP_ROUTE} (ah's account selection), ah {build['version']!r}, "

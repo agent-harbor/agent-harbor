@@ -1845,11 +1845,10 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
             ah_bin,
             OsString::from("--log-file"),
             log_file.into_os_string(),
-            // TODO(daemon-spawn-command): `ah daemon serve` now prints a
-            // deprecation pointing at `ah server start`, but that command is the
-            // access-point server and refuses to start without ACP agents. Move
-            // once the CLI offers a drop-in local-daemon command
-            // (specs/Auto-Daemonization.md, "On-demand spawn").
+            // The on-demand spawn's argv, shared by every internal spawner:
+            // the hidden `ah daemon serve`, whose `--daemon-child` keeps the
+            // deprecation banner meant for a person out of the daemon's log
+            // (specs/Auto-Daemonization.md AD-AREQ7).
             OsString::from("daemon"),
             OsString::from("serve"),
             OsString::from("--daemon-child"),

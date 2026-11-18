@@ -119,12 +119,15 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
 /// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
+/// and given a new counter or disabled by the person-passkey routes; nothing
+/// deletes one (no DELETE, no sequence).
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
 /// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -158,6 +161,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
+    ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
@@ -294,9 +298,9 @@ const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen
 /// `WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDATE,\
-     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_path:UPDATE,\
-     source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,unenrolled_at:UPDATE,\
-     unenrolled_by:UPDATE";
+     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_materializer:UPDATE,\
+     source_path:UPDATE,source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,\
+     unenrolled_at:UPDATE,unenrolled_by:UPDATE";
 const REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES: &str = "USAGE";
 
 /// Product request-store adapter for the platform's signed PostgreSQL org

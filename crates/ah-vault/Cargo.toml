@@ -14,24 +14,6 @@ repository.workspace = true
 # Reuse the M0 crypto foundation for ALL AEAD / wrap / KDF / sign primitives.
 ah-vault-crypto = { workspace = true }
 
-# Randomness for the high-entropy Secret Key + per-vault salt.
-rand_core = { version = "0.6.4", features = ["getrandom"] }
-
-# Memory hygiene for in-cache key material.
-zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
-
-# Device fingerprint / verification-phrase derivation: SHA-256 over the device
-# public keys. The same hash family the crypto layer already uses.
-sha2 = { workspace = true }
-
-# On-disk metadata (sync-state.toml) and object headers.
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-toml = { workspace = true }
-
-# Error handling.
-thiserror = { workspace = true }
-
 # OS keystore unlock backend (M5). `keyring-core` is the pure, dependency-light
 # API + the in-process mock store used in tests (no Secret Service / Keychain
 # required to run headless). The platform-native store backends (Keychain /
@@ -39,6 +21,24 @@ thiserror = { workspace = true }
 # tables below; Secret Service only with the `os-keychain-native` feature), so
 # the default build and the test suite stay light and headless-safe.
 keyring-core = "1.0"
+
+# Randomness for the high-entropy Secret Key + per-vault salt.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+
+# On-disk metadata (sync-state.toml) and object headers.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+# Device fingerprint / verification-phrase derivation: SHA-256 over the device
+# public keys. The same hash family the crypto layer already uses.
+sha2 = { workspace = true }
+
+# Error handling.
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+# Memory hygiene for in-cache key material.
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
 [features]
 default = []

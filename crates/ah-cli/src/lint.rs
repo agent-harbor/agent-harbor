@@ -32,7 +32,7 @@ use anyhow::Context;
 use clap::Args;
 use colored::Colorize;
 use parser::StatusFile;
-pub use rules::SPEC_CHANGES_RECORD_RULE;
+pub use rules::{DELIVERABLES_ADDRESSED_RULE, SPEC_CHANGES_RECORD_RULE};
 use rules::{LintError, LintResult, LintWarning};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;

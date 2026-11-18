@@ -1,0 +1,67 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The home page's live services: the REST API (with the fixture for routes the
+ * server does not have yet), the app's session list and agent catalog, and the
+ * router's navigation.
+ */
+
+import { createRoot, createSignal } from 'solid-js';
+
+import { apiClient } from '../../lib/api';
+import { createAuthAwareFetch } from '../../lib/auth-redirect';
+import { modelNames } from '../dashboard/dashboard-page-vm';
+import { HOME_POLL_MS } from './config';
+import { createChangesSidebarSlot } from './changes-slot';
+import { createFixtureHomeApi } from './fixture-api';
+import { sessionToTreeSession } from './home-tree';
+import { createRestHomeApi, type RestHomeApi } from './rest-api';
+import type { HomeServices } from './services';
+
+interface Shared {
+  api: RestHomeApi;
+  models: () => string[];
+}
+
+/**
+ * One API and one agent catalog per browser tab: `/home` and `/c/:id` are
+ * separate routes, and a conversation started on one must still be there on
+ * the other while it lives in the fixture.
+ */
+let shared: Shared | undefined;
+
+function sharedServices(): Shared {
+  if (shared) return shared;
+  const api = createRestHomeApi({
+    fetch: createAuthAwareFetch(),
+    fallback: createFixtureHomeApi(),
+    listSessions: async () =>
+      (await apiClient.listSessions({ perPage: 200 })).items.map(sessionToTreeSession),
+  });
+  const [models, setModels] = createRoot(() => createSignal<string[]>([]));
+  if (typeof window !== 'undefined') {
+    apiClient.listAgents().then(
+      agents => setModels(modelNames(agents)),
+      () => setModels([]),
+    );
+  }
+  const built = { api, models };
+  // On the server every request would share it; build one per render there.
+  if (typeof window !== 'undefined') shared = built;
+  return built;
+}
+
+export function createLiveHomeServices(
+  navigate: (path: string, state?: Record<string, unknown>) => void,
+): HomeServices {
+  const { api, models } = sharedServices();
+  return {
+    api,
+    mocked: api.mocked,
+    navigate,
+    pollMs: HOME_POLL_MS,
+    models,
+    changesSidebar: createChangesSidebarSlot(path => navigate(path)),
+  };
+}

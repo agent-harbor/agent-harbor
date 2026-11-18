@@ -2273,12 +2273,6 @@ const GOOSE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
 /// keyring (Goose 1.50.1 `config/base.rs`).
 const GOOSE_DISABLE_KEYRING_ENV: &str = "GOOSE_DISABLE_KEYRING";
 
-/// Goose's extra root CA variable (`GOOSE_CA_CERT_PATH`, Goose 1.50.1
-/// `config/tls.rs`): added to its provider client's roots on every platform,
-/// so Goose trusts the proxy's CA per process on macOS too, where its
-/// platform verifier ignores `SSL_CERT_FILE`.
-pub(crate) const GOOSE_CA_CERT_PATH_ENV: &str = "GOOSE_CA_CERT_PATH";
-
 /// The variables every remote-mode Qwen Code launch removes (decision Q54,
 /// read from Qwen Code 0.23.4): `QWEN_OAUTH` selects the discontinued Qwen
 /// OAuth and `DASHSCOPE_PROXY_BASE_URL` names another DashScope endpoint.
@@ -2601,6 +2595,7 @@ fn wrap_in_relay(
         (trust.node_extra_ca, "--inject-node-extra-ca"),
         (trust.curl_ca, "--inject-curl-ca"),
         (trust.codex_ca, "--inject-codex-ca"),
+        (trust.goose_ca, "--inject-goose-ca"),
     ] {
         if enabled {
             args.push(flag.into());
@@ -2670,12 +2665,8 @@ fn wrap_in_relay(
     if agent == AgentSoftware::Grok {
         relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
     }
-    // Goose (decision Q53) adds `GOOSE_CA_CERT_PATH` to its provider
-    // client's roots on every platform; its platform verifier ignores
-    // `SSL_CERT_FILE` on macOS.
-    if agent == AgentSoftware::Goose {
-        relay_command.env(GOOSE_CA_CERT_PATH_ENV, &ca_copy);
-    }
+    // Goose's `GOOSE_CA_CERT_PATH` (decision Q53) comes from its trust flags
+    // (`--inject-goose-ca` above), which the relay applies to the agent.
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
     // configuration from the session-scoped directory holding it, or, for

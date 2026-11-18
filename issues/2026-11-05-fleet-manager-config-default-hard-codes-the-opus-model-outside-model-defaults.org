@@ -1,6 +1,6 @@
 #+title: FleetManagerConfig's default hard-codes the "opus" model outside model_defaults
 #+date: 2026-11-05
-#+status: open
+#+status: resolved (2026-11-08, c60fbc2d609; status recorded 2026-11-17)
 
 * Summary
 
@@ -37,3 +37,20 @@ applies), not from a string literal.
 
 - =FleetManagerConfig::default()= takes its model from =model_defaults=.
 - =default_model_ids_have_one_source_of_truth= passes on =agents=.
+
+* Resolution
+
+=c60fbc2d609= "fix(model-defaults): allowlist two literals the scan cannot
+ask to be centralised" (2026-11-08) allowlists =("ah-config-types/src/manager.rs",
+"opus")= in the guard, with the reason. The literal cannot come from
+=model_defaults=: =crates/config-core/build.rs= includes =manager.rs= by
+=#[path]=, and a build script resolves only its own build-dependencies,
+which do not include =ah-domain-types=. The first acceptance item is
+therefore not met as written. The literal stays, documented, and the
+guard no longer reports it. Its alternative, moving the Manager defaults out
+of the file the build script shares, is a refactor nothing is blocked on.
+
+Re-checked 2026-11-17 during FM1's final gates: the guard does not report
+=manager.rs=. The guard still fails on =origin/agents=, for unrelated
+literals recorded in
+=issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=.

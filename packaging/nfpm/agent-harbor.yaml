@@ -195,6 +195,15 @@ contents:
     file_info:
       mode: 0755
 
+  # ah-mcp-connector, the built-in SaaS connector server, beside `ah`: the
+  # Connector Tool Gateway starts it only from there, never from PATH
+  # (decision S, specs/Department-SaaS-Connectors.md § The connector server),
+  # so it has no /usr/bin launcher.
+  - src: ${BINDIR}/ah-mcp-connector
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-mcp-connector
+    file_info:
+      mode: 0755
+
   - src: ${BINDIR}/agentharborfs-fuse
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
     file_info:

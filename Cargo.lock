@@ -1081,6 +1081,7 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
+ "cc",
  "libc",
  "serde",
  "serde_json",
@@ -1090,6 +1091,22 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -1387,6 +1404,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -2426,6 +2444,7 @@ dependencies = [
  "chrono",
  "config-core",
  "dirs 5.0.1",
+ "dunce",
  "fs2",
  "hex",
  "libc",
@@ -3844,6 +3863,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-reprobuild-materializer"
+version = "0.6.17"
+dependencies = [
+ "ah-git-materializer",
+ "ah-process-output",
+ "ah-project-materializer",
+ "ah-repo",
+ "ah-test-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ah-reproos-protocol"
 version = "0.1.0"
 dependencies = [
@@ -3961,6 +3995,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",

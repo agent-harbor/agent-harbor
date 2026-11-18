@@ -100,7 +100,9 @@ adapter it is the agent the adapter bridges to, as remote mode serves it:
 - **An ACP server's adapter** is chosen for exactly as an unsandboxed,
   non-interactive `--home-isolation host` launch without `--account`
   ([Stored accounts with the host HOME](Credentials-Management.md#stored-accounts-with-the-host-home)):
-  never by prompting. An ACP server takes no account or strategy of its own.
+  never by prompting. An ACP server takes no account or strategy of its own,
+  except an explicit operator pin
+  ([§ An operator's account pin](#an-operators-account-pin)).
   For Claude the adapter gets the account's access token in
   `ANTHROPIC_AUTH_TOKEN` (or a setup-token account's `CLAUDE_CODE_OAUTH_TOKEN`),
   and every other Anthropic credential variable is removed from, or blanked
@@ -134,9 +136,65 @@ runs its adapter without an account, with the server's own environment. This
 is the one exception to the rule above that selection runs before any
 third-party agent process starts.
 
-**Selection failure.** A selection that fails (a refused capture session, a
-policy that leaves no permitted account, an unreadable named account) fails
-the `session/new` with the selection's error, and no adapter is started.
+#### An operator's account pin
+
+Approved 2026-11-17 by Zahary Karadjov (the operator's answer to the Voice
+Mode Prototypes' Q6: "Allow `--account` on `ah agent access-point` … as an
+approved amendment to specs/ACP.md "Credentials"").
+
+`ah agent access-point` takes `--account <NAME>`, refused with
+`--no-access-point-loop`, which starts no adapter. A server (`ah server`,
+`ah server start`, `ah server executor-gateway`) has no `--account` and
+refuses it as a usage error (scope approved 2026-11-17 by Zahary Karadjov:
+"A server has the potential to start many sessions with different accounts,
+so the --account flag is inappropriate there"). The value is what
+`ah agent start --account` takes: an account's name or alias, or the
+`<agent>:<name>` label `ah accounts list` prints; a malformed value stops the
+access point before it listens. With a pin, every session's adapter is
+chosen for as the same host-home, unsandboxed, non-interactive launch
+**with** that `--account`, by the same selection code as without it. The
+access point still takes no strategy.
+
+- **It names one agent's account.** The served agent is the agent the
+  adapter bridges to, so a bare name is looked up among that agent's
+  accounts only, and a label of another agent's account is refused, naming
+  both agents, as for `ah agent start --agent <agent> --account <label>`.
+- **It is used as a named account.** In local mode it is projected as an
+  explicit `--account` is
+  ([Stored accounts with the host HOME](Credentials-Management.md#stored-accounts-with-the-host-home)).
+  In remote mode it is the capture session's named account
+  ([Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)),
+  which the proxy host never moves to another account.
+- **It never falls back to another account.** Every session of a pinned
+  access point runs on the pinned account or is not started. If the account is
+  not found, cannot be read or projected, or is outside the session's
+  repository LLM policy, the `session/new` fails with that error and no
+  adapter is started ([Selection failure](#selection-failure) below). An
+  adapter that names no agent Agent Harbor knows cannot carry the pin, so
+  its session fails too. In no case is another stored account tried or the
+  adapter left to its own login. An account known to be at a usage limit is
+  used with a warning, as any named account is
+  ([Accounts known to be at a limit](Credentials-Management.md#accounts-known-to-be-at-a-limit),
+  rule 3). The access point never moves the account's adapter to another
+  account.
+  A refusal by the provider during a session, such as an organization that
+  refuses the account or a limit reached, reaches the client as that turn's
+  error. The access point does not retry the session on another account.
+- **Keying is unchanged.** All sessions of a pinned access point select the
+  same account, so each agent has one adapter for them all.
+- **Sessions only.** The startup model probe still runs without an account
+  (above).
+- **The relay takes no pin.** `ah acp server` relays a client's standard
+  input and output to an access point (`--endpoint`) or to the daemon, and
+  starts no adapter, so it has no `--account`. The pin is given to the access
+  point the relay reaches.
+
+#### Selection failure
+
+A selection that fails (a refused capture session, a policy that leaves no
+permitted account, an unreadable named account, a pinned account that is
+missing or another agent's) fails the `session/new` with the selection's
+error, and no adapter is started.
 
 ---
 

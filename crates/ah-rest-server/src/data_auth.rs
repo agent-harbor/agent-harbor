@@ -733,6 +733,17 @@ impl UiAuth {
         self.web_sessions.authenticate(secret).is_some()
     }
 
+    /// Whether the GUI token `id` names is still live (not revoked, not
+    /// expired). A terminal command's handoff-view registration attests only
+    /// while it is (`crate::handoff_hosts`).
+    pub fn credential_is_live(&self, id: &UiCredentialId) -> bool {
+        let Ok(mut secrets) = self.lock() else {
+            return false;
+        };
+        purge_expired(&mut secrets, Instant::now());
+        secrets.get(&id.0).is_some_and(|entry| entry.kind == SecretKind::UiSession)
+    }
+
     /// The identity of `secret` when it is a live secret of one of `kinds`.
     fn live_secret_of(&self, secret: &str, kinds: &[SecretKind]) -> Option<UiCredentialId> {
         let mut secrets = self.lock().ok()?;
@@ -811,6 +822,18 @@ enum Presented<'a> {
     RestCredential,
     UnknownScheme,
     None,
+}
+
+/// Whether the request presents an agent's credential: a session capability
+/// token or an SDK token. Such a caller is an agent session, never the
+/// person, whatever role the deployment would otherwise grant; decisions
+/// reserved to the operator refuse it (`specs/Manager-Agent.md` § Approving,
+/// rewording and rejecting: "The Manager may not approve an AREQ").
+pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
+    matches!(
+        presented_credential(headers),
+        Presented::SessionToken(_) | Presented::SdkToken(_)
+    )
 }
 
 /// Classify the `Authorization` header as `<scheme> <credential>`.

@@ -1,24 +1,26 @@
-# Proposed spec changes from the voice prototypes (VMP-M11)
+# Spec changes from the voice prototypes (VMP-M11)
 
 Nine changes to `specs/Voice-Channel.md` (SP1-SP5) and
 `specs/Voice-Backend-System.md` (SP6-SP9) that the findings in
-[README.md, "Findings (VMP-M11)"](README.md#findings-vmp-m11) support. Each
-is **Proposed, awaiting the operator's approval**. None is approved, and none
-has been applied to a spec: the specs still say what they said before. An
-agent cannot approve a spec change; when the operator approves one, it is
-applied to the spec in its own commit, with a `*** Spec Changes` entry in the
-plan (`milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
+[README.md, "Findings (VMP-M11)"](README.md#findings-vmp-m11) support. All
+nine were **approved 2026-11-17 by Zahary Karadjov**, and each is applied to
+its spec in its own commit, named in its status below and in VMP-M11's
+`*** Spec Changes` entries in the plan
+(`milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`). The specs are
+now the authority for this text; this file keeps, for each change, the text it
+replaced and the finding behind it.
 
 "Finding N" refers to "What the measurements show" in the findings section.
-"Current text" was checked against both specs on 2026-11-17 (agent-harbor
-`agents` at `8129aa93b8`); the drafts were written against `7407f84c6`, and
-neither spec has changed between the two.
+"Current text" is the spec's text before the change. It was checked against
+both specs on 2026-11-17 (agent-harbor `agents` at `8129aa93b8`); the drafts
+were written against `7407f84c6`, and neither spec changed between those two
+nor before the changes were applied on `06b8c0b3bd`.
 
 ---
 
 ## SP1. Voice-Channel.md, "Real-Time Manager Call Orchestration": the measured shape of the two layers
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `d47ad504cd`.**
 
 **Current text:**
 
@@ -32,7 +34,7 @@ Manager calls use a two-layer agent shape:
    findings back to the live responder.
 ```
 
-**Proposed text:** keep it, and add after it:
+**Approved text:** keep it, and add after it:
 
 ```markdown
 The voice prototypes (`PoC/voice-mode/`, "Findings") built this shape as a
@@ -61,7 +63,7 @@ ChatGPT and brain exports).
 
 ## SP2. Voice-Channel.md, "Persistent Voice Call Contract": turn end and a speech-to-speech live responder
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `55a9c00141`.**
 
 **Current text** (transport contract, steps 3 and 5):
 
@@ -76,7 +78,7 @@ Status: **Proposed, awaiting the operator's approval.**
    forward.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 3. Streaming VAD proposes the end of an utterance once speech is followed by
@@ -114,7 +116,7 @@ bounds (13 false cut-offs at 44 mid-sentence pauses with the chosen one).
 
 ## SP3. Voice-Channel.md, "Live Responder Prompt Contract": snapshot and delegation
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `50508acc82`.**
 
 **Current text** (the snapshot item and the delegation contract):
 
@@ -130,7 +132,7 @@ Status: **Proposed, awaiting the operator's approval.**
   spoken turn.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 - The current task/project/session/page/channel snapshot summary, so the first
@@ -166,7 +168,7 @@ only.
 
 ## SP4. Voice-Channel.md, "Manager Thinking Assistant Contract": pre-fetched facts, delivery and route
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `0361f1f8d6`, with the operator's answer to its open question.**
 
 **Current text:**
 
@@ -177,7 +179,7 @@ forwards a finding. Each assistant receives a narrow objective, tool permissions
 deadline, and reporting cadence.
 ```
 
-**Proposed text:** keep it, and add after it:
+**Approved text:** keep it, and add after it:
 
 ```markdown
 Each assistant's first prompt carries the workspace facts a spoken question
@@ -199,10 +201,16 @@ server, with the same account selection as any other session
 ([ACP.md](ACP.md), "Credentials").
 ```
 
-**Open question for the operator** (not in the proposed text): how a finding
-reaches the user while the live responder is still speaking: the
-conductor cuts the live responder's reply, holding replies are limited to one
-sentence, or another way. The prototypes measured none of them.
+**The operator's answer to its open question** (how a finding reaches the
+user while the live responder is still speaking; the prototypes measured none
+of the ways): "(b) holding replies are limited to one short sentence, so the
+finding follows quickly without cutting anything" (decided 2026-11-17 by
+Zahary Karadjov). The applied text says so: its second paragraph reads "It
+must not wait long behind a reply that only holds the turn: a holding reply
+is limited to one short sentence, so the finding follows it quickly and
+nothing is cut off (decided 2026-11-17 by Zahary Karadjov)", in place of "It
+must not wait for the live responder to finish a reply that only holds the
+turn", which (b) would contradict.
 
 **Findings behind it:** finding 2 (VMP-M5: early partials sent the request
 about 2.2 s sooner but did not bring the answer sooner, late / early / early
@@ -212,14 +220,14 @@ the agent's own search varies far more; pre-fetched facts did help), finding 3
 per-run records) and finding 9 (the route through `ah acp` added 0.02-0.11 s).
 All m1-mini everyday, 2026-11-14.
 
-Early partials are left out of the proposed text: the evidence does not
+Early partials are left out of the applied text: the evidence does not
 decide them (finding 2; no late-with-facts variant was run).
 
 ---
 
 ## SP5. Voice-Channel.md, "Transcription Pipeline", Stage 1: the on-screen identifiers as the ASR prompt
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `99904a3706`.**
 
 **Current text:**
 
@@ -227,7 +235,7 @@ Status: **Proposed, awaiting the operator's approval.**
 Raw audio to text. The ASR engine produces the best-effort transcription without domain knowledge.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 Raw audio to text. The ASR engine produces the best-effort transcription.
@@ -249,7 +257,7 @@ in the prompt and cites VMP-M6; this states the general rule.
 
 ## SP6. Voice-Backend-System.md, "Official API Backends": what was measured
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `8806af643f`.**
 
 **Current text:**
 
@@ -261,7 +269,7 @@ They are useful as baselines and for teams that prefer contractual APIs, but the
 are not the primary design assumption.
 ```
 
-**Proposed text:** keep it, and add:
+**Approved text:** keep it, and add:
 
 ```markdown
 Measured in the voice prototypes (VMP-M8, 2026-11-16, on the operator's
@@ -283,7 +291,7 @@ VMP-M8).
 
 ## SP7. Voice-Backend-System.md, "Web Interface Grounding": the 2026-11-17 observations
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `bc5eb7b795`.**
 
 **Current text** (ChatGPT row, "Current grounding", last sentence):
 
@@ -291,7 +299,7 @@ Status: **Proposed, awaiting the operator's approval.**
 Observed 2026-11-03 (VMP-M7), before the end-user posture (2026-11-16) and not re-observed since: `chatgpt.com` served a bot-challenge page to a headless Chromium that did not hide automation, and sent a headed one to `/auth/login` with the session store `ah ask`'s engine uses.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 Observed 2026-11-03 (VMP-M7), before the end-user posture (2026-11-16): `chatgpt.com` served a bot-challenge page to a headless Chromium that did not hide automation, and sent a headed one to `/auth/login` with the session store `ah ask`'s engine uses. Observed 2026-11-17 (VMP-M7) in the installed Google Chrome in the end-user posture: signed in, no challenge; voice mode starts from "Start Voice" and ends with "End Voice"; the page shows no transcript during voice mode; 9 of 9 spoken turns answered, first audible reply 1.58-2.96 s (median per utterance, on the operator's desktop under its everyday load). A message typed during voice mode was not verified: no text box was visible after the spoken reply.
@@ -303,7 +311,7 @@ Observed 2026-11-03 (VMP-M7), before the end-user posture (2026-11-16): `chatgpt
 `browser-text-chat` is high priority. `browser-voice-dialogue` works on grok.com through the fake microphone and the in-page output tap (headless); usage-limit UI remains to be validated.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 `browser-text-chat` is high priority. `browser-voice-dialogue` works on grok.com through the fake microphone and the in-page output tap, in the end-user posture (installed Google Chrome, offscreen window; 2026-11-17: 9 of 9 turns, first audible reply 1.08-1.64 s median per utterance, on the operator's desktop under its everyday load), and a message typed during voice mode joins the conversation (verified 2026-11-03, 2026-11-15 and 2026-11-17); usage-limit UI remains to be validated.
@@ -319,7 +327,7 @@ The existing Gemini adapter docs cover text chat, file upload, model/mode contro
 `browser-text-chat` is high priority. `browser-voice-dialogue` should target Gemini in Chrome first; it is distinct from ordinary `gemini.google.com` automation, and page-level automation cannot reach browser UI, so whether the web app itself offers Live must be probed live.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 The existing Gemini adapter docs cover text chat, file upload, model/mode controls, deep research, and microphone selector assumptions. Observed 2026-11-17 (VMP-M7) on a signed-in `gemini.google.com` in the installed Google Chrome, in the end-user posture: the page offers no Live or voice-conversation control, only "Dictate" (dictation into the text box).
@@ -342,7 +350,7 @@ Grok as headless, and Gemini's web app as not yet probed for Live.
 
 ## SP8. Voice-Backend-System.md, "Benchmark Harness": the latency measures and the host conditions
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `309cc1e641`.**
 
 **Current text** (Metrics):
 
@@ -351,7 +359,7 @@ Status: **Proposed, awaiting the operator's approval.**
 - First-token and final-response latency.
 ```
 
-**Proposed text:**
+**Approved text:**
 
 ```markdown
 - End-of-utterance latency: from the true end of speech (known exactly for
@@ -384,7 +392,7 @@ bench's per-run records.
 
 ## SP9. Voice-Backend-System.md, "Local Backend Guarantee": the local talker is not measured
 
-Status: **Proposed, awaiting the operator's approval.**
+Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `5d92422d5a`.**
 
 **Current text** (end of the section):
 
@@ -393,7 +401,7 @@ The detailed local backend implementation plan is tracked in
 [Voice Local Backends Milestones](../milestones/Voice-Local-Backends.milestones.md).
 ```
 
-**Proposed text:** add before it:
+**Approved text:** add before it:
 
 ```markdown
 A local speech-to-speech live responder has not been measured. The voice
@@ -412,5 +420,4 @@ m1-mini (Q-local)"): one turn, end of speech to first audible reply 1.46 s
 a swap file. The operator accepted "not measured" as the findings table's
 local row (decided 2026-11-17 by Zahary Karadjov). That decision settles the
 table, not the requirement: SP9 is where the requirement is carried forward,
-and while SP9 is unapproved no spec or milestone holds it. This adds a
-requirement, so it needs the operator's approval like the others.
+and since its approval the spec holds it.

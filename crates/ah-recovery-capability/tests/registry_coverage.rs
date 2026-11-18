@@ -338,10 +338,12 @@ fn test_session_supervision_registry_covers_agent_software() {
     // Exactly the entries the native resume history matrix proved on the dev
     // shell's binaries are Supported (M2 P5, 2026-11-14; Copilot's native-id
     // cell, M2 P6, 2026-11-15; Grok Build's native import and the native-id
-    // cells of Muse Code and AntiGravity, M2 P7, 2026-11-15), so an
+    // cells of Muse Code and AntiGravity, M2 P7, 2026-11-15; Claude Code
+    // 2.1.322, the dev shell's since cffd334524, M2 P9a, 2026-11-17), so an
     // accidental promotion, or a lost one, fails here.
     let promoted: BTreeSet<String> = [
         "claude/native_cli@2.1.312..=2.1.312",
+        "claude/native_cli@2.1.322..=2.1.322",
         "codex/native_cli@0.154.0..=0.154.0",
         "gemini/native_cli@0.40.1..=0.40.1",
         "opencode/native_cli@1.14.31..=1.14.31",
@@ -540,10 +542,24 @@ fn test_session_supervision_registry_covers_agent_software() {
             probe("2.1.311"),
             "version_outside_range",
         ),
+        // Between the two tested Claude Code ranges, and either side of
+        // 2.1.322: in neither.
         (
             claude,
             Backend::NativeCli,
             probe("2.1.313"),
+            "version_outside_range",
+        ),
+        (
+            claude,
+            Backend::NativeCli,
+            probe("2.1.321"),
+            "version_outside_range",
+        ),
+        (
+            claude,
+            Backend::NativeCli,
+            probe("2.1.323"),
             "version_outside_range",
         ),
         // Amp declares no tested range (Copilot has one since M2 P6, Muse
@@ -613,6 +629,12 @@ fn test_session_supervision_registry_covers_agent_software() {
             "claude-code",
             "2.1.312",
             "claude/native_cli@2.1.312..=2.1.312",
+            true,
+        ),
+        (
+            "claude-code",
+            "2.1.322",
+            "claude/native_cli@2.1.322..=2.1.322",
             true,
         ),
         (

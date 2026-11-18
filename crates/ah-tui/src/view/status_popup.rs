@@ -5,8 +5,8 @@
 //! SVSB-AREQ11, § The shared status-row popup).
 //!
 //! Every popup the status row and its leader-mode row open (the context
-//! breakdown, the cost popup, a contributed widget's panel popup, and the
-//! account and version popups when they land) is drawn and driven by
+//! breakdown, the cost popup, the version popup, a contributed widget's panel
+//! popup, and the account popup when it lands) is drawn and driven by
 //! [`StatusPopup`]. A popup supplies only its **content**
 //! ([`PopupContent`]): its title, its width, its rows (each optionally with a
 //! one-row widget drawn over it and a click target), and, when it opens, the
@@ -63,6 +63,10 @@ pub enum StatusPopupKind {
     /// The cost popup (§ Cost popup), anchored to the cost or the spending
     /// rate segment.
     Cost,
+    /// The version popup (§ Version popup, SVSB-AREQ12), anchored to the
+    /// leader-mode row's version item while that row draws it, and at the
+    /// status row's right end otherwise.
+    Version,
     /// A contributed widget's panel popup (§ Contributed widgets), anchored
     /// to the widget the row draws at `widget` among its contributed widgets.
     Panel {
@@ -465,6 +469,7 @@ impl OpensStatusPopup for SessionViewerMouseAction {
         match (self, kind) {
             (Self::OpenContextBreakdown, StatusPopupKind::ContextBreakdown) => true,
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
+            (Self::OpenVersionPopup, StatusPopupKind::Version) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -473,6 +478,8 @@ impl OpensStatusPopup for SessionViewerMouseAction {
     }
 }
 
+/// The Agent Activity view draws no version item (leader mode changes no row
+/// there), so nothing in its row opens the version popup.
 impl OpensStatusPopup for AgentSessionMouseAction {
     fn opens(&self, kind: &StatusPopupKind) -> bool {
         match (self, kind) {
@@ -514,12 +521,16 @@ pub fn anchor_index_of<A: OpensStatusPopup>(
 /// The content of the status row's popup `kind` this frame, on a screen
 /// `screen_width` columns wide: the context breakdown and the cost popup from
 /// the view's usage source `usage`, a panel popup from the contributed
-/// widgets' host `widgets`. Every viewer that hosts the popups builds their
-/// content here, so each popup has the same content in every view.
+/// widgets' host `widgets`, the version popup from the view's version model
+/// `versions` (and `usage`, for the model). Every viewer that hosts the
+/// popups builds their content here, so each popup has the same content in
+/// every view. A view without a version model (the replay viewer, which
+/// cannot open the popup yet) gets the rows of a model with no sources.
 pub fn status_popup_content(
     kind: &StatusPopupKind,
     usage: &crate::view_model::context_breakdown::SessionUsage,
     widgets: &crate::status_widgets::StatusWidgetHost,
+    versions: Option<&crate::view_model::version_popup::VersionPopupModel>,
     screen_width: u16,
     theme: &Theme,
 ) -> PopupContent {
@@ -532,6 +543,20 @@ pub fn status_popup_content(
             screen_width,
             theme,
         ),
+        StatusPopupKind::Version => match versions {
+            Some(versions) => crate::view::version_popup::version_popup_content(
+                versions,
+                usage,
+                screen_width,
+                theme,
+            ),
+            None => crate::view::version_popup::version_popup_content(
+                &crate::view_model::version_popup::VersionPopupModel::default(),
+                usage,
+                screen_width,
+                theme,
+            ),
+        },
         StatusPopupKind::Panel {
             contribution_id, ..
         } => widgets.panel_content(contribution_id),
@@ -547,10 +572,11 @@ pub fn render_status_popup(
     anchor: Option<Rect>,
     usage: &crate::view_model::context_breakdown::SessionUsage,
     widgets: &mut crate::status_widgets::StatusWidgetHost,
+    versions: Option<&crate::view_model::version_popup::VersionPopupModel>,
     theme: &Theme,
 ) -> PopupLayout {
     let area = frame.area();
-    let content = status_popup_content(popup.kind(), usage, widgets, area.width, theme);
+    let content = status_popup_content(popup.kind(), usage, widgets, versions, area.width, theme);
     let layout = popup.render(frame, area, anchor, &content, theme);
     if let (
         StatusPopupKind::Panel {

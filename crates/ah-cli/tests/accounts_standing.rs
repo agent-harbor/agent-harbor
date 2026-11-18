@@ -928,6 +928,22 @@ fn line_of<'a>(stdout: &'a str, needle: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no line with {needle:?} in\n{stdout}"))
 }
 
+/// Where the first `count` space-separated cells of `row` start (in
+/// characters): a cell starts at the row's first character and at every
+/// non-space character after a space.
+fn column_starts(row: &str, count: usize) -> Vec<usize> {
+    let mut previous = ' ';
+    let mut starts = Vec::new();
+    for (index, character) in row.chars().enumerate() {
+        if character != ' ' && previous == ' ' {
+            starts.push(index);
+        }
+        previous = character;
+    }
+    starts.truncate(count);
+    starts
+}
+
 /// The `accounts` entry of `account_id` in `ah credentials status --json`.
 #[track_caller]
 fn status_entry<'a>(list: &'a Value, account_id: &str) -> &'a Value {
@@ -945,7 +961,11 @@ fn status_entry<'a>(list: &'a Value, account_id: &str) -> &'a Value {
 async fn test_standing_shown_by_list_show_and_json() {
     let log = TestLog::new("shown");
     let device = Device::new("asc3-s-");
-    seed_accounts(&device, &[claude("work-a"), claude("work-b")]).await;
+    seed_accounts(
+        &device,
+        &[claude("work-a"), claude("work-b"), claude("work-c")],
+    )
+    .await;
     // Both accounts have windows: work-a is held at its weekly limit for 22
     // minutes (so "in 22m"), work-b is free ("now").
     let database =
@@ -1017,6 +1037,21 @@ async fn test_standing_shown_by_list_show_and_json() {
     );
     let full = format!("{line}, by operator: {DETAIL}");
 
+    // The widest state, so the list's columns must make room for it.
+    let run = device
+        .ah(
+            &log,
+            &[
+                "accounts",
+                "disable",
+                "work-c",
+                "--reason",
+                "credential_revoked",
+            ],
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+
     // `ah accounts list`, text and JSON.
     let run = device.ah(&log, &["accounts", "list"]).await;
     assert_eq!(run.code, Some(0), "{}", run.all());
@@ -1026,6 +1061,22 @@ async fn test_standing_shown_by_list_show_and_json() {
     assert!(
         line_of(&run.stdout, "claude:work-b").contains("active"),
         "{}",
+        run.stdout
+    );
+    assert!(
+        line_of(&run.stdout, "claude:work-c").contains(" credential_revoked "),
+        "{}",
+        run.stdout
+    );
+    // The account, status and kind columns start at the same place on every
+    // row, `payment_expired` and `credential_revoked` included.
+    let columns: Vec<Vec<usize>> = ["claude:work-a", "claude:work-b", "claude:work-c"]
+        .iter()
+        .map(|account| column_starts(line_of(&run.stdout, account), 3))
+        .collect();
+    assert!(
+        columns.iter().all(|starts| starts.len() == 3 && *starts == columns[0]),
+        "misaligned columns {columns:?} in\n{}",
         run.stdout
     );
     let run = device.ah(&log, &["accounts", "list", "--json"]).await;
@@ -1506,4 +1557,627 @@ async fn test_standing_reaches_the_vault_object_and_the_hub() {
         "the entry carries no secret of the login"
     );
     relay.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// ASC-T-8, ASC-T-9: `enable --from-vault` (milestone ASC4, OB11)
+// ---------------------------------------------------------------------------
+
+const RESTORE_PASSPHRASE: &str = "asc4-vault-passphrase";
+/// The invented setup tokens the vault's account objects hold. Each carries
+/// [`SECRET_MARKER`], so every command's output is checked for them.
+const RESTORE_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-restore-me-0123456789";
+const ALIAS_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-via-credentials-01234";
+const RETIRED_TOKEN: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-retired-0123456789ab";
+/// The invented access token of the Google login of the identity case.
+const GOOGLE_ACCESS: &str = "sk-ant-oat01-ASC3MARKER-work-access-7d1e-asc4-google-access";
+/// The detail every restore writes (spec § Restore).
+const RESTORED: &str = "restored from vault";
+/// The alias the sealed object of `via-credentials` records.
+const RESTORE_ALIAS: &str = "asc4-alias";
+
+/// An unsigned JWT whose claims name the Google subject `sub` (decoded,
+/// never verified, as the identity reader does).
+fn google_id_token(sub: &str) -> String {
+    use base64::Engine as _;
+    let encode = |value: &Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(value).expect("encode a JWT part"))
+    };
+    format!(
+        "{}.{}.fake-signature",
+        encode(&json!({ "alg": "none" })),
+        encode(&json!({ "iss": "https://accounts.google.com", "sub": sub }))
+    )
+}
+
+/// A Google login (the Gemini CLI's `oauth_creds.json`) of subject `sub`.
+fn google_login(sub: &str) -> Value {
+    json!({
+        "id_token": google_id_token(sub),
+        "access_token": GOOGLE_ACCESS,
+        "refresh_token": format!("{GOOGLE_ACCESS}-refresh"),
+        "expiry_date": 4_102_444_800_000_i64,
+    })
+}
+
+/// Everything a refused or previewed restore must leave byte-identical:
+/// the registry, the event log, every vault file and every key file.
+#[derive(Debug, PartialEq, Eq)]
+struct RestoreState {
+    registry: Vec<u8>,
+    events: Vec<u8>,
+    vault: BTreeMap<PathBuf, Vec<u8>>,
+    keys: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl RestoreState {
+    fn of(device: &Device) -> Self {
+        Self {
+            registry: device.registry_bytes(),
+            events: device.event_log_bytes(),
+            vault: files_under(&device.credentials_dir().join("vault")),
+            keys: device.credential_files(),
+        }
+    }
+
+    /// Assert `device` is still in this state, naming what changed.
+    #[track_caller]
+    fn assert_kept(&self, device: &Device, what: &str) {
+        let now = Self::of(device);
+        assert!(
+            now.registry == self.registry,
+            "{what}: the registry is unchanged"
+        );
+        assert!(now.events == self.events, "{what}: no event is appended");
+        assert_unchanged(&self.vault, &now.vault, &format!("vault file ({what})"));
+        assert_unchanged(&self.keys, &now.keys, &format!("key file ({what})"));
+    }
+}
+
+/// The `ah accounts list --json` entry of `account_id`, if listed.
+async fn listed_account(device: &Device, log: &TestLog, account_id: &str) -> Option<Value> {
+    let run = device.ah(log, &["accounts", "list", "--json"]).await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    run.json()
+        .as_array()
+        .expect("the list is an array")
+        .iter()
+        .find(|entry| entry["accountId"] == account_id)
+        .cloned()
+}
+
+/// The vault objects of `device` whose file name starts with `prefix`.
+fn vault_objects_named(device: &Device, prefix: &str) -> Vec<PathBuf> {
+    files_under(&device.credentials_dir().join("vault").join("objects"))
+        .into_keys()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+/// ASC-T-8 and ASC-T-9 through the real binary, with no mock: a vault made
+/// by `ah credentials init`, three Claude setup-token accounts sealed into it
+/// by `ah credentials mint`, and the account and credential objects of the
+/// two-level model (`acct_<name>_claude` and its `cred_<name>_claude_…`, the
+/// shape of the operator's `acct_<label>_claude.json`) recorded by the
+/// publish `push` runs (`vault_accounts::publish`, called here without a
+/// relay: nothing is uploaded). Then the registry "loses" the entries and
+/// key files of those accounts while the vault keeps their objects, the
+/// state of 2026-11-15. A Google login whose key file names another subject
+/// than its sealed object is the identity case.
+///
+/// `--from-vault` refuses (exit 2, changing nothing) a locked vault, a
+/// wrong passphrase, a missing object (naming `ah credentials pull`), a
+/// retired object and an identity mismatch; refuses `--force` with it and
+/// `--dry-run` without it as usage errors (1); previews with `--dry-run`
+/// changing nothing; and restores the account with the provider, the kind
+/// and the credential its sealed object states, standing
+/// `active`/`restore`/`restored from vault`, one audit event, the record
+/// sealed into the vault entry. A second run is a no-op. The `ah
+/// credentials enable` alias restores too, an account named by an alias its
+/// sealed object records. No command prints a secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_enable_from_vault_registers_a_sealed_unlisted_account() {
+    let log = TestLog::new("from_vault");
+    for token in [RESTORE_TOKEN, ALIAS_TOKEN, RETIRED_TOKEN, GOOGLE_ACCESS] {
+        assert!(
+            token.contains(SECRET_MARKER),
+            "every output is checked for it"
+        );
+    }
+    let device = Device::new("asc4-r-");
+    let config = device.config();
+    let unlocked = [("AH_VAULT_PASSPHRASE", RESTORE_PASSPHRASE)];
+
+    // --- The fixture: sealed accounts, then a registry that lost them. ---
+    let run = device
+        .ah_with(
+            &log,
+            &["credentials", "init", "--device-name", DEVICE_NAME],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    for (name, token) in [
+        ("restore-me", RESTORE_TOKEN),
+        ("via-credentials", ALIAS_TOKEN),
+        ("retired-one", RETIRED_TOKEN),
+    ] {
+        let run = device
+            .ah_with(
+                &log,
+                &[
+                    "credentials",
+                    "mint",
+                    "--provider",
+                    "claude",
+                    "--account",
+                    name,
+                    "--from-stdin",
+                ],
+                &unlocked,
+                Some(&format!("{token}\n")),
+            )
+            .await;
+        assert_eq!(run.code, Some(0), "{}", run.all());
+    }
+    let twin = Account::new("twin".to_string(), AgentSoftware::Gemini);
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    registry.accounts.push(twin.clone());
+    // `via-credentials` is restored below by an alias its sealed object
+    // records, as the other verbs accept a registry entry's alias.
+    let aliased = {
+        let entry = registry
+            .accounts
+            .iter_mut()
+            .find(|account| account.name == "via-credentials")
+            .expect("the minted entry");
+        entry.aliases.push(RESTORE_ALIAS.to_string());
+        entry.clone()
+    };
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    ah_credentials::storage::write_account_credentials(
+        &config,
+        &twin,
+        &google_login("asc4-google-subject-aaaa"),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Google login");
+    {
+        let mut vault = ah_vault::Vault::open(device.credentials_dir());
+        vault.unlock(RESTORE_PASSPHRASE).expect("unlock the vault");
+        // The Google login is sealed as `push` seals a registry entry before
+        // it publishes (the minted ones were sealed by `mint`).
+        ah_cli::credentials::vault_bridge::seal_account(
+            &mut vault,
+            &config,
+            &twin,
+            Some(RESTORE_PASSPHRASE),
+        )
+        .await
+        .expect("seal the Google login");
+        ah_cli::credentials::vault_bridge::seal_account(
+            &mut vault,
+            &config,
+            &aliased,
+            Some(RESTORE_PASSPHRASE),
+        )
+        .await
+        .expect("seal the alias of via-credentials");
+        let published = ah_cli::credentials::vault_accounts::publish(
+            &mut vault,
+            &config,
+            Some(RESTORE_PASSPHRASE),
+            &|_| true,
+            ah_cli::credentials::vault_accounts::PublishOptions::default(),
+        )
+        .await
+        .expect("record the accounts in the vault");
+        vault.lock();
+        log.line(format!(
+            "published: {:?}; warnings: {:?}",
+            published.published, published.warnings
+        ));
+        assert_eq!(
+            published.published.len(),
+            4,
+            "every fixture account is recorded in the vault: {:?}",
+            published.warnings
+        );
+    }
+    let run = device
+        .ah_with(
+            &log,
+            &["credentials", "retire", "claude:retired-one"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let lost = ["restore-me", "via-credentials", "retired-one"];
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    for account in registry.accounts.iter().filter(|account| lost.contains(&account.name.as_str()))
+    {
+        let path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("key path");
+        if path.exists() {
+            std::fs::remove_file(&path).expect("lose the key file");
+        }
+    }
+    registry.accounts.retain(|account| !lost.contains(&account.name.as_str()));
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    // The registry's Google login now names another subject than the
+    // object sealed for the same name.
+    ah_credentials::storage::write_account_credentials(
+        &config,
+        &twin,
+        &google_login("asc4-google-subject-bbbb"),
+        None,
+        None,
+    )
+    .await
+    .expect("rewrite the Google login");
+
+    // Vacuity guard: the objects are in the vault, the accounts are not
+    // listed.
+    for name in lost {
+        assert_eq!(
+            vault_objects_named(&device, &format!("acct_{name}_claude")).len(),
+            1,
+            "the account object of {name} is sealed"
+        );
+        assert!(
+            listed_account(&device, &log, &format!("claude:{name}")).await.is_none(),
+            "claude:{name} is unlisted before the restore"
+        );
+    }
+    assert!(
+        !vault_objects_named(&device, "cred_restore-me_claude").is_empty(),
+        "the credential object of restore-me is sealed"
+    );
+    assert!(
+        listed_account(&device, &log, "gemini:twin").await.is_some(),
+        "the identity case has a registry entry"
+    );
+
+    // --- ASC-T-9: a locked vault is asked for, never guessed. ---
+    let kept = RestoreState::of(&device);
+    for args in [
+        &["accounts", "enable", "restore-me", "--from-vault", "--json"][..],
+        &[
+            "accounts",
+            "enable",
+            "restore-me",
+            "--from-vault",
+            "--dry-run",
+        ][..],
+    ] {
+        let run = device.ah(&log, args).await;
+        assert_eq!(run.code, Some(2), "{}", run.all());
+        assert!(run.stderr.contains("the vault is locked"), "{}", run.stderr);
+        assert!(run.stderr.contains("AH_VAULT_PASSPHRASE"), "{}", run.stderr);
+        kept.assert_kept(&device, "a locked vault");
+    }
+    let out = device
+        .ah(
+            &log,
+            &["accounts", "enable", "restore-me", "--from-vault", "--json"],
+        )
+        .await
+        .json();
+    assert_eq!(out["error"]["code"], 2, "{out}");
+    assert_eq!(out["changed"], false, "{out}");
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "restore-me", "--from-vault"],
+            &[("AH_VAULT_PASSPHRASE", "asc4-not-the-passphrase")],
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    assert!(run.stderr.contains("did not unlock"), "{}", run.stderr);
+    kept.assert_kept(&device, "a wrong passphrase");
+
+    // --- Flags that do not combine: usage errors. ---
+    for (args, needle) in [
+        (
+            &[
+                "accounts",
+                "enable",
+                "restore-me",
+                "--from-vault",
+                "--force",
+            ][..],
+            "--force does not combine with --from-vault",
+        ),
+        (
+            &["accounts", "enable", "restore-me", "--dry-run"][..],
+            "needs --from-vault",
+        ),
+    ] {
+        let run = device.ah_with(&log, args, &unlocked, None).await;
+        assert_eq!(run.code, Some(1), "{}", run.all());
+        assert!(run.stderr.contains(needle), "{}", run.stderr);
+        kept.assert_kept(&device, needle);
+    }
+
+    // --- ASC-T-8 refusals: missing, retired, identity mismatch. ---
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "credentials",
+                "enable",
+                "--from-vault",
+                "never-sealed",
+                "--json",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    let out = run.json();
+    let message = out["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("no account object"), "{message}");
+    assert!(message.contains("ah credentials pull"), "{message}");
+    kept.assert_kept(&device, "a missing object");
+
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "retired-one", "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    assert!(run.stderr.contains("retired"), "{}", run.stderr);
+    kept.assert_kept(&device, "a retired object");
+
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "accounts",
+                "enable",
+                "gemini:twin",
+                "--from-vault",
+                "--json",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    let out = run.json();
+    let message = out["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("identities"), "{message}");
+    kept.assert_kept(&device, "an identity mismatch");
+
+    // --- --dry-run: prints what it would register, changes nothing. ---
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "enable",
+                "--from-vault",
+                "--dry-run",
+                "restore-me",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["account"], "claude:restore-me", "{out}");
+    assert_eq!(out["action"], "restore", "{out}");
+    assert_eq!(out["changed"], false, "{out}");
+    assert_standing_json(&out["standing"], "active", Some(RESTORED), Some("restore"));
+    let preview = &out["restore"];
+    assert_eq!(preview["dryRun"], true, "{out}");
+    assert_eq!(preview["registered"], false, "{out}");
+    assert_eq!(preview["object"], "acct_restore-me_claude", "{out}");
+    assert_eq!(preview["provider"], "claude", "{out}");
+    assert_eq!(
+        preview["credentialKind"], "long-lived-issued-token",
+        "{out}"
+    );
+    assert_eq!(preview["entry"], "credential", "{out}");
+    assert_eq!(preview["credentialObjects"], 1, "{out}");
+    kept.assert_kept(&device, "--dry-run --json");
+    let run = device
+        .ah_with(
+            &log,
+            &[
+                "accounts",
+                "enable",
+                "restore-me",
+                "--from-vault",
+                "--dry-run",
+            ],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(
+        run.stdout.contains("Would restore claude:restore-me")
+            && run.stdout.contains("long-lived-issued-token")
+            && run.stdout.contains("nothing was changed"),
+        "{}",
+        run.stdout
+    );
+    kept.assert_kept(&device, "--dry-run");
+    assert!(listed_account(&device, &log, "claude:restore-me").await.is_none());
+
+    // --- The restore. ---
+    let events_before = device.events();
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "restore-me", "--from-vault", "--json"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["account"], "claude:restore-me", "{out}");
+    assert_eq!(out["action"], "restore", "{out}");
+    assert_eq!(out["changed"], true, "{out}");
+    assert_standing_json(&out["standing"], "active", Some(RESTORED), Some("restore"));
+    assert_eq!(out["restore"]["registered"], true, "{out}");
+    assert_eq!(out["restore"]["provider"], "claude", "{out}");
+    assert_eq!(out["vault"], "sealed", "{out}");
+    assert_eq!(out["hub"], "no_hub", "{out}");
+
+    let entry = listed_account(&device, &log, "claude:restore-me")
+        .await
+        .expect("listed after the restore");
+    assert_eq!(entry["agent"], "claude", "{entry}");
+    assert_eq!(
+        entry["credentialKind"], "long-lived-issued-token",
+        "{entry}"
+    );
+    assert_eq!(entry["status"], "active", "{entry}");
+    assert_standing_json(
+        &entry["standing"],
+        "active",
+        Some(RESTORED),
+        Some("restore"),
+    );
+    assert!(entry["standing"]["actor"].is_null(), "{entry}");
+    let standing = device.standing("restore-me").await;
+    assert_eq!(standing.source, Some(StandingSource::Restore));
+    assert!(
+        (now_ms() - standing.since_ms).abs() < 10 * MINUTE_MS,
+        "since is now: {standing:?}"
+    );
+    // Usable as a pull leaves it: the credential is back in its key file.
+    let restored = ah_credentials::storage::load_registry(&config)
+        .await
+        .expect("registry")
+        .find_account_by_name_and_agent("restore-me", &AgentSoftware::Claude)
+        .cloned()
+        .expect("the entry");
+    assert!(!restored.is_metadata_entry(), "{restored:?}");
+    let credential = ah_credentials::storage::read_account_credentials(&config, &restored, None)
+        .await
+        .expect("the restored key file reads");
+    assert!(
+        credential.to_string().contains(RESTORE_TOKEN),
+        "the key file holds the sealed token"
+    );
+    // One audit event, never the detail or a secret.
+    let events = device.events();
+    assert_eq!(events.len(), events_before.len() + 1, "{events:?}");
+    let event = events.last().expect("the event");
+    assert_eq!(event["event"], "account.standing.changed", "{event}");
+    assert_eq!(event["account"], "claude:restore-me", "{event}");
+    assert_eq!(event["to"], "active", "{event}");
+    assert_eq!(event["source"], "restore", "{event}");
+    assert!(event.get("detail").is_none(), "{event}");
+    let event_log = String::from_utf8(device.event_log_bytes()).expect("utf-8");
+    assert!(!event_log.contains(SECRET_MARKER) && !event_log.contains(RESTORED));
+    // The record is sealed into the account's vault entry.
+    {
+        let mut vault = ah_vault::Vault::open(device.credentials_dir());
+        vault.unlock(RESTORE_PASSPHRASE).expect("unlock");
+        let bytes = vault
+            .open_object(&ah_vault::object_id("restore-me", "claude"))
+            .expect("open the account object");
+        vault.lock();
+        let object: Value = serde_json::from_slice(&bytes).expect("JSON");
+        assert_eq!(
+            object["account"]["standing"]["source"], "restore",
+            "the vault entry carries the record"
+        );
+    }
+
+    // A second run has nothing to restore.
+    let registry_after = device.registry_bytes();
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "restore-me", "--from-vault", "--json"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    let out = run.json();
+    assert_eq!(out["changed"], false, "{out}");
+    assert_eq!(out["restore"]["registered"], false, "{out}");
+    assert_eq!(
+        device.registry_bytes(),
+        registry_after,
+        "the repeat writes nothing"
+    );
+    assert_eq!(device.events().len(), events.len(), "and logs nothing");
+
+    // The `ah credentials` alias restores, in text, an account named by an
+    // alias its sealed object records.
+    let run = device
+        .ah_with(
+            &log,
+            &["credentials", "enable", RESTORE_ALIAS, "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(
+        run.stdout.contains("Restored claude:via-credentials")
+            && run.stdout.contains(RESTORED)
+            && run.stdout.contains("acct_via-credentials_claude"),
+        "{}",
+        run.stdout
+    );
+    let entry = listed_account(&device, &log, "claude:via-credentials")
+        .await
+        .expect("listed after the alias's restore");
+    assert_eq!(
+        entry["credentialKind"], "long-lived-issued-token",
+        "{entry}"
+    );
+    let restored = ah_credentials::storage::load_registry(&config)
+        .await
+        .expect("registry")
+        .find_account_by_name_and_agent("via-credentials", &AgentSoftware::Claude)
+        .cloned()
+        .expect("the entry");
+    assert!(
+        restored.has_alias(RESTORE_ALIAS),
+        "the restored entry keeps the sealed alias: {restored:?}"
+    );
+
+    // A retired object stays refused after the registry's view of the vault
+    // was recomputed by the restores.
+    let run = device
+        .ah_with(
+            &log,
+            &["accounts", "enable", "retired-one", "--from-vault"],
+            &unlocked,
+            None,
+        )
+        .await;
+    assert_eq!(run.code, Some(2), "{}", run.all());
+    assert!(run.stderr.contains("retired"), "{}", run.stderr);
 }
