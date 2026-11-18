@@ -317,6 +317,7 @@ export type {
   ConnectorProposalRoutedLevel,
   ConnectorProposalRouting,
   ConnectorProposalDecision,
+  ConnectorProposalDecideRequest,
   ConnectorProposalEscalation,
   ConnectorProposalReceipt,
   ConnectorProposalExecution,

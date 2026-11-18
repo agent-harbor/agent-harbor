@@ -18576,6 +18576,13 @@
             "type": "string",
             "description": "RFC 3339 time."
           },
+          "credential": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
+          },
           "note": {
             "type": [
               "string",

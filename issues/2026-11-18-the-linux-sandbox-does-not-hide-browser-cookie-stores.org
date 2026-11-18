@@ -1,0 +1,94 @@
+#+TITLE: The Linux sandbox does not hide the person's browser cookie stores, so a signed-in WebUI's session cookie is readable from a sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 20134e95ca (`saas-connectors`), while implementing Department SaaS Connectors decision Q
+  :area: crates/sandbox-core/src/process/mod.rs (=hide_sensitive_paths=, =hide_agent_harbor_state=); crates/ah-domain-types/src/agent_harbor_state.rs and client_stores.rs (the =sensitive-data= path set)
+  :END:
+
+* Observed
+
+  Inside a real =ah sandbox= on Linux, a browser's cookie store under the
+  sandbox launcher's =HOME= is readable, while =~/.ssh= in the same home is
+  hidden. A fixture home (=HOME=target/q-sbx/jar-home=) with three cookie
+  stores and an SSH key, read by =sh -c 'cat …'= under
+  =ah sandbox --=:
+
+  #+begin_example
+  .../.mozilla/firefox/abc.default-release/cookies.sqlite: FIXTURE-FIREFOX-COOKIE
+  .../.config/chromium/Default/Cookies: FIXTURE-CHROMIUM-COOKIE
+  .../.config/google-chrome/Default/Cookies: FIXTURE-CHROME-COOKIE
+  .../.ssh/id_test: cat: …/.ssh/id_test: No such file or directory
+  #+end_example
+
+  The sandbox hides =~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.config/gcloud=,
+  =~/.kube=, =~/.docker= (=hide_sensitive_paths=), Agent Harbor's own state
+  and the mail and chat client stores of SDS9 (=client_stores.rs=). No browser
+  profile directory is in either list.
+
+  The signed-in WebUI's =ah_ui_session= cookie is kept by the person's
+  browser in that store. Firefox keeps cookie values in plain text in
+  =cookies.sqlite=; Chromium encrypts them with a key from the desktop
+  keyring, or with a fixed key when no keyring is available (the =basic=
+  password store). So an agent in a sandbox can read a live WebUI session
+  cookie for as long as it is valid (12 hours, or until the daemon restarts)
+  and present it to the daemon. The CSRF rule the cookie is checked under
+  (=Sec-Fetch-Site: same-origin=, =X-AH-Requested-With: webui=) does not
+  help here: it stops a browser page from riding the cookie, but a process
+  holding the cookie's value sets both headers itself.
+
+* Expected
+
+  [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § "What SDS5 does not stop" states that SDS5
+  closes content access by sandboxed agents, and § "Daemon authentication as
+  implemented (SDS5)" accepts the cookie on the data endpoints (every
+  session's history). Operator decision Q of
+  [[file:../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]] (approved 2026-11-15) accepts the same
+  cookie for connector proposal decisions on a single-user server, on the
+  operator's confirmation that "neither credential is reachable from a
+  sandbox", and asks for a test that keeps proving it
+  ([[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]] § Approval Proposals, "The WebUI decides
+  as the local owner"). The same section of Sensitive-Data-Sources.md keeps,
+  as what SDS5 does not give up, that "a sandboxed agent cannot mint a UI
+  credential". A sandboxed agent should not be able to obtain the cookie by
+  any route, minting or copying.
+
+* Notes
+
+  - =e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox=
+    (=crates/ah-cli/tests/daemon_rest.rs=) proves what holds: inside a real
+    =ah sandbox= the daemon's control socket refuses the GUI token, the
+    WebUI login code and the connection-bound token; the daemon's process is
+    not visible; and a minted GUI token is in no file. It does not cover the
+    browser's copy of the cookie, because that part is false today.
+  - This predates decision Q. Every route that accepts the person's UI
+    credential through =person_ui_credential= or the SDS5 data-endpoint
+    rule accepts the cookie too: the data endpoints (every session's
+    history), answering approval requests (APR-AREQ6,
+    =handlers/approvals.rs=), session capability grants
+    (=handlers/session_capabilities.rs=), the person's notification
+    answers, the hand-off view and noVNC proxies.
+  - Interim for decision Q (2026-11-18, until the operator rules): the
+    connector proposal decisions accept the GUI token and the approver
+    credential only. A decision carrying only the cookie, with the CSRF
+    headers or without, is refused (=403=) with a reason that names the
+    cookie, and nothing changes
+    (=the_gui_token_decides_a_proposal_and_the_webui_cookie_is_refused=,
+    =crates/ah-rest-server/tests/connector_proposals.rs=). In a plain
+    browser the WebUI's Approve & Execute and Reject with Feedback actions
+    therefore show that refusal; the Electron app, which adds its GUI token,
+    decides.
+  - Options, each needing a human decision (the =sensitive-data= set is the
+    SDS owner's): (a) add the well-known browser profile directories
+    (Firefox, Chromium, Chrome, Brave, Edge, Vivaldi, their Flatpak and Snap
+    homes, and the macOS equivalents) to the =sensitive-data= set the way
+    SDS9 added the client stores, accepting that an agent can no longer run
+    a browser on the person's own profile; (b) bind the WebUI session to the
+    browser in a way a copied cookie cannot replay; (c) withdraw the cookie
+    from decision Q and decide proposals only with the GUI token and the
+    approver credential, leaving the exposure on the other routes to (a) or
+    (b). (c) is what is implemented now, as the interim.
+  - Not fixed here because widening the sandbox's hidden set changes what
+    every agent can read, which decision Q did not decide.

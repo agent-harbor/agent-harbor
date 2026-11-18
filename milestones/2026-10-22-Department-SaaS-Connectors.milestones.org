@@ -2312,7 +2312,9 @@
     - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
     - [x] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
     - [ ] (Blocked on decision H, still open; F was decided 2026-11-15.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
-    - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server; the next M6 work, now unblocked. The read-only proposal cards of 95d8c0ac96 are only a first step and do not satisfy this item.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
+    - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server. Split 2026-11-18: the GUI-token half is built; the cookie half is blocked on the operator's ruling, below.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
+      - [x] The GUI-token decision path: on a single-user server `POST /api/v1/proposals/{id}/approve|reject` accepts the GUI token (`AhUiToken`) as the local owner and records `credential: gui_token`; an unauthenticated caller without the approver credential is still refused; the Electron GUI adds its token to these two `POST`s only; the cards' **Approve & Execute** / **Reject with Feedback** actions; and `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`, proving a sandboxed agent can mint no UI credential and that the GUI token is in no file (b60d848d9c).
+      - [ ] Cookie-based decisions: blocked on the operator's ruling about the sandbox-readable browser cookie store (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`; Outstanding Tasks). Until then a decision carrying only the `ah_ui_session` cookie is refused (`403`, the reason names the cookie), with or without the CSRF headers, so in a plain browser the actions show that refusal.
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
@@ -2344,6 +2346,21 @@
       sections: WebUI Surface (item 2 wording; the decision-R paragraph replacing its "Not built" entry); Implementation; Key Integration Tests
       summary: Decision R (a) and (x), approved 2026-11-15; this wording is agent-proposed. "The remaining role spend envelope" becomes "the role spend envelope". The badge rules, first that applies: no declared credential, no badge; a vault the server cannot read or a failed request, no badge and the reason; a credential missing, ambiguous or sealed with no intersected host, `Needs Setup`; an expired OAuth access token, `Token Expired` (a stored refresh token does not change it, because until M7c/M7d a launch injects the sealed access token and nothing refreshes it); otherwise `Connected`. A `404` is shown as a server that reports no credential status. The envelope shown is what the `Proposal` carries: for a proposal with an amount, whether each route level's role envelope covers it (`role_covers`); none applies without an amount or on an `unrestricted` route; no dollar figure, because the contract carries none.
       commits: 9ad63aa6d1
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Approval Proposals ("The WebUI decides as the local owner" and "The WebUI's session cookie does not decide, pending the operator's ruling", new paragraphs after "Who may decide"); WebUI Surface (the decision-Q paragraph replacing the "Not built" entry for the actions; "shown as cards")
+      summary: Decision Q (a), approved 2026-11-15; this wording is agent-proposed. On a single-user server a decision from a caller with no signed-in principal on the default tenant is also accepted, as the local owner (unrestricted, as with the approver credential), with a valid GUI token (`AhUiToken`); a bearer header is not ambient, so no CSRF proof is needed. A forged or expired token is no credential, and without the approver credential the decision is `403`; a multi-tenant server answers `404`. The decision records `credential` (`approver_token` or `gui_token`; absent for a signed-in principal). It states why the token is not an agent's (minted only over the control socket for an unsandboxed peer, in no file, kept as a digest in memory) and names the sandbox test. A second new paragraph, "The WebUI's session cookie does not decide, pending the operator's ruling": Q's cookie half is held back because the browser's cookie store is readable from a Linux sandbox (issue of 2026-11-18), so a decision whose only UI credential is the `ah_ui_session` cookie is `403` with or without the SDS5 CSRF headers, changes nothing, and its reason names the cookie; the remedy awaits the operator. § WebUI Surface: the actions decide with the GUI token the Electron app adds; in a plain browser they show the cookie refusal; a pending card offers both actions, a decided one neither; Approve & Execute is confirmed first (tool and amount) with an optional note; Reject with Feedback needs non-blank feedback, sent as the `note` the server requires; both are disabled while a decision is in flight; the card re-renders from the answered proposal (status, decision with its credential, execution and receipt) and the queue reloads; a refusal (`400`, `403`, `409`, `422`) is shown beside the actions with the server's reason and the card stays pending.
+      commits: b60d848d9c
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Proposals (the `Proposal`'s `decision.credential`; "The GUI token (operator decision Q)" and "Not the WebUI's session cookie, pending the operator's ruling", new bullets)
+      summary: Decision Q (a), approved 2026-11-15; this wording is agent-proposed. `POST /api/v1/proposals/{id}/approve` and `…/reject` also accept, on a single-user server, a valid GUI token (no CSRF proof: a bearer header is not ambient); a forged or expired token is no credential (`403` without the approver credential); a multi-tenant server answers `404`. `decision.credential` names the proof (`approver_token`, `gui_token`). The Electron GUI adds its token to these two `POST`s only. A second bullet: the `ah_ui_session` cookie is not accepted for decisions (`403`, with or without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, the `detail` naming the cookie) because the browser's cookie store is readable from a Linux sandbox; this stands until the operator rules.
+      commits: b60d848d9c
+      approval: pending
+    - spec: specs/Sensitive-Data-Sources.md
+      sections: Daemon authentication as implemented (SDS5), the `AhUiToken` row
+      summary: Cross-reference only: the GUI token also decides connector proposals on a single-user server (operator decision Q), and the `ah_ui_session` cookie does not, because the browser's cookie store is readable from a Linux sandbox (issue of 2026-11-18), pending the operator's ruling. Needs the SDS owner's acknowledgement as well.
+      commits: b60d848d9c
       approval: pending
 
 *** Verification
@@ -2423,7 +2440,7 @@
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render read-only with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. Approve/Reject (decision Q) remains unbuilt.
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; a pending card offers Approve & Execute and Reject with Feedback and a decided one neither (decision Q): approving asks for confirmation naming the tool and amount, sends the optional note and reloads the queue; Reject stays disabled until the feedback is non-blank and sends it as the note; the card re-renders from the answered proposal (rejected, decided by owner with the desktop app, the feedback, no actions); a refused decision (the server's refusal of the WebUI's cookie, as a plain browser gets it) shows the server's reason as an alert and the card stays pending; no CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert.
       status: passing 2026-11-18
       allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
     - test_name: department-connectors-vm and connector-proposal-card-vm
@@ -2495,12 +2512,31 @@
       status: passing 2026-11-18
       falsifying_mutation: Checking Token Expired before Needs Setup fails the expired-and-missing case; `role_covers !== false` fails the level without role_covers (confirmed 2026-11-18)
     - test_name: e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox
-      description: Decision Q's condition, kept as a test: inside a real agent sandbox, neither the GUI token (AhUiToken) nor the ah_ui_session cookie store is readable, so a sandboxed process cannot decide a proposal with the WebUI credentials that a single-user server now accepts
-      status: pending
-      falsifying_mutation: Leaving the GUI token's file outside the hidden Agent Harbor state lets the sandboxed process read it and fails the test
-    - test_name: the_webui_credentials_decide_a_proposal_on_a_single_user_server_with_csrf
-      description: On a single-user server a proposal is approved or rejected with the GUI token or the ah_ui_session cookie (the POST refused without the CSRF token), and an unauthenticated caller without the approver credential is still refused
-      status: pending
+      file: crates/ah-cli/tests/daemon_rest.rs
+      description: Decision Q's condition, kept as a test. Against a real in-process daemon (control socket and PID file under target/, which the sandbox does not hide), a peer run inside a real `ah sandbox` reaches the control socket and is refused the GUI token, the WebUI login code (what the session cookie is exchanged for) and the connection-bound GUI token, with no secret on the wire and the reason "sandboxed"; the daemon's process is not visible in its /proc. The same peer unsandboxed is granted a GUI token and sees the process (the control), and a minted GUI token is in no file of the daemon's state or database. Not covered: the browser's own copy of a signed-in WebUI's cookie, which the Linux sandbox does not hide (Outstanding Tasks; issue of 2026-11-18), and that is why the server refuses the cookie for decisions. There is no GUI token file: the token is never written.
+      status: passing 2026-11-18
+      falsifying_mutation: Making `authorize_ui_credential_peer` (crates/ah-server/src/rpc/server.rs) accept every peer grants the sandboxed peer a GUI token and fails the test (confirmed 2026-11-18)
+    - test_name: the_gui_token_decides_a_proposal_and_the_webui_cookie_is_refused, a_single_user_server_with_rest_authentication_admits_the_gui_tokens_decision, a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: Over the real server on loopback HTTP: a live WebUI session cookie with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui` is refused (403, the reason naming `ah_ui_session`) for approve and reject on every held proposal, which all stay pending with nothing run; no credential, a forged GUI token, the cookie alone, with only one of the two headers, on a same-site or cross-site fetch, with a foreign requested-with value, the WebUI headers without a cookie and a forged cookie are each refused too; the GUI token rejects (feedback recorded, `credential` `gui_token` on the decision and in the artifact) and approves (runs once); the approver header still approves (`approver_token`); a decided proposal answers 409. With REST authentication configured, the cookie (which the hub admits beyond the data endpoints) is refused and the GUI token's decision is admitted. A multi-tenant server answers 404 to a valid GUI token
+      status: passing 2026-11-18
+      falsifying_mutation: Making `proposal_decision_gui_token` accept the WebUI's cookie under the SDS5 CSRF rule lets the cookie with both headers decide and fails the cookie refusal and the REST-authentication test (confirmed by the reviewer 2026-11-18, on its own run); removing `ensure_supported` from `decide` answers the multi-tenant decision 403 instead of 404; letting `approver_for` treat a missing proof as the GUI token decides with no credential (fails this test and an_unauthenticated_caller_without_the_approver_credential_cannot_decide); removing the middleware's proposal-decision admission refuses the GUI token with 401 under REST authentication (each confirmed separately 2026-11-18 by the implementer, on the code before the cookie was withdrawn)
+    - test_name: deciding a proposal (operator decision Q), and the decision cases of the route test
+      file: webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts, webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
+      description: The view-model offers the actions only on a pending card, names the decision's credential, refuses blank feedback without a request, rejects with the trimmed feedback, approves with an optional trimmed note and rebuilds the card from the answer, maps 403/409/422/network failures to messages with the server's reason (reloading after 409), and words the approval confirmation; the route approves after confirmation and reloads, rejects only with feedback, shows the answered card and shows a refusal as an alert
+      status: passing 2026-11-18
+      allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins, as in the other route tests; the decisions are tested over a real server in connector_proposals.rs
+      falsifying_mutation: Sending the feedback form as an approval, dropping the blank-feedback guard from Reject, and wiring the live approve to reject each fail a route test (confirmed separately 2026-11-18)
+    - test_name: connector_catalog_client (decides a proposal by escaped id)
+      file: js-libs/rest-client/tests/connector_catalog.test.ts
+      description: `approveConnectorProposal` / `rejectConnectorProposal` POST to the escaped decision paths with the note, and a 403 throws with its status
+      status: passing 2026-11-18
+      allowed_mocks: fetch is a recording fake (client request construction only)
+    - test_name: signs the connector proposal decisions, and no other proposal request
+      file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
+      description: The Electron GUI adds its token to `POST /api/v1/proposals/{id}/approve|reject` from its own window only, and not to a GET, the list, a malformed path or another origin
+      status: passing 2026-11-18
+      falsifying_mutation: Dropping `isProposalDecision` from `isDataEndpointRequest` fails it (confirmed 2026-11-18)
 
 *** Implementation Details
     Connect `docusign-pandadoc-legal` clause analysis to
@@ -2643,6 +2679,71 @@
       `service_credentials::` 12/12, the rest-client test 3/3, the four WebUI files 37/37 and `tsc -b` clean,
       `openapi.json` matches a fresh dump.
 
+    Built (2026-11-18, decision Q, GUI-token half; b60d848d9c):
+    - Spec first: § Approval Proposals gains "The WebUI decides as the
+      local owner" (the GUI token) and "The WebUI's session cookie does
+      not decide, pending the operator's ruling", REST-Service/API.md
+      § Proposals the two matching bullets and `decision.credential`,
+      § WebUI Surface the two actions, and the SDS5 `AhUiToken` row of
+      Sensitive-Data-Sources.md a cross-reference (Spec Changes above, all
+      pending).
+    - Server: `data_auth::proposal_decision_gui_token` recognizes a live
+      GUI token, and nothing on a multi-tenant server.
+      `data_endpoint_auth_middleware` admits such a decision as tenant zero
+      (`is_proposal_decision_route`), as it does APR-AREQ6's approval
+      requests, so REST authentication does not refuse it.
+      `handlers::proposals::decide` checks the token again
+      (`owner_credential`), decides as the local owner, and records
+      `credential` (`approver_token`, `gui_token`) on the decision
+      (`ProposalDecision::credential`, `ProposalDecisionInfo`, the
+      artifact's `## Decision`). A caller whose only UI credential is the
+      `ah_ui_session` cookie (`data_auth::presents_only_webui_session_cookie`)
+      gets a `403` naming the cookie; others get the `403` naming the
+      approver credential and the GUI token. `public-repo/api/openapi.json`
+      regenerated.
+    - Clients: `approveConnectorProposal` / `rejectConnectorProposal` in
+      the TypeScript client; the Electron GUI adds its token to the two
+      decision `POST`s only (`daemon-ui-token.ts`, `isProposalDecision`).
+    - WebUI: `connector-proposal-card-vm.ts` gains `decidable`,
+      `credentialLabel`, `feedbackError`, `approveConfirmation`,
+      `refusalMessage` and `decideProposal` (never rejects; a `409` or
+      `404` asks for a reload); `ConnectorProposalCard.tsx` renders the
+      actions (confirm step with an optional note; feedback form whose
+      Reject stays disabled until non-blank), shows the answered card and
+      a refusal as an alert (in a plain browser, the cookie refusal);
+      `DepartmentConnectors.tsx` wires the live client and reloads the
+      queue. Fixtures `REJECTED_BY_WEBUI` and `APPROVED_BY_WEBUI`; a
+      `DecisionRefused` story.
+    - The sandbox test (`crates/ah-cli/tests/daemon_rest.rs`) runs a peer
+      (this test binary re-executed, `webui_credential_mint_peer`) inside a
+      real `ah sandbox` against a real in-process daemon whose control
+      socket and PID file are under `target/` (a `/tmp` socket would be
+      hidden by the sandbox's private `/tmp` and the refusal would prove
+      nothing); the same peer outside the sandbox is the control. Its body
+      runs on the entrypoint stack: in a debug build the daemon's startup
+      overflows a 2 MiB tokio worker
+      (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`),
+      which also aborts the existing SDS5 test
+      `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
+      in the same binary on a clean tree too (`issues/2026-11-18-the-sds5-webui-credentials-daemon-rest-test-overflows-a-tokio-worker-stack.org`; not changed here).
+    - Found: a browser's cookie store under the launcher's home is
+      readable inside `ah sandbox` (Outstanding Tasks; issue of
+      2026-11-18), so the cookie half of Q's premise does not hold and the
+      cookie half is held back (the deliverable's unticked sub-item).
+    - Verified 2026-11-18 on 20134e95ca plus the tree, by the reviewer:
+      `just test-rust-package-focused` ah-rest-server
+      (`connector_proposals` and the `data_auth` unit tests) 36/36,
+      ah-extensions `proposal::` 20/20, ah-rest-api-contract (proposals,
+      OpenAPI against the regenerated `openapi.json`) 9/9, ah-cli
+      `daemon_rest`
+      (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`
+      and its peer, run in a real sandbox, not skipped) 2/2; the
+      rest-client test 4/4 and its `tsc` clean, the four WebUI test files
+      48/48 and `tsc -b` clean, the Electron unit test 13/13; clippy on
+      ah-rest-server and ah-extensions (with tests) clean. Mutation: the
+      GUI-token check made to accept the cookie under the SDS5 CSRF rule
+      fails the cookie refusal and the REST-authentication test.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2665,7 +2766,7 @@
     - js-libs/rest-client/src/types.ts, js-libs/rest-client/src/client.ts - `Connector*` types and the catalog and proposal reads
     - webui/app/src/routes/(app)/marketplace.tsx - The Extras / Department Connectors tabs
     - webui/app/src/components/marketplace/DepartmentConnectors.tsx - The tab: department groups, connector and preset cards, the proposal queue
-    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
+    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The proposal card and its Approve & Execute / Reject with Feedback actions
     - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
     - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
     - crates/ah-rest-server/src/handlers/connector_credentials.rs - `GET /api/v1/extensions/{name}/credential-status`, `credential_status`
@@ -2674,6 +2775,10 @@
     - crates/ah-rest-server/tests/connector_credentials.rs - The credential status over a real server and vault
     - webui/app/src/viewmodel/connector-credential-health-vm.ts - The vault credential health badges
     - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decision H)
+    - crates/ah-rest-server/src/data_auth.rs - `proposal_decision_gui_token`, `presents_only_webui_session_cookie`, `is_proposal_decision_route` (decision Q)
+    - crates/ah-rest-server/src/handlers/proposals.rs - `owner_credential`, `approver_for`, the decision's `credential`
+    - crates/ah-cli/tests/daemon_rest.rs - `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`, `webui_credential_mint_peer`
+    - electron-app/src/main/daemon-ui-token.ts - The GUI token on the proposal decision `POST`s
 
 *** Outstanding Tasks
     Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -2681,6 +2786,7 @@
     pending the capability-model proposal.
     - [ ] Decision O, pending the capability-model proposal (proposal written 2026-11-16: `specs/Department-SaaS-Connectors.md` § Capabilities and Grant Bundles for Connector Tool Calls, approval pending; the shared model's Spec Changes entries are M5's, the decision-O part is this milestone's entry). On 2026-11-15 the operator chose none of the options below but a new direction (relayed by fm-mgr; not to be implemented yet): a granular capability model with role-like grants that bundle several capabilities, capabilities replacing the single `approval_category` per tool. A spec proposal (`approval: pending`) is being written; until it is approved everything that depends on O stays blocked. The question as relayed: Decision O (blocks the `approval_category` of the Google Docs suggestion tools and the DocuSign/PandaDoc send tools): a write-gated tool whose approval category depends on its arguments. The catalog (§ Catalog, 3. Legal, Ops & Knowledge) has `google-workspace-docs` propose tracked changes "(`legal.approve` for legal folders)", and gives `docusign-pandadoc-legal` the column "`legal.approve` / `publication.approve`"; but a `write_gated_tools` rule is `{ tool, approval_category, amount_field?, artifact_dir }` with exactly one category per tool (§ Manifest Validation Rules), and the gateway and the server route on that one category. Options: (a) split by tool name: one tool per category (`gdocs.suggestions.create` and `gdocs.legal_suggestions.create`), with the connector refusing a legal-folder target through the non-legal tool, so the category the agent picks cannot be the weaker one for a legal document; (b) extend the schema with argument-conditioned categories (a rule list matching a restricted field path against an option such as `legal_folder_ids`), evaluated identically by the gateway and by the server from its own Extension store; (c) one category per tool, the stricter one: every Google Docs suggestion and every DocuSign/PandaDoc send routes to `legal.approve`, and the catalog's conditional wording is amended. Recommended: (c) for M6, because it needs no schema change and cannot route a legal document to the weaker approver; (a) or (b) can follow if routing every suggestion to legal is too broad. Any option amends § Catalog with a pending Spec Changes entry.
     - [X] Decision Q, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). On single-user servers the WebUI credentials (GUI token, `ah_ui_session` cookie, CSRF-protected) are accepted for proposal decisions; the operator confirms neither credential is reachable from a sandbox, and a test must keep proving it. Read-only cards are not the outcome: the read-only proposal cards of 95d8c0ac96 are a first step, and the decision actions (Approve & Execute, Reject with Feedback) and the test that no sandbox can reach either credential (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`) are the next M6 work, unblocked by Q; the M6 decision deliverable stays open until they are built. The question as relayed: Decision Q (blocks the WebUI **Approve & Execute** / **Reject with Feedback** actions): no WebUI can decide a proposal today. Proposals are served only by a single-user server (§ Approval Proposals "Scope": "a multi-tenant server answers `404`"), and there an unauthenticated caller decides only by sending the local approver credential in the `X-AH-Proposal-Approver` header (§ Approval Proposals "Who may decide"; REST-Service/API.md § Proposals), the `approver.token` file that every sandbox hides and that a browser does not hold; single-user mode has no signed-in principal for the WebUI to be (decision J). Options: (a) on a single-user server also accept the WebUI's own human credentials for a decision, as the SDS5 data endpoints already do (the GUI token `AhUiToken` and the `ah_ui_session` cookie, REST-Service/API.md), with CSRF protection on the `POST`, and keep refusing an unauthenticated caller without the approver credential; (b) cards show the proposal read-only with the `ah proposals approve <id>` / `reject` command to run, and the WebUI decides nothing; (c) wait until multi-tenant servers serve proposals with signed-in principals (a larger change of § Approval Proposals "Scope"). Recommended: (a) if the operator confirms that neither the GUI token nor the session cookie is reachable from a sandbox (the property the approver credential has today); otherwise (b). (a) amends § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals.
+    - [ ] Found while building decision Q (2026-11-18), needs a human decision: the premise "neither credential is reachable from a sandbox" holds for the GUI token and for minting a WebUI session (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`), but not for the copy of a signed-in WebUI's `ah_ui_session` cookie that the person's browser keeps: inside a real `ah sandbox` on Linux, Firefox's `cookies.sqlite` and Chromium's and Chrome's `Cookies` under the launcher's home are readable while `~/.ssh` is hidden (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`). The same cookie already reads every session's history on the SDS5 data endpoints, so the gap predates Q. Options: (a) add the browser profile directories to the sandbox's `sensitive-data` set, as SDS9 did for the client stores; (b) bind the WebUI session so a copied cookie cannot be replayed; (c) withdraw the cookie from Q (the GUI token and the approver credential still decide). The same cookie also answers approval requests (APR-AREQ6), session capability grants and the person's notification answers (`person_ui_credential`). Interim until the operator rules (2026-11-18): the decisions accept the GUI token and the approver credential only, and a decision carrying only the cookie is refused (`403`) with a reason naming it.
     - [X] Decision R, approved 2026-11-15 by operator (relayed by fm-mgr): options (a) and (x). A read-only credential status `GET` per Extension (sealed, OAuth expiry, hosts, never a secret) plus the role's per-request envelope; the spec is reworded to "role spend envelope". The question as relayed: Decision R (blocks the connector cards' vault health badges and the cards' "remaining role spend envelope"): the WebUI has no data for two things § WebUI Surface asks it to show. (1) No REST endpoint reports service-credential status: REST-Service/API.md has `GET /api/v1/extensions` and `.../extensions/{name}` but nothing returns whether a connector's `[[credentials]]` are sealed, expired or missing, so `Connected` / `Token Expired` / `Needs Setup` cannot be computed by the WebUI; the Implementation Details above already assume a "service-credential status API". (2) The `Proposal` contract (REST-Service/API.md § Proposals) carries `routing.levels[].covering` and `role_covers` but no remaining balance, and Organizational-Context.md states that the envelope "remains the per-request ceiling" and that "no cumulative ledger is added" (cumulative monthly spend tracking is listed as follow-up work), so a remaining envelope does not exist anywhere. Options for (1): (a) a read-only `GET` per Extension that reports each declared credential's state (sealed or not, OAuth expiry, intersected hosts) and never a secret or token; (b) show no badge until such an endpoint exists. Options for (2): (x) show the role's per-request envelope (what the contract already carries) and amend § WebUI Surface to say "the role spend envelope"; (y) implement the cumulative spend ledger first (a new Organizational-Context feature). Recommended: (a) and (x): (a) is a new read endpoint that releases no secret, and (x) matches the envelope model Organizational-Context.md specifies.
     - [X] Decision L (with N), approved 2026-11-15 by operator (relayed by fm-mgr): GW8 intake and the polling adapter, so M6's webhooks and polls wait on GW8 (`:external_prereqs:`). The question as relayed: Decision L (affects M6 if it wires triggers): the catalog gives `docusign-pandadoc-legal` an `X-DocuSign-Signature-1` / PandaDoc HMAC webhook (and `google-workspace-docs` and `notion-knowledge` cursor polls), although this milestone's deliverables list no trigger adapter. Whether M6 wires them waits on decisions L and N (M4's Outstanding Tasks).
     Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
