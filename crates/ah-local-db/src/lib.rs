@@ -875,7 +875,8 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
 };
 
 #[cfg(test)]

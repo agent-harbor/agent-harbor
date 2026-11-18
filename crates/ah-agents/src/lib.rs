@@ -136,6 +136,9 @@ pub mod grok_session;
 // Production SessionForker writer registration
 pub mod session_writer_registry;
 
+// The SQLite writers' foreign-database work in a helper process (SDS3)
+pub mod session_writer_helper;
+
 // Which import mode each agent's session writer provides for an AHR
 pub mod ahr_import;
 
