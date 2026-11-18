@@ -18,7 +18,8 @@ fn ah(home: &Path) -> Command {
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .env_remove("AH_PLATFORM_ORG")
         .env_remove("AH_PLATFORM_TOKEN")
-        .env_remove("AH_VAULT_PASSPHRASE");
+        .env_remove("AH_VAULT_PASSPHRASE")
+        .env_remove("AH_SECRET_SHIELD_MODE");
     command
 }
 
@@ -44,7 +45,12 @@ fn install(home: &Path, name: &str, manifest_tail: &str) {
 }
 
 fn needs(home: &Path) -> serde_json::Value {
+    needs_with(home, &[])
+}
+
+fn needs_with(home: &Path, env: &[(&str, &str)]) -> serde_json::Value {
     let output = ah(home)
+        .envs(env.iter().copied())
         .args([
             "agent",
             "start",
@@ -78,6 +84,21 @@ fn a_launch_needs_only_what_its_effective_set_declares() {
     let credential = needs(home.path());
     assert_eq!(credential["vault_passphrase"], true, "{credential}");
     assert_eq!(credential["platform_token"], false, "{credential}");
+}
+
+/// A launch that shields secrets needs the shield's values handed over: the
+/// server holds them, and no child of the server inherits them.
+#[test]
+fn a_launch_that_shields_secrets_needs_the_shield_values() {
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(needs(home.path())["shield"], false);
+    for mode in ["on", "strict"] {
+        let shielding = needs_with(home.path(), &[("AH_SECRET_SHIELD_MODE", mode)]);
+        assert_eq!(shielding["shield"], true, "{mode}: {shielding}");
+        assert_eq!(shielding["vault_passphrase"], false, "{shielding}");
+    }
+    let off = needs_with(home.path(), &[("AH_SECRET_SHIELD_MODE", "off")]);
+    assert_eq!(off["shield"], false, "{off}");
 }
 
 #[test]

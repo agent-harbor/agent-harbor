@@ -51,9 +51,18 @@ impl BtrfsProvider {
         which::which("btrfs").is_ok()
     }
 
+    /// A probe the provider runs about a path (`stat`, `btrfs subvolume show`).
+    /// Run under a server it is the server's child, so it gets none of the
+    /// server's secrets (`ah_proc_contain::server_secrets`).
+    fn probe_command(program: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        ah_proc_contain::server_secrets::scrub_std(&mut command);
+        command
+    }
+
     /// Get the filesystem type for a given path.
     fn fs_type(path: &Path) -> Result<String> {
-        let output = std::process::Command::new("stat")
+        let output = Self::probe_command("stat")
             .args(["-f", "-c", "%T"])
             .arg(path)
             .stdout(std::process::Stdio::piped())
@@ -71,7 +80,7 @@ impl BtrfsProvider {
 
     /// Get the Btrfs subvolume for a given path.
     fn get_subvolume_for_path(&self, path: &Path) -> Result<String> {
-        let output = std::process::Command::new("btrfs")
+        let output = Self::probe_command("btrfs")
             .args(["subvolume", "show"])
             .arg(path)
             .stdout(std::process::Stdio::piped())
@@ -254,7 +263,7 @@ impl BtrfsProvider {
     fn try_direct_qgroup_show(
         path: &str,
     ) -> std::result::Result<Option<ah_fs_snapshots_traits::SnapshotUsage>, String> {
-        let output = std::process::Command::new("btrfs")
+        let output = Self::probe_command("btrfs")
             .args(["qgroup", "show", "-e", "--raw", "-f", path])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1090,5 +1099,29 @@ mod presence_tests {
             "dangling parent must fail before final-component absence is classified; log={}",
             log.path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_scrub_tests {
+    use super::BtrfsProvider;
+    use ah_process_output::ReliableOutput as _;
+
+    /// The provider's probes (`stat`, `btrfs subvolume show`) are started
+    /// through one builder; a real child of it inherits none of the server's
+    /// secrets planted here and keeps a name that is not one. Runs in a process
+    /// of its own (nextest), so the planted values reach no other test.
+    #[test]
+    fn a_probe_inherits_no_server_secret() {
+        std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+        std::env::set_var("AH_PLATFORM_TOKEN", "planted-token");
+        std::env::set_var("AH_SESSION_ID", "kept-session");
+        let output = BtrfsProvider::probe_command("env").reliable_output().unwrap();
+        let seen = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
     }
 }

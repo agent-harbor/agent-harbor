@@ -1502,10 +1502,20 @@ owner-only directory), refusing another user and closing after one read or two m
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the
 unlock or the entitlement check.
 
-Left to the child by name, because `ah` needs them and they open nothing of the server's:
-`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox) and `AH_SHIELD_SECRET` (the
-values to mask: `ah agent start` hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
-runs, so the agent's environment holds none). The file does not outlive the launch: a proxy that cannot remove it
+The secret shield's variables (`AH_SHIELD_SECRET`, the values to mask; `AH_SHIELD_FROM`, the files
+they are read from; `AH_SHIELD_ENV`, the variables that hold them) are removed from every process the
+server starts, like its own secrets, and handed only to a launch that shields secrets
+(`AH_SECRET_SHIELD_MODE` `on` or `strict`, which stays in the environment): `--print-launch-secret-needs`
+answers `shield`, and the values go on the same one-shot descriptor as the passphrase and the token.
+Before 2026-11-17 they stayed in the server's environment for `ah`, so every child inherited them: the
+plugin host, the server's Git and the tools it runs, found by the L0 dispatch gate's exec trace
+(codetracer-observability-e2e, HS-M4 unit U5). A person running `ah agent start` with them in their
+own environment is unchanged: `ah` reads its environment first, then what it was handed.
+
+Left to the child by name, because `ah` needs it and it opens nothing of the server's:
+`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox). However the shield's values reach
+`ah agent start`, it hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
+runs, so the agent's environment holds none. The file does not outlive the launch: a proxy that cannot remove it
 refuses to start, naming the file; a proxy whose command line does not parse removes a file `ah` wrote (one in an
 `ah-shield-*` directory) before it exits; and `ah` removes it, with its directory, when the launch fails before the
 proxy took it (a later launch step fails, the proxy cannot be started, or it exits first).
@@ -1516,6 +1526,7 @@ Every other `AH_*` name the rule removes and a reader in the sources:
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `AH_VAULT_PASSPHRASE`, `_FILE`                                                                                                                   | vault unlock                   | yes, `ah agent start`                                                   | handed over when needed; other readers are `ah credentials`, `ah login` |
 | `AH_PLATFORM_TOKEN`                                                                                                                              | entitlement check              | yes, `ah agent start`                                                   | handed over when needed; the other reader is `ah credentials`           |
+| `AH_SHIELD_SECRET`, `AH_SHIELD_FROM`, `AH_SHIELD_ENV`                                                                                            | the capture proxy's flags      | yes, `ah agent start`                                                   | handed over when the launch shields secrets                             |
 | `AH_API_KEY`, `AH_JWT`, `AH_BEARER`                                                                                                              | `ah acp` client, TUI dashboard | no                                                                      | scrubbed                                                                |
 | `AH_CHROME_SAFE_STORAGE_PASSWORD`                                                                                                                | browser import, macOS only     | no: `ah credentials`, `ah browser-profiles`                             | scrubbed; the keychain still answers                                    |
 | `AH_EXECUTOR_BOOTSTRAP_TOKEN`                                                                                                                    | `ah enroll`                    | no                                                                      | scrubbed                                                                |

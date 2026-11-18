@@ -3,7 +3,11 @@
 
 //! What a server-launched `ah agent start` needs that the server's scrub takes
 //! away: the vault passphrase, when the launch's effective Extension set declares
-//! credentials, and the platform token, when it holds a paid Extension.
+//! credentials, the platform token, when it holds a paid Extension, and the secret
+//! shield's values ([`SHIELD_ENV_VARS`]), when the launch shields secrets. The
+//! shield's values are what the agent must never see; the launch moves them to its
+//! `llm-api-proxy`'s secrets file. Before, they stayed in the server's environment
+//! for every child to inherit, the plugin host and the server's Git included.
 //!
 //! The server writes them to a pipe and hands the read end to the launch as an
 //! inherited descriptor named by [`FD_ENV`]; a launch that needs nothing gets no
@@ -31,6 +35,12 @@ use serde::{Deserialize, Serialize};
 /// (`ah_cli::credentials::vault_unlock`).
 pub const VAULT_CREDENTIAL_NAME: &str = "agent-harbor.vault-passphrase";
 
+/// The secret shield's variables: the values to mask (`AH_SHIELD_SECRET`), the
+/// files they are read from (`AH_SHIELD_FROM`) and the variables that hold them
+/// (`AH_SHIELD_ENV`), each a list separated by U+001F. A server holding them hands
+/// them to a launch that shields secrets, and to nothing else.
+pub const SHIELD_ENV_VARS: [&str; 3] = ["AH_SHIELD_SECRET", "AH_SHIELD_FROM", "AH_SHIELD_ENV"];
+
 /// Names the inherited descriptor. Not a secret: a number.
 pub const FD_ENV: &str = "AH_LAUNCH_SECRETS_FD";
 /// Names the recorder's one-shot socket. Not a secret: a path.
@@ -49,6 +59,10 @@ pub struct LaunchSecrets {
     /// The platform API's bearer token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_token: Option<String>,
+    /// The secret shield's variables this server holds, as (name, value), each
+    /// name one of [`SHIELD_ENV_VARS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shield: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for LaunchSecrets {
@@ -57,6 +71,10 @@ impl std::fmt::Debug for LaunchSecrets {
         f.debug_struct("LaunchSecrets")
             .field("vault_passphrase", &self.vault_passphrase.is_some())
             .field("platform_token", &self.platform_token.is_some())
+            .field(
+                "shield",
+                &self.shield.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -94,7 +112,28 @@ impl LaunchSecrets {
                 .platform_token
                 .then(|| non_empty(std::env::var("AH_PLATFORM_TOKEN").ok()))
                 .flatten(),
+            shield: if needs.shield {
+                SHIELD_ENV_VARS
+                    .iter()
+                    .filter_map(|name| {
+                        std::env::var(name)
+                            .ok()
+                            .filter(|value| !value.is_empty())
+                            .map(|value| ((*name).to_string(), value))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
+    }
+
+    /// The value of the shield variable `name`, if it was handed over.
+    pub fn shield_value(&self, name: &str) -> Option<&str> {
+        self.shield
+            .iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, value)| value.as_str())
     }
 
     /// Whether this server holds anything it could hand over, so whether it is
@@ -103,13 +142,14 @@ impl LaunchSecrets {
         !Self::from_server_environment(LaunchSecretNeeds {
             vault_passphrase: true,
             platform_token: true,
+            shield: true,
         })
         .is_empty()
     }
 
     /// Whether there is nothing to hand over.
     pub fn is_empty(&self) -> bool {
-        self.vault_passphrase.is_none() && self.platform_token.is_none()
+        self.vault_passphrase.is_none() && self.platform_token.is_none() && self.shield.is_empty()
     }
 }
 
@@ -120,6 +160,10 @@ pub struct LaunchSecretNeeds {
     pub vault_passphrase: bool,
     /// The effective set holds a paid Extension.
     pub platform_token: bool,
+    /// The launch shields secrets (`AH_SECRET_SHIELD_MODE` is `on` or `strict`),
+    /// so its proxy needs the values to mask. Absent from an older `ah`'s answer.
+    #[serde(default)]
+    pub shield: bool,
 }
 
 static HELD: OnceLock<LaunchSecrets> = OnceLock::new();
@@ -398,6 +442,7 @@ mod tests {
         LaunchSecrets {
             vault_passphrase: Some("p".into()),
             platform_token: Some("t".into()),
+            shield: vec![("AH_SHIELD_SECRET".into(), "s\u{1f}s2".into())],
         }
     }
 
@@ -455,6 +500,7 @@ mod tests {
         let path = serve_once(both()).unwrap();
         let values = unix::read_socket(&path).unwrap();
         assert_eq!(values.platform_token.as_deref(), Some("t"));
+        assert_eq!(values.shield_value("AH_SHIELD_SECRET"), Some("s\u{1f}s2"));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(unix::read_socket(&path).is_err(), "served twice");
         #[cfg(target_os = "linux")]
@@ -474,23 +520,39 @@ mod tests {
         unsafe {
             std::env::set_var("AH_VAULT_PASSPHRASE", "p");
             std::env::set_var("AH_PLATFORM_TOKEN", "t");
+            std::env::set_var("AH_SHIELD_SECRET", "s");
+            std::env::set_var("AH_SHIELD_FROM", "/f");
         }
-        let select = |vault_passphrase, platform_token| {
+        let select = |vault_passphrase, platform_token, shield| {
             LaunchSecrets::from_server_environment(LaunchSecretNeeds {
                 vault_passphrase,
                 platform_token,
+                shield,
             })
         };
-        assert!(select(false, false).is_empty());
-        let vault_only = select(true, false);
+        assert!(select(false, false, false).is_empty());
+        let vault_only = select(true, false, false);
         assert_eq!(vault_only.vault_passphrase.as_deref(), Some("p"));
         assert!(vault_only.platform_token.is_none());
-        let token_only = select(false, true);
+        assert!(vault_only.shield.is_empty());
+        let token_only = select(false, true, false);
         assert!(token_only.vault_passphrase.is_none());
         assert_eq!(token_only.platform_token.as_deref(), Some("t"));
+        // The shield's values go only to a launch that shields secrets.
+        let shield_only = select(false, false, true);
+        assert!(shield_only.vault_passphrase.is_none() && shield_only.platform_token.is_none());
+        assert_eq!(shield_only.shield_value("AH_SHIELD_SECRET"), Some("s"));
+        assert_eq!(shield_only.shield_value("AH_SHIELD_FROM"), Some("/f"));
+        assert_eq!(shield_only.shield_value("AH_SHIELD_ENV"), None);
+        assert!(
+            !format!("{shield_only:?}").contains("/f"),
+            "Debug names, never values"
+        );
         unsafe {
             std::env::remove_var("AH_VAULT_PASSPHRASE");
             std::env::remove_var("AH_PLATFORM_TOKEN");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SHIELD_FROM");
         }
     }
 
