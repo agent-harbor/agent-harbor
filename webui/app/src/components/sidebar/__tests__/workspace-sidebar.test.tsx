@@ -1,0 +1,502 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The left sidebar (specs/WebUI-PRD.md, WHOME-AREQ2/3), the one the home page
+ * and the task page both render: its ViewModel over the stand-in services
+ * (WTA-AREQ3/4), and its View. Navigation is recorded; no network.
+ */
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { HistoryReadRefused } from '../../../pages/task-details/history-types';
+import { buildHomeTree } from '../../../pages/home/home-tree';
+import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
+import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import {
+  createStandInCardServices,
+  createStandInWorkspaceSidebarServices,
+  type StandInSidebarOptions,
+} from '../stand-in';
+import { WorkspaceSidebar } from '../WorkspaceSidebar';
+import {
+  CARD_MIN_WIDTH,
+  createWorkspaceSidebarVM,
+  type SidebarSelection,
+  type WorkspaceSidebarVM,
+} from '../workspace-sidebar-vm';
+import { activeSessions, forestHas, initiativePlan, planFromCounts } from '../workspace-tree';
+
+afterEach(() => cleanup());
+
+function setup(selection: SidebarSelection = { kind: 'new' }, options: StandInSidebarOptions = {}) {
+  const navigate = vi.fn();
+  const services = createStandInWorkspaceSidebarServices({ navigate, ...options });
+  const [selected, setSelected] = createSignal<SidebarSelection>(selection);
+  let vm!: WorkspaceSidebarVM;
+  render(() => {
+    vm = createWorkspaceSidebarVM(services, {
+      selection: selected,
+      fullWidth: () => false,
+    });
+    return <WorkspaceSidebar vm={vm} />;
+  });
+  const sidebar = screen.getByTestId('left-sidebar');
+  const row = (id: string, node = '') =>
+    sidebar.querySelector<HTMLElement>(`[data-node${node ? `="${node}"` : ''}][data-id="${id}"]`);
+  const loaded = () => waitFor(() => expect(row('conv-areq-ledger')).toBeTruthy());
+  return { vm, navigate, services, sidebar, row, loaded, setSelected };
+}
+
+const FCM = 'agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org';
+const INBOX = 'agent-harbor:milestones/2026-10-14-Inbox-Prioritization.milestones.org';
+const CAPACITY = 'agent-harbor:milestones/2026-11-02-Fleet-Capacity.milestones.org';
+
+describe('the workspace tree reads', () => {
+  it('counts the sessions under a row that are not finished, at every depth', async () => {
+    const api = createFixtureHomeApi();
+    const tree = buildHomeTree({
+      conversations: await api.listConversations(),
+      initiatives: await api.listInitiatives(),
+      sessions: await api.listSessions(),
+    });
+    const fcm = tree.initiatives[0]!.campaigns[0]!;
+    // fm-mgr and its ux-home, ux-changes, ux-ledger, the observed explorer and the fork;
+    // the finished review is not counted.
+    expect(activeSessions(fcm.sessions).map(s => s.id)).toEqual([
+      'sess-fm-mgr',
+      'sess-ux-home',
+      'sess-ux-changes',
+      'sess-ux-ledger',
+      'sess-ux-ledger-explore',
+      'sess-ux-ledger-fork',
+    ]);
+    expect(forestHas(fcm.sessions, 'sess-ux-ledger-review')).toBe(true);
+    expect(forestHas(fcm.sessions, 'sess-typeahead')).toBe(false);
+  });
+
+  it('draws a plan known by its counts, naming the milestone under way', () => {
+    const plan = planFromCounts({ completed: 2, total: 4, running: true, current: 'M3: Routing' });
+    expect(plan.milestones.map(m => [m.title, m.status])).toEqual([
+      ['Milestone 1', 'completed'],
+      ['Milestone 2', 'completed'],
+      ['M3: Routing', 'in_progress'],
+      ['Milestone 4', 'planned'],
+    ]);
+    expect(plan.currentMilestone).toBe('m3');
+  });
+
+  it("draws an initiative's plan as one milestone per campaign", () => {
+    const plan = initiativePlan({
+      id: 'i',
+      title: 'I',
+      state: 'running',
+      undeliveredAreqs: 0,
+      inbox: 0,
+      campaigns: [
+        {
+          id: 'a',
+          title: 'A',
+          planPath: 'a',
+          state: 'completed',
+          completed: 3,
+          total: 3,
+          sessions: [],
+        },
+        {
+          id: 'b',
+          title: 'B',
+          planPath: 'b',
+          state: 'running',
+          completed: 1,
+          total: 4,
+          sessions: [],
+        },
+      ],
+    });
+    expect(plan.milestones.map(m => [m.title, m.status, m.deliverables.length])).toEqual([
+      ['A', 'completed', 3],
+      ['B', 'in_progress', 4],
+    ]);
+    expect(plan.currentMilestone).toBe('b');
+  });
+});
+
+describe('the left sidebar', () => {
+  it('has New Conversation, the history search and the groups, and no header row', async () => {
+    const { sidebar, loaded } = setup();
+    await loaded();
+    expect(
+      [...sidebar.querySelectorAll('[data-group]')].map(g => g.getAttribute('data-group')),
+    ).toEqual(['conversations', 'initiatives', 'history']);
+    expect(sidebar.querySelector('input')).toBeTruthy();
+    // Maximizing is the top bar's toggle's double click (operator, 2026-11-18).
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    expect(sidebar.textContent).not.toContain('Agent Harbor');
+  });
+
+  it("gives every row kind the task list's spacing and size", async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    for (const id of ['conv-areq-ledger', 'initiative:Manager UX', FCM, 'sess-typeahead']) {
+      const el = row(id)!;
+      expect(el, id).toBeTruthy();
+      expect(el.className, id).toMatch(/\bpx-3\b/);
+      expect(el.className, id).toMatch(/\bpy-2\b/);
+      expect(el.className, id).toMatch(/\brounded-lg\b/);
+      expect(el.querySelector('[data-row-title]')!.className, id).toMatch(/\btext-xs\b/);
+    }
+    expect(row('sess-typeahead')!.querySelector('[data-row-title]')!.className).toMatch(
+      /\bfont-mono\b/,
+    );
+  });
+
+  it('ends a row with more than one active session with a count pill that shows the indented tree', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    const campaign = row(FCM, 'campaign')!;
+    const pill = campaign.querySelector<HTMLButtonElement>('[data-testid="sidebar-active-count"]')!;
+    expect(pill.textContent).toBe('6');
+    expect(pill.getAttribute('aria-label')).toBe('6 active sessions');
+    expect(pill.getAttribute('aria-expanded')).toBe('false');
+    // The pill ends the row: no chevron leads it.
+    expect(pill.parentElement!.lastElementChild).toBe(pill);
+    expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
+      '9 of 19 milestones',
+    );
+    expect(row('sess-fm-mgr')).toBeNull();
+
+    fireEvent.click(pill);
+    expect(pill.getAttribute('aria-expanded')).toBe('true');
+    // The whole tree, finished sessions included, indented by depth.
+    for (const id of [
+      'sess-fm-mgr',
+      'sess-ux-ledger',
+      'sess-ux-ledger-explore',
+      'sess-ux-ledger-fork',
+      'sess-ux-ledger-review',
+    ])
+      expect(row(id), id).toBeTruthy();
+    const indent = (id: string) => row(id)!.style.paddingLeft;
+    expect(indent('sess-fm-mgr')).toContain('28px');
+    expect(indent('sess-ux-ledger')).toContain('42px');
+    expect(indent('sess-ux-ledger-explore')).toContain('56px');
+    expect(row('sess-ux-ledger-explore')!.getAttribute('data-kind')).toBe('observed');
+    expect(row('sess-ux-ledger-fork')!.getAttribute('data-kind')).toBe('fork');
+    // Inside the opened tree the rows have no pill of their own.
+    expect(row('sess-ux-ledger')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
+
+    fireEvent.click(pill);
+    expect(row('sess-fm-mgr')).toBeNull();
+  });
+
+  it('groups every live session under its branch: Active branches, no Other sessions', async () => {
+    const { sidebar, row, loaded } = setup();
+    await loaded();
+    const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
+    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(sidebar.textContent).not.toContain('Other sessions');
+    expect(sidebar.textContent).not.toContain('Initiatives');
+    const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
+    // Waiting on the operator first, then the most recently active.
+    expect(
+      rows.map(r => [
+        r.getAttribute('data-kind'),
+        r.querySelector('[data-row-title]')!.textContent,
+      ]),
+    ).toEqual([
+      ['plan', 'Manager UX'],
+      ['branch', 'oauth2-refresh'],
+      ['branch', 'hub-https'],
+      ['workdir', '~/ah (no branch)'],
+      ['plan', 'Self-hosted fleet'],
+    ]);
+    // A plan's row: its title, then its branch, muted and monospace.
+    const branch = row('initiative:Manager UX', 'initiative')!.querySelector(
+      '[data-testid="branch-name"]',
+    )!;
+    expect(branch.textContent).toBe('agents');
+    expect(branch.className).toContain('font-mono');
+    expect(branch.className).toContain('text-muted');
+    // The session on the plan's branch is in the plan's row, not a row of its own.
+    expect(
+      group.querySelector(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-id="sess-typeahead"]',
+      ),
+    ).toBeTruthy();
+    // A plan-less branch has no pie unless a session reports progress.
+    expect(
+      row('branch:agent-harbor:hub-https', 'initiative')!.querySelector(
+        '[data-testid="initiative-progress-dot"]',
+      ),
+    ).toBeNull();
+    expect(row('sess-ah-claude')).toBeTruthy();
+  });
+
+  it('shows no pill for one active session (the session itself shows) or none', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    expect(
+      row(INBOX, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
+    ).toBeNull();
+    expect(row('sess-inbox')).toBeTruthy();
+    expect(
+      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
+    ).toBeNull();
+    expect(row('sess-capacity')).toBeNull();
+    // A session with two active sub-sessions has its own pill.
+    const own = row('session-detail')!.querySelector('[data-testid="sidebar-active-count"]')!;
+    expect(own.getAttribute('aria-label')).toBe('2 active sessions');
+    expect(row('sess-typeahead')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
+  });
+
+  it('highlights the selection, and the collapsed rows that hold it', async () => {
+    const { row, loaded, setSelected } = setup({ kind: 'session', id: 'sess-ux-ledger-explore' });
+    await loaded();
+    expect(row('initiative:Manager UX')!.hasAttribute('data-holds-selection')).toBe(true);
+    expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(true);
+    expect(row(INBOX, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
+    fireEvent.click(row(FCM, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]')!);
+    expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
+    const selected = row('sess-ux-ledger-explore')!;
+    expect(selected.hasAttribute('data-selected')).toBe(true);
+    expect(selected.querySelector('[aria-current="page"]')).toBeTruthy();
+
+    setSelected({ kind: 'conversation', id: 'conv-areq-ledger' });
+    expect(row('sess-ux-ledger-explore')!.hasAttribute('data-selected')).toBe(false);
+    expect(row('conv-areq-ledger')!.hasAttribute('data-selected')).toBe(true);
+  });
+
+  it('opens conversations, sessions and a new conversation by navigating', async () => {
+    const { row, loaded, navigate } = setup();
+    await loaded();
+    fireEvent.click(row('conv-release-0617')!.querySelector('[data-row-title]')!);
+    expect(navigate).toHaveBeenLastCalledWith('/c/conv-release-0617');
+    fireEvent.click(row('sess-typeahead')!.querySelector('[data-row-title]')!);
+    expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-typeahead');
+    fireEvent.click(screen.getByTestId('sidebar-new-conversation'));
+    expect(navigate).toHaveBeenLastCalledWith('/home');
+  });
+
+  it('opens the progress popup from a pie, with the plan of that row', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    const initiativePie = row('initiative:Manager UX')!.querySelector('button[aria-label]')!;
+    expect(initiativePie.getAttribute('aria-label')).toBe('21 of 35 milestones');
+    fireEvent.click(initiativePie);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    fireEvent.click(viewer);
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+
+    const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
+    expect(sessionPie.getAttribute('aria-label')).toBe('2 of 5 milestones');
+    fireEvent.click(sessionPie);
+    await waitFor(() =>
+      expect(screen.getByTestId('task-progress-viewer').textContent).toContain('M11: priorities'),
+    );
+  });
+
+  it('lists finished sessions and history entries in History, which the search filters', async () => {
+    const { vm, row, loaded } = setup();
+    await loaded();
+    expect(row('sess-done')).toBeNull();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    await waitFor(() => expect(row('chat-inbox-triage')).toBeTruthy());
+    for (const id of ['sess-done', 'sess-flaky-ci', 'sess-docs-tour', 'chat-keychain'])
+      expect(row(id), id).toBeTruthy();
+    // A running session is not history, even when the history index lists it.
+    expect(vm.historyRows().every(r => r.kind !== 'session' || r.node.status !== 'running')).toBe(
+      true,
+    );
+
+    vm.setQuery('flaky');
+    await waitFor(() =>
+      expect(vm.historyRows().map(r => (r.kind === 'session' ? r.node.id : r.item.id))).toEqual([
+        'sess-flaky-ci',
+      ]),
+    );
+    expect(row('chat-inbox-triage')).toBeNull();
+  });
+
+  it('mirrors the search in ?q=: opens with it, writes it once typing pauses, follows outside changes', async () => {
+    const [q, setQ] = createSignal('flaky');
+    const write = vi.fn((value: string) => setQ(value));
+    const { vm, row, loaded, navigate } = setup({ kind: 'new' }, { urlQuery: { read: q, write } });
+    await loaded();
+    // A bookmarked filtered view opens filtered, with History open.
+    expect(vm.query()).toBe('flaky');
+    expect(vm.historyOpen()).toBe(true);
+    await waitFor(() =>
+      expect(vm.historyRows().map(r => (r.kind === 'session' ? r.node.id : r.item.id))).toEqual([
+        'sess-flaky-ci',
+      ]),
+    );
+    expect(write).not.toHaveBeenCalled();
+
+    vm.setQuery('keychain');
+    await waitFor(() => expect(write).toHaveBeenLastCalledWith('keychain'));
+    await waitFor(() => expect(row('chat-keychain')).toBeTruthy());
+
+    // Back/forward: the address changes, the box and the list follow, nothing is written back.
+    write.mockClear();
+    setQ('inbox');
+    expect(vm.query()).toBe('inbox');
+    await waitFor(() => expect(row('chat-inbox-triage')).toBeTruthy());
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(write).not.toHaveBeenCalled();
+
+    // A row opened from the filtered view keeps the query.
+    vm.openSession('sess-done');
+    expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-done?q=inbox');
+  });
+
+  it("adds a history entry's provider and account tags to the search", async () => {
+    const items = [
+      {
+        id: 'chat-bo',
+        sessionKind: 'chat' as const,
+        provider: 'ChatGPT',
+        externalId: 'chat-bo',
+        title: 'Notes with Bo',
+        createdAt: '2026-11-16T09:12:00Z',
+        updatedAt: '2026-11-16T09:12:00Z',
+        turnCount: 3,
+        encryptedAtRest: true,
+        accountEmail: 'bo@example.test',
+      },
+    ];
+    const { vm, loaded, navigate } = setup(
+      { kind: 'new' },
+      { readHistory: async () => ({ ok: true, items }) },
+    );
+    await loaded();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    fireEvent.click(await screen.findByTestId('chat-history-sidebar-provider-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt');
+    fireEvent.click(screen.getByTestId('chat-history-sidebar-account-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt account:bo@example.test');
+    // A second click adds nothing, and a tag does not open the row.
+    fireEvent.click(screen.getByTestId('chat-history-sidebar-account-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt account:bo@example.test');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('says in History when the daemon wants a sign-in', async () => {
+    const { loaded } = setup(
+      { kind: 'new' },
+      { readHistory: async () => ({ ok: false, error: new HistoryReadRefused(401, true, null) }) },
+    );
+    await loaded();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    expect(await screen.findByTestId('history-sign-in-required')).toBeTruthy();
+  });
+
+  it('shows the tree error and stops loading when a read fails', async () => {
+    setup(
+      { kind: 'new' },
+      {
+        tree: {
+          ...createFixtureHomeApi(),
+          listConversations: () => Promise.reject(new Error('500')),
+        },
+      },
+    );
+    expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
+    await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+});
+
+describe('the widened sidebar (the operator, 2026-11-18)', () => {
+  it('shows rows while narrow, and the dashboard cards from the card width up', async () => {
+    const { vm, sidebar, loaded } = setup();
+    await loaded();
+    vm.setWidth(320);
+    expect(sidebar.hasAttribute('data-cards')).toBe(false);
+    expect(sidebar.querySelector('[data-testid="task-card"]')).toBeNull();
+    expect(sidebar.querySelector('[data-node="session"][data-id="sess-typeahead"]')).toBeTruthy();
+
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(sidebar.hasAttribute('data-cards')).toBe(true);
+    // The other sessions are the dashboard's session cards...
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(card.querySelector('[data-testid="session-card-status-line"]')).toBeTruthy();
+    expect(card.querySelector('[data-testid="session-activity-rows"]')).toBeTruthy();
+    // ...and conversations and initiatives sit in the same card frame.
+    for (const kind of ['conversation', 'initiative']) {
+      const frame = sidebar.querySelector<HTMLElement>(
+        `[data-testid="sidebar-card"][data-card="${kind}"]`,
+      );
+      expect(frame, kind).toBeTruthy();
+      for (const cls of SESSION_CARD_FRAME.split(' '))
+        expect(frame!.classList, kind).toContain(cls);
+    }
+  });
+
+  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
+    const { sidebar, loaded } = setup();
+    await loaded();
+    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
+    for (const cls of [
+      '@min-[600px]:grid-cols-2',
+      '@min-[900px]:grid-cols-3',
+      '@min-[1200px]:grid-cols-4',
+    ])
+      expect(grid.classList).toContain(cls);
+  });
+
+  it('shows cards at the full width whatever was measured', async () => {
+    const navigate = vi.fn();
+    const services = createStandInWorkspaceSidebarServices({ navigate });
+    render(() => (
+      <WorkspaceSidebar
+        vm={createWorkspaceSidebarVM(services, {
+          selection: () => null,
+          fullWidth: () => true,
+        })}
+      />
+    ));
+    await waitFor(() => expect(screen.getAllByTestId('task-card').length).toBeGreaterThan(0));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("a card opens its session; its Stop and Share reach the sidebar's services", async () => {
+    const cards = createStandInCardServices();
+    const { vm, sidebar, loaded, navigate } = setup({ kind: 'new' }, { cards });
+    await loaded();
+    vm.setWidth(1280);
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.click(card.querySelector('[data-testid="task-title-link"]')!);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith('/tasks/sess-typeahead');
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Stop session' }));
+    await waitFor(() =>
+      expect(cards.actions).toContainEqual({ kind: 'stop', id: 'sess-typeahead' }),
+    );
+    // The stand-in's event stream answers with the new status, as the server's does.
+    await waitFor(() => expect(within(card).getByText('Stopped')).toBeTruthy());
+
+    fireEvent.click(within(card).getByTestId('task-share-button'));
+    fireEvent.click(await screen.findByTestId('share-create-button'));
+    await waitFor(() =>
+      expect((screen.getByTestId('share-url-output') as HTMLTextAreaElement).value).toContain(
+        'ahfs-typeahead',
+      ),
+    );
+  });
+});

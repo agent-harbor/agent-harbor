@@ -12,11 +12,13 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { ConnectorProposalListResponse } from '@agent-harbor/rest-client';
 import { DepartmentConnectors, type DepartmentConnectorsTabServices } from './DepartmentConnectors';
 import {
+  APPROVED_BY_WEBUI,
   CONNECTORS,
   CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
   PENDING_REFUND,
   PRESETS,
+  REJECTED_BY_WEBUI,
 } from '~/test/fixtures/department-connectors';
 
 /** The fixture status of `name`, or the 404 of a connector with none. */
@@ -38,6 +40,11 @@ function services(
         p => query.status === undefined || p.status === query.status,
       ),
     }),
+    // Decisions answer as the server would for the fixture refund.
+    decideConnectorProposals: {
+      approve: async () => APPROVED_BY_WEBUI,
+      reject: async () => REJECTED_BY_WEBUI,
+    },
     ...overrides,
   };
 }
@@ -107,6 +114,34 @@ export const ProposalsUnavailable: Story = {
     services: services({
       listConnectorProposals: async () => {
         throw Object.assign(new Error('Not Found'), { status: 404 });
+      },
+    }),
+  },
+};
+
+/**
+ * A decision the server refuses (`403`): in a plain browser the request carries
+ * only the session cookie, which the server does not accept for decisions
+ * pending the operator's ruling on the sandbox-readable browser cookie store.
+ * The card stays pending and shows the reason beside the actions.
+ */
+export const DecisionRefused: Story = {
+  args: {
+    services: services({
+      decideConnectorProposals: {
+        approve: async () => {
+          throw Object.assign(new Error('Forbidden'), {
+            status: 403,
+            apiError: {
+              type: 'about:blank',
+              title: 'Forbidden',
+              status: 403,
+              detail:
+                "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal decisions: a sandboxed agent can read it from the browser's cookie store, and deciding with it awaits the operator's ruling on that finding; decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`",
+            },
+          });
+        },
+        reject: async () => REJECTED_BY_WEBUI,
       },
     }),
   },

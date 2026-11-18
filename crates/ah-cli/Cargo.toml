@@ -490,6 +490,7 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 # SDS2: the cookie importer opens browser stores with the untrusted-database
 # hardening and hands `rookie` only a validated private copy.
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
@@ -660,7 +661,7 @@ nucleo-matcher = "0.3"
 once_cell = "1.19"
 # `ah lint` evaluates the declarative milestone-file and Manager Journal
 # schemas (ah-lib/specs/*.schema.toml) with the oq engine.
-oq-core = { workspace = true }
+org-query = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`

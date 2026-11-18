@@ -1517,6 +1517,147 @@ encryption that hides its structure. That means encrypting the database pages.
   plaintext columns, without the `MAX_SCAN` cap of a listing, and decrypts
   and copies them `MAX_SCAN` at a time, so a store of any size migrates
   whole.
+- **The chat-session records (SDS3 cutover step 2, 2026-11-18).** What a
+  chat or coding session keeps beside its transcript (the origin and
+  surface, the profile, the account key and label, the source capture, the
+  summary) moves into `history.sqlite`, as Sensitive-Data-Sources.md
+  requires (account data on disk only sealed or as a keyed tag; page
+  encryption seals it). The readers and writers of `chat_sessions` reach
+  it through one interface, `ah_local_db::history::ChatSessionStore`
+  (`upsert_session`, `index_coding_session`, `get_session`,
+  `list_sessions`/`list_sessions_filtered`, `search`/`search_unified`,
+  `has_session_source`, `get_session_source`, `storage_totals`, `scope`),
+  which `EncryptedChatHistoryStore` (today's store, which every caller still
+  gets) and `Fts5HistoryStore` both implement with the same behaviour:
+  - `history.sqlite` gains a `chat_sessions` table with the columns of
+    `daemon.sqlite`'s, plus `index_source_seq`. The summary, payload and
+    source capture are the same `AHZ1` zstd frames without the AEAD seal, so
+    every reported size is the same; `aead_alg` is kept as written;
+    `content_hash` is the SHA-256 of the payload JSON (keyless, inside the
+    encrypted file; the SDS8 store's is a keyed HMAC, and the two are never
+    compared).
+  - **The sync state stays in `daemon.sqlite`.** Accounts, aliases, sync
+    rows and the other FSA12 tenant-scoped tables (`SYNC_STATE_TABLES`) are
+    not moved and not dropped by the migration. `Fts5HistoryStore` reads and
+    writes them through a `daemon.sqlite` pool attached with
+    `with_sync_state`; without one it refuses a session with an account and
+    resolves no alias. Its scope is tenant zero's one member; `for_scope`
+    refuses any other, as a SQLite SDS8 store does.
+  - Writes match the stored session by the SDS8 rule (one shared function,
+    `resolve_write_target_in`), keep an `AgentAsk` origin a backfill would
+    overwrite, refuse the same requests with the same errors
+    (`classify_upsert`), and keep the account row and the sync row of a
+    keyed session. A keyed write holds the `daemon.sqlite` write lock first
+    and commits `history.sqlite` first: two files cannot commit together, so
+    a crash between the two commits leaves the record without its new
+    account or sync row, which the next write of the session restores
+    (`update_sync_after_write` links or inserts it).
+  - **Search keeps the blind index's candidate rule.** The chat-history
+    search ranks its candidates over the candidate set (document counts and
+    lengths), so a different candidate set changes the scores. `history.sqlite`
+    therefore keeps the tokens the blind index keys, in the clear inside the
+    encrypted file (`chat_session_tokens`, from the same tokenizer and caps,
+    `for_each_session_token`), and ranks with the same function. The
+    conversation model's search (`HistoryStore::search`) keeps using the
+    FTS5 indexes.
+  - Each write also keeps the session's `llm-chat-history` or
+    `session-history` conversation (`transcript_of`, the SDS8 mapping) in
+    `conversations`, so the conversation-model reads of the two own sources
+    answer from `history.sqlite` as the SDS8 store answers from
+    `chat_sessions`.
+  - The migration copies every record (`MigrationReport::sessions_copied`,
+    idempotent skip-by-id), with the payload as written rather than as a
+    read returns it, so the metadata a read adds from the columns is added
+    again from the migrated columns.
+  - `tests/sds3_chat_session_seam.rs` writes the same sessions to both
+    stores and compares every read of the seam under every filter, the
+    refusals, the sync state, aliases, the own-source conversation reads, the
+    scope, and a migrated `history.sqlite` against its pre-migration backup.
+  - Moved onto the seam (still served by `daemon.sqlite`): `ah chat-history
+list`, `search`, `show` and `status` (its record counts, storage totals
+    and search-index summary; its sync-state reads go through
+    `ChatSessionStore::sync_state`), `ah chat-history backfill` (2026-11-18),
+    `ah chat-history export` and `import` (2026-11-18), and every
+    `/api/v1/chat-history/*` route: `sessions` with its structured filters
+    and search, `sessions/:id`, `facets` and `status` (2026-11-18). No
+    production writer records `ah ask` consultations yet
+    (`ChatOrigin::AgentAsk` is written only by tests); the seam keeps their
+    origin as the SDS8 store does.
+  - **The structured reads (2026-11-18).** The `ChatHistoryFilter`
+    predicates, paging, ranking and facet counts are one code over a record
+    table (`structured::RecordTable`) that each store provides. The search
+    chunk's statement now orders its rows by session id, which the SDS8
+    store's primary-key lookup already returned; ranking ties stay
+    deterministic in both. The model-facet cache tells two `history.sqlite`
+    files apart by a digest of the file's own random adapter-id key.
+  - **The sync state machine (2026-11-18).** `ChatSessionStore` carries the
+    operations that touch a record (`apply_envelope_page`, `store_sync_read`,
+    `upsert_imported_session`, and the open-time steps); everything else the
+    backfill and `status` use reads and writes only `daemon.sqlite`'s sync
+    tables and is reached through `sync_state()` (`ChatSyncState`). The SDS8
+    code runs for both stores, with the records named by
+    `sync::RecordConn`: on the sync state's connection (SDS8) or on a
+    `history.sqlite` connection (SDS3). `Fts5HistoryStore::with_sync_state`
+    now takes the SDS8 store over `daemon.sqlite` (its keys seal the listing
+    envelopes the sync rows keep) and runs the open-time duplicate merge and
+    seeding over `history.sqlite`'s records, as opening the SDS8 store does
+    over its own. The seeding asks the sync state which records are linked
+    instead of one cross-table query.
+  - **Label rewrites move the own-source conversations (2026-11-18).** When a
+    sighting reports a new label, the SDS3 store rewrites the sessions'
+    `account_email` and re-derives each of their conversations
+    (`transcript_of`), whose partition, participants and own-message authors
+    name the label; a merged-away session's conversation and tokens are
+    removed, and the winner's conversation re-derived.
+  - **Every write to both files** takes the `daemon.sqlite` write lock first
+    and commits `history.sqlite` first. A crash between the two commits
+    therefore leaves records ahead of the sync state, never a sync row
+    naming a record that is not there. **The open-time repair** restores
+    what such a crash leaves: a keyed session whose account has no row gets
+    one with the session's label (as the lost commit would have created
+    it); the seeding links a session with no sync row; and the sessions of
+    an account whose label differs from the account's label take the
+    account's label again (§4.1.3 of `Chat-History-Sync-State.md`: the
+    account's label is the sessions' label), so a lost relabelling is
+    undone and the next sweep's sighting makes it again. A read's lost sync
+    update (its `fetched` state) is not restored; the next listing finds the
+    row stale and reads it once more. The repair runs only over
+    `history.sqlite`; an SDS8 store has no such window.
+  - **Bundles (2026-11-18).** Export and import are functions over the seam
+    (`export_bundle_from`, `import_bundle_into`); a store supplies the
+    stored session an entry would replace (`import_target`) and its own
+    `content_hash` of a payload (`content_hash_of`), so "unchanged" compares
+    hashes of one store's own kind.
+  - **`status`'s search-index summary.** The SDS8 store reports its saved
+    warm snapshot (documents and the latest `updated_at` it covers, none
+    before the first backfill saved one); the SDS3 store, whose index is on
+    disk and always current, reports its sessions and their latest
+    `updated_at`, and `save_fts_snapshot` writes nothing there and returns
+    the session count. The two agree after a backfill; before the first
+    backfill the SDS3 store reports a summary where the SDS8 store reported
+    none. This is the one observable difference the cutover will bring, and
+    it is in `status` only.
+  - **Not moved: the coding-session index (open, needs a decision).** The
+    index (`session_index_*`, `replace_session_index_in_batches`) writes
+    its entries as `chat_sessions` rows per tenant on the caller's
+    connection, the request's signed tenant transaction, so that on hosted
+    PostgreSQL forced row-level security applies; and its backlog query
+    (`session_index_backlog_scoped`) joins `sessions` and `recordings_index`
+    in `daemon.sqlite` with the entries in one statement with its order and
+    limit. With the entries in `history.sqlite` that join spans two files.
+    Moving the SQLite side needs one of: attaching `history.sqlite` to the
+    caller's `daemon.sqlite` connection (which keys that connection with the
+    history key and changes the API's connection contract), a two-step
+    backlog (read every candidate session, then filter by the entries, which
+    drops the statement's limit and costs a scan of the recordings), or
+    keeping coding-session entries in `daemon.sqlite` and only the chat
+    records in `history.sqlite`. Each changes cost, contract or the
+    decision (1) of 2026-11-17, so it is left for a human. Until it is
+    decided, `migrate_history` must not drop `chat_sessions` (the entries
+    live there), so step 3 waits for it. `/api/v1/search/sessions`, the
+    session deletion and import paths and the coding-session reads of
+    `GET /api/v1/chat-history/sessions` therefore still meet the entries in
+    `daemon.sqlite`'s `chat_sessions` through the SDS8 store.
 - **What the live cutover still needs (open, 2026-11-17).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
@@ -1526,11 +1667,12 @@ encryption that hides its structure. That means encrypting the database pages.
      not through `HistoryStore`, and `/api/v1/history/*` reads the two own
      sources from the same table. The migration drops that table, so running
      it before those readers and writers move to `history.sqlite` would empty
-     them. The conversation model has no columns for what that store keeps
-     beside the transcript (the origin and surface, the profile, the account
-     key, the source capture, the summary), so moving it needs either those
-     fields in `history.sqlite` or a design that keeps them in `daemon.sqlite`
-     by session id. That is a design decision this section does not make.
+     them. Decided 2026-11-17: the fields the conversation model has no
+     place for move into `history.sqlite`, and the readers move onto a
+     store seam step by step before the table is dropped. Step 2 (above,
+     "The chat-session records") built the seam and moved every reader and
+     writer except the coding-session index, which needs a decision (see
+     "Not moved: the coding-session index").
   2. Keying `history.sqlite` declares the process the history-key holder
      (the SDS2 isolation rule above), so the daemon process must open no
      foreign database: after the first history read a foreign open would
@@ -1576,21 +1718,51 @@ encryption that hides its structure. That means encrypting the database pages.
     `opencode_import_document`) run in the agent launch process
     (`ah agent start`, which the daemon starts through `ah agent record`),
     not in the daemon, so they did not move.
-  - **Still in the daemon** (open; recorded in
-    `issues/2026-11-17-the-daemon-still-opens-foreign-sqlite-databases.org`):
-    the `/ask` service's profile cookie check (`verify_profile_cookies`), its
-    login acquisition (the Chromium store classification of
-    `ah-browser-detect`, the importer's store validation and its `rookie`
-    read of a validated copy) and its agent discovery (Cursor's
-    `state.vscdb`); the `/onboard` browser-profile detection and cookie
-    migration (`browser-credentials-migration`, including the read-write
-    open of the managed profile's cookie store); the in-VM native-session
-    uploader of a fleet session the daemon's own enrollment pool runs as the
-    daemon's user (the goose, opencode and agy watchers); and
-    `ah-semantic-index`'s `.ah/semantic-index.db`, which Agent Harbor
-    creates but which lives in a workspace an agent can write, opened with a
-    plain read-write open. Until they move, the daemon must not key
-    `history.sqlite`.
+  - **Every other foreign parse** runs in a generic helper
+    (`ah_foreign_helper` (its own crate, so the platform workspace that resolves `ah-foreign-sqlite` is unaffected), 2026-11-18). A function that parses a
+    foreign database wraps that work in `run_or_inline` with an operation
+    name and a serializable request; in a process that installed a helper
+    it runs in `ah foreign-helper <operation>` (hidden), elsewhere in
+    process as before. The contract is the writer helper's: one JSON
+    document each way (request at most 64 MiB, answer at most 512 MiB), 120
+    seconds per operation, the child killed when the caller gives up, the
+    first 4 KiB of its standard error kept for the failure. In process the
+    operation's own error comes back unchanged; from the helper it arrives
+    as its message. The operations: Cursor's `cursorAuth` read and write
+    (`state.vscdb`); the Chromium and Firefox cookie stores' reads, metadata
+    reads and the Chromium write (`browser-credentials-migration`), which
+    the `/ask` login acquisition, the `/onboard` profile detection and cookie
+    migration, the vault bridge and the chat-history staleness check all go
+    through; the Chromium `v11` probe of `ah-browser-detect`; the profile
+    cookie check (`verify_profile_cookies`); the login importer's store
+    validation and its `rookie` read of a validated copy; and the workspace
+    semantic index (`.ah/semantic-index.db`, which lives in a workspace an
+    agent can write), read through `ah_semantic_index::query_index` by
+    `/semantic-search`, its status and the manager prompt.
+  - **The in-VM native-session watchers** (goose, opencode, agy) already
+    read through a child of `ah` when the session has a drop target; in a
+    process that requires isolation they read through that child even
+    without one, as the daemon's user.
+  - **Fail closed.** The daemon and the standalone `ah-rest-server` call
+    `ah_foreign_helper::require_isolation` (re-exported from `ah_foreign_sqlite::isolation`) before installing their
+    helpers (this build's `ah`: `AH_BIN`, else the running executable, or
+    for `ah-rest-server` the `ah` beside it). From then on a routed operation
+    with no helper fails instead of running in process, and the hardened
+    open itself (`open_foreign_sqlite`, `open_foreign_sqlite_read_write`,
+    `PrivateSnapshot::validated_copy`) refuses in that process before the
+    open counts as a foreign parse (`ForeignSqliteError::IsolatedProcess`).
+    A path the routing missed is therefore an error, never a parse beside
+    the history key.
+  - **Not moved, because they do not run in the daemon:** the docset
+    import of `ah-semantic-index` (`docset_ingester`, run by `ah search`) and the resumed-session
+    sources (`ah agent start`). Safari's binary cookie reader is not SQLite
+    and is outside the SDS2 condition.
+  - **Tests.** `crates/ah-cli/tests/sds3_foreign_helper.rs` stands in for
+    the daemon (isolation declared, this build's `ah` installed as the
+    helper), drives each routed operation on invented fixtures and checks
+    that the process opened no foreign database;
+    `crates/ah-foreign-helper/tests/helper_fail_closed.rs` checks both
+    refusals in an isolated process with no helper.
 
 #### SDS2 spike results (SQLCipher compatibility)
 
@@ -2151,7 +2323,11 @@ something this needs, the section says so.
     ([Tenant-Data-Moves.md](./Tenant-Data-Moves.md#identity-mapping)).
 - On PostgreSQL:
   - The transaction is signed for the organization and for the member, as
-    the hosted vault signs its transactions (`begin_vault_tx`).
+    the hosted vault signs its transactions (`begin_vault_tx`), and, as
+    there, it re-checks inside that transaction that the member holds an
+    active `org_members` row in an active organization (manager decision
+    2026-11-17): access tokens outlive membership changes. A removed member
+    is refused (`MembershipInactive`, `403`).
   - Each history relation carries the forced tenant floor. It also carries
     a RESTRICTIVE policy for the request role,
     `owner_user_id = '' OR owner_user_id = current_user_id()`. On a
@@ -2159,10 +2335,17 @@ something this needs, the section says so.
     below) the policy is `owner_user_id = current_user_id()`.
   - A CHECK refuses `''` on every row except a coding session's. A member's
     row can therefore never become tenant-wide.
-  - Not settled: a single-user server on PostgreSQL (`DeploymentMode` can
-    be set to `SingleUser` over a PostgreSQL URL). Its one user has no
-    platform user id, so its chats would carry `''`, which this CHECK
-    refuses.
+  - A single-user server on PostgreSQL (the single-owner hub,
+    `DeploymentMode::SingleUser` over a PostgreSQL URL) writes its rows under
+    its owner principal, `single-user` (`SINGLE_OWNER_PRINCIPAL`, the id its
+    executor enrollment, badges and placement already anchor the owner to),
+    and the CHECK stays strict (manager decision 2026-11-17). The store maps
+    the single-user scope to it on PostgreSQL (`for_scope`). No `''` row
+    exists to migrate: the PostgreSQL relations carried the CHECK from the
+    migration that created them. Until SDS3's PostgreSQL content store exists, the
+    chat-history store does not open over PostgreSQL at all (its content
+    schema is SQLite's), so the single-owner hub's chat-history routes fail
+    to open the store, as a multi-tenant server's answer `501`.
   - Together these follow the class R pattern with owner policies that the
     organization vault uses.
 - Every query names both the tenant and the owner. On PostgreSQL the

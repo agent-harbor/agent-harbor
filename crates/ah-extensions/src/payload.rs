@@ -484,6 +484,14 @@ impl PayloadSnapshot {
         // `ah-db://` fragment is resolved at assembly, not captured here).
         declarations.extend(manifest.prompt_fragments.iter().filter_map(|f| f.payload_path()));
         declarations.extend(manifest.prompt_fragments.iter().filter_map(|f| f.program.as_deref()));
+        // `[[site_packs]]`: each pack's scripts and fixtures are payload, so
+        // the Extension's content address and signature cover the code a
+        // credentialed browser runs (`specs/Extensions.md` § "Site packs").
+        // Two packs may share a fixture or a script file: each path is
+        // declared once.
+        let site_pack_paths: BTreeSet<&str> =
+            manifest.site_packs.iter().flat_map(crate::site_pack::declared_paths).collect();
+        declarations.extend(site_pack_paths.iter().copied());
         // Bound manifest-only work before reading any declared path. A large
         // list must not defer its limit until filesystem capture begins.
         ensure!(
@@ -535,6 +543,30 @@ impl PayloadSnapshot {
             }
             if let Some(program) = fragment.program.as_deref() {
                 capture.file(root, program)?;
+            }
+        }
+        for path in &site_pack_paths {
+            // A fixture may be a file or a whole directory; a script is a
+            // file (the capture of a directory where a script is declared
+            // leaves the script missing, which the pack hash then refuses).
+            let (parent, name) = parent_dir(root, path, false)?;
+            let is_dir = parent
+                .symlink_metadata(&name)
+                .is_ok_and(|metadata| metadata.file_type().is_dir());
+            if is_dir {
+                capture.tree(&child_dir(&parent, &name)?, path)?;
+            } else {
+                capture.file(root, path)?;
+            }
+        }
+        for pack in &manifest.site_packs {
+            for script in &pack.scripts {
+                ensure!(
+                    capture.files.contains_key(&script.path),
+                    "site pack '{}': script '{}' is not a file",
+                    pack.name,
+                    script.path
+                );
             }
         }
         for plugin in &manifest.ui_plugins {
@@ -628,6 +660,7 @@ impl PayloadSnapshot {
         if !manifest.ui_plugins.is_empty()
             || !manifest.active_proxy_plugins.is_empty()
             || manifest.readme.is_some()
+            || !manifest.site_packs.is_empty()
             || !active_executables.is_empty()
         {
             capture.executables = PortableMetadata::resolve(root, &capture, &active_executables)?;

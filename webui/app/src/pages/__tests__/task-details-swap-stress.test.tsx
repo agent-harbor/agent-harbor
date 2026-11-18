@@ -53,17 +53,24 @@ async function mount(
     }
   }
   // A page whose data layer throws while it renders (the operator's crash, whatever its cause).
+  const list = base.sidebar.history.list;
   const services: typeof base = failures
     ? {
         ...base,
-        sessionList: {
-          ...base.sessionList,
-          refresh: (...args: Parameters<typeof base.sessionList.refresh>) => {
-            if (failures === 'always' || thrown < 1) {
-              thrown += 1;
-              throw new Error('Stale read from <Show>.');
-            }
-            return base.sessionList.refresh(...args);
+        sidebar: {
+          ...base.sidebar,
+          history: {
+            ...base.sidebar.history,
+            list: {
+              ...list,
+              refresh: (...args: Parameters<typeof list.refresh>) => {
+                if (failures === 'always' || thrown < 1) {
+                  thrown += 1;
+                  throw new Error('Stale read from <Show>.');
+                }
+                return list.refresh(...args);
+              },
+            },
           },
         },
       }

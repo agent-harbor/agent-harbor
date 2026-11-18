@@ -96,4 +96,4 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
-pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};
+pub use usage_feed::{RetryPolicy, UsageForwarder, UsagePoster, UsageSink};

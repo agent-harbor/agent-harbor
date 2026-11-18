@@ -59,18 +59,32 @@ cells returning with their tracked skip, below). The macOS trust
 path for the platform-verifier agents is in place (SRS-AREQ4), and the goose
 and codex ACP cells pass on macOS through the capture (m3, 2026-11-17), so
 `real_agent_launch_is_hermetic` now lists the grok, cursor, goose and codex
-ACP launches on macOS. Not yet done: the refusal for processes outside both
-shims (the static grok, and images that drop the preload, such as
-SIP-protected macOS binaries), and the per-agent runs that would extend
-`real_agent_launch_is_hermetic` to the other agents and to Linux. On Linux
-every real-agent cell still records its tracked skip. A probe on
-`nixos-ci-bare-001` (2026-11-18, not committed) that opened the gate on Linux
-for the cursor, goose and codex ACP launches passed their five cells there,
-with the agents' model requests in the capture log answered by the scripted
-backend, the fail-closed redirect on and a clean socket watcher. The shim's
-redirect log was not inspected and no external-sandbox check like the macOS
-one was made, so that is not yet the evidence the gate asks for, and the gate
-stays closed on Linux. Each `remote_agent_matrix` cell that runs a real
+ACP launches on macOS. Every real-agent ACP cell also checks both capture
+shims' connect logs (`AH_CMDTRACE_CONNECT_REDIRECT_LOG` and the Node shim's
+log, `crates/ah-cli/tests/common/connect_redirect_log.rs`): it fails on any
+refused connect and on any connect that left the host without a redirect
+(cursor's cells keep npm offline, so the `npx` that starts its TypeScript
+language server makes no registry connect), and unless its agent reaches the capture through proxy variables (grok) it must
+show its provider connects redirected. On Linux (`nixos-ci-bare-001`,
+2026-11-18) the gate is open for the cursor, goose, codex and claude ACP
+launches: their cells passed under an external sandbox (a network namespace
+with only loopback, the developer's agent directories and the session's
+runtime directory covered by empty mounts), with every connect in the shims'
+logs redirected, the capture log answered by the scripted backend and a clean
+socket watcher, and again in a normal run of the whole matrix (45 run, all
+passing: the cursor consent cell, both goose cells, both codex `native_exec`
+cells and the claude marker cell exercised, 9 real-agent cells returning
+with their tracked skip). The macOS cursor, goose, codex and grok ACP cells
+pass with the connect-log check too (m3, 2026-11-18;
+`e2e_grok_question_round_trip` took its own tracked skip on the ACP client
+watchdog, as before). Not yet done: the refusal for processes outside both
+shims (the static grok, which stays gated on Linux, and images that drop the
+preload, such as SIP-protected macOS binaries), qwen on Linux (its connects
+meet the bar once its usage statistics are off, but inside the external
+sandbox its marker cell's routed command finds the remote command-exec
+socket refused, though the cell passes outside it), and the per-agent
+runs for the other agents and for claude on macOS; the issue records each
+reason. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
 TLS MITM with the per-session CA
@@ -151,11 +165,12 @@ host; the repository's dev shell (`nix develop`); each run `cargo nextest run
 it, at normal parallelism, under a host load average of 40 to 100. The
 results are recorded in SRS-AREQ1, SRS-AREQ2 and SRS-AREQ4, in
 [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md) §5.2
-and in the issues they concern. What did not run on Linux: the real-agent
-cells, which stay gated (SRS-AREQ1). Two pieces of the host's own
-configuration still reached the runs: its per-account managed file
-(`/etc/agent-harbor/users/<account>.toml`, from the host's NixOS
-configuration) declares a server to enroll in, which the launcher tests'
+and in the issues they concern. What did not run on Linux until 2026-11-18:
+the real-agent cells, gated until then (SRS-AREQ1, which records the runs
+that opened the gate for four of them and why the others stay gated). Two
+pieces of the host's own configuration still reached the runs: its
+per-account managed file (`/etc/agent-harbor/users/<account>.toml`, from the
+host's NixOS configuration) declares a server to enroll in, which the launcher tests'
 private daemons loaded until `ah-test-private-daemon`'s `private_daemon_env`
 named an absent `AH_MANAGED_CONFIG` (2026-11-18; `launcher_muse_basic_scenario`
 caught the daemon dialling that server; the same
@@ -207,9 +222,8 @@ this host.
 ### SRS-AREQ4: On macOS, goose and codex reach the capture through an explicit proxy and a CA file before any SecTrust hook `[status:approved]`
 
 ◐ Implemented on macOS through the CA-file route. On Linux the goose and
-codex cells are gated off with the other real-agent cells (SRS-AREQ1); with
-the gate opened by a probe (`nixos-ci-bare-001`, 2026-11-18) their ACP cells
-passed through the same production capture. **No `SecTrust`
+codex ACP cells run since 2026-11-18 (SRS-AREQ1) and pass through the same
+production capture (`nixos-ci-bare-001`). **No `SecTrust`
 hook was built**: the CA files were enough for every goose and codex cell,
 so nothing was left for a hook to cover. Each agent gets its own CA-file
 variable naming the per-session CA, because neither platform verifier reads
@@ -234,8 +248,8 @@ agents are dynamic executables the native shim loads into, so the
 transparent connect redirect already carries their connections to the
 capture, and proxy variables would not change which CA a verifier trusts.
 The explicit proxy described below remains only a fallback, for a goose or
-codex build the connect redirect cannot carry. On Linux the cells are gated
-off (SRS-AREQ1), and the probe of 2026-11-18 passed them (SRS-AREQ3).
+codex build the connect redirect cannot carry. On Linux the cells run and
+pass (SRS-AREQ1, SRS-AREQ3).
 
 Operator decision of 2026-11-17, on the macOS trust
 path that SRS-AREQ1 leaves open for the agents that verify TLS with the

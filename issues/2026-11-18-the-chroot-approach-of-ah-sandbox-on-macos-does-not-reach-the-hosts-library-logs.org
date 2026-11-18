@@ -1,0 +1,59 @@
+#+TITLE: The chroot approach of ah sandbox on macOS does not reach the host's ~/Library/Logs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 66ae650c5d5 (agents); read from the code, not run
+  :area: crates/ah-cli/src/sandbox.rs (the chroot staging root of =ah sandbox= approach 1, =mirror_absolute_path=, =copy_dir_to_chroot=)
+  :END:
+
+* Observed
+
+  MACSB-AREQ3 (specs/Sandboxing/Local-Sandboxing-on-macOS.md) requires that,
+  under the macOS default sandbox, =~/Library/Logs= stays readable and
+  writable by the workload, Agent Harbor's own logs there included. The
+  requirement names no approach, and MACSB-AREQ1 uses "the macOS default
+  sandbox" for =ah <agent>= and both approaches of =ah sandbox=.
+
+  =ah sandbox='s chroot approach (approach 1, selected with
+  =AH_MACOS_SANDBOX_APPROACH=1=; the code's default is approach 2) runs the
+  workload through the root daemon's =chroot(2)= into a staging root,
+  =/tmp/ah-sandbox-chroot/sandbox-<pid>/=. That root holds only:
+
+  - a copy of the sandbox tools (=bin/=, with =usr/bin= linking to it);
+  - the absolute paths of the working directory, the workspace and the
+    AgentHarborFS interpose socket, each a symbolic link to the chroot's =/=
+    (=mirror_absolute_path=);
+  - =tmp/= and =private/tmp/= (with the launch's private temporary
+    directory, MACSB-AREQ1).
+
+  The Seatbelt profile applied there is built by =configure_macos_launcher=,
+  which grants writes on the host's =~/Library/Logs=, but the host path is not
+  in the chroot. A workload can make a =~/Library/Logs= of its own inside the
+  staging root, and a nested =ah= can log there, but it can neither read nor
+  write the host's logs, =agent-harbor.log= included.
+
+  Not run: approach 1 needs the root daemon, which this host (m3) does not
+  run for the tests. The kernel-enforced test
+  =library_logs::the_default_profile_keeps_library_logs_read_write= in
+  crates/ah-cli/src/sandbox.rs covers the profile, which =ah <agent>= and
+  approach 2 use as is.
+
+  Related, minor: the comment above the approach selection in
+  crates/ah-cli/src/sandbox.rs still calls approach 1 the default
+  (="1" (default)=), while the code falls back to ="2"=.
+
+* Expected
+
+  MACSB-AREQ3 holds for every approach of the macOS default sandbox, or the
+  requirement says it does not cover the chroot approach. Either the
+  chroot makes the host's =~/Library/Logs= reachable, or the operator scopes
+  MACSB-AREQ3 to =ah <agent>= and approach 2.
+
+* Related
+
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md § MACSB-AREQ3 and its
+    Implementation Status line, which mark the chroot approach ☐.
+  - issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org
+    (the "Logs" item MACSB-AREQ3 settled).

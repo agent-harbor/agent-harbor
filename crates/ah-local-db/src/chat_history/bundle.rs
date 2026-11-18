@@ -41,12 +41,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
+use crate::history::ChatSessionStore;
+
 use super::sync::{
     is_archived_account_key, is_sync_provider, is_valid_account_key, sync_conversation_id,
 };
 use super::{
-    ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatOrigin, ChatSessionAccount,
-    ChatSourceCapture, EncryptedChatHistoryStore, SessionKind, SymmetricKey,
+    ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatHistoryResult, ChatOrigin,
+    ChatSessionAccount, ChatSourceCapture, EncryptedChatHistoryStore, SessionKind, SymmetricKey,
     UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_and_decompress_bytes,
     hmac_sha256, normalize_chat_timestamp, parse_chat_timestamp,
 };
@@ -906,6 +908,275 @@ fn is_after(a: &str, b: &str) -> bool {
     }
 }
 
+/// The ids of the sessions export selects under `filter` from the
+/// `chat_sessions` table of `pool`, in id order: human chat sessions
+/// (`origin_kind = 'human'`, `session_kind = 'chat'`). Both chat-session
+/// stores keep these columns (SDS3 cutover step 2).
+pub(crate) async fn bundle_session_ids_in(
+    pool: &sqlx::AnyPool,
+    filter: &BundleExportFilter,
+) -> Result<Vec<String>, BundleError> {
+    let rows = sqlx::query(
+        "SELECT session_id, provider, profile_name, account_email, updated_at \
+         FROM chat_sessions \
+         WHERE origin_kind = 'human' AND session_kind = 'chat' AND provider <> 'coding' \
+         ORDER BY session_id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(ChatHistoryError::from)?;
+    let mut ids = Vec::new();
+    for row in &rows {
+        let session_id: String = row.try_get("session_id").map_err(ChatHistoryError::from)?;
+        let provider: String = row.try_get("provider").map_err(ChatHistoryError::from)?;
+        let profile_name: String = row.try_get("profile_name").map_err(ChatHistoryError::from)?;
+        let account_email: Option<String> =
+            row.try_get("account_email").map_err(ChatHistoryError::from)?;
+        let updated_at: String = row.try_get("updated_at").map_err(ChatHistoryError::from)?;
+        if let Some(providers) = &filter.providers {
+            if !providers.contains(&provider) {
+                continue;
+            }
+        }
+        if let Some(profile) = &filter.profile {
+            if profile_name != *profile && account_email.as_deref() != Some(profile.as_str()) {
+                continue;
+            }
+        }
+        if let Some(since) = filter.since {
+            if parse_chat_timestamp(&updated_at).is_none_or(|t| t < since) {
+                continue;
+            }
+        }
+        ids.push(session_id);
+    }
+    Ok(ids)
+}
+
+/// The stored session an import of `entry` would write over, from the
+/// `chat_sessions` table on `conn`, found as `upsert_session` finds it: the
+/// resolved write target (`target_id` is the entry's session id, or the
+/// session its alias names). `source_column` names the table's
+/// source-capture column.
+pub(crate) async fn import_target_in(
+    conn: &mut sqlx::AnyConnection,
+    entry: &BundleEntry,
+    target_id: &str,
+    source_column: &str,
+) -> ChatHistoryResult<ImportTarget> {
+    let identity = import_identity(entry);
+    let target =
+        super::sync::resolve_write_target_in(conn, &identity, target_id, source_column).await?;
+    let Some(target) = target else {
+        if super::sync::unmatched_write_collides(conn, &identity).await? {
+            return Ok(ImportTarget::Collides);
+        }
+        return Ok(ImportTarget::Missing);
+    };
+    let row = sqlx::query(&format!(
+        "SELECT session_id, created_at, updated_at, content_hash, \
+         CASE WHEN {source_column} IS NULL THEN 0 ELSE 1 END AS has_source \
+         FROM chat_sessions WHERE session_id = ?"
+    ))
+    .bind(&target.session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(ImportTarget::Missing);
+    };
+    Ok(ImportTarget::Stored(StoredImportTarget {
+        session_id: row.try_get("session_id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        content_hash: row.try_get("content_hash")?,
+        has_source: row.try_get::<i64, _>("has_source")? != 0,
+    }))
+}
+
+/// The write identity of an import entry (`validate` admits chat sessions
+/// only).
+pub(crate) fn import_identity(entry: &BundleEntry) -> super::sync::WriteIdentity<'_> {
+    super::sync::WriteIdentity {
+        session_id: &entry.session_id,
+        provider: &entry.provider,
+        profile_name: &entry.profile_name,
+        provider_conversation_id: entry.provider_conversation_id.as_deref(),
+        is_chat: true,
+        account_key: entry.account_key.as_deref(),
+    }
+}
+
+/// What an import finds stored for an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportTarget {
+    /// No stored session matches, and none holds the entry's id.
+    Missing,
+    /// No stored session matches, but one of another account holds the
+    /// entry's session id (`specs/Chat-History-Sync-State.md` §6.4).
+    Collides,
+    /// The stored session the entry would replace.
+    Stored(StoredImportTarget),
+}
+
+/// The stored session an import compares an entry with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredImportTarget {
+    pub session_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// The store's own `content_hash` of the stored payload; compared with
+    /// [`crate::history::ChatSessionStore::content_hash_of`] of the entry's.
+    pub content_hash: Vec<u8>,
+    pub has_source: bool,
+}
+
+/// The bundle entry of a stored session: its routing columns, payload and
+/// source capture. A row that cannot be read is an error, never silently
+/// left out.
+pub async fn bundle_entry_from(
+    store: &dyn ChatSessionStore,
+    session_id: &str,
+) -> Result<Option<BundleEntry>, BundleError> {
+    let Some(session) = store.get_session(session_id).await? else {
+        return Ok(None);
+    };
+    let source = store.get_session_source(session_id).await?;
+    let account_archived = session.account_key.as_deref().is_some_and(is_archived_account_key);
+    Ok(Some(BundleEntry {
+        account_key: session.account_key,
+        account_email: session.account_label,
+        account_archived,
+        session_id: session.session_id,
+        provider: session.provider,
+        profile_name: session.profile_name,
+        provider_conversation_id: session.provider_conversation_id,
+        origin: session.origin,
+        cipher: session.cipher,
+        created_at: session.created_at,
+        updated_at: session.updated_at,
+        payload: session.payload,
+        source,
+    }))
+}
+
+/// Write a bundle of the sessions of `store` that `filter` selects (see
+/// [`EncryptedChatHistoryStore::export_bundle`]).
+pub async fn export_bundle_from(
+    store: &dyn ChatSessionStore,
+    filter: &BundleExportFilter,
+    mut header: BundleHeader,
+    sign: impl FnOnce(&[u8; 32]) -> Result<[u8; 64], String>,
+) -> Result<ExportedBundle, BundleError> {
+    let ids = store.bundle_session_ids(filter).await?;
+    if ids.is_empty() {
+        return Err(BundleError::NoSessions);
+    }
+    header.session_count = u32::try_from(ids.len())
+        .map_err(|_| BundleError::Malformed("more than 2^32 sessions".to_string()))?;
+    let mut builder = BundleBuilder::new(&header)?;
+    let mut with_source_count = 0u32;
+    for id in &ids {
+        // The id came from the same table a moment ago; a row deleted
+        // since then is an error rather than a short bundle.
+        let entry = bundle_entry_from(store, id).await?.ok_or_else(|| {
+            BundleError::Store(ChatHistoryError::InvalidArgument(format!(
+                "session {id} disappeared during the export"
+            )))
+        })?;
+        if entry.source.is_some() {
+            with_source_count += 1;
+        }
+        builder.push(&entry)?;
+    }
+    let bytes = builder.finish(sign)?;
+    Ok(ExportedBundle {
+        bytes,
+        session_count: header.session_count,
+        with_source_count,
+    })
+}
+
+/// Decide what importing `entry` into `store` does, without writing (see
+/// [`EncryptedChatHistoryStore::import_decision`] for the rules).
+pub async fn import_decision_in(
+    store: &dyn ChatSessionStore,
+    entry: &BundleEntry,
+) -> Result<ImportAction, BundleError> {
+    let target = match store.import_target(entry).await? {
+        // Decided here, before any write, so the dry run reports it and
+        // the real import never meets `upsert_session`'s refusal.
+        ImportTarget::Collides => return Ok(ImportAction::Skipped(SkipReason::AccountConflict)),
+        ImportTarget::Missing => return Ok(ImportAction::Inserted),
+        ImportTarget::Stored(target) => target,
+    };
+    if target.has_source && entry.source.is_none() {
+        return Ok(ImportAction::Skipped(SkipReason::KeptCaptured));
+    }
+    // The same expression `upsert_session` stores as `content_hash`.
+    let payload_json = serde_json::to_vec(&entry.payload).map_err(ChatHistoryError::from)?;
+    let entry_hash = store.content_hash_of(&payload_json);
+    let same_times = normalize_chat_timestamp(&entry.created_at) == target.created_at
+        && normalize_chat_timestamp(&entry.updated_at) == target.updated_at;
+    if same_times
+        && target.content_hash == entry_hash
+        && target.has_source == entry.source.is_some()
+    {
+        let stored_source = store.get_session_source(&target.session_id).await?;
+        if stored_source == entry.source {
+            return Ok(ImportAction::Skipped(SkipReason::Unchanged));
+        }
+    }
+    if entry.source.is_some() && !target.has_source {
+        return Ok(ImportAction::Updated);
+    }
+    if !is_after(&entry.updated_at, &target.updated_at) {
+        return Ok(ImportAction::Skipped(SkipReason::Older));
+    }
+    Ok(ImportAction::Updated)
+}
+
+/// Import a verified bundle into `store` (see
+/// [`EncryptedChatHistoryStore::import_bundle`]).
+pub async fn import_bundle_into(
+    store: &dyn ChatSessionStore,
+    bundle: &VerifiedBundle<'_>,
+    dry_run: bool,
+) -> Result<ImportReport, BundleError> {
+    let mut report = ImportReport {
+        dry_run,
+        ..ImportReport::default()
+    };
+    for index in 0..bundle.len() {
+        let entry = bundle.entry(index)?;
+        let action = import_decision_in(store, &entry).await?;
+        report.record(entry.session_id, action);
+    }
+    if dry_run {
+        return Ok(report);
+    }
+    let mut written = 0usize;
+    for index in 0..bundle.len() {
+        if matches!(
+            report.sessions[index as usize].action,
+            ImportAction::Skipped(_)
+        ) {
+            continue;
+        }
+        let entry = bundle.entry(index)?;
+        let session_id = entry.session_id.clone();
+        store
+            .upsert_imported_session(&entry.into_upsert_request())
+            .await
+            .map_err(|source| BundleError::WriteFailed {
+                session_id,
+                written,
+                source,
+            })?;
+        written += 1;
+    }
+    Ok(report)
+}
+
 impl EncryptedChatHistoryStore {
     /// The ids of the sessions export selects under `filter`, in id order:
     /// human chat sessions (`origin_kind = 'human'`, `session_kind = 'chat'`).
@@ -913,68 +1184,14 @@ impl EncryptedChatHistoryStore {
         &self,
         filter: &BundleExportFilter,
     ) -> Result<Vec<String>, BundleError> {
-        let rows = sqlx::query(
-            "SELECT session_id, provider, profile_name, account_email, updated_at \
-             FROM chat_sessions \
-             WHERE origin_kind = 'human' AND session_kind = 'chat' AND provider <> 'coding' \
-             ORDER BY session_id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(ChatHistoryError::from)?;
-        let mut ids = Vec::new();
-        for row in &rows {
-            let session_id: String = row.try_get("session_id").map_err(ChatHistoryError::from)?;
-            let provider: String = row.try_get("provider").map_err(ChatHistoryError::from)?;
-            let profile_name: String =
-                row.try_get("profile_name").map_err(ChatHistoryError::from)?;
-            let account_email: Option<String> =
-                row.try_get("account_email").map_err(ChatHistoryError::from)?;
-            let updated_at: String = row.try_get("updated_at").map_err(ChatHistoryError::from)?;
-            if let Some(providers) = &filter.providers {
-                if !providers.contains(&provider) {
-                    continue;
-                }
-            }
-            if let Some(profile) = &filter.profile {
-                if profile_name != *profile && account_email.as_deref() != Some(profile.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(since) = filter.since {
-                if parse_chat_timestamp(&updated_at).is_none_or(|t| t < since) {
-                    continue;
-                }
-            }
-            ids.push(session_id);
-        }
-        Ok(ids)
+        bundle_session_ids_in(&self.pool, filter).await
     }
 
     /// The bundle entry of a stored session: its routing columns, decrypted
     /// payload and decrypted source capture. A row that cannot be decrypted
     /// is an error, never silently left out.
     pub async fn bundle_entry(&self, session_id: &str) -> Result<Option<BundleEntry>, BundleError> {
-        let Some(session) = self.get_session(session_id).await? else {
-            return Ok(None);
-        };
-        let source = self.get_session_source(session_id).await?;
-        let account_archived = session.account_key.as_deref().is_some_and(is_archived_account_key);
-        Ok(Some(BundleEntry {
-            account_key: session.account_key,
-            account_email: session.account_label,
-            account_archived,
-            session_id: session.session_id,
-            provider: session.provider,
-            profile_name: session.profile_name,
-            provider_conversation_id: session.provider_conversation_id,
-            origin: session.origin,
-            cipher: session.cipher,
-            created_at: session.created_at,
-            updated_at: session.updated_at,
-            payload: session.payload,
-            source,
-        }))
+        bundle_entry_from(self, session_id).await
     }
 
     /// Write a bundle of the sessions `filter` selects. `header` supplies the
@@ -984,36 +1201,10 @@ impl EncryptedChatHistoryStore {
     pub async fn export_bundle(
         &self,
         filter: &BundleExportFilter,
-        mut header: BundleHeader,
+        header: BundleHeader,
         sign: impl FnOnce(&[u8; 32]) -> Result<[u8; 64], String>,
     ) -> Result<ExportedBundle, BundleError> {
-        let ids = self.bundle_session_ids(filter).await?;
-        if ids.is_empty() {
-            return Err(BundleError::NoSessions);
-        }
-        header.session_count = u32::try_from(ids.len())
-            .map_err(|_| BundleError::Malformed("more than 2^32 sessions".to_string()))?;
-        let mut builder = BundleBuilder::new(&header)?;
-        let mut with_source_count = 0u32;
-        for id in &ids {
-            // The id came from the same table a moment ago; a row deleted
-            // since then is an error rather than a short bundle.
-            let entry = self.bundle_entry(id).await?.ok_or_else(|| {
-                BundleError::Store(ChatHistoryError::InvalidArgument(format!(
-                    "session {id} disappeared during the export"
-                )))
-            })?;
-            if entry.source.is_some() {
-                with_source_count += 1;
-            }
-            builder.push(&entry)?;
-        }
-        let bytes = builder.finish(sign)?;
-        Ok(ExportedBundle {
-            bytes,
-            session_count: header.session_count,
-            with_source_count,
-        })
+        export_bundle_from(self, filter, header, sign).await
     }
 
     /// Decide what importing `entry` does, without writing. The stored
@@ -1028,7 +1219,7 @@ impl EncryptedChatHistoryStore {
     ///    `upsert_session` refuses such a write with;
     /// 2. the stored session has a source capture and the entry has none (a
     ///    page-scraped copy): keep the stored one;
-    /// 3. same payload (by the store's keyed `content_hash`), same source
+    /// 3. same payload (by the store's own `content_hash`), same source
     ///    capture and same times: unchanged;
     /// 4. the entry has a source capture and the stored session has none:
     ///    update;
@@ -1037,70 +1228,36 @@ impl EncryptedChatHistoryStore {
     ///    row);
     /// 6. otherwise update.
     pub async fn import_decision(&self, entry: &BundleEntry) -> Result<ImportAction, BundleError> {
-        // The stored session is found exactly as the write will find it
-        // (`specs/Chat-History-Sync-State.md` §6.4): an alias resolves to its
-        // target, and a chat session of a backfill provider matches by
-        // provider, account key and conversation id, ignoring the profile.
-        let mut conn = self.pool.acquire().await.map_err(ChatHistoryError::from)?;
-        let identity = super::sync::WriteIdentity {
-            session_id: &entry.session_id,
-            provider: &entry.provider,
-            profile_name: &entry.profile_name,
-            provider_conversation_id: entry.provider_conversation_id.as_deref(),
-            // `validate` admits chat sessions only.
-            is_chat: true,
-            account_key: entry.account_key.as_deref(),
-        };
-        let target = super::sync::resolve_write_target(&mut conn, &self.scope, &identity).await?;
-        let Some(target) = target else {
-            // Decided here, before any write, so the dry run reports it and
-            // the real import never meets `upsert_session`'s refusal.
-            if super::sync::unmatched_write_collides(&mut conn, &identity).await? {
-                return Ok(ImportAction::Skipped(SkipReason::AccountConflict));
-            }
-            return Ok(ImportAction::Inserted);
-        };
-        let row = sqlx::query(
-            "SELECT session_id, created_at, updated_at, content_hash, \
-             CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source \
-             FROM chat_sessions WHERE session_id = ?",
-        )
-        .bind(&target.session_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(ChatHistoryError::from)?;
-        drop(conn);
-        let Some(row) = row else {
-            return Ok(ImportAction::Inserted);
-        };
-        let stored_id: String = row.try_get("session_id").map_err(ChatHistoryError::from)?;
-        let stored_created: String = row.try_get("created_at").map_err(ChatHistoryError::from)?;
-        let stored_updated: String = row.try_get("updated_at").map_err(ChatHistoryError::from)?;
-        let stored_hash: Vec<u8> = row.try_get("content_hash").map_err(ChatHistoryError::from)?;
-        let stored_has_source =
-            row.try_get::<i64, _>("has_source").map_err(ChatHistoryError::from)? != 0;
+        import_decision_in(self, entry).await
+    }
 
-        if stored_has_source && entry.source.is_none() {
-            return Ok(ImportAction::Skipped(SkipReason::KeptCaptured));
-        }
-        // The same expression `upsert_session` stores as `content_hash`.
-        let payload_json = serde_json::to_vec(&entry.payload).map_err(ChatHistoryError::from)?;
-        let entry_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
-        let same_times = normalize_chat_timestamp(&entry.created_at) == stored_created
-            && normalize_chat_timestamp(&entry.updated_at) == stored_updated;
-        if same_times && stored_hash == entry_hash && stored_has_source == entry.source.is_some() {
-            let stored_source = self.get_session_source(&stored_id).await?;
-            if stored_source == entry.source {
-                return Ok(ImportAction::Skipped(SkipReason::Unchanged));
-            }
-        }
-        if entry.source.is_some() && !stored_has_source {
-            return Ok(ImportAction::Updated);
-        }
-        if !is_after(&entry.updated_at, &stored_updated) {
-            return Ok(ImportAction::Skipped(SkipReason::Older));
-        }
-        Ok(ImportAction::Updated)
+    /// The stored session an import of `entry` would replace (rule 1 of
+    /// [`Self::import_decision`]): an alias resolves to its target, and a
+    /// chat session of a backfill provider matches by provider, account key
+    /// and conversation id, ignoring the profile.
+    pub(crate) async fn import_target_of(
+        &self,
+        entry: &BundleEntry,
+    ) -> ChatHistoryResult<ImportTarget> {
+        let mut conn = self.pool.acquire().await?;
+        let identity = import_identity(entry);
+        let target_id = if super::sync::write_is_keyed(&identity) {
+            super::sync::resolve_alias(&mut conn, &self.scope, &entry.session_id).await?
+        } else {
+            entry.session_id.clone()
+        };
+        import_target_in(
+            &mut conn,
+            entry,
+            &target_id,
+            super::sync::SEALED_SOURCE_COLUMN,
+        )
+        .await
+    }
+
+    /// The store's `content_hash` of a payload's JSON: its keyed HMAC.
+    pub(crate) fn content_hash_of_payload(&self, payload_json: &[u8]) -> Vec<u8> {
+        hmac_sha256(self.keys.payload_aead_key().as_bytes(), payload_json).to_vec()
     }
 
     /// Import a verified bundle. Every decision is made first, without
@@ -1118,38 +1275,7 @@ impl EncryptedChatHistoryStore {
         bundle: &VerifiedBundle<'_>,
         dry_run: bool,
     ) -> Result<ImportReport, BundleError> {
-        let mut report = ImportReport {
-            dry_run,
-            ..ImportReport::default()
-        };
-        for index in 0..bundle.len() {
-            let entry = bundle.entry(index)?;
-            let action = self.import_decision(&entry).await?;
-            report.record(entry.session_id, action);
-        }
-        if dry_run {
-            return Ok(report);
-        }
-        let mut written = 0usize;
-        for index in 0..bundle.len() {
-            if matches!(
-                report.sessions[index as usize].action,
-                ImportAction::Skipped(_)
-            ) {
-                continue;
-            }
-            let entry = bundle.entry(index)?;
-            let session_id = entry.session_id.clone();
-            self.upsert_imported_session(&entry.into_upsert_request())
-                .await
-                .map_err(|source| BundleError::WriteFailed {
-                    session_id,
-                    written,
-                    source,
-                })?;
-            written += 1;
-        }
-        Ok(report)
+        import_bundle_into(self, bundle, dry_run).await
     }
 }
 

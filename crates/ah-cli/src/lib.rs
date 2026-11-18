@@ -22,6 +22,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
+pub mod areq_ledger_settings;
 pub mod ask;
 pub mod ask_engine;
 pub mod attach_chrome;
@@ -43,6 +44,7 @@ pub mod browser_profiles;
 pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
+pub(crate) mod browser_site_pack;
 pub mod bundle;
 pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
@@ -76,6 +78,7 @@ pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
+pub mod foreign_helper_cmd;
 pub mod gc;
 pub mod grants;
 #[cfg(target_os = "linux")]
@@ -612,6 +615,10 @@ pub enum Commands {
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
     SessionFile(session_file_cmd::SessionFileArgs),
+    /// (Hidden) Run one operation on a foreign database for a process that
+    /// must not parse it itself (`ah_foreign_helper`).
+    #[command(name = "foreign-helper", hide = true)]
+    ForeignHelper(foreign_helper_cmd::ForeignHelperArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -1084,6 +1091,7 @@ impl Cli {
             Some(Commands::Inbox { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
+            Some(Commands::ForeignHelper(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}

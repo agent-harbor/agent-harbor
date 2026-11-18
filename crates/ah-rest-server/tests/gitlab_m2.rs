@@ -1270,6 +1270,25 @@ async fn gitlab_group_level_webhook_registration() {
         premium_row.metadata_json().get("webhook_scope").and_then(|v| v.as_str()),
         Some("group")
     );
+    // The hook is registered at the per-install URL, which names the install
+    // beside its routing secret (External-Conversation-Routing.md "Webhook
+    // receivers"), so a delivery resolves its install before any
+    // organization is known.
+    let registered: Vec<serde_json::Value> = premium_mock
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .filter(|request| request.url.path() == "/api/v4/groups/premium-admin/hooks")
+        .map(|request| request.body_json().expect("hook body"))
+        .collect();
+    assert_eq!(
+        registered.iter().map(|hook| hook["url"].clone()).collect::<Vec<_>>(),
+        vec![serde_json::json!(format!(
+            "https://example.test/api/v1/chat/gitlab/webhook/{premium_id}/wh-premium"
+        ))],
+        "the group hook names the install and its routing secret"
+    );
 
     // Free GAT post → group webhook falls back to project.
     let resp = http

@@ -716,6 +716,32 @@ fn daemon_runs_installed_version(
     daemon_bin: &Path,
     activation_store: &Path,
 ) -> bool {
+    runs_installed_version_given(
+        existing,
+        process_environment(existing.pid),
+        installed_version_dir,
+        daemon_bin,
+        activation_store,
+    )
+}
+
+/// [`daemon_runs_installed_version`] over the daemon's environment as read
+/// (`environment`). Separate so that tests can refuse the read.
+///
+/// When the kernel refuses the environment (a non-dumpable daemon,
+/// APR-AREQ6), the runtime root and activation store the daemon published in
+/// its PID file ([`DaemonPidFile::runtime_root`],
+/// [`DaemonPidFile::activation_store`]) stand in for `AH_RUNTIME_ROOT` and
+/// `AH_ACTIVATION_STORE`, in a file new enough to publish them
+/// ([`DaemonPidFile::executable`] present). A file that predates them leaves
+/// the identity executable to decide, as an unreadable environment does.
+fn runs_installed_version_given(
+    existing: &DaemonPidFile,
+    environment: ProcessEnvironment,
+    installed_version_dir: &Path,
+    daemon_bin: &Path,
+    activation_store: &Path,
+) -> bool {
     let same_file = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -727,8 +753,8 @@ fn daemon_runs_installed_version(
     if !same_file(&identity, daemon_bin) {
         return false;
     }
-    match process_environment(existing.pid) {
-        Some(environment) => {
+    match environment {
+        ProcessEnvironment::Readable(environment) => {
             let names = |key: &str, expected: &Path| {
                 environment
                     .iter()
@@ -738,18 +764,45 @@ fn daemon_runs_installed_version(
             names("AH_RUNTIME_ROOT", installed_version_dir)
                 && names("AH_ACTIVATION_STORE", activation_store)
         }
-        None => true,
+        ProcessEnvironment::Refused if existing.executable.is_some() => {
+            let names = |published: Option<&Path>, expected: &Path| {
+                published.is_some_and(|published| same_file(published, expected))
+            };
+            names(existing.runtime_root.as_deref(), installed_version_dir)
+                && names(existing.activation_store.as_deref(), activation_store)
+        }
+        ProcessEnvironment::Refused | ProcessEnvironment::Unavailable => true,
     }
 }
 
-/// The environment of process `pid` (`/proc/<pid>/environ`), or `None` when it
-/// cannot be read (another user's process, or not Linux).
-fn process_environment(pid: u32) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+/// What reading a process's environment gave.
+// Only Linux has `/proc/<pid>/environ`, so elsewhere `process_environment`
+// constructs `Unavailable` alone; the match above still names every variant.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+enum ProcessEnvironment {
+    /// `/proc/<pid>/environ`, as `(name, value)` pairs.
+    Readable(Vec<(std::ffi::OsString, std::ffi::OsString)>),
+    /// The kernel refused the read (`EACCES`): the process is non-dumpable,
+    /// or belongs to another user.
+    Refused,
+    /// It cannot be read otherwise (no such process here, not Linux).
+    Unavailable,
+}
+
+/// The environment of process `pid` (`/proc/<pid>/environ`).
+fn process_environment(pid: u32) -> ProcessEnvironment {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
-        let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
-        Some(
+        let environ = match fs::read(format!("/proc/{pid}/environ")) {
+            Ok(environ) => environ,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return ProcessEnvironment::Refused;
+            }
+            Err(_) => return ProcessEnvironment::Unavailable,
+        };
+        ProcessEnvironment::Readable(
             environ
                 .split(|byte| *byte == 0)
                 .filter_map(|entry| {
@@ -765,7 +818,7 @@ fn process_environment(pid: u32) -> Option<Vec<(std::ffi::OsString, std::ffi::Os
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
-        None
+        ProcessEnvironment::Unavailable
     }
 }
 
@@ -944,6 +997,71 @@ fn restored_root_display(previous_current: Option<&ah_activation_store::CurrentR
 mod tests {
     use super::*;
     use ah_activation_store::{CurrentRuntime, VersionId};
+
+    /// Issue `2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package`:
+    /// a non-dumpable daemon's environment is refused, and the runtime root
+    /// and activation store its PID file publishes decide in its place; a PID
+    /// file that predates the fields leaves the identity to decide, as before.
+    #[test]
+    fn a_refused_environment_is_read_from_the_published_runtime_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        let other = dir.path().join("other");
+        let store = dir.path().join("store");
+        for path in [&installed, &other, &store] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let daemon_bin = installed.join("bin").join("ah");
+        let daemon = |runtime_root: Option<&Path>, publishes: bool| DaemonPidFile {
+            pid: 4242,
+            version: format!("0.6.16|bin:{}:1:2:3:4:5", daemon_bin.display()),
+            executable: publishes.then_some(ah_server::pidfile::ExecutableIdentity {
+                device: 1,
+                inode: 2,
+            }),
+            runtime_root: runtime_root.map(Path::to_path_buf),
+            activation_store: publishes.then(|| store.clone()),
+            ..Default::default()
+        };
+        let given = |existing: &DaemonPidFile, environment| {
+            runs_installed_version_given(existing, environment, &installed, &daemon_bin, &store)
+        };
+        assert!(given(
+            &daemon(Some(&installed), true),
+            ProcessEnvironment::Refused
+        ));
+        assert!(!given(
+            &daemon(Some(&other), true),
+            ProcessEnvironment::Refused
+        ));
+        assert!(!given(&daemon(None, true), ProcessEnvironment::Refused));
+        assert!(given(&daemon(None, false), ProcessEnvironment::Refused));
+        // The published activation store is checked as the environment's is:
+        // another store, or none, is not the installed version's daemon.
+        for store_published in [Some(other.clone()), None] {
+            let elsewhere = DaemonPidFile {
+                activation_store: store_published,
+                ..daemon(Some(&installed), true)
+            };
+            assert!(!given(&elsewhere, ProcessEnvironment::Refused));
+        }
+        assert!(given(
+            &daemon(Some(&other), true),
+            ProcessEnvironment::Unavailable
+        ));
+        // A readable environment decides over what the file publishes.
+        let readable = ProcessEnvironment::Readable(vec![
+            ("AH_RUNTIME_ROOT".into(), other.clone().into_os_string()),
+            ("AH_ACTIVATION_STORE".into(), store.clone().into_os_string()),
+        ]);
+        assert!(!given(&daemon(Some(&installed), true), readable));
+        // Another identity executable is never the installed version.
+        let elsewhere = DaemonPidFile {
+            version: "0.6.16|bin:/elsewhere/ah:1:2:3:4:5".into(),
+            ..daemon(Some(&installed), true)
+        };
+        assert!(!given(&elsewhere, ProcessEnvironment::Refused));
+    }
 
     /// `ah upgrade apply` repeats what the activation recorded, as the Home
     /// Manager module ran it, pin included; a pointer an older activation

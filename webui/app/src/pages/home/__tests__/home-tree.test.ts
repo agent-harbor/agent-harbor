@@ -4,20 +4,16 @@
  *
  * WHOME-AREQ2 (specs/WebUI-PRD.md § Home): the left sidebar's tree is
  * conversations first (active newest first, settled below, hidden not at all),
- * then initiatives with one progress indicator per campaign, expandable to the
- * campaign's sessions and their sub-sessions; sessions in no initiative are
- * "Other sessions", finished ones "History". The tree is computed from records
+ * then the active branches: a branch's plans (initiatives, one progress
+ * indicator per campaign, expandable to the campaign's sessions and their
+ * sub-sessions) and every live session on the branch in one row; a session
+ * with no known branch under its working directory; finished ones "History". The tree is computed from records
  * alone (FM-AREQ11), so it is a pure function and tested as one.
  */
 
 import { describe, expect, it } from 'vitest';
 
-import {
-  buildHomeTree,
-  campaignAsMilestoneProgress,
-  sessionToTreeSession,
-  taskListStatus,
-} from '../home-tree';
+import { buildHomeTree, sessionToTreeSession, taskListStatus } from '../home-tree';
 import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
 const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
@@ -85,6 +81,10 @@ const INITIATIVE: Initiative = {
     }),
   ],
 };
+
+/** The live sessions no campaign names, by the row that holds them. */
+const loose = (tree: ReturnType<typeof buildHomeTree>) =>
+  tree.initiatives.flatMap(i => (i.sessions ?? []).map(s => s.id));
 
 describe('buildHomeTree', () => {
   it('lists active conversations newest first, then settled ones, and never hidden ones', () => {
@@ -171,14 +171,14 @@ describe('buildHomeTree', () => {
     expect(campaign.sessions[0]!.children[0]!.children.map(s => [s.id, s.kind])).toEqual([
       ['s3', 'observed'],
     ]);
-    expect(tree.otherSessions.map(s => s.id)).toEqual(['loose']);
+    expect(loose(tree)).toEqual(['loose']);
   });
 
   it('shows a session named by two campaigns once, under the first', () => {
     const second: Initiative = {
       ...INITIATIVE,
       id: 'i2',
-      campaigns: [campaign({ id: 'k9', sessionIds: ['s1'] })],
+      campaigns: [campaign({ id: 'k9', branch: 'other', sessionIds: ['s1'] })],
     };
     const tree = buildHomeTree({
       conversations: [],
@@ -195,7 +195,7 @@ describe('buildHomeTree', () => {
       initiatives: [],
       sessions: [sess({ id: 'live' }), sess({ id: 'done', status: 'completed' })],
     });
-    expect(tree.otherSessions.map(s => s.id)).toEqual(['live']);
+    expect(loose(tree)).toEqual(['live']);
     expect(tree.history.map(s => s.id)).toEqual(['done']);
   });
 
@@ -205,7 +205,7 @@ describe('buildHomeTree', () => {
       initiatives: [],
       sessions: [sess({ id: 'a', parentId: 'b' }), sess({ id: 'b', parentId: 'a' })],
     });
-    expect(tree.otherSessions.map(s => s.id).sort()).toEqual(['a', 'b']);
+    expect(loose(tree).sort()).toEqual(['a', 'b']);
   });
 
   it('keeps a sub-session whose parent is not listed at the top level', () => {
@@ -214,7 +214,161 @@ describe('buildHomeTree', () => {
       initiatives: [],
       sessions: [sess({ id: 'orphan', parentId: 'not-listed' })],
     });
-    expect(tree.otherSessions.map(s => s.id)).toEqual(['orphan']);
+    expect(loose(tree)).toEqual(['orphan']);
+  });
+});
+
+describe('active branches (the operator, 2026-11-18)', () => {
+  it('merges an initiative and the live sessions on its branch into one row', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [INITIATIVE],
+      sessions: [
+        sess({ id: 's1' }),
+        sess({ id: 'on-agents', branch: 'agents', repo: 'https://github.com/x/agent-harbor.git' }),
+        sess({ id: 'other-repo', branch: 'agents', repo: 'https://github.com/x/elsewhere.git' }),
+      ],
+    });
+    const row = tree.initiatives.find(i => i.id === 'i1')!;
+    expect(row.kind).toBe('plan');
+    expect(row.title).toBe('Manager UX');
+    expect(row.branch).toBe('agents');
+    expect(row.sessions!.map(s => s.id)).toEqual(['on-agents']);
+    // The same branch name in another repository is another branch, and
+    // each row names its repository.
+    const other = tree.initiatives.find(i => i.id !== 'i1')!;
+    expect([other.kind, other.title, other.sessions!.map(s => s.id)]).toEqual([
+      'branch',
+      'agents (elsewhere)',
+      ['other-repo'],
+    ]);
+    expect(row.branchLabel).toBe('agents (agent-harbor)');
+    // One row per branch.
+    expect(tree.initiatives.filter(i => i.branch === 'agents' && i.kind === 'plan')).toHaveLength(
+      1,
+    );
+  });
+
+  it('never draws two rows for one branch: initiatives sharing it are merged', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [
+        INITIATIVE,
+        {
+          ...INITIATIVE,
+          id: 'i2',
+          title: 'Fleet',
+          undeliveredAreqs: 1,
+          campaigns: [campaign({ id: 'k3' })],
+        },
+      ],
+      sessions: [],
+    });
+    expect(tree.initiatives).toHaveLength(1);
+    expect(tree.initiatives[0]!.title).toBe('Manager UX · Fleet');
+    expect(tree.initiatives[0]!.campaigns.map(c => c.id)).toEqual(['k1', 'k2', 'k3']);
+    expect(tree.initiatives[0]!.undeliveredAreqs).toBe(4);
+  });
+
+  it('names the repository of plan-less branches that share a name, and only then', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [
+        sess({ id: 'a', branch: 'main', repo: 'https://github.com/x/one.git' }),
+        sess({ id: 'b', branch: 'main', repo: 'git@github.com:x/two.git' }),
+        sess({ id: 'c', branch: 'solo', repo: 'https://github.com/x/one.git' }),
+      ],
+    });
+    expect(tree.initiatives.map(i => [i.id, i.title, i.sessions!.map(s => s.id)])).toEqual([
+      ['branch:one:main', 'main (one)', ['a']],
+      ['branch:two:main', 'main (two)', ['b']],
+      ['branch:one:solo', 'solo', ['c']],
+    ]);
+  });
+
+  it('keeps an initiative whose campaigns disagree on the branch as its own row', () => {
+    const split: Initiative = {
+      ...INITIATIVE,
+      id: 'split',
+      campaigns: [campaign({ id: 'a', branch: 'one' }), campaign({ id: 'b', branch: 'two' })],
+    };
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [split],
+      sessions: [sess({ id: 'x', branch: 'one' })],
+    });
+    expect(tree.initiatives.map(i => [i.id, i.branch, i.kind])).toEqual([
+      ['split', undefined, 'plan'],
+      ['branch:one', 'one', 'branch'],
+    ]);
+  });
+
+  it('titles a plan-less branch by its name and groups branch-less sessions by their directory', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [
+        sess({ id: 'b1', branch: 'hub-https', progress: { completed: 1, total: 4 } }),
+        sess({ id: 'b2', branch: 'hub-https' }),
+        sess({ id: 'w1', workdir: '/home/someone/ah' }),
+        sess({ id: 'w2', workdir: '/home/someone/ah' }),
+        sess({ id: 'h1', workdir: 'build-host' }),
+      ],
+    });
+    expect(tree.initiatives.map(i => [i.kind, i.title, (i.sessions ?? []).map(s => s.id)])).toEqual(
+      [
+        ['branch', 'hub-https', ['b1', 'b2']],
+        ['workdir', '~/ah (no branch)', ['w1', 'w2']],
+        ['workdir', 'build-host (no branch)', ['h1']],
+      ],
+    );
+  });
+
+  it('orders branches waiting on the operator first, then the most recently active', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [
+        sess({ id: 'old', branch: 'old', lastActivityAt: '2026-11-18T08:00:00Z' }),
+        sess({ id: 'new', branch: 'new', lastActivityAt: '2026-11-18T10:00:00Z' }),
+        sess({ id: 'ask', branch: 'ask', inbox: 1, lastActivityAt: '2026-11-18T07:00:00Z' }),
+      ],
+    });
+    expect(tree.initiatives.map(i => i.title)).toEqual(['ask', 'new', 'old']);
+    expect(tree.initiatives[0]!.inbox).toBe(1);
+  });
+
+  it('reads the branch, repository, directory and activity of a REST session', () => {
+    const node = sessionToTreeSession({
+      id: 'abc',
+      status: 'running',
+      prompt: 'p',
+      createdAt: '2026-11-18T09:00:00Z',
+      updatedAt: '2026-11-18T09:30:00Z',
+      vcs: { repo_url: 'https://github.com/x/agent-harbor.git', branch: 'feature' },
+      workspace: { snapshotProvider: '', mountPath: '', host: 'macbook-2012' },
+    } as never);
+    expect([node.branch, node.repo, node.workdir, node.lastActivityAt]).toEqual([
+      'feature',
+      'https://github.com/x/agent-harbor.git',
+      'macbook-2012',
+      '2026-11-18T09:30:00Z',
+    ]);
+    const branchless = sessionToTreeSession({
+      id: 'def',
+      status: 'running',
+      prompt: 'p',
+      createdAt: '2026-11-18T09:00:00Z',
+      updatedAt: '2026-11-18T09:00:00Z',
+      vcs: { repo_url: null, branch: null },
+      workspace: { snapshotProvider: '', mountPath: '/home/someone/ah', host: 'h' },
+    } as never);
+    expect([branchless.branch, branchless.repo, branchless.workdir]).toEqual([
+      undefined,
+      undefined,
+      '/home/someone/ah',
+    ]);
   });
 });
 
@@ -247,31 +401,29 @@ describe('sessionToTreeSession', () => {
       agent: 'claude',
       parentId: 'p',
       kind: 'session',
+      // The record the dashboard's session card draws (WHOME-AREQ3).
+      record: expect.objectContaining({ id: 'x', prompt: 'Fix the tree\nand more' }),
     });
+  });
+
+  it('carries the handle the server sent, as sent (WSID-AREQ1)', () => {
+    const node = sessionToTreeSession({
+      id: 'x',
+      status: 'running',
+      prompt: 'p',
+      handle: {
+        scope: 'host',
+        qualifier: 'ci-1',
+        name: 'oauth',
+        display: 'ci-1:oauth',
+        superseded: true,
+      },
+    } as never);
+    expect(node.handle).toEqual({ text: 'ci-1:oauth', superseded: true });
   });
 });
 
 describe('reusing the task page components', () => {
-  it("states a campaign's progress as one milestones file", () => {
-    const progress = campaignAsMilestoneProgress({
-      id: 'k',
-      title: 'FM plan',
-      planPath: 'milestones/fm.milestones.org',
-      state: 'running',
-      completed: 3,
-      total: 8,
-      currentMilestone: 'FM4',
-      sessions: [],
-    });
-    expect(progress.files).toHaveLength(1);
-    expect(progress.files[0]).toMatchObject({
-      path: 'milestones/fm.milestones.org',
-      title: 'FM plan',
-      status: 'running',
-      summary: { completedMilestones: 3, totalMilestones: 8, progressPercent: 38 },
-    });
-  });
-
   it("maps every session status onto the task list's", () => {
     const expected: Record<string, string> = {
       queued: 'queued',

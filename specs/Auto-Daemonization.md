@@ -327,6 +327,48 @@ VM or devcontainer session starts also keeps `ah server start
   `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
   saying `ah daemon serve` is deprecated.
 
+### AD-AREQ8: An upstream server of another build is served within the window, refused outside it, and never spun on
+
+☐ Not met. Decided by the operator on 2026-11-18, after pin 21's recorder
+wrappers on m4 spun reconnecting to pin 22's hub (6 to 7 cores):
+
+> ah in general should note have high CPU usage. [...] we need to be smart
+> about hub/client compatibility anyway because we cannot guarantees that
+> agent harbor users in the wild will use the latest agent harbor version
+
+The daemon, and every process of this machine that reaches an upstream server
+through it or beside it (session recorders and followers, the in-tree LLM
+proxy relay), follows the hub/client compatibility rules of
+[REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility):
+
+- It reads each upstream server's version and capabilities when its link to
+  that server opens and when the server's `AH-Api-Revision` header changes
+  (HCC-AREQ2), and uses a feature only on a server that lists it.
+- Against a server inside the window it degrades the features that server
+  lacks; against one outside the window it marks the link `incompatible`,
+  logs one WARN naming both versions, keeps serving local work (AD-AREQ4) and
+  keeps the session's events for the server as for an unreachable one
+  (AD-AREQ3) (HCC-AREQ4).
+- Every reconnect and every repeated upload backs off by HCC-AREQ4's policy;
+  none retries at once after a refusal, a decode failure, a timeout or a
+  `5xx`.
+
+Each upstream server is judged on its own (AD-AREQ5): one incompatible
+server does not affect the others.
+
+What is decided is the rule: serve a server of another build, and never spin
+on one. The window, the `incompatible` state and the back-off bounds are
+HCC-AREQ1 and HCC-AREQ4's, decided by the operator on 2026-11-18 (the
+window's length in the operator's own words, the rest adopting the
+recommendation).
+
+- _Rationale:_ the operator's decision; a client in the wild meets servers it
+  was not built with.
+- _Observed:_ against a fake server that refuses with `426`, one that answers
+  `5xx`, and one that closes every stream at once, the daemon's link reads
+  `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
+  working, and the daemon's CPU stays under HCC-AREQ4's bound.
+
 ## Architecture
 
 ### Components
@@ -417,9 +459,46 @@ JSON contents extend the structure already used for `webui.pid`
   "rest": { "host": "127.0.0.1", "port": 3001 },
   "control_sock": "/run/user/1000/agentharbor/daemon.sock",
   "task_manager_sock": "/run/user/1000/ah/task-manager.sock",
-  "acp_sock": "/run/user/1000/agentharbor/acp.sock"
+  "acp_sock": "/run/user/1000/agentharbor/acp.sock",
+  "executable": { "device": 2049, "inode": 1234567 },
+  "runtime_root": "/nix/store/…-agent-harbor",
+  "activation_store": "/home/user/.local/state/agent-harbor/activation",
+  "path_env": "/home/user/.nix-profile/bin:/usr/bin"
 }
 ```
+
+`executable` is the device and inode of the file the daemon runs
+(`/proc/self/exe` on Linux, `current_exe()` on other Unix systems; absent on
+Windows). `runtime_root`, `activation_store` and `path_env` are its
+`AH_RUNTIME_ROOT`, `AH_ACTIVATION_STORE` and `PATH` at startup, each absent
+when it has none (`path_env` also when it is not UTF-8). Clients read these
+from `/proc/<pid>/{exe,environ}`: to tell whether the daemon runs its own
+package (§ _One package, whichever side of the wrapper_ in
+[Live-Upgrades.md](Live-Upgrades.md)), whether it already runs the installed
+version (§ activation keep rule in [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+and which `PATH` a hand-over successor inherits (OD-18 in Live-Upgrades.md).
+The kernel refuses those entries for a non-dumpable daemon (APR-AREQ6), even
+to the same user, and the PID file's values stand in for a refused entry, and
+only for one: a readable `/proc` entry always decides. A file written before
+the fields existed has none of them, and a reader tells it apart from a daemon
+without a runtime root by whether `executable` is present.
+
+Trusting these values trusts the PID file. It lives in the user's own runtime
+directory, so only that user can write it, and whoever can forge it can
+already run that user's binaries as that user; the client still keeps a daemon
+only while one holds the instance lock. A refusal is the kernel's answer for
+another user's process too, so the fallback applies only to a process whose
+real uid (`/proc/<pid>/status`, readable for any process) is the client's: a
+stale PID file whose pid another user's process reused does not speak for it.
+
+On macOS (and other Unix systems) the fields are written but not read: there is
+no `/proc` to be refused and no non-dumpable state (`PR_SET_DUMPABLE` is Linux
+only), and the comparisons that read `/proc` are Linux-only by design — the
+same-package rule does not apply there, the keep rule decides by the identity
+executable alone, and the hand-over successor's `PATH` comes from the Home
+Manager activation (Live-Upgrades.md OD-18). Reading the published values there
+would extend those rules on the PID file's word alone, which no refusal calls
+for.
 
 Atomic write, stale-detection, and cleanup-on-shutdown follow
 `webui.rs:211–238` and `acp.rs:1190–1197` (`SocketCleanup` Drop impl).
@@ -712,8 +791,10 @@ window when the last of them ends:
   from accept until it closes. This covers a foreground agent reporting via
   `task_manager_sock` and the recording writes it makes.
 - A REST request, from its arrival until its response body has been sent or
-  dropped. A long-lived SSE subscription (the tray's, the WebUI's) therefore
-  counts for as long as it is open. A request upgraded to a WebSocket (an ACP
+  dropped. A long-lived SSE subscription (the WebUI's) therefore counts for as
+  long as it is open. The tray's own feed and polls do not count: the Background
+  Process marks its requests as tray traffic and the daemon excludes them
+  (operator, 2026-11-18). The 24 h default stays until a separate decision. A request upgraded to a WebSocket (an ACP
   connection, a session terminal, a fleet terminal relay, a noVNC view) counts
   until the WebSocket closes, not only until its `101` response.
 - A session the daemon's own REST executor launched whose agent process is
@@ -1718,13 +1799,13 @@ are per-user registrations and configuration.
 
 ### The mode matrix
 
-| Mode                       | What it means                                                                                                                           | Default                                                        | Off behavior                                                                      |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                      | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
-| **Start at startup**       | `daemon.autostart` is on, so the startup service brings the daemon (and the Tier-1 launcher / tray it hosts) up without the user asking | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                           |
-| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                      | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
-| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                               | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
-| **Always-on voice**        | Leader-keyword listening                                                                                                                | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
+| Mode                       | What it means                                                                                                                                                               | Default                                                        | Off behavior                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                                                          | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled                  |
+| **Start at startup**       | `daemon.autostart` is on, so the startup services bring the daemon and the Tier-1 launcher / tray up without the user asking. One toggle covers both (operator, 2026-11-18) | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                                            |
+| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                                                          | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity                   |
+| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                                                                   | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | No global shortcuts are registered; launcher reachable from the tray and `ah server show-launcher` |
+| **Always-on voice**        | Leader-keyword listening                                                                                                                                                    | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                                       |
 
 The first four rows are genuinely independent, and the interesting combinations
 are real:
@@ -1852,6 +1933,8 @@ rather than the 3 an on-demand start reports ([CLI/server.md](CLI/server.md)
 § `ah server start`). Every deliberate end of the service is thus a success:
 the unit's `Restart=on-failure` and the LaunchAgent's
 `KeepAlive = { SuccessfulExit = false; }` restart it only after a failure,
+and Tier 1 gets the same treatment on every platform, with the same throttle
+(operator, 2026-11-18),
 and the running daemon keeps serving. A configuration that cannot be loaded
 counts as the setting off, so it exits 0 too. A start that fails for any
 other reason is retried within bounds: at most five starts in five minutes on
@@ -1885,6 +1968,34 @@ Four properties are non-negotiable:
 - **Off is a supported configuration, not a degraded one.** With both toggles
   off, every local feature still works through on-demand spawn. Nothing in the
   product may treat "off" as an error state to nag about.
+
+**Tests never change the real login registration or the real user
+configuration.** The registration is resolved from the real OS user's home,
+not `$HOME`, because the desktop session and launchd never see a process's
+`$HOME`; a test that redirected only `HOME` and `AH_HOME` therefore used to
+register an enabled unit whose `ExecStart` named the test executable in the
+developer's own `~/.config/systemd/user`. So the engine for the real host
+(`AutostartEngine::for_current_host`, `ah_core::resident::RealHostGuard`)
+refuses `enable` and `disable`, before writing a file or running a supervisor
+command, in a **test process** (`NEXTEST` or `AH_TEST_HARNESS` in the
+environment, or an executable cargo built into a `deps` directory:
+`ah_domain_types::test_harness::under_test_process`) unless `_AH_TEST_HOME`
+redirects the home; reading `status` stays allowed. Likewise
+`ah server autostart` and `remote-tasks`, and the onboarding wizard's
+`daemon.autostart` answer, refuse, in a test process, to write their setting
+into the real user's configuration directory. Both refusals
+are errors naming the remedy: point `AH_HOME` (or `HOME` and
+`XDG_CONFIG_HOME`) and `_AH_TEST_HOME` at a per-test directory, or drive the
+engine through `AutostartPaths::for_test` with an injected command runner.
+The real `ah` is not a test process and is unaffected. Two known limits
+remain. `_AH_TEST_HOME` moves the files only: the per-user supervisor
+commands (`systemctl --user daemon-reload`, `launchctl bootstrap`, …) still
+reach the real service manager, so a test that lets them run puts
+record-only stand-ins for `systemctl`, `loginctl` and `launchctl` first on
+`PATH`. And on Windows the registration is a value under the real
+`HKEY_CURRENT_USER` Run key, written with `reg.exe`, which `_AH_TEST_HOME`
+does not redirect and a `PATH` stand-in cannot shadow; a Windows test must
+drive the engine through an injected command runner.
 
 `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may start
 the daemon at login and still let it idle out once it holds no active fleet
@@ -1951,6 +2062,19 @@ have numbers for. Two regimes deserve different treatment, and the
 spec leaves the choice between them as an explicit
 **measurement-driven decision**.
 
+### Decision: Regime A (operator, 2026-11-18)
+
+The operator chose Regime A, over the earlier "Regime B locked in": one
+Background Process, the tray hides after 30 minutes of calm, and the daemon
+keeps serving. This resolves Open question 4. The `daemon.idle-timeout-secs`
+default stays 24 h for now (a separate decision; the tray's traffic does not
+count as activity, see _Activity and idle shutdown_). The split-tier design in
+Regime B is not built. The residency budget is checked on a release build with
+the launcher hidden, the tray installed, the feeds running and always-on voice
+off, after a settle period: 50 MiB on macOS and Linux, 120 MiB on Windows;
+always-on voice is measured as a separate delta. If the build is over budget it
+is reported and the operator chooses.
+
 ### Regime A — low resident memory (single-tier daemon)
 
 If idle RSS is comparable to other always-on developer tools (rust-
@@ -1964,7 +2088,7 @@ In this regime:
   rather than 24 h. Users who want a hard timeout set it
   explicitly.
 - The tray icon is **visually hidden** — not the daemon process —
-  after a prolonged calm period (proposed: 30 minutes; this matches
+  after a prolonged calm period (decided: 30 minutes; this matches
   the `idleCalm` decay threshold already specified in
   [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Activity states_,
   where `idleCalm` is "user is away — quiet"). The daemon keeps
@@ -1990,7 +2114,8 @@ A minimal long-lived process whose only jobs are:
 - Hold the optional global voice-entry shortcuts described in
   [Voice-Channel.md](Voice-Channel.md) and
   [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md): a
-  hold-to-talk shortcut and, only when explicitly enabled, an always-on
+  hold-to-talk (dictation, not a direct message to the Manager; operator,
+  2026-11-18) shortcut and, only when explicitly enabled, an always-on
   leader-keyword listener.
 - Own the one Agent Harbor tray / menu-bar icon. While the full daemon
   is asleep it is _static_ — the AH constellation in a fixed state,
@@ -2066,9 +2191,10 @@ shortcut:
   [State-Persistence.md](State-Persistence.md) §_TUI State
   Persistence_).
 - Submission flow: tier 1 ensures tier 2 is running (spawning if
-  necessary), forwards the task over the daemon's control RPC,
-  then closes itself. Target time-to-dismiss: ~50 ms even on a
-  cold spawn — the user's prior focus is restored quickly.
+  necessary), forwards the task over the daemon's control RPC, and
+  closes after the launch result, not before it, so a failure can
+  offer Retry (operator, 2026-11-18; replaces the earlier ~50 ms
+  dismiss target). The RPC carries `origin: launcher`.
 - Explicitly **not** the WebUI. The full Electron WebUI remains
   for timeline browsing, diff review, multi-agent arena, and
   settings; the fast UI is a _launcher_, not a replacement.
@@ -2261,6 +2387,11 @@ Required updates (out of scope here, listed for traceability):
   daemon shutdown (a control-socket `Shutdown` RPC) and respawns
   itself. Within a major version, forward compatibility is
   required.
+- **Version skew with upstream servers** (decided by the operator,
+  2026-11-18): the daemon and an upstream server of
+  another build follow AD-AREQ8 and
+  [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility);
+  the local CLI-and-daemon rule above is unchanged.
 
 ## Testing
 
@@ -2325,7 +2456,10 @@ inherits. The new spec inherits and extends those tests:
 2`; kill the upstream connection and assert it degrades to `scope: "local"`,
   `degraded: true`, `activeAgents: 1` without dropping the stream.
 - **Cross-platform**: Linux is the reference; macOS uses the same
-  paths; Windows is documented as "named-pipe equivalent + manual
+  paths; Windows is in scope (operator, 2026-11-18): the control channel
+  is a named pipe (`\\.\pipe\agent-harbor-<user>-control`, ACL'd to the
+  user), Tier 1 submits launches over it, and the tray has parity. Before
+  that lands Windows is documented as "named-pipe equivalent + manual
   daemon start" until the `setsid()` equivalent lands (matching
   today's ACP coverage, [`acp.rs:1071–1079`](../crates/ah-cli/src/acp.rs)).
 
@@ -2350,7 +2484,8 @@ inherits. The new spec inherits and extends those tests:
    the new daemon binds replacement sockets and the old daemon
    forwards one final batch? Almost certainly out of scope until
    demand is clear.
-4. **Regime A vs Regime B (memory-driven).** _Resolution depends on
+4. **Regime A vs Regime B (memory-driven).** _Resolved 2026-11-18: operator
+   chose Regime A (see "Decision: Regime A"). Original text:_ _Resolution depends on
    measurement, not design taste._ See _Memory footprint and idle
    strategy_ above. Until numbers exist for the three load points
    on Linux/macOS/Windows, the spec keeps the 24 h idle-shutdown

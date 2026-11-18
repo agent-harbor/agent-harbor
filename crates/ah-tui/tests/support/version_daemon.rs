@@ -120,14 +120,7 @@ pub fn write_pid_file(path: &Path, control_sock: &Path) {
             version: "0.0.0-test".to_string(),
             started_at: "2026-11-17T00:00:00Z".to_string(),
             control_sock: control_sock.to_path_buf(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            commit: None,
-            log_file: None,
-            database: None,
-            build: None,
+            ..Default::default()
         },
     )
     .expect("write the PID file");

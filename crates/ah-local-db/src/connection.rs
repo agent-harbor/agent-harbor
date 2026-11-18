@@ -1295,6 +1295,24 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
             "this tenant transaction context cannot sign a member".to_string(),
         ))
     }
+
+    /// Whether `user_id` holds an active membership of the active
+    /// organization `org_id`, checked inside the transaction both were
+    /// signed in ([`Database::begin_tenant_member_tx`]). Access tokens outlive
+    /// membership changes, so the check runs on every member transaction, as
+    /// the hosted vault's `begin_vault_tx` does.
+    ///
+    /// The default answers yes: a provider without memberships (the
+    /// single-owner PostgreSQL mode) has nothing to revoke. The hosted
+    /// multi-tenant provider overrides it.
+    async fn active_member(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _org_id: &str,
+        _user_id: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        Ok(true)
+    }
 }
 
 /// The org-context provider of the single-owner PostgreSQL mode
@@ -2146,7 +2164,25 @@ impl Database {
     /// is absent. SQLite remains the explicit local/single-user compatibility
     /// path and simply receives a normal transaction.
     pub async fn begin_tenant_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
-        let mut tx = self.pool.begin().await?;
+        self.begin_tenant_tx_on(&self.pool, org_id).await
+    }
+
+    /// [`Self::begin_tenant_tx`] on [`Self::read_pool`]: one logical tenant
+    /// read that must answer while the database is busy writing, such as the
+    /// session lookups of the remote proxy's usage post
+    /// (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`). On a
+    /// SQLite file nothing written in it succeeds (`query_only`); elsewhere
+    /// it is [`Self::begin_tenant_tx`].
+    pub async fn begin_tenant_read_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
+        self.begin_tenant_tx_on(self.read_pool(), org_id).await
+    }
+
+    async fn begin_tenant_tx_on<'p>(
+        &self,
+        pool: &'p AnyPool,
+        org_id: &str,
+    ) -> crate::Result<Transaction<'p, Any>> {
+        let mut tx = pool.begin().await?;
         match (&self.backend, &self.tenant_transaction_context) {
             (DatabaseBackend::Postgres, Some(context)) => {
                 context.establish(&mut tx, org_id).await?;
@@ -2192,6 +2228,11 @@ impl Database {
             (_, Some(context)) => {
                 context.establish(&mut tx, org_id).await?;
                 context.establish_member(&mut tx, user_id).await?;
+                // A revoked or suspended membership ends access even while the
+                // caller's token is still valid; dropping `tx` rolls it back.
+                if !context.active_member(&mut tx, org_id, user_id).await? {
+                    return Err(crate::Error::MembershipInactive);
+                }
             }
             (DatabaseBackend::Postgres, None) => {
                 return Err(crate::Error::generic(

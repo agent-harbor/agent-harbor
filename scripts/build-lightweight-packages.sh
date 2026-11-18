@@ -174,7 +174,7 @@ collect_binaries() {
   cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
   # oq, the Org query/schema CLI the TypeScript plan readers run, at the
-  # revision Cargo.lock pins for oq-core (static musl). It ships beside `ah`,
+  # revision Cargo.lock pins for org-query (static musl). It ships beside `ah`,
   # which names it in AH_OQ_BIN for the processes it starts.
   local oq_portable
   oq_portable=$(nix build .#oq-portable --print-out-paths --out-link "${staging_dir}/.gcroots/oq-portable")

@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
+/// The `ah foreign-helper` operation that reads `cursorAuth/*` from a Cursor
+/// state database ([`CursorAgent::extract_all_cursor_auth_data`]).
+pub const CURSOR_AUTH_READ_OPERATION: &str = "cursor-auth-read";
+
+/// The `ah foreign-helper` operation that writes `cursorAuth/*` into a copied
+/// Cursor state database.
+pub const CURSOR_AUTH_WRITE_OPERATION: &str = "cursor-auth-write";
+
 /// Cursor CLI agent executor
 pub struct CursorAgent {
     binary_path: String,
@@ -1288,8 +1296,24 @@ impl CursorAgent {
         }
     }
 
-    /// Extract all cursorAuth data from a Cursor database
+    /// Extract all cursorAuth data from a Cursor database.
+    ///
+    /// Cursor's state database is a foreign file, so in a process that must
+    /// not parse one (the daemon, SDS3) the read runs in a helper process
+    /// ([`CURSOR_AUTH_READ_OPERATION`], `ah_foreign_helper`).
     pub fn extract_all_cursor_auth_data(
+        db_path: &Path,
+    ) -> AgentResult<std::collections::HashMap<String, String>> {
+        ah_foreign_helper::run_or_inline(
+            CURSOR_AUTH_READ_OPERATION,
+            db_path.to_path_buf(),
+            |db_path| Self::extract_all_cursor_auth_data_in_process(&db_path),
+        )
+    }
+
+    /// [`Self::extract_all_cursor_auth_data`] in this process: what the helper
+    /// runs.
+    pub fn extract_all_cursor_auth_data_in_process(
         db_path: &Path,
     ) -> AgentResult<std::collections::HashMap<String, String>> {
         // Cursor's state database is a foreign file: open it read-only with
@@ -1338,8 +1362,26 @@ impl CursorAgent {
         Ok(cursor_auth_data)
     }
 
-    /// Populate a database with cursorAuth credentials
+    /// Populate a database with cursorAuth credentials.
+    ///
+    /// The target is a foreign file, so in a process that must not parse one
+    /// the write runs in a helper process ([`CURSOR_AUTH_WRITE_OPERATION`]).
     fn populate_database_with_credentials(
+        db_path: &Path,
+        credentials: &std::collections::HashMap<String, String>,
+    ) -> AgentResult<()> {
+        ah_foreign_helper::run_or_inline(
+            CURSOR_AUTH_WRITE_OPERATION,
+            (db_path.to_path_buf(), credentials.clone()),
+            |(db_path, credentials)| {
+                Self::populate_database_with_credentials_in_process(&db_path, &credentials)
+            },
+        )
+    }
+
+    /// [`Self::populate_database_with_credentials`] in this process: what the
+    /// helper runs.
+    pub fn populate_database_with_credentials_in_process(
         db_path: &Path,
         credentials: &std::collections::HashMap<String, String>,
     ) -> AgentResult<()> {

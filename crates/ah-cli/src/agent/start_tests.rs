@@ -629,12 +629,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
             host: "127.0.0.1".to_string(),
             port: 33749,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -655,17 +650,11 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         version: "test".to_string(),
         started_at: "2026-06-22T00:00:00Z".to_string(),
         control_sock: PathBuf::from("/tmp/ah.sock"),
-        rest: None,
         fleet: Some(crate::daemon::RestEndpoint {
             host: "::1".to_string(),
             port: 4433,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -799,13 +788,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .expect("write pid file");
@@ -9342,14 +9325,8 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         version: "test".into(),
         started_at: "now".into(),
         control_sock: dir.path().join("control.sock"),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
         task_manager_sock: Some(custom.clone()),
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());

@@ -16,15 +16,16 @@
 use std::path::{Path, PathBuf};
 
 use ah_local_db::chat_history::{
-    BundleError, BundleExportFilter, BundleHeader, BundleTrust, EncryptedChatHistoryStore,
-    ImportAction, ImportReport, MAX_BUNDLE_BYTES, ParsedBundle, parse_chat_timestamp,
+    BundleError, BundleExportFilter, BundleHeader, BundleTrust, ImportAction, ImportReport,
+    MAX_BUNDLE_BYTES, ParsedBundle, export_bundle_from, import_bundle_into, parse_chat_timestamp,
 };
+use ah_local_db::history::ChatSessionStore;
 use ah_vault::Vault;
 use chrono::{DateTime, Utc};
 use clap::Args;
 use serde_json::{Value, json};
 
-use crate::chat_history_cmd::{history_key_source, resolve_services};
+use crate::chat_history_cmd::resolve_services;
 use crate::credentials::vault_unlock;
 
 /// Arguments for `ah chat-history export`.
@@ -165,17 +166,18 @@ fn vault_trust(vault: &Vault) -> Result<BundleTrust, Failure> {
     })
 }
 
-async fn open_store() -> Result<EncryptedChatHistoryStore, Failure> {
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .map_err(|e| {
-            Failure::new(
-                "store-error",
-                format!("open the encrypted chat history store: {e}"),
-            )
-        })?;
+/// The chat-session store export and import go through (the seam both the
+/// SDS8 `daemon.sqlite` and the SDS3 `history.sqlite` implement; until the
+/// cutover, `daemon.sqlite`'s store, opened as before).
+async fn open_store() -> Result<Box<dyn ChatSessionStore>, Failure> {
+    let store = crate::chat_history_cmd::open_session_store_raw().await.map_err(|e| {
+        Failure::new(
+            "store-error",
+            format!("open the encrypted chat history store: {e}"),
+        )
+    })?;
     // The open may have merged duplicate sessions (HBR6); say so on stderr.
-    crate::chat_history_cmd::report_open_maintenance(&store);
+    crate::chat_history_cmd::report_open_maintenance(store.as_ref());
     Ok(store)
 }
 
@@ -300,11 +302,10 @@ async fn export(
     // `AH_VAULT_PASSPHRASE`, the OS keystore, or a prompt).
     vault_unlock::unlock_vault(&mut vault, None)
         .map_err(|e| Failure::new("vault-locked", format!("unlock the vault: {e:#}")))?;
-    let exported = store
-        .export_bundle(&filter, header.clone(), |digest| {
-            vault.sign_chat_history_bundle(digest).map_err(|e| e.to_string())
-        })
-        .await?;
+    let exported = export_bundle_from(store.as_ref(), &filter, header.clone(), |digest| {
+        vault.sign_chat_history_bundle(digest).map_err(|e| e.to_string())
+    })
+    .await?;
     // The builder already refused a bundle over `MAX_BUNDLE_BYTES`, so every
     // file export writes can be imported.
     write_private_atomically(&args.output, &exported.bytes)
@@ -406,7 +407,7 @@ async fn import(
 
     // Every check passed; only now is the store opened for writing.
     let store = open_store().await?;
-    let report = store.import_bundle(&verified, args.dry_run).await?;
+    let report = import_bundle_into(store.as_ref(), &verified, args.dry_run).await?;
     print_import_report(&args, verified.header(), &report);
     Ok(())
 }

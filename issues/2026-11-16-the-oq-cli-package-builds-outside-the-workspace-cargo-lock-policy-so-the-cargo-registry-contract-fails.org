@@ -23,6 +23,19 @@
   contract's reviewed inventory expects 17 (and 24 workspace Rust packages in
   all, now 25). Its parent, 1529d9e108c~1, has 17 and passes this check.
 
+  Update (2026-11-18, at b55d1279c2e): the contract no longer reports oq,
+  and oq is still outside the policy. FM1-f (=93a7818fac5=, "bundle oq
+  beside ah in every package") replaced the direct
+  =workspaceRustPlatform.buildRustPackage {= call with a =mkOq= helper that
+  calls =rustPlatform.buildRustPackage (= on the platform it is given, once
+  for =oq= (=workspaceRustPlatform=) and once for =oq-musl=
+  (=workspaceStaticRustPlatform=). Neither call matches the contract's
+  builder patterns, so the native count is back to 17 and the inventory
+  does not see either oq build, both of which still vendor through
+  =cargoHash=. The contract now fails earlier, on "static builder count
+  changed", for an unrelated reason
+  (=issues/2026-11-18-ah-mcp-connector-musl-is-a-static-rust-builder-the-cargo-registry-contract-has-not-reviewed.org=).
+
 * Expected
 
   =tests/cargo_registry_contract.py= is the executable contract for the
@@ -50,3 +63,9 @@
 
   Review of the bg-packaging release dry-run fix (2026-11-16); unrelated to
   that change.
+
+* Related
+
+  - =issues/2026-11-18-ah-mcp-connector-musl-is-a-static-rust-builder-the-cargo-registry-contract-has-not-reviewed.org=
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM1
+    Outstanding Tasks)

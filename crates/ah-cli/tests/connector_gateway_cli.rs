@@ -222,13 +222,8 @@ fn advertise_as_local_daemon(env: &Env, server: &str) {
             host: url.host_str().unwrap().to_string(),
             port: url.port().unwrap(),
         }),
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        commit: None,
-        log_file: None,
         database: Some(env.home.join("daemon.sqlite")),
-        build: None,
+        ..Default::default()
     };
     ah_server::pidfile::write_pid_file_atomic(&pid_file(env), &pid).unwrap();
 }

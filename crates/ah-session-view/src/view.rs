@@ -70,6 +70,30 @@ pub struct BaselineRecord {
     pub image: Option<Value>,
 }
 
+/// A workspace whose layouts and commits were checked and whose recipe ran
+/// ([`SessionViewStore::build_baseline`]), not yet captured or recorded.
+#[derive(Debug)]
+pub struct BuiltBaseline {
+    id: String,
+    cache_key: String,
+    tenant: String,
+    root: PathBuf,
+    repositories: Vec<ViewRepository>,
+    layouts: BTreeMap<String, RepositoryLayout>,
+}
+
+impl BuiltBaseline {
+    /// The baseline id it will be recorded under.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The built workspace root (canonical).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 /// Where an instance is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -286,6 +310,22 @@ impl SessionViewStore {
         descriptor: &WorkspaceStartingPointDescriptor,
         root: &Path,
     ) -> Result<BaselineRecord, SessionViewError> {
+        let built = self.build_baseline(id, descriptor, root)?;
+        self.publish_built_baseline(built)
+    }
+
+    /// The first half of [`Self::publish_baseline`]: check every closure
+    /// repository's layout and commit and run the descriptor's build recipe
+    /// in `root`. Nothing is captured or recorded; the result is the only way
+    /// to [`Self::publish_built_baseline`], so a baseline is never captured
+    /// from a workspace whose recipe did not finish. The preparation of a
+    /// named starting point (NSP3) runs its cache backend between the halves.
+    pub fn build_baseline(
+        &self,
+        id: &str,
+        descriptor: &WorkspaceStartingPointDescriptor,
+        root: &Path,
+    ) -> Result<BuiltBaseline, SessionViewError> {
         check_id(id)?;
         let root = canonical(root)?;
         let tenant_cache = match &self.tenant_cache {
@@ -313,25 +353,74 @@ impl SessionViewStore {
         repositories.sort_by(|a, b| a.id.cmp(&b.id));
         verify_heads(&root, repositories.iter())?;
         run_recipe(&root, descriptor)?;
-        let (provider, image) = match &self.provider {
-            Some(provider) => (
-                Some(provider.name().to_string()),
-                Some(provider.capture_baseline(id, &root)?),
-            ),
-            None => (None, None),
-        };
-        let record = BaselineRecord {
+        Ok(BuiltBaseline {
             id: id.to_string(),
             cache_key: descriptor.cache_key(),
             tenant: descriptor.tenant.clone(),
             root,
             repositories,
             layouts,
+        })
+    }
+
+    /// The second half of [`Self::publish_baseline`]: capture the built
+    /// workspace with the provider and record it as a baseline. The record is
+    /// written last, atomically, so a crash before it leaves no baseline.
+    pub fn publish_built_baseline(
+        &self,
+        built: BuiltBaseline,
+    ) -> Result<BaselineRecord, SessionViewError> {
+        let BuiltBaseline {
+            id,
+            cache_key,
+            tenant,
+            root,
+            repositories,
+            layouts,
+        } = built;
+        let (provider, image) = match &self.provider {
+            Some(provider) => (
+                Some(provider.name().to_string()),
+                Some(provider.capture_baseline(&id, &root)?),
+            ),
+            None => (None, None),
+        };
+        let record = BaselineRecord {
+            id: id.clone(),
+            cache_key,
+            tenant,
+            root,
+            repositories,
+            layouts,
             provider,
             image,
         };
-        write_atomically(&self.baseline_path(id), &record)?;
+        write_atomically(&self.baseline_path(&id), &record)?;
         Ok(record)
+    }
+
+    /// Whether a baseline record `id` exists.
+    pub fn has_baseline(&self, id: &str) -> Result<bool, SessionViewError> {
+        check_id(id)?;
+        Ok(self.baseline_path(id).is_file())
+    }
+
+    /// Every baseline record.
+    pub fn baselines(&self) -> Result<Vec<BaselineRecord>, SessionViewError> {
+        let mut records = Vec::new();
+        let dir = self.state_dir.join("baselines");
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|error| SessionViewError::io("list baselines", error))?;
+        for entry in entries {
+            let path = entry.map_err(|error| SessionViewError::io("list baselines", error))?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                if let Some(record) = read_json(&path)? {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|a: &BaselineRecord, b| a.id.cmp(&b.id));
+        Ok(records)
     }
 
     /// The baseline `id`.
