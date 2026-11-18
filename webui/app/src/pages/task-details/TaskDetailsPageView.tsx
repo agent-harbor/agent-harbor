@@ -621,6 +621,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   setTaskListVisible(visible => !visible);
                 }}
                 maximized={expandedSidebar() === 'left'}
+                otherMaximized={expandedSidebar() === 'right'}
                 onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'left' : null)}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
@@ -826,6 +827,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 // home page's changes sidebar: the diff and the pinned list
                 // reflow to the page's width.
                 maximized={expandedSidebar() === 'right'}
+                otherMaximized={expandedSidebar() === 'left'}
                 onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'right' : null)}
               />
             </>

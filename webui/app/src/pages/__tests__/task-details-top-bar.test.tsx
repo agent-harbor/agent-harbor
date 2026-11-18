@@ -243,7 +243,8 @@ describe("the task page's sidebars at the full width", () => {
     expect(shell.getAttribute('data-expanded')).toBe('left');
     // Widened, the sidebar shows the dashboard's cards.
     expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
-    fireEvent.dblClick(toggle);
+    // Maximized, a (keyboard) click restores the normal width.
+    fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
     fireEvent.dblClick(toggle);
@@ -260,8 +261,22 @@ describe("the task page's sidebars at the full width", () => {
     expect(screen.queryByTestId('task-details-files-fullscreen')).toBeNull();
     fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
     expect(shell.getAttribute('data-expanded')).toBe('right');
+    // Maximized, Shift+Enter (the double click) hides it completely.
     fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+  });
+
+  it('toggling the left sidebar while the Files view is maximized restores both', async () => {
+    renderPage();
+    const right = await screen.findByTestId('task-details-right-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    fireEvent.keyDown(right, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
   });
 });
 

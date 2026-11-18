@@ -15,8 +15,8 @@
  * and four at 1280. `InPage` and `FullScreen` put it in the pages' resizable
  * shell under a top bar with the sidebar toggle: drag its edge, double-click the
  * edge, or double-click the toggle (or Shift+Enter on it) to maximize it in
- * place; Escape, or the toggle's double click, restores it, and the toggle's
- * click hides it.
+ * place. Maximized, Escape or the toggle's click restores its normal width,
+ * and the toggle's double click hides it completely.
  */
 
 import { createSignal } from 'solid-js';

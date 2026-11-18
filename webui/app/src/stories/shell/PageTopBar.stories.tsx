@@ -146,6 +146,7 @@ function createSidebars(initial: { left: boolean; right: boolean }) {
     active: side === 'left' ? left() : right(),
     onClick: () => (side === 'left' ? setLeft(v => !v) : setRight(v => !v)),
     maximized: maximized() === side,
+    otherMaximized: maximized() !== null && maximized() !== side,
     onMaximizedChange: (next: boolean) => setMaximized(next ? side : null),
   });
   const describe = () =>

@@ -190,7 +190,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
     fireEvent.dblClick(toggle);
-    fireEvent.dblClick(toggle);
+    // Maximized, a (keyboard) click restores the normal width.
+    fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
     expect(navigate).not.toHaveBeenCalled();
@@ -204,20 +205,22 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it("maximizes the changes sidebar from its toggle's double click, and a click hides it", async () => {
+  it("maximizes the changes sidebar from its toggle's double click; then a click restores it, a double click hides it", async () => {
     setup();
     const shell = await screen.findByTestId('home-page');
     const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
     expect(screen.queryByTestId('home-changes-fullscreen')).toBeNull();
     fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('right');
-    // A (keyboard) click, maximized, hides it and leaves the maximized state.
-    fireEvent.click(toggle);
-    expect(shell.getAttribute('data-expanded')).toBeNull();
-    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    // A (keyboard) click, maximized, restores the normal width.
     fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    // A double click, maximized, hides it completely.
+    fireEvent.dblClick(toggle);
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
   });
 
   it('has resize handles between the columns', async () => {

@@ -164,6 +164,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
               maximized={vm.fullWidth() === 'left'}
+              otherMaximized={vm.fullWidth() === 'right'}
               onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
@@ -234,6 +235,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
             maximized={vm.fullWidth() === 'right'}
+            otherMaximized={vm.fullWidth() === 'left'}
             onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }
