@@ -50,9 +50,11 @@ impl ServerAccessContext {
     pub fn from_resolution(
         paths: &config_core::paths::Paths,
         resolved_json: &serde_json::Value,
+        provenance: &config_core::provenance::Provenance,
     ) -> Self {
         let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
             resolved_json,
+            provenance,
             crate::config::base_config_dir(paths),
         )
         .ok()
@@ -74,7 +76,7 @@ impl ServerAccessContext {
 
     /// The context of a full configuration result.
     pub fn from_config_result(config: &ConfigResult) -> Self {
-        Self::from_resolution(&config.paths, &config.resolved_json)
+        Self::from_resolution(&config.paths, &config.resolved_json, &config.provenance)
     }
 
     /// The context `config` was resolved with, or the discovered default for a
@@ -92,7 +94,11 @@ impl ServerAccessContext {
             Err(error) => {
                 tracing::debug!("server lookup uses the default locations: {error:#}");
                 let paths = config_core::paths::discover_paths(None);
-                Self::from_resolution(&paths, &serde_json::Value::Null)
+                Self::from_resolution(
+                    &paths,
+                    &serde_json::Value::Null,
+                    &config_core::provenance::Provenance::default(),
+                )
             }
         }
     }

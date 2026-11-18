@@ -414,6 +414,49 @@ export function parsePersonSignInOption(
 }
 
 /**
+ * The longest any `sessionEvalScript` run may last (`options.timeoutMs`):
+ * five minutes. Every agent script is held to it.
+ */
+export const MAX_SCRIPT_TIMEOUT_MS = 300_000;
+
+/**
+ * The longest a sign-in run (`options.personSignIn`) may last: an hour, so a
+ * person who works asynchronously can arrive well after the request is
+ * raised (specs/Browser-Automation/Browser-Command.md § The real-site suite,
+ * Consoles). Only a run that carries `personSignIn` gets it, and that option
+ * reaches only the Electron host `ah browser real-sites sign-in` starts for
+ * itself, with its own fixed script ({@link parsePersonSignInOption}); a
+ * durable instance's host refuses the option, so no agent script can ask for
+ * this limit.
+ */
+export const MAX_PERSON_SIGN_IN_TIMEOUT_MS = 3_600_000;
+
+/**
+ * Environment variable that LOWERS {@link MAX_SCRIPT_TIMEOUT_MS} (a positive
+ * integer of milliseconds), so a test can show that a sign-in run outlasts
+ * the general limit without waiting five minutes. A value at or above the
+ * built-in limit, or one that is not a positive integer, is ignored: it can
+ * never raise any limit, and it does not touch the sign-in limit.
+ */
+export const SCRIPT_TIMEOUT_LIMIT_ENV = 'AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS';
+
+/**
+ * The largest `options.timeoutMs` a `sessionEvalScript` call may ask for:
+ * {@link MAX_PERSON_SIGN_IN_TIMEOUT_MS} for a sign-in run (`personSignIn`
+ * parsed from the same call), else {@link MAX_SCRIPT_TIMEOUT_MS}, lowered by
+ * {@link SCRIPT_TIMEOUT_LIMIT_ENV} when that names a smaller limit.
+ */
+export function maxScriptTimeoutMs(
+  personSignIn: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  if (personSignIn) return MAX_PERSON_SIGN_IN_TIMEOUT_MS;
+  const raw = env[SCRIPT_TIMEOUT_LIMIT_ENV];
+  const lowered = raw !== undefined && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : undefined;
+  return lowered !== undefined && lowered < MAX_SCRIPT_TIMEOUT_MS ? lowered : MAX_SCRIPT_TIMEOUT_MS;
+}
+
+/**
  * The policy that decides one request of an Electron session, given the
  * instance deciding it (`decider`, the one whose window sent it or, for a
  * request no window owns, the session's latest agent-driven instance) and

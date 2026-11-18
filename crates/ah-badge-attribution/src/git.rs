@@ -64,6 +64,9 @@ pub enum GitError {
 /// A hardened `git -C <repo>` command (see the module documentation).
 fn command(repo: &Path) -> Command {
     let mut command = Command::new("git");
+    // Run under a server, Git is the server's child: it gets none of the
+    // server's secrets (`ah_proc_contain::server_secrets`), and keeps the rest.
+    ah_proc_contain::server_secrets::scrub_std(&mut command);
     command.stdin(Stdio::null());
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -902,4 +905,39 @@ fn grep_count(repo: &Path, tree: &str, pattern: &str, pathspecs: &[&str]) -> Res
         .lines()
         .filter_map(|line| line.rsplit_once(':')?.1.trim().parse::<u64>().ok())
         .fold(0u64, u64::saturating_add))
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+    use ah_process_output::ReliableOutput as _;
+
+    /// A real Git child of this process, started by [`command`]: an alias that
+    /// runs `env` prints the environment Git was started with. The server's
+    /// secrets planted in this process's environment do not reach it; a name
+    /// that is not one does. Runs in a process of its own (nextest), so the
+    /// planted values reach no other test.
+    #[test]
+    fn a_git_child_inherits_no_server_secret() {
+        let repo = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo.path())
+            .reliable_output()
+            .unwrap();
+        assert!(init.status.success());
+        std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+        std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+        std::env::set_var("AH_SESSION_ID", "kept-session");
+        let output = command(repo.path())
+            .args(["-c", "alias.environment=!env", "environment"])
+            .reliable_output()
+            .unwrap();
+        let seen = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
+    }
 }

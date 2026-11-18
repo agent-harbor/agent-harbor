@@ -18,10 +18,10 @@ anyhow = "1.0"
 
 # Async runtime
 async-trait = "0.1"
-futures = "0.3"
 
 # Path canonicalization without \\?\ prefix on Windows
 dunce = "1.0"
+futures = "0.3"
 
 # Filesystem and pattern matching
 globset = "0.4"

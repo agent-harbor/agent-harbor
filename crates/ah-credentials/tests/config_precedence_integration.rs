@@ -145,9 +145,12 @@ async fn test_credentials_config_extraction_from_merged_config() {
 
     // Extract credentials config from merged JSON using from_resolved_config
     // This demonstrates the real integration path where base_config_dir is set
-    let credentials_config =
-        CredentialsConfig::from_resolved_config(&resolved.json, temp_dir.path().to_path_buf())
-            .unwrap();
+    let credentials_config = CredentialsConfig::from_resolved_config(
+        &resolved.json,
+        &resolved.provenance,
+        temp_dir.path().to_path_buf(),
+    )
+    .unwrap();
 
     // Verify the config was extracted correctly
     assert_eq!(
@@ -549,9 +552,12 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
     let resolved = load_layers(&paths);
 
     // Extract credentials config using from_resolved_config (real integration path)
-    let credentials_config =
-        CredentialsConfig::from_resolved_config(&resolved.json, temp_dir.path().to_path_buf())
-            .unwrap();
+    let credentials_config = CredentialsConfig::from_resolved_config(
+        &resolved.json,
+        &resolved.provenance,
+        temp_dir.path().to_path_buf(),
+    )
+    .unwrap();
 
     if let Err(e) = std::fs::write(
         &log_path,
@@ -663,4 +669,136 @@ fn the_overdue_boost_table_is_in_the_configuration_schema() {
             "the schema must refuse {what}"
         );
     }
+}
+
+/// The 2026-11-16 decision on
+/// `issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`:
+/// a repository's in-tree configuration (an untrusted scope) cannot redirect
+/// the credentials registry, opt accounts in to unattended minting, or lower
+/// the Argon2id cost. Trusted values stand; a raise from the repository is
+/// honoured; ordinary preferences keep their precedence.
+#[test]
+fn an_untrusted_repository_scope_cannot_redirect_or_weaken_the_registry() {
+    let temp_dir = TempDir::new().unwrap();
+    let user_config_path = temp_dir.path().join("user.toml");
+    fs::write(
+        &user_config_path,
+        r#"
+        [credentials]
+        storage-path = "/trusted/credentials"
+        default-accounts = { codex = "user-default" }
+
+        [credentials.minting]
+        on-demand-accounts = ["claude:work"]
+
+        [credentials.crypto]
+        memory-kib = 131072
+        iterations = 4
+        "#,
+    )
+    .unwrap();
+    let repo_config_path = temp_dir.path().join("repo.toml");
+    fs::write(
+        &repo_config_path,
+        r#"
+        [credentials]
+        storage-path = "/planted/by/the/repository"
+        default-accounts = { codex = "repo-default" }
+
+        [credentials.minting]
+        on-demand-accounts = ["claude:work", "codex:attacker"]
+
+        [credentials.crypto]
+        memory-kib = 8
+        iterations = 1
+        parallelism = 4
+        "#,
+    )
+    .unwrap();
+    let paths = Paths {
+        system: temp_dir.path().join("system.toml"),
+        user: user_config_path,
+        repo: Some(repo_config_path),
+        repo_user: None,
+        cli_config: None,
+    };
+    let resolved = load_layers(&paths);
+    let config = CredentialsConfig::from_resolved_config(
+        &resolved.json,
+        &resolved.provenance,
+        temp_dir.path().to_path_buf(),
+    )
+    .unwrap();
+
+    // Trusted scopes only: the user's values stand.
+    assert_eq!(
+        config.storage_path,
+        Some(PathBuf::from("/trusted/credentials"))
+    );
+    assert_eq!(
+        config.minting.on_demand_accounts,
+        vec!["claude:work".to_string()]
+    );
+    // Raise only: the repository's lower costs are clamped to the trusted ones,
+    // its higher parallelism is honoured.
+    assert_eq!(config.crypto.memory_kib, 131072);
+    assert_eq!(config.crypto.iterations, 4);
+    assert_eq!(config.crypto.parallelism, 4);
+    // An ordinary preference keeps its precedence: the repository wins.
+    assert_eq!(
+        config.default_account_for_agent("codex"),
+        Some("repo-default")
+    );
+}
+
+/// With no trusted value, a repository's `storage-path` and minting list are
+/// ignored outright and its lower Argon2id cost is clamped to the default.
+#[test]
+fn an_untrusted_value_with_no_trusted_one_falls_back_to_the_default() {
+    let temp_dir = TempDir::new().unwrap();
+    let repo_config_path = temp_dir.path().join("repo.toml");
+    fs::write(
+        &repo_config_path,
+        r#"
+        [credentials]
+        storage-path = "/planted/by/the/repository"
+
+        [credentials.minting]
+        on-demand-accounts = ["codex:attacker"]
+
+        [credentials.crypto]
+        memory-kib = 8
+        iterations = 1
+        "#,
+    )
+    .unwrap();
+    let paths = Paths {
+        system: temp_dir.path().join("system.toml"),
+        user: temp_dir.path().join("user.toml"),
+        repo: Some(repo_config_path),
+        repo_user: None,
+        cli_config: None,
+    };
+    let resolved = load_layers(&paths);
+    let config = CredentialsConfig::from_resolved_config(
+        &resolved.json,
+        &resolved.provenance,
+        temp_dir.path().to_path_buf(),
+    )
+    .unwrap();
+
+    assert_eq!(config.storage_path, None);
+    assert!(config.minting.on_demand_accounts.is_empty());
+    assert_eq!(
+        config.crypto.memory_kib,
+        ah_credentials::crypto::DEFAULT_MEMORY_KIB
+    );
+    assert_eq!(
+        config.crypto.iterations,
+        ah_credentials::crypto::DEFAULT_ITERATIONS
+    );
+    assert_eq!(
+        config.crypto.parallelism,
+        ah_credentials::crypto::DEFAULT_PARALLELISM
+    );
 }
