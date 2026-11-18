@@ -12,7 +12,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ChangesApi } from '../../../components/changes-sidebar/changes-api';
-import { createProbedChangesApi } from '../changes-slot';
+import { createProbedChangesApi, routeIsPresent } from '../changes-slot';
 
 function fakeApi(tag: string): ChangesApi {
   const value = (method: string) => vi.fn(async () => `${tag}:${method}` as never);
@@ -31,7 +31,7 @@ describe('createProbedChangesApi', () => {
   it('uses the server for AREQs and the mock for branch changes when only the ledger answers', async () => {
     const api = createProbedChangesApi({
       http: fakeApi('http'),
-      mock: fakeApi('mock'),
+      mock: () => fakeApi('mock'),
       probe: async path => path === '/api/v1/areqs',
     });
     expect(await api.listAreqs()).toBe('http:listAreqs');
@@ -44,7 +44,7 @@ describe('createProbedChangesApi', () => {
   it('uses the server for everything when both answer, and says nothing is mock', async () => {
     const api = createProbedChangesApi({
       http: fakeApi('http'),
-      mock: fakeApi('mock'),
+      mock: () => fakeApi('mock'),
       probe: async () => true,
     });
     expect(await api.sessionChanges('s')).toBe('http:sessionChanges');
@@ -55,10 +55,35 @@ describe('createProbedChangesApi', () => {
   it('reports both groups as mock when neither route answers', async () => {
     const api = createProbedChangesApi({
       http: fakeApi('http'),
-      mock: fakeApi('mock'),
+      mock: () => fakeApi('mock'),
       probe: async () => false,
     });
     expect(await api.listAreqs()).toBe('mock:listAreqs');
     expect(api.mocked()).toEqual(['AREQs', 'changes (branches, needs you)']);
+  });
+
+  it('keeps the server for a group whose probe failed, so a passing outage never shows mock AREQs', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: () => fakeApi('mock'),
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+    });
+    expect(await api.listAreqs()).toBe('http:listAreqs');
+    expect(api.mocked()).toEqual([]);
+  });
+});
+
+describe('routeIsPresent', () => {
+  const answer = (status: number) => async () => new Response('{}', { status });
+  it('takes only a missing-route answer as absent', async () => {
+    expect(await routeIsPresent('/api/v1/areqs', answer(404))).toBe(false);
+    expect(await routeIsPresent('/api/v1/areqs', answer(405))).toBe(false);
+    expect(await routeIsPresent('/api/v1/areqs', answer(501))).toBe(false);
+    expect(await routeIsPresent('/api/v1/areqs', answer(200))).toBe(true);
+    expect(await routeIsPresent('/api/v1/areqs', answer(500))).toBe(true);
+    expect(await routeIsPresent('/api/v1/areqs', answer(401))).toBe(true);
+    expect(
+      await routeIsPresent('/api/v1/areqs', () => Promise.reject(new TypeError('offline'))),
+    ).toBe(true);
   });
 });

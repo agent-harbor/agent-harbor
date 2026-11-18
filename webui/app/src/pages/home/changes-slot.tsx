@@ -32,23 +32,46 @@ const CHANGES_LABEL = 'changes (branches, needs you)';
 
 export type ProbedChangesApi = ChangesApi & { mocked: () => string[] };
 
-/** A changes client that uses `http` for each group of routes the server answers, `mock` otherwise. */
+/** The answers that mean the server does not have a route (as the home API reads them). */
+const MISSING_ROUTE = new Set([404, 405, 501]);
+
+/**
+ * Whether the server has the route at `path`. Only a missing-route answer
+ * says no: an error, a 401 or a network failure says yes, so the sidebar's
+ * REST client shows that error and retries, instead of the mock's
+ * real-looking AREQs taking its place for the rest of the tab.
+ */
+export async function routeIsPresent(
+  path: string,
+  fetchImpl: (input: string) => Promise<Response>,
+): Promise<boolean> {
+  try {
+    const res = await fetchImpl(path);
+    void res.body?.cancel();
+    return !MISSING_ROUTE.has(res.status);
+  } catch {
+    return true;
+  }
+}
+
+/** A changes client that uses `http` for each group of routes the server has, `mock()` otherwise. */
 export function createProbedChangesApi(opts: {
   http: ChangesApi;
-  mock: ChangesApi;
+  /** Built only if a group needs it. */
+  mock: () => ChangesApi;
   probe: (path: string) => Promise<boolean>;
 }): ProbedChangesApi {
   const [mocked, setMocked] = createSignal<string[]>([]);
+  let mock: ChangesApi | undefined;
   const choose = (path: string, label: string) =>
     opts.probe(path).then(
-      ok => {
-        if (!ok) setMocked(m => [...m, label].sort());
-        return ok ? opts.http : opts.mock;
-      },
-      () => {
+      present => {
+        if (present) return opts.http;
         setMocked(m => [...m, label].sort());
-        return opts.mock;
+        return (mock ??= opts.mock());
       },
+      // A probe that could not run says nothing about the route: stay on the server.
+      () => opts.http,
     );
   const areqs = choose(AREQ_PROBE, AREQS_LABEL);
   const changes = choose(CHANGES_PROBE, CHANGES_LABEL);
@@ -74,12 +97,14 @@ function changesApi(fetchImpl: (input: string) => Promise<Response>): ProbedChan
   const probe = async (path: string) => {
     if (forced === '1' || forced === 'true') return false;
     if (forced === '0' || forced === 'false') return true;
-    if (typeof window === 'undefined') return false;
-    return (await fetchImpl(path === AREQ_PROBE ? `${path}${AREQ_PROBE_QUERY}` : path)).ok;
+    // On the server nothing is probed and nothing is called mock: the sidebar
+    // reads only in the browser, and the banner then starts the same on both.
+    if (typeof window === 'undefined') return true;
+    return routeIsPresent(path === AREQ_PROBE ? `${path}${AREQ_PROBE_QUERY}` : path, fetchImpl);
   };
   const api = createProbedChangesApi({
     http: resolveChangesApi('?mock=0'),
-    mock: resolveChangesApi('?mock=1'),
+    mock: () => resolveChangesApi('?mock=1'),
     probe,
   });
   if (typeof window !== 'undefined') sharedApi = api;
