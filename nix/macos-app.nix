@@ -267,7 +267,10 @@ let
         mkdir -p tools/lib cli
         cp ${../scripts/bundle-macos-dylib-closure.sh} tools/bundle-macos-dylib-closure.sh
         cp ${../scripts/lib/macos-binary-utils.sh} tools/lib/macos-binary-utils.sh
-        for bin in ah ah-command-relay llm-api-proxy ah-fs-snapshots-daemon; do
+        # `ah-mcp-connector` (built by `ah-binary-unwrapped`) is the built-in
+        # SaaS connector server, which the Connector Tool Gateway starts only
+        # from beside `ah` (decision S, specs/Department-SaaS-Connectors.md).
+        for bin in ah ah-command-relay ah-mcp-connector llm-api-proxy ah-fs-snapshots-daemon; do
           install -m 0755 "${cliBinaries}/bin/$bin" "cli/$bin"
         done
         # `ah agent start` looks for the command-trace shim beside the capture

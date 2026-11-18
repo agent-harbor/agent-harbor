@@ -5108,6 +5108,230 @@ Response `200 OK`:
 }
 ```
 
+<a id="areq-ledger-and-manager-conversations"></a>
+
+☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
+[Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
+(`FM-AREQ39`..`FM-AREQ44`) and
+[Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
+(`FM-AREQ45`..`FM-AREQ49`). The `ah agent areq` and `ah agent conversation`
+commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with `--json`.
+Field names are camelCase, timestamps RFC 3339 UTC, errors Problem+JSON.
+
+##### AREQ Ledger
+
+The ledger is computed (level-triggered) from the spec files of every workspace
+repository at its branch roles, the `.ah/areqs/` records in the workspace root
+repository, milestones files and release tags. The server recomputes it on
+start, every `areq-ledger.refresh-interval` (5 min) and after every write
+through this API. Clients poll (suggested 15 s) and compare `revision`.
+
+###### Stage values
+
+`proposed`, `approved`, `planned`, `implemented`, `reviewed`,
+`merged_into_agents`, `landed_on_mainline`, `shipped` (the path, in this order),
+and the terminal `rejected`, `superseded`, `withdrawn`.
+"Undelivered" = every stage from `approved` up to but excluding `shipped`.
+
+###### The AREQ key
+
+Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
+
+- committed AREQ: `<repo>:<ID>`, e.g. `agent-harbor:FM-AREQ39`;
+- proposal (no spec file yet): `proposal:<slug>`, e.g. `proposal:areq-ledger-in-tui`.
+
+###### `AreqEntry`
+
+```text
+{
+  "key": "agent-harbor:FM-AREQ39",
+  "id": "FM-AREQ39",                     // null for a proposal
+  "namespace": "FM",
+  "repo": "agent-harbor",
+  "specPath": "specs/Manager-Agent.md",  // governing spec file (a proposal: its target file)
+  "title": "Every operator requirement can be found and followed to delivery",
+  "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
+  "stage": "approved",
+  "stageSince": "2026-11-18T01:12:00Z",   // null when unknown
+  "stuck": false,
+  "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
+  "global": true,                        // shown in every session's changes sidebar
+  "branches": ["agents"],                // the role branches whose spec files hold the heading
+  "milestones": [
+    { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+      "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
+  ],
+  "sessions": ["ux-ledger"],             // record :SESSIONS: (aliases or ids)
+  "initiative": "Manager UX",            // record :INITIATIVE:, or null
+  "conversationId": "conv_01JD...",      // the conversation it was proposed in, or null
+  "origin": "the operator's words ...",  // record :ORIGIN:, or null
+  "proposedBy": "manager",               // proposals only, else null
+  "proposedAt": "2026-11-18T01:10:00Z",  // proposals only, else null
+  "approval": null,                      // see below
+  "rejection": null                      // { "reason": "...", "at": "..." } when rejected
+}
+```
+
+`approval`, once the operator approved:
+
+```text
+{
+  "at": "2026-11-18T09:00:00Z",
+  "assignedId": "FM-AREQ50",             // the number approval assigned (proposals)
+  "landing": {
+    "state": "pending" | "queued" | "landed" | "pr_open" | "merged" | "failed",
+    "repo": "agent-harbor",
+    "branch": "areq/approve-fm-areq50",  // the branch carrying the spec edit
+    "via": "land_queue" | "pull_request",
+    "url": null,                         // the PR, for pull_request
+    "message": null                      // why, for failed
+  }
+}
+```
+
+The AREQ shows `stage: "approved"` as soon as the approval is recorded; the spec
+edit then lands through the landing queue (repos with `agents`) or a PR to
+`latest` (spec repos). The server never commits it directly to a mainline.
+
+###### `GET /api/v1/areqs`
+
+Query (all optional, combinable):
+
+- `stage=<stage>` repeatable, or comma-separated;
+- `repo=<repo>`; `conversation=<conversationId>`;
+- `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
+- `stuck=true`;
+- `global=true` (only what the sidebar shows from every session);
+- `q=<text>` substring over id, title and text.
+
+`200`:
+
+```text
+{
+  "revision": "b3a1c9...",              // changes whenever any entry changes
+  "computedAt": "2026-11-18T09:00:03Z",
+  "complete": true,                     // false when a repo could not be read
+  "errors": [ { "repo": "infra", "message": "git ls-tree failed: ..." } ],
+  "counts": { "proposed": 3, "approved": 12, "planned": 40, ... , "undelivered": 61, "stuck": 2 },
+  "items": [ AreqEntry, ... ]           // proposed first (newest first), then by repo, id
+}
+```
+
+`counts` are over the whole ledger, not the filtered `items`.
+
+###### `GET /api/v1/areqs/{key}` → `200 AreqEntry`, `404`
+
+###### `PATCH /api/v1/areqs/{key}` (reword)
+
+Body: `{ "title"?: string, "text"?: string }` (at least one).
+`200 AreqEntry`. Allowed while `stage = proposed`. For a proposal it rewrites the
+proposal record; the Manager's next fork reads it. `409` (problem type
+`areq-not-proposed`) for any other stage in v1 (rewording a committed,
+approved heading is a later increment).
+
+###### `POST /api/v1/areqs/{key}/approve`
+
+Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
+in one click. `200 AreqEntry` with `stage: "approved"` and `approval.landing`.
+`409 areq-not-proposed` when it is not proposed. The Manager may not call it
+(`403`): approval is the operator's.
+
+###### `POST /api/v1/areqs/{key}/reject`
+
+Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
+`stage: "rejected"`. `409` when not proposed.
+
+##### Manager Conversations
+
+###### `ConversationSummary`
+
+```text
+{
+  "id": "conv_01JD2X...",
+  "title": "AREQ ledger in the TUI",
+  "origin": "operator" | "event" | "schedule" | "split",
+  "originReason": null,                 // free text from the Manager for event/schedule
+  "splitFrom": null,                    // conversation id when origin = split
+  "state": "active" | "settled" | "hidden",
+  "createdAt": "...",
+  "lastActivityAt": "...",
+  "settledAt": null,
+  "settleNote": null,
+  "hidesAt": null,                      // settledAt + hide delay, when settled
+  "unread": true,                       // a Manager/system turn after the operator's last read
+  "turnCount": 4,
+  "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
+  "waiting": { "proposedAreqs": 2 },   // badge source (feedback requests: later)
+  "summary": null                       // written on expiry (FM-AREQ48), Markdown
+}
+```
+
+###### `Turn`
+
+```text
+{
+  "seq": 3,                              // 1-based, dense per conversation
+  "author": "operator" | "manager" | "system",
+  "text": "Markdown",
+  "at": "...",
+  "forkSessionId": null                  // the event fork that served a manager turn
+}
+```
+
+###### `GET /api/v1/manager/conversations`
+
+Query: `state=active|settled|hidden|all` (default: what the tree shows =
+active + settled that are not yet hidden). `200`:
+
+```text
+{
+  "items": [ ConversationSummary, ... ], // active (newest activity first), then settled (newest settle first)
+  "hideSettledAfterSecs": 259200
+}
+```
+
+###### `POST /api/v1/manager/conversations`
+
+Body: `{ "message": string, "title"?: string, "origin"?: "operator"|"event"|"schedule"|"split",
+"splitFrom"?: string, "originReason"?: string }`. From the WebUI, `origin` is
+omitted (operator), and `title` defaults to the message's first line (≤ 80
+chars). The Manager (`ah agent conversation start`) sends `origin` and its
+first message becomes a `manager` turn. `201` `Conversation` (=
+`ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
+`splitFrom`, or `splitFrom` unknown.
+
+###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
+
+###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
+
+`200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
+live conversation.
+
+###### `POST /api/v1/manager/conversations/{id}/turns`
+
+Body: `{ "text": string }`. The operator's message (from the Manager's session
+it is a `manager` turn). `201 Turn`. A turn in a settled or hidden conversation
+makes it `active` again (FM-AREQ46). The server hands an operator turn to the
+Manager (a fresh fork from the latest journal with the conversation kick-off,
+FM-AREQ47); its reply arrives as a later `manager` turn, so poll `turns?afterSeq=`.
+
+###### `POST /api/v1/manager/conversations/{id}/settle`
+
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409` problem type
+`conversation-has-waiting` with `"proposedAreqs": ["proposal:...", ...]` while a
+proposed AREQ belongs to it.
+
+###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
+
+###### `POST /api/v1/manager/conversations/{id}/read`
+
+Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
+`unread` flag. `204`.
+
+###### `PATCH /api/v1/manager/conversations/{id}`
+
+Body: `{ "title": string }`. `200 ConversationSummary`.
+
 #### TaskOrchestrationSDK
 
 Manager agents use raw HTTP with `Authorization: AhSdkToken <token>` or the

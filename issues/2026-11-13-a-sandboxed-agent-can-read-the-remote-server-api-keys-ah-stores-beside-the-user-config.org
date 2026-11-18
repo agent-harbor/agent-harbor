@@ -1,4 +1,4 @@
-#+TITLE: A sandboxed agent can still read a remote-server API key written inline into the user configuration (decided, implementation pending); two key-store coverage gaps remain
+#+TITLE: Key stores the sandbox does not hide: one beside a configuration the system file moves, a moved credentials directory, and one created during a Linux session
 
 * Issue
   :PROPERTIES:
@@ -21,18 +21,16 @@
 
 * Decided by the operator (2026-11-17)
 
-  - *Inline keys.* Decided: =ah servers add --api-key= always writes the key
-    to its own file, =keys/<name>.apikey=, in the key store beside the user
-    configuration, and never inline into =config.toml=, a dotfiles-managed
-    symlink or not; inline keys already written are migrated into =keys/=
-    files. Recorded as RMODE-AREQ1 in
-    [[file:../specs/Remote-Mode.md][specs/Remote-Mode.md]].
-    *The implementation is pending*: =run_add= still writes the key inline
-    into a plain =config.toml=, and no migration exists, so an inline key
-    stays readable by a sandboxed agent until it lands. The key store beside
-    a file that only the system file's =user-config-location= key selects is
-    not hidden either (the hidden set is resolved from the environment); that
-    stays open with the defects below.
+  - *Inline keys.* Decided, and implemented 2026-11-18: =ah servers add
+    --api-key= always writes the key to =keys/<name>.apikey= in the key store
+    beside the user configuration and never inline, and an inline key already
+    there is moved into that store when a command loads the server catalog
+    (=run_add=, =migrate_inline_api_keys=). Recorded, with the migration's
+    semantics, as RMODE-AREQ1 in
+    [[file:../specs/Remote-Mode.md][specs/Remote-Mode.md]]. Nothing remains
+    open for it, except that an inline key in a configuration Agent Harbor
+    may not rewrite (a dotfiles link into the Nix store) stays readable until
+    the user removes it, as the command's warning asks.
 
   - *Logs.* Decided, and settled: =~/Library/Logs= stays read-write inside
     the macOS sandbox, and Agent Harbor's logs are not treated as sensitive.
@@ -43,6 +41,12 @@
 
 * Open, defects found in the same review
 
+  - *Key store beside a configuration the system file moves.* The key store
+    beside a user configuration that only the system file's
+    =user-config-location= key selects is not hidden: the hidden set is
+    resolved from the environment (=$XDG_CONFIG_HOME=, the platform
+    directory, =$AH_HOME=, =AH_USER_CONFIG_LOCATION=), not from that key.
+
   - *Moved credentials directory.* The hidden set is resolved from the
     environment, so a registry the =credentials.storage-path= setting moves
     (=CredentialsConfig::storage_dir=, first priority) keeps its =keys/=,
@@ -51,8 +55,8 @@
     =user-config-location= key.
 
   - *Linux: a key store created during a session.* sandbox-core masks only
-    the entries that exist at launch. A first =ah server add= (into a
-    dotfiles-managed configuration) or =ah credentials add= while a sandboxed
+    the entries that exist at launch. A first =ah servers add --api-key= (or
+    the inline-key migration) or =ah credentials add= while a sandboxed
     session runs creates =keys/= or =credentials/= on the host, and the
     session sees it through its view. The user configuration directory is
     sealed read-only, so the workload cannot create the store there itself;

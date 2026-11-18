@@ -9,6 +9,14 @@
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`) end to end: the
 //! real `ah` binary against the real server.
 //!
+//! The same file covers where `ah servers` keeps a server's API key
+//! (`specs/Remote-Mode.md` RMODE-AREQ1): `ah servers add --api-key` stores it
+//! in `keys/<name>.apikey` beside the user configuration and never inline, for
+//! a plain and for a symlinked configuration; an inline key already in the
+//! configuration is migrated by the next command that loads the catalog and
+//! still authenticates against the server; and a read-only (dotfiles-managed)
+//! configuration is left untouched, with a warning.
+//!
 //! # Mocks
 //!
 //! None. The server is the real `ah-rest-server` running in-process on a
@@ -17,7 +25,9 @@
 //! `[servers.home]` catalog entry (URL + `api_key_file`) from its `AH_HOME`
 //! config through the shared server resolution (`server_access`). The server's answers are
 //! checked over real HTTP with the minted service token (introspection and
-//! the registration push a proxy makes).
+//! the registration push a proxy makes). Every configuration lives in a
+//! temporary `AH_HOME` (with `HOME` and `XDG_CONFIG_HOME` pointed into it too),
+//! never the developer's own.
 
 use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
@@ -70,6 +80,7 @@ impl Cli {
             .args(args)
             .env("AH_HOME", &self.ah_home)
             .env_remove("AH_API_KEY")
+            .env_remove("AH_USER_CONFIG_LOCATION")
             .stdin(Stdio::null())
             .reliable_output()
             .expect("run ah");
@@ -535,4 +546,272 @@ async fn servers_proxy_cli_issues_lists_revokes_and_mints_service_token() {
     assert!(!bare.status.success());
     assert!(String::from_utf8_lossy(&bare.stderr).contains("no credential"));
     harness.shutdown();
+}
+
+// ── RMODE-AREQ1: the API key goes to the key store, never inline ─────────
+
+/// A `Cli` whose `AH_HOME`, `HOME` and `XDG_CONFIG_HOME` all lie in `work`,
+/// so no command reads or writes the developer's own configuration.
+struct IsolatedCli {
+    ah_home: PathBuf,
+    home: PathBuf,
+}
+
+impl IsolatedCli {
+    fn new(work: &Path) -> Self {
+        let ah_home = work.join("ah-home");
+        let home = work.join("home");
+        std::fs::create_dir_all(&ah_home).expect("ah home");
+        std::fs::create_dir_all(home.join(".config")).expect("home");
+        Self { ah_home, home }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.ah_home.join("config.toml")
+    }
+
+    fn run(&self, log: &mut TestLog, args: &[&str]) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+            .args(args)
+            .env("AH_HOME", &self.ah_home)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env_remove("AH_API_KEY")
+            .env_remove("AH_USER_CONFIG_LOCATION")
+            .stdin(Stdio::null())
+            .reliable_output()
+            .expect("run ah");
+        log.line(format!(
+            "ah {args:?}: {} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        output
+    }
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// `ah servers add --api-key` into a plain configuration and into one that is
+/// a dotfiles symlink: in both, the configuration holds no key and its entry
+/// names `keys/<name>.apikey` beside the configuration path (the link's
+/// directory, not the target's), which holds the key with mode 0600 in a
+/// 0700 directory.
+#[test]
+fn servers_add_api_key_never_writes_the_key_inline() {
+    let mut log = TestLog::new("servers_add_api_key_never_writes_the_key_inline");
+    let key = format!("add-key-{}", uuid::Uuid::new_v4().simple());
+
+    for symlinked in [false, true] {
+        let work = tempfile::tempdir().expect("tempdir");
+        let cli = IsolatedCli::new(work.path());
+        let written = if symlinked {
+            let dotfiles = work.path().join("dotfiles");
+            std::fs::create_dir_all(&dotfiles).expect("dotfiles");
+            let source = dotfiles.join("config.toml");
+            std::fs::write(&source, "# tracked in git\n").expect("source");
+            std::os::unix::fs::symlink(&source, cli.config()).expect("link");
+            source
+        } else {
+            cli.config()
+        };
+
+        let out = cli.run(
+            &mut log,
+            &[
+                "servers",
+                "add",
+                "home",
+                "https://home.example.test",
+                "--api-key",
+                &key,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "add ({symlinked}): {}",
+            stderr_of(&out)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains(&key),
+            "the key is never printed"
+        );
+
+        let key_file = cli.ah_home.join("keys").join("home.apikey");
+        let content = std::fs::read_to_string(&written).expect("config");
+        assert!(
+            !content.contains(&key),
+            "inline key ({symlinked}): {content}"
+        );
+        let parsed: toml::Value = content.parse().expect("config TOML");
+        let entry = &parsed["servers"]["home"];
+        assert_eq!(entry["auth_mode"].as_str(), Some("api_key"));
+        assert!(entry.get("api_key").is_none(), "{content}");
+        assert_eq!(
+            entry["api_key_file"].as_str(),
+            Some(key_file.to_str().expect("utf8"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key_file).expect("key file"),
+            format!("{key}\n")
+        );
+        assert_eq!(mode(&key_file), 0o600);
+        assert_eq!(mode(&cli.ah_home.join("keys")), 0o700);
+        if symlinked {
+            assert!(
+                std::fs::symlink_metadata(cli.config()).expect("link").file_type().is_symlink(),
+                "the link survives"
+            );
+            assert!(content.contains("# tracked in git"));
+            assert!(!work.path().join("dotfiles/keys").exists());
+        }
+    }
+}
+
+/// An inline key already in the user configuration is migrated by the first
+/// command that loads the catalog — here `ah servers proxy --server home`,
+/// which then authenticates with the key from the new file — with one notice
+/// on stderr; the configuration holds no key afterwards, and a second command
+/// migrates nothing and still authenticates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_server_key_is_migrated_and_still_authenticates() {
+    let mut log = TestLog::new("an_inline_server_key_is_migrated_and_still_authenticates");
+    let api_key = format!("inline-owner-key-{}", uuid::Uuid::new_v4().simple());
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        api_key: Some(api_key.clone()),
+        api_keys: Some(HashMap::new()),
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+            ..AcpConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    let base = harness.rest_url.clone();
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let cli = IsolatedCli::new(work.path());
+    std::fs::write(
+        cli.config(),
+        format!(
+            "# hand-written\n[servers.home]\nurl = \"{base}\"\nauth_mode = \"api_key\"\napi_key = \"{api_key}\"\nenabled = true\n\n[enrollment]\nstate-dir = \"{}\"\n",
+            work.path().join("enrollment-state").display()
+        ),
+    )
+    .expect("catalog");
+    let list = [
+        "--json", "servers", "proxy", "--server", "home", "tokens", "list", "--kind", "service",
+    ];
+
+    let first = cli.run(&mut log, &list);
+    assert!(
+        first.status.success(),
+        "authenticated list: {}",
+        stderr_of(&first)
+    );
+    let notice = stderr_of(&first);
+    assert!(
+        notice.contains("moved the inline API key of [servers.home]"),
+        "{notice}"
+    );
+    assert!(!notice.contains(&api_key), "a notice never quotes the key");
+    let key_file = cli.ah_home.join("keys").join("home.apikey");
+    let content = std::fs::read_to_string(cli.config()).expect("config");
+    assert!(!content.contains(&api_key), "{content}");
+    assert!(content.contains("# hand-written"), "{content}");
+    assert!(
+        content.contains(&format!("api_key_file = \"{}\"", key_file.display())),
+        "{content}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&key_file).expect("key file").trim(),
+        api_key
+    );
+    assert_eq!(mode(&key_file), 0o600);
+
+    let second = cli.run(&mut log, &list);
+    assert!(
+        second.status.success(),
+        "second list: {}",
+        stderr_of(&second)
+    );
+    assert!(
+        !stderr_of(&second).contains("inline API key"),
+        "idempotent: {}",
+        stderr_of(&second)
+    );
+    assert_eq!(
+        std::fs::read_to_string(cli.config()).expect("config"),
+        content
+    );
+
+    // The same key, sent by the client, is what the server accepts: a wrong
+    // one in the key file is refused, so the success above was the key's.
+    std::fs::write(&key_file, "not-the-key\n").expect("overwrite key");
+    let refused = cli.run(&mut log, &list);
+    assert!(!refused.status.success(), "a wrong key must be refused");
+}
+
+/// A configuration that is a link to a read-only file (as Home Manager links
+/// it into the Nix store) is never modified: `ah servers list` stores the key
+/// in `keys/` beside the link, warns on stderr how to change the dotfiles
+/// source, and still lists the server. The same happens on the next command,
+/// and a key file holding a different key is never overwritten.
+#[test]
+fn a_read_only_dotfiles_config_keeps_its_inline_key_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log = TestLog::new("a_read_only_dotfiles_config_keeps_its_inline_key_with_a_warning");
+    let work = tempfile::tempdir().expect("tempdir");
+    let cli = IsolatedCli::new(work.path());
+    let store = work.path().join("store");
+    std::fs::create_dir_all(&store).expect("store");
+    let target = store.join("config.toml");
+    let text = "[servers.home]\nurl = \"https://home.example.test\"\nauth_mode = \"api_key\"\napi_key = \"sk-readonly-inline\"\n\n[servers.peer]\nurl = \"https://peer.example.test\"\nauth_mode = \"api_key\"\napi_key = \"sk-peer-inline\"\n";
+    std::fs::write(&target, text).expect("target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    std::os::unix::fs::symlink(&target, cli.config()).expect("link");
+    let keys = cli.ah_home.join("keys");
+    std::fs::create_dir_all(&keys).expect("keys");
+    std::fs::write(keys.join("peer.apikey"), "sk-peer-other\n").expect("colliding key");
+
+    for _ in 0..2 {
+        let out = cli.run(&mut log, &["servers", "list"]);
+        assert!(out.status.success(), "list: {}", stderr_of(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("home"));
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("warning:") && stderr.contains("[servers.home]"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "api_key_file = \"{}\"",
+                keys.join("home.apikey").display()
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("[servers.peer]"),
+            "collision warned: {stderr}"
+        );
+        assert!(!stderr.contains("sk-"), "no key material: {stderr}");
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), text);
+        assert_eq!(
+            std::fs::read_to_string(keys.join("home.apikey")).expect("key file"),
+            "sk-readonly-inline\n"
+        );
+        assert_eq!(mode(&keys.join("home.apikey")), 0o600);
+        assert_eq!(
+            std::fs::read_to_string(keys.join("peer.apikey")).expect("peer"),
+            "sk-peer-other\n"
+        );
+    }
+    assert!(!store.join("keys").exists());
 }

@@ -23,9 +23,11 @@ import {
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ModifiedFiles } from '../../components/task-details/ModifiedFiles';
+import { FilesOrChanges } from '../../components/changes-sidebar/FilesOrChanges';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
+import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
@@ -821,6 +823,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           )}
         </Show>
 
+        {/* Spend Circuit-Breakers M5: a session paused by budget shows its
+            banner, breakdown, cache countdown and approval actions. */}
+        <Show when={focusedSessionStatus() === 'paused_by_budget' && focusedSessionId()} keyed>
+          {sessionId => <SessionBudgetPause sessionId={sessionId} />}
+        </Show>
+
         {/* Semantic search panel overlay */}
         <SemanticSearchPanel
           isOpen={showSemanticSearch()}
@@ -1307,55 +1315,60 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             </Show>
           }
           files={
-            <>
-              <ModifiedFiles
-                files={filteredModifiedFiles()}
-                searchQuery={searchQuery()}
-                onSearchChange={setSearchQuery}
-                statusFilter={statusFilter()}
-                onStatusFilterChange={setStatusFilter}
-                onFileSelect={file => handleFileClick(file.path)}
-                emptyMessage={modifiedFilesEmptyState().message}
-                emptyTone={modifiedFilesEmptyState().tone}
-                comparisonNote={sessionFilesComparisonNote()}
-              />
-              <ContextFilesPanel
-                grouped={contextFilesGrouped()}
-                totalCount={contextFilesTotalCount()}
-              />
-              <Present when={openedReadonlyFile()}>
-                {opened => (
-                  <OpenedFileReadonly
-                    opened={opened()}
-                    onClose={() => setOpenedReadonlyFile(null)}
+            <FilesOrChanges
+              sessionId={focusedSessionId()}
+              files={
+                <>
+                  <ModifiedFiles
+                    files={filteredModifiedFiles()}
+                    searchQuery={searchQuery()}
+                    onSearchChange={setSearchQuery}
+                    statusFilter={statusFilter()}
+                    onStatusFilterChange={setStatusFilter}
+                    onFileSelect={file => handleFileClick(file.path)}
+                    emptyMessage={modifiedFilesEmptyState().message}
+                    emptyTone={modifiedFilesEmptyState().tone}
+                    comparisonNote={sessionFilesComparisonNote()}
                   />
-                )}
-              </Present>
-              <Present when={displayedDiffSummary()}>
-                {summary => <TaskDiffSummary data={summary()} />}
-              </Present>
-              <div class="min-h-0 flex-1 overflow-y-auto">
-                <For each={filteredModifiedFiles()}>
-                  {(file, index) => (
-                    <FileDiff
-                      file={file}
-                      index={index()}
-                      totalFiles={filteredModifiedFiles().length}
-                      onNavigate={handleNavigateToFile}
-                      diffContent={getDiffForFile(file.path)}
-                      diffState={getDiffStateForFile(file.path)}
-                      {...(sessionFileBrowsingAvailable()
-                        ? { onLoadDiff: requestSessionFileDiff }
-                        : {})}
-                      {...(filePreviews()[file.path] !== undefined
-                        ? { preview: filePreviews()[file.path] }
-                        : {})}
-                      {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
-                    />
-                  )}
-                </For>
-              </div>
-            </>
+                  <ContextFilesPanel
+                    grouped={contextFilesGrouped()}
+                    totalCount={contextFilesTotalCount()}
+                  />
+                  <Present when={openedReadonlyFile()}>
+                    {opened => (
+                      <OpenedFileReadonly
+                        opened={opened()}
+                        onClose={() => setOpenedReadonlyFile(null)}
+                      />
+                    )}
+                  </Present>
+                  <Present when={displayedDiffSummary()}>
+                    {summary => <TaskDiffSummary data={summary()} />}
+                  </Present>
+                  <div class="min-h-0 flex-1 overflow-y-auto">
+                    <For each={filteredModifiedFiles()}>
+                      {(file, index) => (
+                        <FileDiff
+                          file={file}
+                          index={index()}
+                          totalFiles={filteredModifiedFiles().length}
+                          onNavigate={handleNavigateToFile}
+                          diffContent={getDiffForFile(file.path)}
+                          diffState={getDiffStateForFile(file.path)}
+                          {...(sessionFileBrowsingAvailable()
+                            ? { onLoadDiff: requestSessionFileDiff }
+                            : {})}
+                          {...(filePreviews()[file.path] !== undefined
+                            ? { preview: filePreviews()[file.path] }
+                            : {})}
+                          {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
+                        />
+                      )}
+                    </For>
+                  </div>
+                </>
+              }
+            />
           }
         />
 
