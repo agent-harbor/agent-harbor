@@ -392,12 +392,18 @@ pub struct LiveAutomaticRead {
 
 /// The automatic read `ah accounts enable` must not override without
 /// `--force` (spec § `enable`): the record's source is an automatic one
-/// ([`StandingSource::is_automatic`]), its state is not `active`, and its
+/// ([`StandingSource::is_automatic`]), its state is one that says the
+/// account may not be used (`suspended`, `payment_expired`, `disabled` or
+/// `credential_revoked`, [`StandingState::OPERATOR_REASONS`]), and its
 /// `since` is within [`LIVE_AUTOMATIC_READ_WINDOW`] of `now_ms` (a `since`
 /// ahead of the clock, a skewed proxy clock, counts as live).
+///
+/// An automatic `unknown` is not such a read: the source could not say
+/// why, so it says nothing the operator's `enable` would override, and
+/// `active` is the state `enable` writes.
 pub fn live_automatic_read(standing: &AccountStanding, now_ms: i64) -> Option<LiveAutomaticRead> {
     let source = standing.source.filter(|source| source.is_automatic())?;
-    if standing.is_active() {
+    if !StandingState::OPERATOR_REASONS.contains(&standing.state) {
         return None;
     }
     let window_ms = i64::try_from(LIVE_AUTOMATIC_READ_WINDOW.as_millis()).unwrap_or(i64::MAX);
@@ -820,6 +826,26 @@ mod tests {
         };
         assert!(live_automatic_read(&active, now).is_none());
         assert!(live_automatic_read(&AccountStanding::default(), now).is_none());
+        // Every refusing state is live; an automatic `unknown` is not (the
+        // source could not say why, so `enable` proceeds without --force).
+        for state in StandingState::OPERATOR_REASONS {
+            let read = AccountStanding {
+                state,
+                ..suspended(StandingSource::UsageBody, now)
+            };
+            assert!(live_automatic_read(&read, now).is_some(), "{state}");
+        }
+        for source in [
+            StandingSource::UsageBody,
+            StandingSource::Fault403,
+            StandingSource::SecondChannel,
+        ] {
+            let unknown = AccountStanding {
+                state: StandingState::Unknown,
+                ..suspended(source, now)
+            };
+            assert!(live_automatic_read(&unknown, now).is_none(), "{source}");
+        }
     }
 
     #[test]
