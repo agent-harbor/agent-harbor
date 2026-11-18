@@ -2289,3 +2289,51 @@
    category. The linux shard uploaded nothing: its runner was shut down
    before the upload step, which is the one thing a killed job cannot be
    asked to do.
+
+* What the migration gate still objects to, statement by statement
+
+  With the checker's parenthesis bug fixed (=6bd1b9c75a=), the range check's
+  complaints on the promotion range drop from 19 to 17. The two that went
+  were the checker's own mistake. The seventeen that remain are *deliberate
+  statements*, of exactly three kinds, and none of them is a parsing bug:
+
+  | kind                                                  | complaints | files                                                                                        |
+  |-------------------------------------------------------+------------+----------------------------------------------------------------------------------------------|
+  | widening a provider =CHECK= list                        |         12 | =20261030000100_account_limits_minimax_provider=, =20261030000200_account_limits_kimi_code_provider= |
+  | =ADD CONSTRAINT ... CHECK= on an existing table          |          3 | postgres =20261028000200_issued_svids_session_scope=, =20261102000100_session_instance_deadline=, =20261102000200_managed_executor_class= |
+  | a data backfill                                       |          2 | =20261107000100_sessions_recording_generation= (=UPDATE sessions= on SQLite, =DO $$ ... $$= on postgres) |
+
+  The first kind is the clearest. Adding =minimax= and then =kimi-code= to
+
+  : CHECK (limit_provider IN ('anthropic', ..., 'qwen', 'unknown'))
+
+  is a *widening*: every value the old constraint accepted, the new one
+  accepts, and an older build never writes the new ones. On PostgreSQL that
+  takes =DROP CONSTRAINT= + =ADD CONSTRAINT=; on SQLite, which cannot alter a
+  constraint, it takes the standard rebuild, which is why the SQLite side
+  reads =DROP TABLE ... is outside the allow-list=. Both are compatible in
+  substance and forbidden in form.
+
+  The second kind is compatible by the same reasoning -- =scope= arrives with
+  =DEFAULT 'executor'=, so an older build's inserts satisfy
+  =CHECK (scope IN ('executor', 'session'))= without knowing the column
+  exists -- and again forbidden in form, because the gate's rule is "only ADD
+  COLUMN on an existing table" and means it.
+
+  The third kind is a real rewrite of existing rows, and the gate is right
+  about it in both form and substance.
+
+  So the gate is not broken and the promotion is not obviously unsafe: the
+  two disagree about whether "backward compatible" is read as a syntactic
+  allow-list or as a property of the statements. Resolving that is an
+  operator decision in both directions offered by
+  =specs/Database-Promotion-Gates.md= -- a registered flatten (which the spec
+  says resets databases, and whose standing decision of 2026-10-25 covers
+  flattens shipping with a rewrite on =agents=), or a change to the
+  allow-list, which is spec work with its own veto point. It is recorded here
+  so that decision is about these seventeen statements rather than about a
+  number.
+
+  Note for whoever takes it: =migration-promotion-gate= is *not* one of
+  =dev='s ten required contexts, so none of this blocks the merge mechanically
+  (see the section on the eleventh gate). The spec intends it to.
