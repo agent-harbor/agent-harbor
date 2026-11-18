@@ -17521,8 +17521,10 @@ fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
 }
 
 /// The launcher pins the conversation a Claude Code launch names itself,
-/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
-/// place, and a new one for a fork or any other agent.
+/// started (`--session-id`, the Manager's proxy-fed baseline), resumed in
+/// place, or forked under an id the fork names (`--fork-session
+/// --session-id F`, the baseline's forks), and a new one for a fork that
+/// names none or any other agent.
 #[test]
 fn a_launch_keeps_the_conversation_its_arguments_name() {
     const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -17542,10 +17544,75 @@ fn a_launch_keeps_the_conversation_its_arguments_name() {
         ),
         None
     );
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session", "--session-id", FORK])
+        )
+        .as_deref(),
+        Some(FORK),
+        "a fork's own id is pinned, not a new one"
+    );
     assert_eq!(
         launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
         None
     );
+}
+
+/// The Manager's fork launch, as the executor renders it from a
+/// `managerFeed` setting that names the fork's conversation F (the feed spec
+/// in `--manager-feed`, Claude Code's own arguments after `--`, which the
+/// `ah claude` launcher hands on as `passthrough_args`): the launcher accepts
+/// it and pins F as the conversation it runs under. A fork spec naming F
+/// whose arguments fork under another id, or under none, is refused; a spec
+/// naming no F (a host from before forks named theirs) and no spec pass as
+/// before. The executor's own test
+/// (`task_executor_manager_feed_fork_names_its_own_conversation`) checks that
+/// it renders exactly these arguments.
+#[test]
+fn a_manager_fork_launch_pins_the_conversation_its_spec_names() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    const OTHER: &str = "5b1f3c1e-0000-4000-8000-000000000001";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","fork_conversation":"{FORK}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("the fork's feed spec");
+    let spec = &spec;
+    let passthrough = args(&[
+        "--resume",
+        ID,
+        "--fork-session",
+        "--session-id",
+        FORK,
+        "--strict-mcp-config",
+    ]);
+    assert!(manager_feed_fork_check(Some(spec), &passthrough).is_ok());
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &passthrough).as_deref(),
+        Some(FORK),
+        "the launcher pins F, not a random id"
+    );
+
+    for passthrough in [
+        args(&["--resume", ID, "--fork-session", "--session-id", OTHER]),
+        args(&["--resume", ID, "--fork-session"]),
+        args(&["--resume", ID]),
+    ] {
+        let error = manager_feed_fork_check(Some(spec), &passthrough).expect_err("refused");
+        assert!(error.to_string().contains(FORK), "{error}");
+    }
+
+    let unnamed = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("spec");
+    assert!(
+        manager_feed_fork_check(Some(&unnamed), &args(&["--resume", ID, "--fork-session"])).is_ok()
+    );
+    assert!(manager_feed_fork_check(None, &args(&["--resume", ID])).is_ok());
 }
 
 /// The Manager's feed stage reads Anthropic Messages only and runs in the

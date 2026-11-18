@@ -289,24 +289,54 @@ pub fn claude_in_place_resume_id(args: &[String]) -> Option<String> {
 }
 
 /// The conversation a Claude Code launch runs under by its own arguments: the
-/// one it resumes in place ([`claude_in_place_resume_id`]), or else the one it
-/// starts with `--session-id <uuid>` (the Manager's proxy-fed baseline,
+/// one it resumes in place ([`claude_in_place_resume_id`]), the one a fork
+/// names for itself ([`claude_fork_session_id`]), or else the one it starts
+/// with `--session-id <uuid>` (the Manager's proxy-fed baseline,
 /// `specs/Manager-Agent.md` § "the proxy-fed baseline host"). The launcher
 /// pins this id rather than a new one, so Claude Code is never handed a
-/// second `--session-id`. `None` for a fork, which runs under an id it does
-/// not name, and for any other launch.
+/// second `--session-id`. `None` for a fork that names no id of its own,
+/// which runs under one it does not name, and for any other launch.
 pub fn claude_own_conversation_id(args: &[String]) -> Option<String> {
-    claude_in_place_resume_id(args).or_else(|| {
-        if contains_option(args, &CLAUDE_FORK_SESSION) {
-            return None;
-        }
-        // Only the hyphenated spelling, which Claude Code's requests carry as
-        // given: a braced or URN form the `uuid` crate also reads would be
-        // taken for the pinned id while Claude Code reports another.
-        let last = option_values(args, &CLAUDE_SESSION_ID).into_iter().next_back()?;
-        let id = uuid::Uuid::parse_str(last).ok()?.hyphenated().to_string();
-        last.eq_ignore_ascii_case(&id).then_some(id)
-    })
+    claude_in_place_resume_id(args)
+        .or_else(|| claude_fork_session_id(args))
+        .or_else(|| {
+            if contains_option(args, &CLAUDE_FORK_SESSION) {
+                return None;
+            }
+            claude_named_session_id(args)
+        })
+}
+
+/// The id of the new conversation a Claude Code fork names for itself: a
+/// launch that resumes or continues a session (`--resume`/`-r`,
+/// `--continue`/`-c`) with `--fork-session` and `--session-id <uuid>`. Claude
+/// Code takes `--session-id` beside a resume only with `--fork-session`, and
+/// then starts the fork under that id, writing its transcript as
+/// `<uuid>.jsonl`. The id is returned in its canonical lowercase hyphenated
+/// spelling, and only when it is spelled so (the last `--session-id`, as
+/// Claude Code reads a repeated option).
+///
+/// The Manager's proxy-fed baseline host names each fork's id this way, so
+/// the recorder knows the fork's transcript before the fork starts
+/// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant", rule
+/// 4, the fork exception), and the launcher pins it for the Agent
+/// Notification Channel rather than a new one ([`claude_own_conversation_id`]).
+/// `None` for any launch that is not such a fork.
+pub fn claude_fork_session_id(args: &[String]) -> Option<String> {
+    if !contains_option(args, &CLAUDE_FORK_SESSION) || !claude_resumes_or_continues(args) {
+        return None;
+    }
+    claude_named_session_id(args)
+}
+
+/// The last `--session-id <uuid>` of `args`, in its canonical spelling, when
+/// it is spelled as a hyphenated UUID. Only that spelling, which Claude
+/// Code's requests carry as given: a braced or URN form the `uuid` crate also
+/// reads would be taken for the pinned id while Claude Code reports another.
+fn claude_named_session_id(args: &[String]) -> Option<String> {
+    let last = option_values(args, &CLAUDE_SESSION_ID).into_iter().next_back()?;
+    let id = uuid::Uuid::parse_str(last).ok()?.hyphenated().to_string();
+    last.eq_ignore_ascii_case(&id).then_some(id)
 }
 
 /// The Claude Code conversation a launch continues, in place or as a fork:
@@ -876,10 +906,11 @@ mod tests {
     }
 
     /// The conversation a launch runs under by its own arguments: the one it
-    /// resumes in place, or the one it starts with `--session-id <uuid>`
-    /// (the Manager's proxy-fed baseline, `specs/Manager-Agent.md` § "the
-    /// proxy-fed baseline host"). A fork runs under a new id it does not
-    /// name, and a value that is not an id names none.
+    /// resumes in place, the one a fork names for itself with `--session-id`,
+    /// or the one it starts with `--session-id <uuid>` (the Manager's
+    /// proxy-fed baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
+    /// host"). A fork that names no id runs under a new one it does not name,
+    /// and a value that is not an id names none.
     #[test]
     fn a_claude_launch_names_the_conversation_it_runs_under() {
         let id = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -892,6 +923,10 @@ mod tests {
             (args(&["--session-id", other, "--session-id", id]), Some(id)),
             (args(&["--resume", id]), Some(id)),
             (args(&["--resume", other, "--fork-session"]), None),
+            (
+                args(&["--resume", other, "--fork-session", "--session-id", id]),
+                Some(id),
+            ),
             (args(&["--session-id", "not-an-id"]), None),
             (args(&["--session-id", &format!("{{{id}}}")]), None),
             (args(&["--session-id", id, "--fork-session"]), None),
@@ -901,6 +936,101 @@ mod tests {
         ] {
             assert_eq!(
                 claude_own_conversation_id(&launch).as_deref(),
+                expected,
+                "{launch:?}"
+            );
+        }
+    }
+
+    /// A fork names its own conversation only with `--fork-session`, a
+    /// resume or continue, and a `--session-id` spelled as a hyphenated UUID
+    /// (the last one, canonical), all before any bare `--`.
+    #[test]
+    fn a_claude_fork_names_its_own_session_id() {
+        let id = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+        let origin = "5b1f3c1e-0000-4000-8000-000000000001";
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        for (launch, expected) in [
+            (
+                args(&["--resume", origin, "--fork-session", "--session-id", id]),
+                Some(id),
+            ),
+            (
+                args(&["--session-id", id, "-r", origin, "--fork-session"]),
+                Some(id),
+            ),
+            (
+                args(&[
+                    "--continue",
+                    "--fork-session",
+                    &format!("--session-id={id}"),
+                ]),
+                Some(id),
+            ),
+            (
+                args(&[
+                    "--resume",
+                    origin,
+                    "--fork-session",
+                    "--session-id",
+                    &id.to_uppercase(),
+                ]),
+                Some(id),
+            ),
+            (
+                args(&[
+                    "--resume",
+                    origin,
+                    "--fork-session",
+                    "--session-id",
+                    origin,
+                    "--session-id",
+                    id,
+                ]),
+                Some(id),
+            ),
+            // No `--session-id`: the fork runs under an id it does not name.
+            (args(&["--resume", origin, "--fork-session"]), None),
+            // Not a fork: an in-place resume, a start, `--fork-session`
+            // without a resume.
+            (args(&["--resume", origin, "--session-id", id]), None),
+            (args(&["--session-id", id]), None),
+            (args(&["--session-id", id, "--fork-session"]), None),
+            // Not spelled as a hyphenated UUID.
+            (
+                args(&["--resume", origin, "--fork-session", "--session-id", "x"]),
+                None,
+            ),
+            (
+                args(&[
+                    "--resume",
+                    origin,
+                    "--fork-session",
+                    "--session-id",
+                    &format!("{{{id}}}"),
+                ]),
+                None,
+            ),
+            (
+                args(&["--resume", origin, "--fork-session", "--session-id"]),
+                None,
+            ),
+            // After a bare `--`, words are positionals.
+            (
+                args(&[
+                    "--resume",
+                    origin,
+                    "--fork-session",
+                    "--",
+                    "--session-id",
+                    id,
+                ]),
+                None,
+            ),
+            (args(&[]), None),
+        ] {
+            assert_eq!(
+                claude_fork_session_id(&launch).as_deref(),
                 expected,
                 "{launch:?}"
             );
