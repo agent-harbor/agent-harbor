@@ -38,3 +38,16 @@
     is not read.
   - =crates/ah-rest-server/src/handlers/named_starting_points.rs= resolves
     the database layers only (=resolve_database_configuration=).
+
+* Interim behaviour (NSP3, 2026-11-18)
+
+  The question stays open for the driver. NSP3 implements the safe answer
+  this issue asks for until then: =DefinitionOrigin::trusted= records whether
+  the layer's tier is anything but =Untrusted=, and =Preparer= refuses a
+  definition from an untrusted layer whose recipe has commands, before
+  anything is fetched, materialized or run, naming the layer
+  (=nsp3_untrusted_definition_recipe_is_not_run= in
+  =crates/ah-git-materializer/tests/nsp3_preparation_e2e.rs=). If the answer
+  is that such definitions may run, the one check in
+  =Preparer::admit= changes; if it is that the catalog should drop
+  them, =DefinitionCatalog::from_config= does.
