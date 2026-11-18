@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
@@ -457,6 +458,11 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // FM-AREQ40: the AREQ ledger converges without events, recomputed
+        // every `areq-ledger.refresh-interval`.
+        let refresher = state.config.areq_ledger.start_refresher();
+        dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
 
         // Spend Circuit-Breakers M5: a session whose recorder reports a
         // tripped budget is moved to `paused_by_budget` and its approver is
@@ -1520,6 +1526,25 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // The hosted person credential (APR-AREQ6): a passkey assertion
+            // with user verification confirms the person on a multi-tenant
+            // deployment (`crate::person_passkey`).
+            .route(
+                "/person-passkeys/registration/options",
+                post(crate::person_passkey::registration_options),
+            )
+            .route(
+                "/person-passkeys/registration",
+                post(crate::person_passkey::registration),
+            )
+            .route(
+                "/person-passkeys/assertion/options",
+                post(crate::person_passkey::assertion_options),
+            )
+            .route(
+                "/person-passkeys/assertion",
+                post(crate::person_passkey::assertion),
+            )
             // A prepared compute order (FBAL-AREQ9): an acquisition review's
             // recommendation as an approval request needing spend.approve.
             .route(
@@ -1787,6 +1812,48 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // The AREQ ledger and the operator's decisions on proposals
+            // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
+            // FM-AREQ39..44).
+            .route("/areqs", get(handlers::areqs::list_areqs))
+            .route(
+                "/areqs/:key",
+                get(handlers::areqs::get_areq).patch(handlers::areqs::reword_areq),
+            )
+            .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
+            .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
+            // WHOME-AREQ2: initiatives with per-campaign progress, from the
+            // workspace's milestones files.
+            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Manager conversations (specs/REST-Service/API.md § Manager
+            // Conversations; Manager-Agent.md FM-AREQ45..48).
+            .route(
+                "/manager/conversations",
+                get(handlers::manager_conversations::list_conversations)
+                    .post(handlers::manager_conversations::create_conversation),
+            )
+            .route(
+                "/manager/conversations/:id",
+                get(handlers::manager_conversations::get_conversation)
+                    .patch(handlers::manager_conversations::rename_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/turns",
+                get(handlers::manager_conversations::list_turns)
+                    .post(handlers::manager_conversations::post_turn),
+            )
+            .route(
+                "/manager/conversations/:id/settle",
+                post(handlers::manager_conversations::settle_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/reopen",
+                post(handlers::manager_conversations::reopen_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/read",
+                post(handlers::manager_conversations::mark_read),
+            )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
             // approve/reject decisions that run the held call once.
@@ -3348,6 +3415,9 @@ impl Server {
             // application state (the real store and UI auth), so they stay
             // `Router<AppState>` and take it below (AL5).
             router = router.merge(crate::mock_account_limits::mock_account_limits_router());
+            // The spend ledger seeding route (Spend-Circuit-Breakers M5)
+            // writes the mock's real ledger, so it takes the state too.
+            router = router.merge(crate::mock_spend_ledger::mock_spend_ledger_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,
@@ -5522,14 +5592,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep when this host has the
-    /// `ah` executable that serves the built-in materializer (without it the
-    /// server does not start the sweep).
+    /// `names`, plus the workspace feed's commit sweep, which starts whenever
+    /// the server has a project materializer directory (both callers give it
+    /// one of their own, so the sweep never reads this user's).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
-        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
-            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
-        }
+        expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.sort_unstable();
         expected
     }

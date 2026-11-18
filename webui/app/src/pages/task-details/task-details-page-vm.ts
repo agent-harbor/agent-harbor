@@ -175,6 +175,8 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
     case 'interrupted':
     case 'pausing':
     case 'resuming':
+    case 'paused_by_budget':
+      // A budget pause is a pause (Spend Circuit-Breakers M5).
       return 'paused';
     // The work ended. `completed` is the nearest history status that is not a
     // claim about HOW it ended; `queued` would put an ended run back at the
@@ -203,6 +205,9 @@ function toSessionStatus(status: string | undefined): SessionStatus | undefined 
     case 'cancelled':
     case 'finished':
     case 'reclaimed':
+    case 'paused_by_budget':
+      // Spend Circuit-Breakers M5: the page shows the budget approval card
+      // for `paused_by_budget`.
       return status;
     default:
       return undefined;

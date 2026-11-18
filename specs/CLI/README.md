@@ -163,11 +163,9 @@ Selection:
 
 Layout on launch:
 
-- Create a new window in the current session (or create a session if none) with two panes:
-  - Right: agent activity (logs/stream)
-  - Left: preferred shell or an editor environment in the per-task workspace multiplexer window
-    Editor launch is configurable via `tui-user-shell` (string; default: $SHELL). Example: `"lazygit {workspace}"`.
-    Recording scope is configurable via `session-recording-scope` with values `agent-tool` (default) or `tui-window`.
+- Open one pane per session running the Agent Harbor session TUI, in a new window of the current session (or a new session if none), or split beside the dashboard per the launch split mode ([TUI-PRD.md → Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)).
+  - A terminal, a VCS changes viewer and an editor in the task's workspace are opened from the session TUI (leader `t`/`g`/`e`), configured under `[workspace-tools]`. `tui-user-shell`, which named the former left pane's command, is a deprecated alias of `workspace-tools.terminal`.
+  - Recording scope is configurable via `session-recording-scope` with values `agent-tool` (default) or `tui-window`.
 
 Remote attach:
 
@@ -175,7 +173,7 @@ Remote attach:
 
 Devcontainers:
 
-- When `runtime` is `devcontainer`, run the multiplexer and both panes inside the container context. The left pane starts a login shell or editor; the right follows the agent process output.
+- When `runtime` is `devcontainer`, the session runs inside the container, and so do the workspace tools opened from its session TUI; the multiplexer window that shows them stays on the host.
 
 ## Runtime and Workspace Behavior
 
@@ -206,7 +204,7 @@ Remote mode: the REST service records equivalent fields in its backend store; th
 ## IDE and Terminal Agent Integration
 
 - Launch IDEs using the `ah session run <SESSION_ID> <PROCESS> [ARGS...]` command, which executes the IDE within the session namespace. Example: `ah session run <SESSION_ID> vscode` or `ah session run <SESSION_ID> cursor`.
-- Terminal-based editor alongside the agent is still supported in the multiplexer layout (left pane), configurable via editor settings.
+- A terminal-based editor beside the agent is opened from the session TUI (leader `e`, `workspace-tools.editor`), in a new window or pane per `workspace-tools.placement`.
 
 ## Examples
 

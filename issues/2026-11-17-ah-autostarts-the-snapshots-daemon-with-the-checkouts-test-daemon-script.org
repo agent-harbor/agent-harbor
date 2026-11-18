@@ -1,0 +1,46 @@
+#+TITLE: `ah` autostarts the snapshots daemon with the checkout's test-daemon script
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor crates/ah-cli/src/agent/workspace.rs (ensure_privileged_snapshot_daemon_with_controller, FS_SNAPSHOTS_DAEMON_START_SCRIPT)
+  :area: ah-cli workspace preparation, ZFS/Btrfs snapshot daemon autostart
+  :severity: low (a clear error instead of a wrong daemon since 2026-11-17; before that, a test-only daemon on the production socket)
+  :END:
+
+* Observed
+
+  When a ZFS or Btrfs workspace needs the privileged snapshots daemon and its
+  ping fails, =ah= looks for =scripts/start-ah-fs-snapshots-daemon.sh= in the
+  Agent Harbor source tree around the repository (=find_snapshot_daemon_start_script=)
+  and runs it (=AH_FS_SNAPSHOTS_DAEMON_AUTOSTART=, on by default). That script
+  starts the checkout's *test* daemon: only =<pool>/test_dataset= (and the
+  test Btrfs mount) is allowed.
+
+  - Before 2026-11-17, run from an =ah= that was not in dev mode, the script
+    resolved the production per-user socket
+    (=/run/user/<uid>/agentharborfsd/ah-fs-snapshots-daemon=) and put a
+    test-dataset-only daemon there, which then refused the session's real
+    dataset.
+  - Since the test entry points select the test daemon themselves
+    ([[file:2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org]]),
+    the script always selects the per-worktree test socket, so the autostart
+    starts the test daemon and then fails its ping of the production socket,
+    with the start script's output in the error.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § "Development Mode" (operator
+  requirement of 2026-11-17): the worktree's daemon is a test daemon, used only
+  when running the test suite; every other =ah= reaches the production
+  daemon. The spec does not say what the autostart should do instead.
+  Not specified. Proposed: outside dev mode, do not run the checkout's
+  test-daemon script; report the missing production daemon and how to enable
+  the =ah-fs-snapshots-daemon= system service (the remedy the error already
+  names when no script is found).
+
+* Related
+
+  [[file:2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org]].
+  Found while making the test entry points select the test daemon.

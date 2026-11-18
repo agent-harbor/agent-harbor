@@ -432,6 +432,38 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
         pass_filenames: false
 
+      - id: verify-test-recipes-use-runner
+        name: verify Justfile test recipes run through run-test-suite.sh
+        # A bare `cargo nextest run` in a recipe is refused by the nextest
+        # resource guard, and a bare `cargo test` silently skips the runner's
+        # per-worktree isolation, disk pre-flight and leak checks. ~30 recipes
+        # had drifted into one shape or the other; this keeps them routed. The
+        # shell walker is shared with verify-rust-gates-locked, hence its files.
+        # (Added in 2e1eb4c64b1 and lost in a later merge; restored with
+        # verify-test-daemon-selection, which relies on the routing it keeps.)
+        entry: >-
+          bash -c 'python3 -m unittest scripts/test_check_test_recipes_use_runner.py &&
+          exec python3 scripts/check_test_recipes_use_runner.py'
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_(?:test_recipes_use_runner|rust_gates_locked)\.py)$
+        pass_filenames: false
+
+      - id: verify-test-daemon-selection
+        name: verify only test entry points select the test snapshots daemon
+        # AH_DEV_MODE=1 selects the checkout's per-worktree snapshots daemon,
+        # a test daemon. The dev environments must not set it for every command
+        # (an agent session started there must reach the production daemon),
+        # and every test entry point must set it itself: run-test-suite.sh, the
+        # nextest resource guard, dev-bin/cargo's `cargo test`, the test-daemon
+        # scripts and the daemon-driving harnesses
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+        entry: >-
+          bash -c 'python3 -m unittest scripts/test_check_test_daemon_selection.py &&
+          exec python3 scripts/check_test_daemon_selection.py'
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|\.envrc|repro\.nim|flake\.nix|nix/(?:devshell|packages)\.nix|bench/ah_bench\.py|\.config/nextest(?:-platform)?\.toml|dev-bin/cargo(?:\.cmd)?|scripts/.*\.(?:sh|py)|tests/fskit/.*\.sh)$
+        pass_filenames: false
+
       - id: verify-cache-substitution-check
         name: verify the cache-substitution verdict
         # scripts/check_cache_substitution.py decides the Windows

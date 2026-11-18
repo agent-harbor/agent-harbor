@@ -61,6 +61,7 @@ pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
 pub mod pending_drafts;
+pub mod person_passkeys;
 pub mod placement;
 pub mod policy_decision_log;
 pub mod prompt_snapshots;
@@ -175,6 +176,7 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
     PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
     TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -250,8 +252,9 @@ pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
-    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
+    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
+    SpendWindowRollup, SpendWindowShare,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -276,6 +279,10 @@ pub use pending_drafts::{
     DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
+
+/// The passkeys people register to confirm themselves on a hosted deployment
+/// (APR-AREQ6).
+pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -787,6 +794,7 @@ pub use models::{
     RequestKind,
     RuntimeRecord,
     RuntimeStore,
+    SessionHandleFilter,
     SessionListFilter,
     SessionListPage,
     SessionRecord,
@@ -872,7 +880,8 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
 };
 
 #[cfg(test)]

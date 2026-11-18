@@ -167,7 +167,7 @@ enum Resolved {
 
 impl TargetResolver {
     fn resolve(&self) -> TargetResolution {
-        let context = crate::server_access::ServerAccessContext::discover();
+        let context = crate::server_access::ServerAccessContext::discover().read_only();
         match self.resolve_in(&context) {
             Resolved::Off => TargetResolution::Off,
             Resolved::Invalid { server_id } => TargetResolution::Invalid {
@@ -184,7 +184,7 @@ impl TargetResolver {
         use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
         let (context, settings) = match crate::config::load_config(None, None, None) {
             Ok(config) => (
-                crate::server_access::ServerAccessContext::from_config_result(&config),
+                crate::server_access::ServerAccessContext::from_config_result(&config).read_only(),
                 ah_rest_server::account_limits::settings::settings_from_resolved_json(
                     &config.resolved_json,
                 )
@@ -201,7 +201,7 @@ impl TargetResolver {
             Err(error) => {
                 tracing::debug!("account limits: the configuration cannot be resolved: {error:#}");
                 (
-                    crate::server_access::ServerAccessContext::discover(),
+                    crate::server_access::ServerAccessContext::discover().read_only(),
                     ReaderSettings::default(),
                 )
             }

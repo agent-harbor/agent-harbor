@@ -629,9 +629,49 @@ warm-up as soon as it starts and each run's turns, rejects the run, and
 stops at once with **exit 5**, printing the reset time the provider gave;
 it writes no export (resume with the same `--stamp` once the limit has
 reset). `check_brain_results.py` refuses an export in which an accepted
-run's turn is such a refusal. The bench's other exits: 2 another bench holds
-the lock, 3 the hosts were not ready (or m1-mini's memory pressure turned
-critical), 4 a run was rejected `--attempts` times.
+run's turn is such a refusal. A turn or warm-up the provider refused for the
+account itself is the same kind of failure (`brain.account_refusal`:
+`errorKind` `authentication_failed`, `oauth_org_not_allowed` or
+`billing_error`, or the notice "Your organization has disabled Claude
+subscription access for Claude Code …"; seen 2026-11-17, below): the run is
+rejected, never accepted as unanswered, and the bench stops at once with
+**exit 6**, writing no export, since no retry on that account clears it;
+the checker refuses an export that accepted one. The bench's other exits: 2
+another bench holds the lock, 3 the hosts were not ready (or m1-mini's
+memory pressure turned critical), 4 a run was rejected `--attempts` times.
+
+**With the cloud talker (`--cloud gemini`, VMP-M11).** The conversation's
+talker is Gemini Live (the conductor's `--talker gemini`) instead of the gpu
+talker; STT stays `--stt`. As in `bench.py --preset gemini`, the gpu talker
+is not probed, each run declares the cloud talker in its configuration and
+records `guard.cloud_talker()` in place of the talker host's load and
+health, and the bench refuses to start without the key. The key reaches the
+conductor only: each brain starts without `GEMINI_API_KEY` and
+`GOOGLE_API_KEY` (`brain_bench.brain_env`), because the brain hands its
+environment to its agent (through `ah acp server`, to the adapter and
+Claude Code), which needs no talker key. `--variants` and `--utts` choose
+the cases; the export records the talker (`cloud`) and the cases, and the
+checker checks exactly those:
+
+```bash
+../keys/with-gemini-key -- latency/run.sh brain --host-mode m1-mini --cloud gemini --brain-ah-acp-server \
+    --variants early-facts --utts branch --repeat 1 --attempts 1 --stamp <stamp>   # one question and repeat at a time
+latency/run.sh brain --summarize --host-mode m1-mini --cloud gemini --brain-ah-acp-server \
+    --variants early-facts --stamp <stamp> --export latency/results/<date>-m1-mini-gemini-brain
+python3 latency/check_brain_results.py latency/results/<date>-m1-mini-gemini-brain.json --host-mode m1-mini \
+    --cloud gemini --variants early-facts
+```
+
+Attempted on 2026-11-17 on m1-mini (early-facts, branch and repos × 3):
+stopped after run 1 of 6, invalid. Agent Harbor's local account selection
+gave the brain a Claude account whose organization refuses Claude Code
+subscription access, so its warm-up and its turn failed with
+`oauth_org_not_allowed`; the bench of the time accepted the run as
+unanswered, and Gemini spoke the refusal as the finding. No valid run,
+nothing exported. The pipeline itself worked end to end (Gemini Live, the
+gpu STT, the brain through `ah acp server`, the note spoken). The bench now
+stops on such a refusal (exit 6, above), and the key no longer reaches the
+brain (it did in that run: `with-gemini-key` wrapped the whole bench).
 
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
@@ -1292,7 +1332,13 @@ not recorded. The captured reply audio ran 1.06–13.38 s; without a
 transcript it is not known whether the shorter ones are whole replies or
 end at a pause the turn took as the end, so only the first audible reply
 is claimed. The typed-question side channel was not
-verified: after the spoken reply no composer was visible.
+verified in that run: after the spoken reply no composer was found. A
+second check the same day found it: voice mode keeps a hidden copy of its
+"Type" box ahead of the shown one, and the check had looked only at the
+first match; a question typed into the shown box was answered aloud with
+voice mode kept on. The page shows no transcript, so whether the message
+joined the conversation is unknown (the check now reports it as unknown,
+not false).
 
 Gemini on m1-mini, 2026-11-17: not measured. Under option O1 (decided
 2026-11-17 by Zahary Karadjov) the operator signed a new managed profile,

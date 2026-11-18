@@ -68,14 +68,18 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   `data.errorKind`) and the latency breakdown (`telemetry.py`; below); and
   `warmup`, the warm-up turn's outcome (its text, stop reason, error and
   `limit`).
-- A turn the provider refused for its usage limit (`usage_limit()`:
-  claude-agent-acp's `errorKind` `rate_limit`, or Claude Code's "You've hit
-  your … limit · resets …" notice in place of the reply): for the warm-up,
-  `warmup.limit` holds it with the reset time the provider gave, and the log
-  says so; for a request, its trace keeps the text, the error and the
-  `error_kind` that `usage_limit()` reads. The brain still serves (in a live
-  conversation the notice is what the user should hear); the brain bench
-  stops on it (`../latency/README.md`).
+- A turn the provider refused (`turn_refusal()`), for its usage limit
+  (`usage_limit()`: claude-agent-acp's `errorKind` `rate_limit`, or Claude
+  Code's "You've hit your … limit · resets …" notice in place of the reply)
+  or for the account itself (`account_refusal()`: `errorKind`
+  `authentication_failed`, `oauth_org_not_allowed` or `billing_error`, or
+  the notice "Your organization has disabled Claude subscription access for
+  Claude Code …"): for the warm-up, `warmup.limit` holds it, with its
+  `kind` (`usage_limit` or `account`) and the reset time the provider gave
+  for a limit, and the log says so; for a request, its trace keeps the
+  text, the error and the `error_kind` that `turn_refusal()` reads. The
+  brain still serves (in a live conversation the notice is what the user
+  should hear); the brain bench stops on it (`../latency/README.md`).
 
 Behaviour:
 
@@ -173,6 +177,14 @@ Agent Harbor in between, so that Agent Harbor selects the account before it
 starts the adapter (agent-harbor `specs/ACP.md`, "Credentials"). `AH_BIN`
 names the `ah` to use (default: `ah` on PATH) and `AH_ACP_ADAPTER` the
 adapter (default: `claude-code-acp`).
+
+`AH_ACP_ACCOUNT` pins the access point to one stored account: when it is set
+and not empty, `ah-acp-agent.sh` passes it as `--account <value>` (a name, an
+alias, or the `<agent>:<name>` label `ah accounts list` prints). Every brain
+session then runs on that account or fails with the reason; ah never falls
+back to another account (agent-harbor `specs/ACP.md`, "An operator's account
+pin"). It needs an `ah` built after 2026-11-17; an older one refuses the
+flag and the brain fails at start. Unset, ah selects the account per session.
 
 On this route `run.sh` gives `brain.py`
 `--agent-command "ah-acp-agent.sh <ah> <adapter>"`. `brain.py` starts that

@@ -564,6 +564,14 @@ Supported mechanisms are runtime- and agent-specific:
 | Python clients          | `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, or client settings |
 | Agent-specific clients  | Documented enterprise/proxy CA settings where available   |
 
+Codex and Goose verify with their platform verifier, which ignores
+`SSL_CERT_FILE` on macOS, so each also gets its own variable naming the CA:
+`CODEX_CA_CERTIFICATE` and `GOOSE_CA_CERT_PATH` (`raw-tls-mitm-launch
+--inject-codex-ca` / `--inject-goose-ca`, chosen by
+`llm_api_proxy::trust_env::TrustEnvFlags::for_agent`). An `--agent acp`
+launch adds the variables of the agent its `--acp-agent-cmd` names to its
+own ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ4).
+
 Trust injection must be scoped to the launched agent process tree. Agent
 Harbor should not install a global root CA as part of normal monitoring setup.
 The exception is macOS, where installation (and `ah health fix-proxy-trust`)
@@ -1894,7 +1902,7 @@ provider traffic goes.
         --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
         --remote-proxy-credential-shim-version VERSION] \
-       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
+       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] [--inject-goose-ca] \
        [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
    ```
 

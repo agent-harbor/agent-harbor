@@ -174,6 +174,58 @@ fn deserialize_interval_seconds<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_else(|_| UsageRefreshConfig::default_interval_seconds()))
 }
 
+/// The per-layer history of one floored `[credentials]` key, lowest
+/// precedence first, as the policy floor's values: `storage-path` as text,
+/// `on-demand-accounts` as a list, the `[credentials.crypto]` costs as
+/// counts. An explicit `null` declares an absence and is skipped, and a value
+/// of the wrong shape (which the schema refuses before this) is skipped too,
+/// so it can never pose as a request.
+fn credential_key_history(
+    key: ah_config_types::policy_floor::SecurityCriticalKey,
+    provenance: &config_core::provenance::Provenance,
+) -> Vec<(
+    ah_config_types::policy_floor::ScopeRef,
+    ah_config_types::policy_floor::SecurityValue,
+)> {
+    use ah_config_types::policy_floor::{Monotonicity, SecurityValue};
+    use serde_json::Value as Json;
+
+    let Some(changes) = provenance.changes.get(key.dotted()) else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter_map(|(scope, value)| {
+            let value = match (key.lattice(), value) {
+                (_, Json::Null) => return None,
+                (Monotonicity::AtLeast, Json::Number(number)) => {
+                    SecurityValue::Count(number.as_u64()?)
+                }
+                (Monotonicity::TrustedScopesOnly, Json::String(text)) => SecurityValue::text(text),
+                (Monotonicity::TrustedScopesOnly, Json::Array(items)) => SecurityValue::List(
+                    items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
+                ),
+                _ => return None,
+            };
+            Some((provenance.policy_scope_ref(*scope), value))
+        })
+        .collect()
+}
+
+/// Log what the policy floor did to one `[credentials]` key: the scope and the
+/// key, never the value (a path or an account list is the user's data).
+fn report_floor(
+    key: ah_config_types::policy_floor::SecurityCriticalKey,
+    constraint: &ah_config_types::policy_floor::Constraint,
+) {
+    tracing::warn!(
+        key = key.dotted(),
+        constraint = ?constraint,
+        "[credentials] value from an untrusted configuration scope ignored or clamped by the \
+         policy floor; `ah config --explain-security` shows it"
+    );
+}
+
 /// Cryptography tuning options surfaced via config
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -231,6 +283,7 @@ impl CredentialsConfig {
     /// Extract credentials config from resolved config-core configuration
     pub fn from_resolved_config(
         resolved_json: &serde_json::Value,
+        provenance: &config_core::provenance::Provenance,
         base_config_dir: PathBuf,
     ) -> crate::error::Result<Self> {
         use config_core::extract::get_at;
@@ -242,7 +295,75 @@ impl CredentialsConfig {
         // Set the base config directory from config-core resolution
         config.base_config_dir = Some(base_config_dir);
 
+        config.apply_trust_floor(provenance);
+
         Ok(config)
+    }
+
+    /// Apply the monotonic policy floor to the `[credentials]` keys an
+    /// untrusted scope must not set (decided 2026-11-16,
+    /// `issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`;
+    /// `specs/Configuration.md` § "Security-critical keys and the monotonic
+    /// policy floor"):
+    ///
+    /// - `storage-path` and `[credentials.minting] on-demand-accounts` are
+    ///   honoured only from trusted scopes. An untrusted value is replaced by
+    ///   the highest-precedence trusted one, or by none.
+    /// - `[credentials.crypto]` `memory-kib`, `iterations` and `parallelism`
+    ///   may only be raised by an untrusted scope: a lower value is clamped
+    ///   to the strictest trusted value, or to the default.
+    ///
+    /// The merged JSON already holds the winning layer's value, so this
+    /// replaces only what the floor changed, reading each key's per-layer
+    /// history from `provenance`. `ah config --explain-security` reports the
+    /// same keys through [`ah_config_types::policy_floor::SecurityCriticalKey`].
+    fn apply_trust_floor(&mut self, provenance: &config_core::provenance::Provenance) {
+        use ah_config_types::policy_floor::{
+            Constraint, SecurityCriticalKey as Key, SecurityValue, apply_scope_floor,
+        };
+
+        let floor = |key: Key| -> Option<(Option<SecurityValue>, Constraint)> {
+            let history = credential_key_history(key, provenance);
+            if history.is_empty() {
+                return None;
+            }
+            let (effective, constraint) =
+                apply_scope_floor(&ah_config_types::policy_floor::KeyRequest { key, history });
+            (constraint != Constraint::Honoured).then_some((effective, constraint))
+        };
+
+        if let Some((effective, constraint)) = floor(Key::CredentialsStoragePath) {
+            self.storage_path = match effective {
+                Some(SecurityValue::Text(path)) => Some(PathBuf::from(path)),
+                _ => None,
+            };
+            report_floor(Key::CredentialsStoragePath, &constraint);
+        }
+        if let Some((effective, constraint)) = floor(Key::CredentialsMintingOnDemandAccounts) {
+            self.minting.on_demand_accounts = match effective {
+                Some(SecurityValue::List(accounts)) => accounts,
+                _ => Vec::new(),
+            };
+            report_floor(Key::CredentialsMintingOnDemandAccounts, &constraint);
+        }
+        for (key, field) in [
+            (Key::CredentialsCryptoMemoryKib, &mut self.crypto.memory_kib),
+            (
+                Key::CredentialsCryptoIterations,
+                &mut self.crypto.iterations,
+            ),
+            (
+                Key::CredentialsCryptoParallelism,
+                &mut self.crypto.parallelism,
+            ),
+        ] {
+            if let Some((effective, constraint)) = floor(key) {
+                if let Some(SecurityValue::Count(count)) = effective {
+                    *field = u32::try_from(count).unwrap_or(u32::MAX);
+                }
+                report_floor(key, &constraint);
+            }
+        }
     }
 
     /// Get the credentials storage directory path
@@ -1247,12 +1368,12 @@ mod tests {
         assert!(unconfigured().storage_dir().is_err());
     }
 
-    /// CRED-AREQ10, scenario (b): a developer's ordinary interactive dev
-    /// shell sets `AH_DEV_MODE=1` (see this very workspace's own
-    /// `agent-harbor/AGENTS.md`), never `NEXTEST` or `AH_TEST_HARNESS`. Dev
-    /// mode and "running under an automated harness" are different facts, and
-    /// the guard must not conflate them -- otherwise every normal interactive
-    /// `ah` invocation in a dev shell would start failing.
+    /// CRED-AREQ10, scenario (b): a developer may run an interactive `ah` in
+    /// dev mode (`AH_DEV_MODE=1`, set by hand; the dev shell no longer sets
+    /// it), never with `NEXTEST` or `AH_TEST_HARNESS`. Dev mode and "running
+    /// under an automated harness" are different facts, and the guard must not
+    /// conflate them -- otherwise every interactive `ah` invocation in dev
+    /// mode would start failing.
     #[test]
     #[serial_test::serial(cred_areq10_guard_env)]
     fn interactive_dev_shell_without_test_harness_markers_is_not_refused() {

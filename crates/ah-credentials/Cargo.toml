@@ -19,9 +19,6 @@ repository.workspace = true
 test-support = ["dep:flate2"]
 
 [dependencies]
-ah-process-output = { workspace = true }
-# The gzip-compressed recorded fixture of the replay reader (`test-support`).
-flate2 = { workspace = true, optional = true }
 
 # Encryption & key management
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
@@ -29,85 +26,84 @@ aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 # Account limits dashboard (AL1): the credential-shape mapping and the
 # one-time `accounts.toml` import produce its model types (`src/account_limits.rs`).
 ah-account-limits = { workspace = true }
-# Configuration integration
-ah-config-types = { path = "../ah-config-types" }
-ah-domain-types = { path = "../ah-domain-types" }
-# The unspent-limits-loss detector (LSM2) reads the hub's limit-history answer.
-ah-rest-api-contract = { workspace = true }
-# Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
-# (companion fields, dashboard URLs) are the single source of what a key needs.
-ah-subscriptions = { workspace = true }
 
 # M3: unattended-auth factors. Reuse the authenticator primitives (RFC 6238 TOTP,
 # ES256 soft-token WebAuthn signer, mandatory 2FA-secret decryption audit, and
 # policy-driven provider selection) rather than reimplementing crypto; the
 # vault-backed factor store seals seeds/passkeys under SecretTier::TwoFactor.
 ah-authenticator = { workspace = true }
+# Configuration integration
+ah-config-types = { path = "../ah-config-types" }
+ah-domain-types = { path = "../ah-domain-types" }
 # Inbound Email M3 gap (b): the login mailboxes (registry, pending logins,
 # sealed held login mail) live in the server database so every replica shares
 # them; the storage and sealing are ah-local-db's `inbound_login_mailboxes`.
 ah-local-db = { workspace = true }
+ah-process-output = { workspace = true }
+# The unspent-limits-loss detector (LSM2) reads the hub's limit-history answer.
+ah-rest-api-contract = { workspace = true }
+# Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
+# (companion fields, dashboard URLs) are the single source of what a key needs.
+ah-subscriptions = { workspace = true }
 ah-vault-crypto = { workspace = true }
-async-trait = { workspace = true }
-data-encoding = "2"
-uuid = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
+async-trait = { workspace = true }
 base64 = "0.22"
-
-# Time handling
-chrono = { workspace = true }
-config-core = { path = "../config-core" }
-proptest = "1.6"
 
 # System interfaces
 # The credential shim's native-login writer (`switch_shim`): handle-relative,
 # no-follow writes inside the session's configuration root.
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+
+# Time handling
+chrono = { workspace = true }
+config-core = { path = "../config-core" }
+data-encoding = "2"
 dirs = { workspace = true }
+# The gzip-compressed recorded fixture of the replay reader (`test-support`).
+flate2 = { workspace = true, optional = true }
 fs2 = { workspace = true }
-libc = { workspace = true }
 
-# JSON Schema validation
-jsonschema = "0.17"
-
-# RFC 5322 / MIME parser for the IMAP email-link ingress bridge (CM4 / M23,
-# `email_imap_source`). Shares the workspace pin used by the ah-bot-manager
-# Email-Channel adapter.
-mail-parser = { workspace = true }
-password-hash = "0.5"
-rand = { version = "0.8", features = ["std"] }
+# CM3 CDP consent mint (`cdp_mint`): a minimal DevTools client over a WebSocket.
+futures-util = "0.3"
 
 # M23 CM5 Tier 2: hex of the digest of the harness-read rule text in the
 # verification record.
 hex = { workspace = true }
+
+# JSON Schema validation
+jsonschema = "0.17"
 # M23 CM5: signs Google service-account JWT-bearer assertions (RS256, RFC 7523)
 # for the Google Workspace forwarding playbook.
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
   "use_pem",
 ] }
+libc = { workspace = true }
+
+# RFC 5322 / MIME parser for the IMAP email-link ingress bridge (CM4 / M23,
+# `email_imap_source`). Shares the workspace pin used by the ah-bot-manager
+# Email-Channel adapter.
+mail-parser = { workspace = true }
+password-hash = "0.5"
+proptest = "1.6"
+rand = { version = "0.8", features = ["std"] }
 # Regular expressions
 regex = "1.10"
 reqwest = { workspace = true }
-# M23 CM5 Tier 2: SHA-256 of the harness-read rule text (verification record).
-sha2 = { workspace = true }
-# M23 CM5: loopback checks of hermetic playbook targets (`url::Host`).
-url = { workspace = true }
 
 # JSON Schema generation
 schemars = "0.8"
 # Serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# M23 CM5 Tier 2: SHA-256 of the harness-read rule text (verification record).
+sha2 = { workspace = true }
 thiserror = { workspace = true }
-
-# CM3 CDP consent mint (`cdp_mint`): a minimal DevTools client over a WebSocket.
-futures-util = "0.3"
-tokio-tungstenite = "0.24"
 
 # File system operations
 tokio = { workspace = true, features = [
@@ -118,12 +114,16 @@ tokio = { workspace = true, features = [
   "net",
   "process",
 ] }
+tokio-tungstenite = "0.24"
 toml = { workspace = true }
 # Format-preserving edits of accounts.toml (the AL9 snapshot removal).
 toml_edit = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
+# M23 CM5: loopback checks of hermetic playbook targets (`url::Host`).
+url = { workspace = true }
+uuid = { workspace = true }
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]

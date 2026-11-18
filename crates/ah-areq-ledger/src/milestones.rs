@@ -1,0 +1,254 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The milestones that plan AREQs (`specs/Manager-Agent.md` `FM-AREQ42`:
+//! "a milestone whose `*** Spec Changes` or requirement list cites the id").
+//!
+//! A milestone is a `** <ID>: <Title>` heading under `* Milestones` (the
+//! whole file when it has no such section, as `ah-lib/specs/Milestones-Files.md`
+//! § Parsing allows for older files), its `:status:` property, and the AREQ
+//! ids cited in its introduction (the text before its first `***` section)
+//! and in its `*** Spec Changes` section. Ids cited only in Deliverables or
+//! Verification are not counted: those sections mention neighbouring
+//! requirements in passing.
+
+use std::collections::BTreeSet;
+
+use crate::card::cited_ids;
+
+/// The `:status:` value of a completed milestone.
+pub const COMPLETED_STATUS: &str = "completed";
+
+/// The milestone sections whose citations count as planning an AREQ.
+const PLANNING_SECTIONS: &[&str] = &["Spec Changes", "Requirements"];
+
+/// One milestone of a milestones file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Milestone {
+    pub id: String,
+    pub title: String,
+    /// `:status:` as written, `unknown` when absent.
+    pub status: String,
+    /// The AREQ ids it plans.
+    pub cites: BTreeSet<String>,
+}
+
+impl Milestone {
+    pub fn is_completed(&self) -> bool {
+        self.status == COMPLETED_STATUS
+    }
+}
+
+/// A milestones file's document-level facts: what the home tree shows of a
+/// campaign (`specs/WebUI-PRD.md` `WHOME-AREQ2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanDoc {
+    /// `#+TITLE:` without a trailing ` Milestones`.
+    pub title: String,
+    /// The `* Document` `:status:`, when written.
+    pub status: Option<String>,
+    pub current_milestone: Option<String>,
+    /// The `* Document` `:initiative:`, grouping plans into one initiative.
+    pub initiative: Option<String>,
+    /// The `* Document` `:manager:` (the campaign manager's alias).
+    pub manager: Option<String>,
+}
+
+/// Parse the title and the `* Document` properties of a milestones file.
+pub fn parse_plan_doc(content: &str) -> PlanDoc {
+    let mut doc = PlanDoc::default();
+    let mut in_document = false;
+    for line in content.lines() {
+        if let Some(title) = line.strip_prefix("#+TITLE:") {
+            let title = title.trim();
+            doc.title = title.strip_suffix(" Milestones").unwrap_or(title).trim().to_string();
+            continue;
+        }
+        if let Some(section) = line.strip_prefix("* ") {
+            if in_document {
+                break;
+            }
+            in_document = section.trim() == "Document";
+            continue;
+        }
+        if !in_document {
+            continue;
+        }
+        let Some((name, value)) = line.trim().strip_prefix(':').and_then(|r| r.split_once(':'))
+        else {
+            continue;
+        };
+        let value = Some(value.trim().to_string()).filter(|v| !v.is_empty());
+        match name {
+            "status" => doc.status = value,
+            "current_milestone" => doc.current_milestone = value,
+            "initiative" => doc.initiative = value,
+            "manager" => doc.manager = value,
+            _ => {}
+        }
+    }
+    doc
+}
+
+/// Where in a milestone the parser is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Intro,
+    Planning,
+    Other,
+}
+
+/// The milestones of a `.milestones.org` file, in file order.
+pub fn parse_milestones(content: &str) -> Vec<Milestone> {
+    let has_section = content.lines().any(|l| l.trim_end() == "* Milestones");
+    let mut in_section = !has_section;
+    let mut milestones = Vec::new();
+    let mut open: Option<(Milestone, String)> = None;
+    let mut part = Part::Other;
+
+    let close = |open: &mut Option<(Milestone, String)>, out: &mut Vec<Milestone>| {
+        if let Some((mut milestone, cited)) = open.take() {
+            milestone.cites = cited_ids(&cited);
+            out.push(milestone);
+        }
+    };
+
+    for line in content.lines() {
+        if let Some(section) = line.strip_prefix("* ") {
+            close(&mut open, &mut milestones);
+            if has_section {
+                in_section = section.trim() == "Milestones";
+            }
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("** ") {
+            close(&mut open, &mut milestones);
+            if let Some((id, title)) = heading.split_once(':').filter(|_| in_section) {
+                let id = id.trim();
+                if is_milestone_id(id) {
+                    open = Some((
+                        Milestone {
+                            id: id.to_string(),
+                            title: title.trim().to_string(),
+                            status: "unknown".to_string(),
+                            cites: BTreeSet::new(),
+                        },
+                        String::new(),
+                    ));
+                    part = Part::Intro;
+                }
+            }
+            continue;
+        }
+        let Some((milestone, cited)) = open.as_mut() else {
+            continue;
+        };
+        if let Some(sub) = line.strip_prefix("*** ") {
+            part = if PLANNING_SECTIONS.contains(&sub.trim()) {
+                Part::Planning
+            } else {
+                Part::Other
+            };
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(status) = trimmed.strip_prefix(":status:") {
+            if part == Part::Intro && milestone.status == "unknown" {
+                milestone.status = status.trim().to_string();
+            }
+            continue;
+        }
+        if matches!(part, Part::Intro | Part::Planning) {
+            cited.push_str(line);
+            cited.push('\n');
+        }
+    }
+    close(&mut open, &mut milestones);
+    milestones
+}
+
+/// A milestone id: a letter, then letters, digits, `.` or `-` (`M3`, `FM15`, `RS2b`, `M4.1`).
+fn is_milestone_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = "\
+#+TITLE: Plan
+* Document
+  :PROPERTIES:
+  :status: active
+  :END:
+  Mentions FM-AREQ1 in the document intro.
+* Milestones
+** FM15: The AREQ Ledger
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Ledger of =FM-AREQ39=..=FM-AREQ41=.
+
+*** Spec Changes
+    - =specs/CLI/manager.md= (`CLI-AREQ2`)
+*** Deliverables
+    - [ ] mentions FM-AREQ99 in passing
+*** Verification
+    - status: pending
+** FM16: Done one
+   :PROPERTIES:
+   :status: completed
+   :END:
+*** Spec Changes
+    - RS-AREQ9
+* Appendix
+** NOTE: not a milestone FM-AREQ5
+";
+
+    #[test]
+    fn milestones_cite_from_intro_and_spec_changes_only() {
+        let milestones = parse_milestones(PLAN);
+        assert_eq!(milestones.len(), 2);
+        let fm15 = &milestones[0];
+        assert_eq!(fm15.id, "FM15");
+        assert_eq!(fm15.title, "The AREQ Ledger");
+        assert_eq!(fm15.status, "planned");
+        let cites: Vec<_> = fm15.cites.iter().map(String::as_str).collect();
+        assert_eq!(
+            cites,
+            vec!["CLI-AREQ2", "FM-AREQ39", "FM-AREQ40", "FM-AREQ41"]
+        );
+        assert!(milestones[1].is_completed());
+        assert_eq!(milestones[1].cites.len(), 1);
+    }
+
+    #[test]
+    fn verification_status_lines_do_not_override_the_milestone_status() {
+        let milestones = parse_milestones(PLAN);
+        assert_eq!(milestones[0].status, "planned");
+    }
+
+    #[test]
+    fn plan_documents_give_title_status_current_initiative_and_manager() {
+        let doc = parse_plan_doc(
+            "#+TITLE: Fleet Manager Milestones\n* Document\n  :PROPERTIES:\n  :current_milestone: FM1\n  :initiative: Manager UX\n  :manager: @fm-mgr\n  :END:\n* Milestones\n** M1: x\n   :status: completed\n",
+        );
+        assert_eq!(doc.title, "Fleet Manager");
+        assert_eq!(doc.status, None);
+        assert_eq!(doc.current_milestone.as_deref(), Some("FM1"));
+        assert_eq!(doc.initiative.as_deref(), Some("Manager UX"));
+        assert_eq!(doc.manager.as_deref(), Some("@fm-mgr"));
+    }
+
+    #[test]
+    fn a_file_without_a_milestones_section_is_scanned_whole() {
+        let milestones = parse_milestones("** M1: One\n   :status: in_progress\n   X-AREQ1\n");
+        assert_eq!(milestones.len(), 1);
+        assert_eq!(milestones[0].status, "in_progress");
+        assert!(milestones[0].cites.contains("X-AREQ1"));
+    }
+}

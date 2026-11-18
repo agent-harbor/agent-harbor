@@ -209,7 +209,7 @@ line = ".line"
 # Last, so that `oq validate` lists them where `ah lint` prints them: after
 # every structural rule.
 #
-# Both record rules read an entry the way Agent Harbor's Rust readers do, not
+# The record rules read an entry the way Agent Harbor's Rust readers do, not
 # through oq's `fields` view: `fields` keeps only lines aligned with the
 # record's first field, splits a line at ` :: ` before `:`, and keeps the last
 # of two equal names, while the Rust readers split every line of the entry at
@@ -390,3 +390,89 @@ message = "Malformed Spec Changes record"
 message_query = ".message"
 line = ".line"
 severity = "warning"
+
+[[rules]]
+# Deliverable rows' `addressed:` lines (Milestones-Files.md "Deliverable
+# Rows"), read as gate 2 of `ah milestone check|complete` reads them: every
+# checkbox item, nested items included, of each milestone's first direct
+# subsection titled exactly `Deliverables`. An item's `addressed:` lines are
+# the lines of its own paragraphs after its first line (nested items, blocks,
+# drawers and other non-paragraph lines contribute none, exactly as
+# `spec-changes.record` reads a record) whose trimmed text starts with
+# `addressed:`; the value is the rest of the line, trimmed. Per item with such
+# a line, the first failure is reported: the item is `[ ]` or `[-]`; a second
+# `addressed:` line; a leading token (up to the first whitespace, less a
+# trailing `,;:`) other than `finding` or `not-applicable`; no
+# `(decided <date> by <decider>)` right after it, the date and decider
+# containing no `)` and the date ending at the first ` by `; a date that is not
+# the strict calendar date of `spec-changes.record`; a decider, trimmed, that
+# is empty, starts with `@` (an agent alias) or is the bare word `operator`
+# (any case); an empty reason (the rest of the line after the `)`). The item
+# is named by its first line, less bullet and checkbox. An error in every
+# milestone whatever its status; the gate refuses on the same conditions with
+# the same messages, and a differential test holds the two together. Only
+# milestones whose heading is `<ID>: <Name>` are read, as the gate reads them.
+id = "deliverables.addressed"
+select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
+def item_end($h): .line as $start | .indent as $indent
+  | [$h.content[] | select(.line > $start)] as $after
+  | ([$after | to_entries[] | .value as $l | select(
+        if $l.text | test("\\S") then ($l.text | match("^[ \\t]*").length) <= $indent
+        else $after[.key + 1] as $next | $next != null and $next.line == $l.line + 1 and ($next.text | test("\\S") | not) end)
+      | $l.line][0] // infinite);
+# The item's own paragraph lines, as `spec-changes.record` selects them.
+def paragraph_lines($h): . as $item | item_end($h) as $end
+  | [$h.items[] | select(.line > $item.line and .line < $end) | [.line, item_end($h)]] as $nested
+  | [$h.content[] | select(.line >= $item.line and .line < $end) | . as $l | select(all($nested[]; $l.line < .[0] or $l.line >= .[1]))]
+  | foreach .[] as $l ({block: false, drawer: false};
+      ($l.text | trim | ascii_downcase) as $t
+      | if .block then .emit = false | .block = ($t | startswith("#+end") | not)
+        elif .drawer then .emit = false | .drawer = ($t != ":end:")
+        elif ($t | startswith("#+begin")) then .emit = false | .block = true
+        elif ($t | test("^:[a-z0-9_-]+:$")) then .emit = false | .drawer = true
+        elif ($t | test("^(#\\+|#$|# |:$|: |\\|)")) then .emit = false
+        else .emit = true end;
+      select(.emit) | $l);
+def calendar_date: test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") and (
+    (.[0:4] | tonumber) as $y | (.[5:7] | tonumber) as $m | (.[8:10] | tonumber) as $d
+    | ($y % 4 == 0 and ($y % 100 != 0 or $y % 400 == 0)) as $leap
+    | $m >= 1 and $m <= 12 and $d >= 1
+      and $d <= [31, (if $leap then 29 else 28 end), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][$m - 1]);
+# The problem with one `addressed:` value of a ticked item, or null.
+def addressed_problem:
+  . as $value
+  | ($value | sub("(?s)[\\s\\x{85}\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}].*$"; "")) as $token
+  | ($token | sub("[,;:]+$"; "")) as $status
+  | if ($status | IN("finding", "not-applicable") | not) then
+      "unknown addressed status '" + $status + "', expected one of: finding, not-applicable"
+    else
+      ([$value[($token | length):] | sub("^[\\s\\x{85}\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}]+"; "")
+        | capture("^\\(decided (?<date>[^)]*?) by (?<decider>[^)]*)\\)(?<reason>.*)$"; "s")][0]) as $decision
+      | if $decision == null then "missing or malformed (decided <YYYY-MM-DD> by <decider>)"
+        elif ($decision.date | calendar_date | not) then "decision date '" + $decision.date + "' is not a real day in YYYY-MM-DD form"
+        else ($decision.decider | trim) as $decider
+          | if $decider == "" then "empty decider"
+            elif ($decider | startswith("@")) or ($decider | ascii_downcase) == "operator" then
+              "decider '" + $decider + "' is not a named human (an agent alias or the bare word operator)"
+            elif ($decision.reason | trim) == "" then "empty reason"
+            else null end
+        end
+    end;
+(section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
+| select(.title | test("^\\s*([A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*\\s*:.*\\S"))
+| (.title | capture("^\\s*(?<id>[^:]*?)\\s*:").id) as $id
+| [.children[] | select(.title == "Deliverables")][0] | select(. != null) | . as $h
+| .items[] | select(.checkbox != null) | . as $item
+| [paragraph_lines($h) | select(.line != $item.line) | {line, text: (.text | trim)} | select(.text | startswith("addressed:"))
+   | .text |= (.[("addressed:" | length):] | trim)] as $lines
+| select($lines != [])
+| ([$h.content[] | select(.line == $item.line)][0].text | trim | sub("^([-+*]|[0-9]*[.)]) "; "") | sub("^\\[[ xX-]\\] "; "") | trim) as $row
+| (if $item.checkbox != "X" then "addressed: line on an unticked row"
+   elif ($lines | length) > 1 then "more than one addressed: line"
+   else $lines[0].text | addressed_problem end) as $problem
+| {ok: ($problem == null), line: $lines[0].line,
+   message: ("milestone " + $id + " deliverable '" + $row + "': " + ($problem // ""))}'''
+assert = ".ok"
+message = "Malformed deliverable addressed: line"
+message_query = ".message"
+line = ".line"

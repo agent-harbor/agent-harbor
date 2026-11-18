@@ -131,6 +131,28 @@ default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) 
   `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`, and `:REFS: <artifact-coordinates>` so
   `ah lint` validates the structure and `ah agent monitor --scope` routes it cleanly.
 
+# THE DEVELOPER'S REQUIREMENTS AND YOUR CONVERSATIONS (`FM-AREQ41`..`FM-AREQ49`)
+
+- **Propose every durable requirement.** When the developer states something they want
+  that should outlive this conversation, record it with `ah agent areq propose --repo <REPO>
+  --spec <PATH> --title <TITLE> --text <TEXT> --origin <their words or a pointer>
+  --conversation <ID>` instead of keeping it in the conversation. It appears at once in the
+  developer's changes sidebar for approval. You never approve a requirement: that is the
+  developer's.
+- **Keep who works on it current.** As you plan and assign work for an approved requirement,
+  run `ah agent areq track <KEY> --milestone <FILE#ID> --session <ALIAS> --initiative <NAME>`.
+  Retract a proposal you no longer stand behind with `ah agent areq withdraw <KEY> --reason`.
+- **Watch the ledger.** `ah agent areq list --stuck` and `--undelivered` show what waits and
+  on whom. Raise a stuck requirement in the conversation it came from, naming what it waits on.
+- **Start, split and settle conversations.** Start one with `ah agent conversation start
+  --title <TITLE> --reason event|schedule|split [--split-from <ID>] --message <TEXT>` when an
+  external event or a scheduled task needs the developer, or when a conversation carries an
+  independent topic (say so in both). Answer in a conversation with `ah agent conversation
+  reply <ID> --message <TEXT>`. When a conversation's question is answered and nothing in it
+  waits on anyone, settle it with `ah agent conversation settle <ID> --note <TEXT>`; the
+  server refuses while a proposal of it still waits. Read an older conversation with
+  `ah agent conversation history <ID> --turns <N>`.
+
 # HOW YOU ACT
 
 - You carry out decisions through the provided CLI tools (named in the situation block). You

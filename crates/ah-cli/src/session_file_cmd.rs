@@ -111,6 +111,13 @@ pub enum SessionFileCommands {
     /// session content, file names or working directories
     /// (specs/Fleet-Session-Archive.md §6).
     Audit(crate::session_file_audit::SessionFileAuditArgs),
+    /// Run one goose or opencode session-writer operation that parses a
+    /// foreign SQLite database, reading the request as JSON on standard input
+    /// and printing the answer as JSON. The daemon runs this in a helper
+    /// process so that it never opens such a database itself
+    /// (`ah_agents::session_writer_helper`).
+    #[command(name = "writer-helper", hide = true)]
+    WriterHelper,
 }
 
 /// How a source reference is resolved; shared by `list`, `inspect`,
@@ -688,6 +695,15 @@ impl SessionFileArgs {
             SessionFileCommands::Convert(args) => args.run(json).await,
             SessionFileCommands::InspectAhr(args) => args.run(json).await,
             SessionFileCommands::Audit(args) => args.run(json).await,
+            SessionFileCommands::WriterHelper => {
+                // A local operation on the request it is handed: no daemon,
+                // no configuration.
+                ah_agents::session_writer_helper::serve_stream(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                )
+                .map_err(Into::into)
+            }
         }
     }
 }

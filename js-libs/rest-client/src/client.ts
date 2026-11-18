@@ -31,6 +31,8 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
   InboxResponse,
   ResolvePathRequest,
   ResolvePathResponse,
@@ -198,6 +200,12 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  PersonPasskeyAssertion,
+  PersonPasskeyAssertionOptionsRequest,
+  PersonPasskeyConfirmation,
+  PersonPasskeyOptions,
+  PersonPasskeyRegistered,
+  RegisterPersonPasskey,
   ComputeOrder,
   CreateComputeOrder,
   CreateLoginResponse,
@@ -1086,6 +1094,15 @@ export interface ApiClientOptions {
 // API Client
 // =============================================================================
 
+/** `?org_id=…&project_id=…` for a request scoped like the session list, or ''. */
+function scopeQuery(params?: { tenantId?: string; projectId?: string }): string {
+  const searchParams = new URLSearchParams();
+  if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+  if (params?.projectId) searchParams.set('project_id', params.projectId);
+  const query = searchParams.toString();
+  return query ? `?${query}` : '';
+}
+
 /**
  * REST API client for Agent Harbor.
  *
@@ -1529,6 +1546,58 @@ export class ApiClient {
     return this.request(`/sessions/${id}/resume`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Approves a budget top-up for a session paused by a spend circuit-breaker
+   * and resumes it, with every session paused on the same ceiling
+   * (`POST /api/v1/sessions/{id}/approve-budget`;
+   * specs/Spend-Circuit-Breakers.md § "Authority Check and Audit Trail").
+   *
+   * A refusal throws an `ApiClientError` whose body
+   * `readSpendApprovalRefusal` reads: `spend_approval_forbidden` or
+   * `spend_envelope_exceeded` (403, naming the next approver),
+   * `not_paused_by_budget` or `spend_pause_already_approved` (409), or
+   * `spend_top_up_invalid` (422).
+   *
+   * @param id - The paused session's id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveSessionBudget(
+    id: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/approve-budget${scopeQuery(params)}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Approves a budget top-up for the one ceiling a task's (campaign's) paused
+   * sessions stand on, and resumes them
+   * (`POST /api/v1/tasks/{taskId}/approve-budget`). Refused like
+   * {@link approveSessionBudget}, and with `spend_approval_ambiguous` (409)
+   * when the task's sessions are paused on more than one ceiling.
+   *
+   * @param taskId - The campaign (task) id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveTaskBudget(
+    taskId: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(
+      `/tasks/${encodeURIComponent(taskId)}/approve-budget${scopeQuery(params)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
   }
 
   /**
@@ -6259,6 +6328,60 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The hosted person credential (specs/Interactive-Login-Requests.md APR-AREQ6)
+  // ===========================================================================
+
+  /**
+   * Starts registering a passkey of the signed-in person (hosted deployments;
+   * the browser session only). Backed by
+   * `POST /api/v1/person-passkeys/registration/options`.
+   */
+  async personPasskeyRegistrationOptions(): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/registration/options', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  /**
+   * Finishes registering a passkey with the credential
+   * `navigator.credentials.create()` returned. Backed by
+   * `POST /api/v1/person-passkeys/registration`.
+   */
+  async registerPersonPasskey(body: RegisterPersonPasskey): Promise<PersonPasskeyRegistered> {
+    return this.request('/person-passkeys/registration', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Starts an assertion confirming `purpose` (for `approval_request`, the
+   * challenge carries `requestId`). Backed by
+   * `POST /api/v1/person-passkeys/assertion/options`.
+   */
+  async personPasskeyAssertionOptions(
+    request: PersonPasskeyAssertionOptionsRequest,
+  ): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/assertion/options', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Finishes an assertion with the credential `navigator.credentials.get()`
+   * returned; the server then holds the confirmation the decision, surface or
+   * payment-grant route accepts. Backed by `POST /api/v1/person-passkeys/assertion`.
+   */
+  async assertPersonPasskey(body: PersonPasskeyAssertion): Promise<PersonPasskeyConfirmation> {
+    return this.request('/person-passkeys/assertion', {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 

@@ -115,8 +115,6 @@ shell-words = "1.1"
 # expanded before it becomes a sandbox carve-out.
 shellexpand = "3"
 similar = "2.5"
-# Session and exchange ids in the traffic routes' paths.
-urlencoding = "2.1"
 
 # Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -134,6 +132,8 @@ tui-textarea = { workspace = true }
 unic-langid = "0.9"
 unicode-segmentation = "1.0"
 unicode-width = { workspace = true }
+# Session and exchange ids in the traffic routes' paths.
+urlencoding = "2.1"
 uuid = { version = "1.0", features = ["v4"] }
 vt100 = { workspace = true }
 

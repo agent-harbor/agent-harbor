@@ -27,6 +27,7 @@ fn sample_frame() -> PanelWebFrameParams {
                <p class=\"providers\">providers: github</p><p>Hello, Panel!</p></section>"
             .to_string(),
         morph: Some("outer".to_string()),
+        span: None,
         extra: Default::default(),
     }
 }

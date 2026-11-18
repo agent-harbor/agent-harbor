@@ -879,14 +879,13 @@ fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_a
 /// § "How an execution ends (operator decisions, 2026-11-12)", decision 1: a
 /// row that reads `stopped` keeps the operator's stop).
 ///
-/// The exit status is not asserted. `specs/CLI/server.md` § "Signals and exit
-/// status" has the launch exit with its agent's code (143 here), but the test
-/// sees only the recorder, which reads a stop it was asked for over its
-/// task-manager connection as a requested termination and exits 0 whatever the
-/// launch exited with (`validate_recorded_process_exit` in
-/// `crates/ah-tui/src/record.rs`). No spec says what a recorder exits with
-/// after a stop it was asked for; that gap is recorded in
-/// `issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org`.
+/// The recorder exits 143: a stop it was asked for over its task-manager
+/// connection reports the run interrupted, with the conventional code of the
+/// stop signal (`128 + SIGTERM`), whatever the launch exited with
+/// (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1, operator
+/// decision of 2026-11-17; `validate_recorded_process_exit` in
+/// `crates/ah-tui/src/record.rs`). The row is not decided by that code: it
+/// keeps the operator's `stopped`.
 ///
 /// Before decision 1 the stop did not reach the recorder, so this test sent
 /// the `SIGTERM` to the launch itself after the stop and checked first that
@@ -930,6 +929,12 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
         },
         "the recorder's tree-wide SIGTERM reaches the agent once: the launch does not \
          forward its own copy\n{}",
+        fixture.describe(&stopped)
+    );
+    assert_eq!(
+        stopped.status.code(),
+        Some(143),
+        "the recorder reports the requested stop as interrupted by SIGTERM (REC-AREQ1):\n{}",
         fixture.describe(&stopped)
     );
     assert_eq!(

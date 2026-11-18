@@ -168,7 +168,10 @@ async fn refuse_action(
 fn action_error(error: SurfaceError) -> ServerError {
     match error {
         SurfaceError::Driver(
-            DriverError::Connect(_) | DriverError::Protocol(_) | DriverError::Timeout,
+            DriverError::Connect(_)
+            | DriverError::Exposed(_)
+            | DriverError::Protocol(_)
+            | DriverError::Timeout,
         ) => ServerError::ServiceUnavailable(error.to_string()),
         other => ServerError::BadRequest(other.to_string()),
     }

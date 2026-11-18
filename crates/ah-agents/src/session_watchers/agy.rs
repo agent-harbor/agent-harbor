@@ -1635,6 +1635,40 @@ mod tests {
         );
     }
 
+    /// FSA2m, m1-mini: a `BROWSER_SUBAGENT` step is the result of the
+    /// planner step's `browser_subagent` call (the browser sub-agent's
+    /// report), as `INVOKE_SUBAGENT` is of `invoke_subagent`. Synthetic
+    /// steps in the transcript shape the audit found. Before the fix the
+    /// step was `Unknown` and the call stayed unanswered.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fsa2m_a_browser_subagent_step_answers_its_call() {
+        let log = TestLog::new("browser-subagent-step-answers-its-call");
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let lines = [
+            r#"{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-01T00:00:00Z","content":"Checking the page.","tool_calls":[{"name":"browser_subagent","args":{"Task":"\"Open the demo page\""}}]}"#,
+            r#"{"step_index":12,"source":"MODEL","type":"BROWSER_SUBAGENT","status":"DONE","created_at":"2026-11-01T00:00:05Z","content":"The demo page shows one heading."}"#,
+        ];
+        let summary: Vec<String> = lines
+            .iter()
+            .flat_map(|line| watcher.parse_entry_for_test(0, line).expect("parses"))
+            .map(|event| summarize(&event.entry_type))
+            .collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "agent:Checking the page.",
+                "call:browser_subagent:agy:11:0",
+                "result:agy:11:0:The demo page shows one heading.:ok",
+            ],
+            "{}",
+            log.hint()
+        );
+        let record: Value = serde_json::from_str(lines[1]).expect("JSON");
+        assert!(AntiGravitySessionWatcher::no_event_reason(&record).is_none());
+    }
+
     /// A tool step the user ran in the IDE answers no call; it is an
     /// execution of its own, not an orphan.
     #[test]

@@ -52,6 +52,10 @@ class AgentHarbor < Formula
     # The bundled `oq` beside `ah` in libexec: `ah` resolves its bin/ symlink
     # and names this file in AH_OQ_BIN for the processes it starts.
     libexec.install "oq"
+    # The built-in SaaS connector server beside `ah` in libexec: the Connector
+    # Tool Gateway starts it only from beside the real `ah` executable, never
+    # from PATH, so it gets no bin/ symlink (decision S).
+    libexec.install "ah-mcp-connector"
 
     bin.install "ah-fs-snapshots-daemon"
     bin.install "llm-api-proxy"

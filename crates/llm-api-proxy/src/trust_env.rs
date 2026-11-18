@@ -18,6 +18,12 @@
 //!   the agent's other TLS traffic keeps working
 //!   (<https://docs.openssl.org/3.0/man3/SSL_CTX_load_verify_locations/>).
 //! - `CODEX_CA_CERTIFICATE` (Codex CLI): the CA certificate alone.
+//! - `GOOSE_CA_CERT_PATH` (Goose): the CA certificate alone. Goose adds it to
+//!   its provider client's roots on every platform (Goose 1.50.1
+//!   `providers/api_client.rs`, decision Q53 in
+//!   `specs/3rd-Party-Agents/Goose.md`); its platform verifier ignores
+//!   `SSL_CERT_FILE` on macOS, so without it Goose refuses the CA there
+//!   (`specs/SSH-Remote-Sessions.md` SRS-AREQ4).
 //!
 //! The builder here is shared by the local `raw-tls-mitm-launch` path and the
 //! remote-proxy launch (`specs/Remote-LLM-Proxy-Launch.md` § Client side, step 2),
@@ -35,14 +41,17 @@ pub const CURL_CA_BUNDLE: &str = "CURL_CA_BUNDLE";
 pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
 /// `CODEX_CA_CERTIFICATE`: the Codex CLI's extra-CA override.
 pub const CODEX_CA_CERTIFICATE: &str = "CODEX_CA_CERTIFICATE";
+/// `GOOSE_CA_CERT_PATH`: Goose's extra root for its provider client.
+pub const GOOSE_CA_CERT_PATH: &str = "GOOSE_CA_CERT_PATH";
 
 /// File name of the augmented bundle written into the launch's output dir.
 pub const AUGMENTED_BUNDLE_FILE_NAME: &str = "ca-bundle.pem";
 
 /// Which trust variables a launch injects.
 ///
-/// Mirrors the `--inject-node-extra-ca`, `--inject-curl-ca` and
-/// `--inject-codex-ca` flags of `llm-api-proxy raw-tls-mitm-launch`.
+/// Mirrors the `--inject-node-extra-ca`, `--inject-curl-ca`,
+/// `--inject-codex-ca` and `--inject-goose-ca` flags of
+/// `llm-api-proxy raw-tls-mitm-launch`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrustEnvFlags {
     /// Set `NODE_EXTRA_CA_CERTS` to the CA certificate.
@@ -51,6 +60,8 @@ pub struct TrustEnvFlags {
     pub curl_ca: bool,
     /// Set `CODEX_CA_CERTIFICATE` to the CA certificate.
     pub codex_ca: bool,
+    /// Set `GOOSE_CA_CERT_PATH` to the CA certificate.
+    pub goose_ca: bool,
 }
 
 impl TrustEnvFlags {
@@ -59,22 +70,40 @@ impl TrustEnvFlags {
     /// Node-based agents (Claude Code, Gemini CLI) read only
     /// `NODE_EXTRA_CA_CERTS`; Codex additionally honours its own variable and
     /// shells out to OpenSSL-based tools; Goose and Grok are native binaries
-    /// that load an OpenSSL-style bundle. Unknown agents get the Node and
-    /// bundle variables, which cover the common runtimes.
+    /// that load an OpenSSL-style bundle, and Goose additionally its own
+    /// variable, the one its macOS verifier honours. Unknown agents get the
+    /// Node and bundle variables, which cover the common runtimes.
     pub fn for_agent(agent: AgentSoftware) -> Self {
-        let (node_extra_ca, curl_ca, codex_ca) = match agent {
-            AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
-            AgentSoftware::Codex | AgentSoftware::CloudCodex => (true, true, true),
+        let (node_extra_ca, curl_ca, codex_ca, goose_ca) = match agent {
+            AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false, false),
+            AgentSoftware::Codex | AgentSoftware::CloudCodex => (true, true, true, false),
             AgentSoftware::CursorCli | AgentSoftware::Opencode | AgentSoftware::Qwen => {
-                (true, true, false)
+                (true, true, false, false)
             }
-            AgentSoftware::Goose | AgentSoftware::Grok => (false, true, false),
-            _ => (true, true, false),
+            AgentSoftware::Goose => (false, true, false, true),
+            AgentSoftware::Grok => (false, true, false, false),
+            _ => (true, true, false, false),
         };
         Self {
             node_extra_ca,
             curl_ca,
             codex_ca,
+            goose_ca,
+        }
+    }
+
+    /// Every variable either set of flags injects.
+    ///
+    /// A generic launcher (an ACP client) that knows which agent it starts
+    /// adds that agent's variables to its own, so the agent behind it trusts
+    /// the CA exactly as its own launch would make it.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            node_extra_ca: self.node_extra_ca || other.node_extra_ca,
+            curl_ca: self.curl_ca || other.curl_ca,
+            codex_ca: self.codex_ca || other.codex_ca,
+            goose_ca: self.goose_ca || other.goose_ca,
         }
     }
 }
@@ -130,6 +159,9 @@ impl TrustEnv {
         }
         if flags.codex_ca {
             assignments.push((CODEX_CA_CERTIFICATE, ca_cert_path.to_path_buf()));
+        }
+        if flags.goose_ca {
+            assignments.push((GOOSE_CA_CERT_PATH, ca_cert_path.to_path_buf()));
         }
         Ok(Self {
             assignments,
@@ -423,11 +455,14 @@ mod tests {
         for node_extra_ca in [false, true] {
             for curl_ca in [false, true] {
                 for codex_ca in [false, true] {
-                    out.push(TrustEnvFlags {
-                        node_extra_ca,
-                        curl_ca,
-                        codex_ca,
-                    });
+                    for goose_ca in [false, true] {
+                        out.push(TrustEnvFlags {
+                            node_extra_ca,
+                            curl_ca,
+                            codex_ca,
+                            goose_ca,
+                        });
+                    }
                 }
             }
         }
@@ -448,14 +483,24 @@ mod tests {
             .extend(all_flag_combinations().into_iter().map(|flags| (format!("{flags:?}"), flags)));
 
         let mut saw_codex = false;
+        let mut saw_goose = false;
         for (label, flags) in &cases {
             let BothRuns {
                 legacy_env,
-                new_env,
+                mut new_env,
                 legacy_bundle,
                 new_bundle,
                 trust_env,
             } = run_both(&fixture_a, *flags);
+            // `GOOSE_CA_CERT_PATH` postdates the legacy oracle: it is the CA
+            // exactly when its flag is set, and the rest must match the oracle.
+            let goose = new_env.remove(&OsString::from(GOOSE_CA_CERT_PATH));
+            assert_eq!(
+                goose,
+                flags.goose_ca.then(|| fixture_a.ca_path.clone().into_os_string()),
+                "{label}: {GOOSE_CA_CERT_PATH}"
+            );
+            saw_goose |= goose.is_some();
             assert_eq!(new_env, legacy_env, "{label}: env assignments differ");
             assert_eq!(
                 new_bundle, legacy_bundle,
@@ -477,6 +522,14 @@ mod tests {
             saw_codex,
             "at least one case must exercise CODEX_CA_CERTIFICATE"
         );
+        assert!(
+            saw_goose,
+            "at least one case must exercise GOOSE_CA_CERT_PATH"
+        );
+        assert!(
+            TrustEnvFlags::for_agent(AgentSoftware::Goose).goose_ca,
+            "Goose's own launch sets its CA variable"
+        );
 
         // Vacuity guard: the full set is non-empty and the bundle holds the
         // root marker (once, despite the duplicate candidate) and the CA.
@@ -484,6 +537,7 @@ mod tests {
             node_extra_ca: true,
             curl_ca: true,
             codex_ca: true,
+            goose_ca: false,
         };
         let BothRuns {
             new_env: env_a,
@@ -570,5 +624,23 @@ mod tests {
         assert!(content.contains("ROOT"));
         assert!(content.contains("MITM"));
         assert_eq!(content.matches("ROOT").count(), 1);
+    }
+
+    /// `union` sets each variable either side sets, and drops none: a generic
+    /// launcher adding an agent's flags never loses one of its own.
+    #[test]
+    fn union_keeps_every_variable_of_both_sides() {
+        for left in all_flag_combinations() {
+            for right in all_flag_combinations() {
+                let both = left.union(right);
+                assert_eq!(
+                    both.node_extra_ca,
+                    left.node_extra_ca || right.node_extra_ca
+                );
+                assert_eq!(both.curl_ca, left.curl_ca || right.curl_ca);
+                assert_eq!(both.codex_ca, left.codex_ca || right.codex_ca);
+                assert_eq!(both.goose_ca, left.goose_ca || right.goose_ca);
+            }
+        }
     }
 }

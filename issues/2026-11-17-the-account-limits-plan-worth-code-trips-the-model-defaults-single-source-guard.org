@@ -1,0 +1,53 @@
+#+TITLE: The account-limits plan-worth code trips the model-defaults single-source guard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ b357ec2cae6 (=origin/agents=)
+  :area: crates/ah-llm-cost/src/plan_priors.rs, crates/ah-llm-cost/src/plan_worth.rs, crates/ah-rest-server/src/account_limits/plan_worth.rs; crates/ah-domain-types/src/model_defaults.rs (the guard)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-domain-types -p ah-config-types -p
+  config-core= on =origin/agents= =b357ec2cae6= (2026-11-17, run during
+  FM1's final gates; FM1 changes none of these files): 868 of 869 tests pass
+  and one fails:
+
+  #+begin_example
+  FAIL ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth
+  scattered model defaults: [
+      ".../crates/ah-llm-cost/src/plan_priors.rs: claude-pro",
+      ".../crates/ah-llm-cost/src/plan_priors.rs: claude-max",
+      ".../crates/ah-llm-cost/src/plan_priors.rs: claude-ultra",
+      ".../crates/ah-llm-cost/src/plan_priors.rs: claude-max",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: opus",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: opus",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: gpt-6-sol",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: gemini-pro",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: grok-build",
+      ".../crates/ah-llm-cost/src/plan_worth.rs: grok-build",
+      ".../crates/ah-rest-server/src/account_limits/plan_worth.rs: opus",
+      ".../crates/ah-rest-server/src/account_limits/plan_worth.rs: opus",
+      ".../crates/ah-rest-server/src/account_limits/plan_worth.rs: opus",
+  ]
+  #+end_example
+
+  All three files were added by =e730f54722b= "feat(account-limits):
+  plan-cost oracle and plan-worth listing (M6)" (2026-11-15).
+
+* Expected
+
+  =default_model_ids_have_one_source_of_truth= passes on =agents=. The
+  literals it reports are of two kinds, and each needs its own answer. Plan
+  names (=claude-pro=, =claude-max=, =claude-ultra=) and model-class keys
+  (=opus=, =sol=) are not model defaults. They match only the scan's
+  prefixes, so they belong in the guard's allowlist with a reason, as
+  =c60fbc2d609= did for =claude-task-ledger=. Any literal that names a real
+  default model should come from =ah_domain_types::model_defaults=.
+
+* Related
+
+  - =issues/2026-11-05-fleet-manager-config-default-hard-codes-the-opus-model-outside-model-defaults.org=
+    is the same guard's earlier failure. =c60fbc2d609= allowlisted it.

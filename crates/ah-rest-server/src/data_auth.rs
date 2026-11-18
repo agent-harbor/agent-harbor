@@ -813,6 +813,18 @@ enum Presented<'a> {
     None,
 }
 
+/// Whether the request presents an agent's credential: a session capability
+/// token or an SDK token. Such a caller is an agent session, never the
+/// person, whatever role the deployment would otherwise grant; decisions
+/// reserved to the operator refuse it (`specs/Manager-Agent.md` § Approving,
+/// rewording and rejecting: "The Manager may not approve an AREQ").
+pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
+    matches!(
+        presented_credential(headers),
+        Presented::SessionToken(_) | Presented::SdkToken(_)
+    )
+}
+
 /// Classify the `Authorization` header as `<scheme> <credential>`.
 ///
 /// A scheme without a credential (`AhSdkToken` alone) is malformed, not that

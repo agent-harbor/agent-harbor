@@ -32,6 +32,12 @@
 # no access point is shared between brains, and one brain's Claude Code
 # reports only to that brain's receiver.
 #
+# AH_ACP_ACCOUNT, when set and not empty, pins the access point to that stored
+# account: it is passed as `--account "$AH_ACP_ACCOUNT"`, and every session
+# then runs on that account or fails, never on another (agent-harbor
+# specs/ACP.md, "An operator's account pin"; ah after 2026-11-17). Unset, ah
+# selects the account per session.
+#
 # Standard output is the ACP channel: the access point writes to standard
 # error and reads nothing. Bash 3.2 compatible (macOS /bin/bash): no `wait -n`.
 set -euo pipefail
@@ -50,6 +56,12 @@ server=""
 client=""
 watchdog=""
 # Only the processes this script started are signalled (never by pattern).
+# The pin, when one is given. Expanded with ${pin[@]+...} below: bash 3.2
+# with `set -u` treats an empty array as unset.
+pin=()
+if [[ -n "${AH_ACP_ACCOUNT:-}" ]]; then
+  pin=(--account "$AH_ACP_ACCOUNT")
+fi
 stop() {
   local pid
   # A second TERM (the watchdog, or the bench's signal to the whole process
@@ -78,7 +90,7 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 
 "$ah_bin" agent access-point --acp-uds "$sock" --acp-standard-agents false \
-  --fs-snapshots disable --acp-agent-cmd "$adapter" </dev/null >&2 &
+  --fs-snapshots disable --acp-agent-cmd "$adapter" ${pin[@]+"${pin[@]}"} </dev/null >&2 &
 server=$!
 
 # The brain may end without telling its agent (SIGKILL, or SIGTERM, which
