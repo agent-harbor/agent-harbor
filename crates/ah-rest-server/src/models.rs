@@ -2535,6 +2535,14 @@ impl DatabaseSessionStore {
     ) -> anyhow::Result<()> {
         let session_id = session_id.to_string();
 
+        // Its empty, complete wait-state row before its first event, so the
+        // events below advance it and the session never needs the backfill
+        // (review finding M5 of milestone M16).
+        self.wait_state_session_created(
+            &session.session,
+            team.map(|team| team.as_str().to_string()),
+        )
+        .await;
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
@@ -2868,6 +2876,25 @@ impl DatabaseSessionStore {
         {
             warn!(session_id = %session.id, "creating the wait-state row failed: {error:#}");
         }
+    }
+
+    /// The hook that advances the wait-state row inside the transaction of
+    /// each `session_events` append, when SQL is the session's one ordered
+    /// event stream: on a server that keeps rows and writes no `events.ahr`.
+    ///
+    /// A store with an AHR registry mirrors every event it appends, and every
+    /// delivery, into the session's `events.ahr`, which also holds what only
+    /// the recording has (the daemon's local recorder, uploaded frames). There
+    /// the recording-summary maintainer advances the row from that one file,
+    /// in its order ([`crate::recording_summaries`]), and the hook stays off:
+    /// applying the SQL copy too would apply each event twice, on two streams
+    /// whose order differs (review finding H1 of milestone M16).
+    fn sql_wait_state_hook(&self) -> Option<ah_local_db::SharedSessionEventHook> {
+        let mirrored = self
+            .ahr_event_writers
+            .as_ref()
+            .is_some_and(|writers| writers.policy().writes_to_ahr());
+        self.wait_state_hook.clone().filter(|_| !mirrored)
     }
 
     /// Whether this store keeps each session's persisted wait state
@@ -3833,7 +3860,7 @@ impl DatabaseSessionStore {
                     DbSessionDeliveryStore::new(self.db.pool())
                 }
             }
-            .with_hook(self.wait_state_hook.clone());
+            .with_hook(self.sql_wait_state_hook());
             let sequence = store
                 .append_projection_event_once(
                     parent_id,
@@ -4033,22 +4060,12 @@ impl DatabaseSessionStore {
         }
 
         let event_seq = i64::from(event_idx) + 1;
-        // Under `EventStoragePolicy::AhrOnly` no SQL event carries the wait
-        // state forward, so the recording position advances the row instead,
-        // in a transaction of its own. The event is already in the recording,
-        // so a failure here is logged; the backfill rebuilds the row.
-        if self.wait_state_hook.is_some() && !self.event_storage_policy.writes_to_sqlite() {
-            if let Err(error) = crate::wait_state::advance_recording(
-                self.db.pool(),
-                session_id,
-                &[(event_seq, event)],
-                None,
-            )
-            .await
-            {
-                warn!(session_id = %session_id, event_seq, "advancing the wait state failed: {error:#}");
-            }
-        }
+        // The session's wait-state row is advanced from this recording by
+        // the recording-summary maintainer, at the record's place in the file
+        // ([`crate::recording_summaries`]), under every storage policy. Not
+        // here: `event_idx` comes from this process's in-memory event list,
+        // which a restart or a delivery replaces, so it is no durable
+        // position (review finding H2 of milestone M16).
         let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
             .to_string_lossy()
             .to_string();
@@ -4132,7 +4149,7 @@ impl DatabaseSessionStore {
                 match tenant.await {
                     Ok(tenant) => {
                         SessionEventStore::for_database(&self.db, tenant.org_id().as_str())
-                            .with_hook(self.wait_state_hook.clone())
+                            .with_hook(self.sql_wait_state_hook())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4147,7 +4164,7 @@ impl DatabaseSessionStore {
                             "session event appended outside a signed tenant transaction: {error}"
                         );
                         SessionEventStore::new(self.db.pool())
-                            .with_hook(self.wait_state_hook.clone())
+                            .with_hook(self.sql_wait_state_hook())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4157,7 +4174,7 @@ impl DatabaseSessionStore {
             // through its named cross-organization policies.
             SessionDatabaseAccess::BackgroundWorker => {
                 SessionEventStore::new(self.db.pool())
-                    .with_hook(self.wait_state_hook.clone())
+                    .with_hook(self.sql_wait_state_hook())
                     .append(session_id, &kind, Some(&payload))
                     .await?;
             }
@@ -4492,6 +4509,14 @@ impl DatabaseSessionStore {
                     events.insert(session_id.clone(), vec![status_event.clone()]);
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                // Its empty, complete wait-state row before its first event,
+                // so the event advances it and the session never needs the
+                // backfill (review finding M5 of milestone M16).
+                self.wait_state_session_created(
+                    &internal_session.session,
+                    owning_team.as_ref().map(|team| team.as_str().to_string()),
+                )
+                .await;
                 self.write_event_to_ahr_and_index(&session_id, &status_event, 0).await;
                 if let Err(error) = self.persist_event_to_sqlite(&session_id, &status_event).await {
                     uncommitted.forget().await;
@@ -4644,7 +4669,7 @@ impl SessionStore for DatabaseSessionStore {
                     DbSessionDeliveryStore::new(self.db.pool())
                 }
             }
-            .with_hook(self.wait_state_hook.clone()),
+            .with_hook(self.sql_wait_state_hook()),
         )
     }
 
@@ -4653,9 +4678,7 @@ impl SessionStore for DatabaseSessionStore {
             self.database_access,
             SessionDatabaseAccess::BackgroundWorker
         )
-        .then(|| {
-            DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.wait_state_hook.clone())
-        })
+        .then(|| DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.sql_wait_state_hook()))
     }
 
     async fn publish_delivered_inbound_message(
@@ -4757,11 +4780,6 @@ impl SessionStore for DatabaseSessionStore {
         match result {
             Ok(()) => {
                 uncommitted.committed();
-                self.wait_state_session_created(
-                    &session.session,
-                    team.map(|team| team.as_str().to_string()),
-                )
-                .await;
                 self.lifecycle.session_created(
                     &session.session,
                     Some(team.map(|team| team.as_str().to_string())),

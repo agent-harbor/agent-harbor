@@ -1760,6 +1760,17 @@ fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter) {
     }
 }
 
+/// The `sessions` columns a listing decodes (`SessionStore::map_row`).
+const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, workspace_id, \
+    agent_id, runtime_id, multiplexer_kind, mux_session, mux_window, pane_left, pane_right, \
+    pid_agent, status, log_path, workspace_path, started_at, ended_at, agent_config, \
+    runtime_config, parent_session_ids, continues_from, forked_from_session_id, \
+    forked_from_moment_id, forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, \
+    head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
+    starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
+    effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
+    priority, governing_data_sources";
+
 fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>) {
     sql.push_str("CAST(org_id AS TEXT) = ?");
     if team.is_some() {
@@ -1881,21 +1892,7 @@ impl SessionStore {
             crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
         })?;
 
-        let mut rows_sql = String::from(
-            r#"
-            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
-                   mux_session, mux_window, pane_left, pane_right, pid_agent, status,
-                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
-                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
-                   starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason,
-                   associated_account, associated_provider, account_lineage,
-                   effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
-            FROM sessions WHERE
-            "#,
-        );
+        let mut rows_sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
         push_session_list_scope(&mut rows_sql, self.team.as_ref());
         push_session_list_filters(&mut rows_sql, filter);
         rows_sql.push_str(" ORDER BY started_at DESC, id DESC");
@@ -1974,6 +1971,42 @@ impl SessionStore {
         }
         tx.commit().await?;
         Ok(existing)
+    }
+
+    /// The rows of `session_ids` in this store's organization and team scope
+    /// (the listing's scope: the team's rows and the organization-level
+    /// ones), in no particular order; an id without such a row is left out.
+    /// A reader that already knows which sessions it wants (the inbox's
+    /// waiting sessions) reads only those instead of the whole listing.
+    pub async fn list_by_ids(&self, session_ids: &[String]) -> crate::Result<Vec<SessionRecord>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut records = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
+            push_session_list_scope(&mut sql, self.team.as_ref());
+            sql.push_str(" AND id IN (");
+            sql.push_str(&vec!["?"; chunk.len()].join(", "));
+            sql.push(')');
+            let sql = portable_conn(tx.as_mut(), &sql);
+
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            if let Some(team) = self.team.as_ref() {
+                query = query.bind(team.as_str());
+            }
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                records.push(Self::map_row(&row)?);
+            }
+        }
+        tx.commit().await?;
+        Ok(records)
     }
 
     /// Return the authoritative nullable owning-team scope for a session in

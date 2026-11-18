@@ -22,18 +22,24 @@
 //! * [`advance`]: the row plus one event gives the next row. Each event
 //!   stream has its own high-water mark, the **seq guard**: a store event
 //!   (`session_events.seq`) at or below `store_seq`, or a recording event
-//!   (its event index plus one) at or below `recording_seq`, is ignored, so
-//!   a replayed or out-of-order upload, or a re-delivered store event, never
-//!   moves the row backwards. The two streams are numbered independently, so
-//!   they need a mark each.
-//! * [`set_status`]: a status change without an event re-projects the row.
-//! * [`WaitStateHook`]: the [`ah_local_db::SessionEventHook`] that advances
-//!   the row inside the transaction of every `session_events` append, so the
-//!   event and the row commit together.
-//! * [`advance_recording`], [`set_status_now`], [`create_live`] and
-//!   [`delete`]: the writes of the paths that store no SQL event (recording
-//!   frames, status changes, creation, deletion), each in its own
-//!   transaction.
+//!   (its ordinal in the file) at or below `recording_seq`, is ignored, so a
+//!   replayed or re-delivered event never moves the row backwards.
+//! * **One ordered stream per server.** A server that keeps recordings
+//!   mirrors every event its store appends, and every delivery, into the
+//!   session's `events.ahr`, which also holds what only the recording has
+//!   (the daemon's local recorder, uploaded frames). There the file is the
+//!   session's one ordered stream: the recording-summary maintainer advances
+//!   the row from it, in file order ([`advance_recording_in_tx`], in the
+//!   transaction that writes the recording's summary), and the store's hook
+//!   is off. A server without recordings has SQL as its one stream:
+//!   [`WaitStateHook`] advances the row inside the transaction of every
+//!   `session_events` append. Applying both copies of an event, on two
+//!   streams whose orders differ, re-opened released waits (review finding
+//!   H1 of milestone M16).
+//! * [`set_status`]: a status change without an event re-projects the row
+//!   ([`set_status_now`], [`catch_up_statuses`] for status writes made
+//!   outside this server's store).
+//! * [`create_live`], [`delete`]: creation and deletion.
 //!
 //! Only events [`WaitFold::is_relevant`] calls relevant change the fold, and
 //! only they touch the row. Skipping the others leaves the marks lower than
@@ -77,8 +83,12 @@ pub const WAIT_FOLD_VERSION: i64 = 1;
 pub enum Stream {
     /// `session_events`, positioned by its `seq`.
     Store,
-    /// A session's recording (`events.ahr`), positioned by the event's index
-    /// plus one (`ah_recorder::ahr_events::AhrEvent::AgentEvent::event_idx`).
+    /// A session's recording (`events.ahr`), positioned by the record's
+    /// ordinal among the file's agent events, from 1
+    /// ([`crate::ahr_events::visit_block_summary_and_wait_events`]): the
+    /// file's order, which every writer appends to under the session's events
+    /// lock. Not the record's `event_idx`, which writers choose and can
+    /// repeat (review finding H2 of milestone M16).
     Recording,
 }
 
@@ -94,6 +104,9 @@ pub struct WaitStateRow {
     pub origin: WaitStateOrigin,
     pub store_seq: i64,
     pub recording_seq: i64,
+    /// The stored row's version (`SessionWaitStateRecord::version`); 0 for a
+    /// row not read from the store.
+    pub version: i64,
     /// The status the row was projected with.
     pub status: Option<SessionStatus>,
     /// The projection: what readers show. Only the activity fields the fold
@@ -122,6 +135,7 @@ impl WaitStateRow {
             origin,
             store_seq: 0,
             recording_seq: 0,
+            version: 0,
             status,
             activity: SessionActivity::default(),
             waiting: None,
@@ -169,6 +183,7 @@ impl WaitStateRow {
             alive: None,
             runner_lease_until: None,
             manager_due_at: None,
+            version: self.version,
             updated_at: String::new(),
         })
     }
@@ -190,6 +205,7 @@ impl WaitStateRow {
             origin: record.origin,
             store_seq: record.store_seq,
             recording_seq: record.recording_seq,
+            version: record.version,
             status,
             activity: SessionActivity::default(),
             waiting: None,
@@ -254,6 +270,12 @@ pub fn advance(
     }
     let mut row = match row {
         Some(row) if pos <= row.mark(stream) => return None,
+        // A tool call or user input releases only the wait of a recorder
+        // that never published a state, and once one did it never changes
+        // the fold again: skipping it saves a row write per tool call.
+        Some(row) if !row.fold.input_releases() && WaitFold::releases_on_input_only(event) => {
+            return None;
+        }
         Some(row) => row,
         None => WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Partial),
     };
@@ -262,7 +284,9 @@ pub fn advance(
     if let Some(status) = status {
         row.status = Some(status.clone());
     }
-    row.fold_version = WAIT_FOLD_VERSION;
+    // The fold keeps the version of the rules that built it: one event
+    // applied by the current rules does not make an older fold current, and
+    // the backfill must still refold it (review finding M7 of milestone M16).
     row.reproject();
     Some(row)
 }
@@ -414,24 +438,102 @@ impl SessionEventHook for WaitStateHook {
     }
 }
 
-/// Advance `session_id`'s row with recording events, each at its position
-/// (event index plus one), in one transaction of its own: the recording
-/// paths store their events outside SQL. `status_hint` is the status to
-/// project with when the session has no store row (a recording-only
-/// session). Returns whether the row changed.
-pub async fn advance_recording(
-    pool: &sqlx::AnyPool,
+/// What one fold of a session's recording by the recording-summary
+/// maintainer brings to the session's row ([`advance_recording_in_tx`]).
+#[derive(Debug, Clone, Default)]
+pub struct RecordingBlocks {
+    /// The row's version when the maintainer read it, before it read the
+    /// recording; `None`: there was no row.
+    pub base_version: Option<i64>,
+    /// The fold read the recording from its first block: every event of it
+    /// is among [`Self::events`] or at or below the row's mark.
+    pub from_start: bool,
+    /// The recording turned out to be another file than the one the summary
+    /// followed (a re-import, a recorder that created it again): its events
+    /// are numbered from its start, so the row is built from them alone.
+    pub restarted: bool,
+    /// The wait-relevant events after the row's recording mark, each at its
+    /// position ([`Stream::Recording`]).
+    pub events: Vec<(i64, SessionEvent)>,
+}
+
+/// Advance `session_id`'s row with the blocks one fold of its recording
+/// read, inside the maintainer's transaction (begun with
+/// `SessionWaitStateStore::begin_write`), which also writes the recording's
+/// summary. `status_hint` is the recording's own status, projected with when
+/// the session has no store row.
+///
+/// On a server that keeps a recording for its sessions, the recording is
+/// each session's one ordered event stream (the store mirrors every event it
+/// appends into it), and this is the only writer of the row's recording
+/// stream; the store's hook is off there. A row is built from the recording
+/// alone, and complete (`origin = backfill`), when the fold read the whole
+/// file and the session had no row, or the file was replaced.
+///
+/// Returns `false`, writing nothing, when the row is no longer the one the
+/// maintainer read (its version moved: a status change, a reset, a deletion
+/// since); the caller rolls back and folds again.
+pub async fn advance_recording_in_tx(
+    conn: &mut sqlx::AnyConnection,
     session_id: &str,
-    events: &[(i64, &SessionEvent)],
+    blocks: &RecordingBlocks,
     status_hint: Option<&SessionStatus>,
 ) -> anyhow::Result<bool> {
-    if !events.iter().any(|(_, event)| WaitFold::is_relevant(event)) {
+    let rebuild = blocks.restarted || (blocks.from_start && blocks.base_version.is_none());
+    if !rebuild && blocks.events.is_empty() {
+        return Ok(true);
+    }
+    let current = SessionWaitStateStore::get_in_tx(conn, session_id).await?;
+    if current.as_ref().map(|row| row.version) != blocks.base_version {
         return Ok(false);
     }
-    let mut tx = SessionWaitStateStore::begin_write(pool).await?;
-    let changed = apply_in_tx(&mut tx, session_id, Stream::Recording, events, status_hint).await?;
-    tx.commit().await?;
-    Ok(changed)
+    let meta = session_meta(conn, session_id).await?;
+    let status = meta.as_ref().map_or(status_hint.cloned(), |meta| meta.status.clone());
+    let mut row = if rebuild {
+        let mut row = WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Backfill);
+        row.version = current.as_ref().map_or(0, |row| row.version);
+        Some(row)
+    } else {
+        match current.as_ref().map(WaitStateRow::from_record).transpose() {
+            Ok(row) => row,
+            // A fold this build cannot read: start a `partial` row, which the
+            // backfill rebuilds.
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    "a stored wait-state fold does not decode: {error:#}"
+                );
+                None
+            }
+        }
+    };
+    let mut changed = rebuild;
+    for (pos, event) in &blocks.events {
+        if let Some(next) = advance(
+            row.clone(),
+            session_id,
+            Stream::Recording,
+            *pos,
+            event,
+            status.as_ref(),
+        ) {
+            row = Some(next);
+            changed = true;
+        }
+    }
+    let Some(mut row) = row.filter(|_| changed) else {
+        return Ok(true);
+    };
+    if row.status != status {
+        row.status = status;
+        row.reproject();
+    }
+    if let Some(meta) = meta {
+        row.org_id = meta.org_id.or(row.org_id);
+        row.team_id = meta.team_id.or(row.team_id);
+    }
+    SessionWaitStateStore::upsert_in_tx(conn, &row.to_record()?).await?;
+    Ok(true)
 }
 
 /// Re-project `session_id`'s row, if it has one, for `status`, inside the
@@ -461,6 +563,36 @@ pub async fn set_status_now(
     set_status_in_tx(&mut tx, session_id, status).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Bring every row whose status is not its `sessions` row's up to that
+/// status, through [`set_status_now`] (the one projection), and return how
+/// many changed. `session_ids` narrows it; `None` checks every row.
+///
+/// The server's own status writes re-project the row as they write the
+/// status, but other writers of `sessions.status` do not: the daemon's
+/// recorder (`publish_terminal_status`), its start-up interruption of the
+/// sessions it no longer runs, the rate-limit wake and the delivery
+/// journal's resumes, in four crates (review finding H3 of milestone M16).
+/// Readers call this before they copy rows, so a row is never read with a
+/// status the `sessions` table no longer holds; they still never project.
+pub async fn catch_up_statuses(
+    pool: &sqlx::AnyPool,
+    session_ids: Option<&[String]>,
+) -> anyhow::Result<usize> {
+    let mut changed = 0;
+    for drift in SessionWaitStateStore::status_drift(pool, session_ids).await? {
+        let Some(status) = SessionStatus::from_wire_str(&drift.session_status) else {
+            continue;
+        };
+        let projected = drift.row_status.as_deref().and_then(SessionStatus::from_wire_str);
+        if projected.as_ref() == Some(&status) {
+            continue;
+        }
+        set_status_now(pool, &drift.session_id, status).await?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 /// Give a new session its empty, complete row (`origin = live`), unless it
@@ -513,88 +645,19 @@ pub async fn create_live(
     Ok(())
 }
 
-/// Rebuild `session_id`'s row from its whole history, as the backfill does:
-/// the fold of `events` in order, projected with `status`, `origin =
-/// backfill`, both marks at `store_seq` and `recording_seq` (what the replay
-/// covered). Written whatever the row held.
-pub async fn rebuild(
-    pool: &sqlx::AnyPool,
-    session_id: &str,
-    events: &[SessionEvent],
-    status: Option<SessionStatus>,
-    store_seq: i64,
-    recording_seq: i64,
-) -> anyhow::Result<()> {
-    let mut tx = SessionWaitStateStore::begin_write(pool).await?;
-    let meta = session_meta(&mut tx, session_id).await?;
-    let (org_id, team_id, status) = match meta {
-        Some(meta) => (meta.org_id, meta.team_id, meta.status.or(status)),
-        None => (None, None, status),
-    };
-    let mut row = WaitStateRow::empty(
-        session_id,
-        org_id,
-        team_id,
-        status,
-        WaitStateOrigin::Backfill,
-    );
-    row.fold = WaitFold::of(events);
-    row.store_seq = store_seq;
-    row.recording_seq = recording_seq;
-    row.reproject();
-    SessionWaitStateStore::upsert_in_tx(&mut tx, &row.to_record()?).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Rebuild `session_id`'s row inside the caller's transaction for a
-/// re-import that emptied its recording: the fold of the session's store
-/// events alone (`origin = backfill`, `recording_seq = 0`), so the new
-/// recording's frames, uploaded from index 0, apply from the start instead
-/// of being refused by the old recording's high-water mark.
+/// Forget `session_id`'s row inside the caller's transaction, for a
+/// re-import that empties its recording: the recording is the session's one
+/// event stream on a server that imports, and the new one is numbered from
+/// its start again, so the recording-summary maintainer builds the row from
+/// it as it folds it from its first block ([`advance_recording_in_tx`]). A
+/// fold of the old recording that read the row before this cannot write it
+/// back: the row it read is gone, so its compare-and-set fails (review
+/// finding H6 of milestone M16).
 pub async fn reset_recording_in_tx(
     conn: &mut sqlx::AnyConnection,
     session_id: &str,
 ) -> anyhow::Result<()> {
-    let existing = SessionWaitStateStore::get_in_tx(conn, session_id).await?;
-    let meta = session_meta(conn, session_id).await?;
-    let sql = ah_local_db::dialect::portable_conn(
-        conn,
-        "SELECT seq, payload FROM session_events WHERE session_id = ? ORDER BY seq",
-    );
-    let rows = sqlx::query(&sql).bind(session_id).fetch_all(&mut *conn).await?;
-    let mut events = Vec::with_capacity(rows.len());
-    let mut store_seq = 0;
-    for row in rows {
-        store_seq = row.try_get::<i64, _>("seq")?;
-        let payload: Option<String> = row.try_get("payload")?;
-        if let Some(event) =
-            payload.and_then(|payload| serde_json::from_str::<SessionEvent>(&payload).ok())
-        {
-            events.push(event);
-        }
-    }
-    let (org_id, team_id, status) = match meta {
-        Some(meta) => (meta.org_id, meta.team_id, meta.status),
-        None => existing.as_ref().map_or((None, None, None), |row| {
-            (
-                row.org_id.clone(),
-                row.team_id.clone(),
-                row.status.as_deref().and_then(SessionStatus::from_wire_str),
-            )
-        }),
-    };
-    let mut row = WaitStateRow::empty(
-        session_id,
-        org_id,
-        team_id,
-        status,
-        WaitStateOrigin::Backfill,
-    );
-    row.fold = WaitFold::of(&events);
-    row.store_seq = store_seq;
-    row.reproject();
-    SessionWaitStateStore::upsert_in_tx(conn, &row.to_record()?).await?;
+    SessionWaitStateStore::delete_in_tx(conn, session_id).await?;
     Ok(())
 }
 
@@ -748,25 +811,123 @@ mod tests {
         ah_local_db::Database::open_in_memory().await.expect("database")
     }
 
+    /// The maintainer's write ([`advance_recording_in_tx`]): a fold of the
+    /// whole file builds a complete row; a fold of the same records again is
+    /// refused by the guard; a row written since the maintainer read it is
+    /// not written over; an older fold keeps its version (M7); and a tool
+    /// call after a published state writes nothing.
     #[tokio::test]
-    async fn the_hook_and_the_recording_path_share_one_row_and_its_guard() {
+    async fn the_recording_maintainer_builds_and_advances_the_row_in_its_transaction() {
         let db = database().await;
-        let store =
-            ah_local_db::SessionEventStore::new(db.pool()).with_hook(Some(WaitStateHook::shared()));
-        let payload = serde_json::to_string(&question(1)).unwrap();
-        let seq = store.append("s", "agent_question", Some(&payload)).await.expect("append");
-        let row = SessionWaitStateStore::get(db.pool(), "s").await.unwrap().expect("row");
-        assert_eq!((row.store_seq, row.needs_input), (seq, true));
+        let write = |blocks: RecordingBlocks| {
+            let pool = db.pool().clone();
+            async move {
+                let mut tx = SessionWaitStateStore::begin_write(&pool).await.unwrap();
+                let written = advance_recording_in_tx(&mut tx, "s", &blocks, None).await.unwrap();
+                tx.commit().await.unwrap();
+                written
+            }
+        };
+        let get = || async { SessionWaitStateStore::get(db.pool(), "s").await.unwrap() };
 
-        // A recording upload of a resume, then the same batch again.
-        let resume = resumed(2);
-        assert!(advance_recording(db.pool(), "s", &[(1, &resume)], None).await.unwrap());
-        assert!(!advance_recording(db.pool(), "s", &[(1, &resume)], None).await.unwrap());
-        let row = SessionWaitStateStore::get(db.pool(), "s").await.unwrap().expect("row");
-        assert_eq!(
-            (row.store_seq, row.recording_seq, row.needs_input),
-            (seq, 1, false)
+        // The whole file, no row yet: complete.
+        let batch = vec![(1, parked(1)), (2, resumed(2)), (3, question(3))];
+        assert!(
+            write(RecordingBlocks {
+                base_version: None,
+                from_start: true,
+                restarted: false,
+                events: batch.clone(),
+            })
+            .await
         );
+        let row = get().await.expect("row");
+        assert_eq!(
+            row.origin,
+            WaitStateOrigin::Backfill,
+            "a fold of the whole file"
+        );
+        assert_eq!((row.recording_seq, row.needs_input), (3, true));
+
+        // The same records again (a fold made again from the start): refused
+        // by the guard, the row unchanged.
+        assert!(
+            write(RecordingBlocks {
+                base_version: Some(row.version),
+                from_start: false,
+                restarted: false,
+                events: batch,
+            })
+            .await
+        );
+        assert_eq!(
+            get().await.expect("row").version,
+            row.version,
+            "nothing written"
+        );
+
+        // A fold that read an older version: refused, and told to fold again.
+        assert!(
+            !write(RecordingBlocks {
+                base_version: Some(row.version - 1),
+                from_start: false,
+                restarted: false,
+                events: vec![(4, resumed(4))],
+            })
+            .await
+        );
+        assert!(get().await.expect("row").needs_input);
+
+        // M7: a row of an older fold version keeps it when an event is applied.
+        let mut old = get().await.expect("row");
+        old.fold_version = WAIT_FOLD_VERSION - 1;
+        let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+        SessionWaitStateStore::upsert_in_tx(&mut tx, &old).await.unwrap();
+        tx.commit().await.unwrap();
+        let old = get().await.expect("row");
+        assert!(
+            write(RecordingBlocks {
+                base_version: Some(old.version),
+                from_start: false,
+                restarted: false,
+                events: vec![(4, resumed(4))],
+            })
+            .await
+        );
+        let row = get().await.expect("row");
+        assert!(!row.needs_input);
+        assert_eq!(
+            row.fold_version,
+            WAIT_FOLD_VERSION - 1,
+            "still refolded by the backfill"
+        );
+
+        // Once a state was published, a tool call changes nothing and is not
+        // written.
+        let published = SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            serde_json::json!({"state": "working"}).to_string(),
+            at(5),
+        );
+        assert!(
+            write(RecordingBlocks {
+                base_version: Some(row.version),
+                from_start: false,
+                restarted: false,
+                events: vec![(5, published)],
+            })
+            .await
+        );
+        let row = get().await.expect("row");
+        let tool = SessionEvent::tool_use(
+            "Bash".to_string(),
+            "{}".to_string(),
+            "t-1".to_string(),
+            ah_rest_api_contract::SessionToolStatus::Started,
+            at(6),
+        );
+        let base = WaitStateRow::from_record(&row).unwrap();
+        assert!(advance(Some(base), "s", Stream::Recording, 6, &tool, None).is_none());
     }
 
     #[tokio::test]
@@ -792,27 +953,37 @@ mod tests {
         );
     }
 
+    /// H6: a re-import forgets the row in its own transaction, and a fold of
+    /// the old recording that read the row before cannot write it back.
     #[tokio::test]
-    async fn a_reimport_resets_the_recording_mark_and_keeps_the_store_events() {
+    async fn a_reimport_forgets_the_row_and_fences_a_fold_of_the_old_recording() {
         let db = database().await;
-        let store =
-            ah_local_db::SessionEventStore::new(db.pool()).with_hook(Some(WaitStateHook::shared()));
-        let payload = serde_json::to_string(&question(1)).unwrap();
-        store.append("s", "agent_question", Some(&payload)).await.expect("append");
-        let resume = resumed(2);
-        advance_recording(db.pool(), "s", &[(40, &resume)], None).await.unwrap();
+        let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+        let blocks = RecordingBlocks {
+            base_version: None,
+            from_start: true,
+            restarted: false,
+            events: vec![(1, question(1))],
+        };
+        assert!(advance_recording_in_tx(&mut tx, "s", &blocks, None).await.unwrap());
+        tx.commit().await.unwrap();
+        let read = SessionWaitStateStore::get(db.pool(), "s").await.unwrap().expect("row");
 
         let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
         reset_recording_in_tx(&mut tx, "s").await.unwrap();
         tx.commit().await.unwrap();
-        let row = SessionWaitStateStore::get(db.pool(), "s").await.unwrap().expect("row");
-        assert_eq!(row.origin, WaitStateOrigin::Backfill);
-        assert_eq!((row.store_seq, row.recording_seq), (1, 0));
-        assert!(
-            row.needs_input,
-            "the old recording's resume is gone with it"
-        );
-        // The new recording's first frame applies.
-        assert!(advance_recording(db.pool(), "s", &[(1, &resume)], None).await.unwrap());
+        assert!(SessionWaitStateStore::get(db.pool(), "s").await.unwrap().is_none());
+
+        // The old recording's fold, which read the row before the reset.
+        let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+        let stale = RecordingBlocks {
+            base_version: Some(read.version),
+            from_start: false,
+            restarted: false,
+            events: vec![(2, resumed(2))],
+        };
+        assert!(!advance_recording_in_tx(&mut tx, "s", &stale, None).await.unwrap());
+        tx.rollback().await.unwrap();
+        assert!(SessionWaitStateStore::get(db.pool(), "s").await.unwrap().is_none());
     }
 }

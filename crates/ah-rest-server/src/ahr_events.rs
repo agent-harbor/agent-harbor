@@ -2100,6 +2100,75 @@ pub fn visit_block_session_info_events(
     agent_event_count
 }
 
+/// One block's records for the recording-summary maintainer, which keeps both
+/// a recording's summary and its session's wait-state row: each agent event
+/// of the block is numbered with its ordinal among the agent events of the
+/// whole file (`first_ordinal` for the block's first one), and these are
+/// decoded and visited:
+///
+/// * the session-info and `error` events, with `summary = true`: what the
+///   summary folds ([`visit_block_session_info_events`]);
+/// * the `tool_use` and `user_input` events, with `summary = false`: they
+///   release a wait whose recorder publishes no state
+///   (`crate::inbox::WaitFold`), and the summary does not fold them. They are
+///   picked out by their tag and the start of their payload, so tool results
+///   and other tool records are not decoded.
+///
+/// The ordinal, not the record's `event_idx`, is the wait state's recording
+/// position (`crate::wait_state::Stream::Recording`): every writer of the
+/// file appends under its events lock, so file order is the one order of the
+/// session's events, while `event_idx` is chosen by each writer and can
+/// repeat (a REST push numbers it from its in-memory event list). Returns
+/// the number of agent events in the block, of every kind.
+pub fn visit_block_summary_and_wait_events(
+    events_ahr_path: &Path,
+    block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
+    first_ordinal: u64,
+    mut visit: impl FnMut(u64, SessionEvent, bool),
+) -> usize {
+    #[cfg(test)]
+    session_info_decodes::observe(events_ahr_path);
+    let mut agent_event_count = 0;
+    for ahr_event in block_events {
+        let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            event_kind_tag,
+            payload,
+            ..
+        } = ahr_event
+        else {
+            continue;
+        };
+        let ordinal =
+            first_ordinal.saturating_add(u64::try_from(agent_event_count).unwrap_or(u64::MAX));
+        agent_event_count += 1;
+        let summary = is_session_info_record(event_kind_tag, &payload);
+        if !summary && !is_wait_release_record(event_kind_tag, &payload) {
+            continue;
+        }
+        match serde_json::from_slice::<SessionEvent>(&payload) {
+            Ok(event) => visit(ordinal, event, summary),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %events_ahr_path.display(),
+                    "Failed to deserialize a SessionEvent from AHR payload, skipping"
+                );
+            }
+        }
+    }
+    agent_event_count
+}
+
+/// Whether an AHR record is a `tool_use` or `user_input` event, by its tag
+/// and the start of its payload: `SessionEvent` is internally tagged and
+/// serde writes the tag first ([`is_error_event_payload`]).
+fn is_wait_release_record(event_kind_tag: u8, payload: &[u8]) -> bool {
+    use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE};
+    (event_kind_tag == EVENT_TAG_TOOL_EXECUTION && payload.starts_with(br#"{"type":"tool_use","#))
+        || (event_kind_tag == EVENT_TAG_USER_MESSAGE
+            && payload.starts_with(br#"{"type":"user_input","#))
+}
+
 /// What tests observe of the session-info decoders, per recording: how many
 /// times one was decoded (a whole file by [`visit_session_info_events`], or a
 /// block by [`visit_block_session_info_events`]), and a hook run as each

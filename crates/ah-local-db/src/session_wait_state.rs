@@ -56,6 +56,29 @@ impl WaitStateOrigin {
     }
 }
 
+/// How far the rows cover the sessions ([`SessionWaitStateStore::progress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WaitStateProgress {
+    /// Every session the server knows: a `sessions` row or a recording
+    /// summary.
+    pub total: u64,
+    /// Those with a complete row of the current fold version.
+    pub done: u64,
+    /// Those with no row or a `partial` one.
+    pub unknown: u64,
+}
+
+/// A row whose status is not the `sessions` row's
+/// ([`SessionWaitStateStore::status_drift`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusDrift {
+    pub session_id: String,
+    /// The status the row was projected with.
+    pub row_status: Option<String>,
+    /// The `sessions` row's status now.
+    pub session_status: String,
+}
+
 /// One `session_wait_state` row. The column meanings are the migration's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionWaitStateRecord {
@@ -102,6 +125,10 @@ pub struct SessionWaitStateRecord {
     pub alive: Option<bool>,
     pub runner_lease_until: Option<String>,
     pub manager_due_at: Option<String>,
+    /// Raised by every write of the row (the migration's `version`): the
+    /// compare-and-set of [`SessionWaitStateStore::replace_if_unchanged`]
+    /// compares it. Set by the store; the value a caller passes is ignored.
+    pub version: i64,
     /// When the row was last written (RFC 3339). Set by the store on every
     /// write; the value a caller passes is ignored.
     pub updated_at: String,
@@ -112,7 +139,7 @@ pub struct SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, updated_at";
+    runner_lease_until, manager_due_at, version, updated_at";
 
 /// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
@@ -152,6 +179,7 @@ impl SessionWaitStateStore {
             alive: row.try_get::<Option<i64>, _>("alive")?.map(|alive| alive != 0),
             runner_lease_until: row.try_get("runner_lease_until")?,
             manager_due_at: row.try_get("manager_due_at")?,
+            version: row.try_get("version")?,
             updated_at: row.try_get("updated_at")?,
         })
     }
@@ -189,12 +217,30 @@ impl SessionWaitStateStore {
         record: &SessionWaitStateRecord,
     ) -> crate::Result<()> {
         let now = crate::db_time::db_now_conn(conn).await?;
+        // `version` only grows, across a delete and a re-insert too: an
+        // update takes the larger of the old value plus one and now in
+        // microseconds, an insert takes now, so a row created again after a
+        // delete has a version above any the deleted row had.
         let updates = COLUMNS
             .split(", ")
             .filter(|column| *column != "session_id")
-            .map(|column| format!("{column} = excluded.{column}"))
+            .map(|column| match column {
+                "version" => {
+                    "version = CASE WHEN session_wait_state.version + 1 > excluded.version \
+                     THEN session_wait_state.version + 1 ELSE excluded.version END"
+                        .to_string()
+                }
+                column => format!("{column} = excluded.{column}"),
+            })
             .collect::<Vec<_>>()
             .join(", ");
+        let now_micros = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros(),
+        )
+        .unwrap_or(i64::MAX);
         let placeholders = vec!["?"; COLUMNS.split(", ").count()].join(", ");
         let sql = portable_conn(
             conn,
@@ -229,6 +275,7 @@ impl SessionWaitStateStore {
             .bind(record.alive.map(i64::from))
             .bind(&record.runner_lease_until)
             .bind(&record.manager_due_at)
+            .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
             .await?;
@@ -358,34 +405,163 @@ impl SessionWaitStateStore {
             .collect()
     }
 
-    /// The backfill's compare-and-set: write `record` only when the session
-    /// has no row, or its row's two marks still equal `expected_store_seq`
-    /// and `expected_recording_seq` (what the backfill read before it
-    /// replayed), so a live event that landed during the replay is never
-    /// overwritten. Returns whether the row was written; the backfill
-    /// retries a session it lost later.
+    /// The compare-and-set of a writer that read the row, worked from it
+    /// (the backfill replaying the session's history, the recording
+    /// maintainer folding new blocks) and writes `record` back: written only
+    /// when the row is still the one it read, `expected_version` (`None`: it
+    /// read no row and there still is none), and the session still exists (a
+    /// `sessions` row or a recording summary), so a live event, a status
+    /// change, a re-import's reset or a deletion that came in between is never
+    /// overwritten, and a deleted session is not given a row again. Returns
+    /// whether the row was written; the writer tries again later.
     pub async fn replace_if_unchanged(
         pool: &AnyPool,
         record: &SessionWaitStateRecord,
-        expected_store_seq: Option<i64>,
-        expected_recording_seq: Option<i64>,
+        expected_version: Option<i64>,
     ) -> crate::Result<bool> {
         let mut tx = Self::begin_write(pool).await?;
-        let current = Self::get_in_tx(&mut tx, &record.session_id).await?;
-        let unchanged = match &current {
-            None => expected_store_seq.is_none() && expected_recording_seq.is_none(),
-            Some(row) => {
-                Some(row.store_seq) == expected_store_seq
-                    && Some(row.recording_seq) == expected_recording_seq
-            }
-        };
-        if !unchanged {
+        let written = Self::replace_if_unchanged_in_tx(&mut tx, record, expected_version).await?;
+        if written {
+            tx.commit().await?;
+        } else {
             tx.rollback().await?;
+        }
+        Ok(written)
+    }
+
+    /// [`Self::replace_if_unchanged`] inside the caller's transaction (opened
+    /// with [`Self::begin_write`]), for a writer that writes more in the same
+    /// transaction (the maintainer's recording summary) or reads more there
+    /// before it builds `record`. Writes nothing and returns `false` when the
+    /// row changed; the caller then rolls back.
+    pub async fn replace_if_unchanged_in_tx(
+        conn: &mut AnyConnection,
+        record: &SessionWaitStateRecord,
+        expected_version: Option<i64>,
+    ) -> crate::Result<bool> {
+        let current = Self::get_in_tx(conn, &record.session_id).await?;
+        if current.as_ref().map(|row| row.version) != expected_version {
             return Ok(false);
         }
-        Self::upsert_in_tx(&mut tx, record).await?;
-        tx.commit().await?;
+        let known_sql = portable_conn(
+            conn,
+            "SELECT (SELECT COUNT(*) FROM sessions WHERE id = ?) \
+                  + (SELECT COUNT(*) FROM recording_summaries WHERE session_id = ?) AS known",
+        );
+        let known: i64 = sqlx::query(&known_sql)
+            .bind(&record.session_id)
+            .bind(&record.session_id)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("known")?;
+        if known == 0 {
+            return Ok(false);
+        }
+        Self::upsert_in_tx(conn, record).await?;
         Ok(true)
+    }
+
+    /// The backfill's next batch of sessions that exist only as a recording:
+    /// up to `limit` ids of `recording_summaries` with no `sessions` row whose
+    /// wait-state row is missing, `partial` or of a fold version other than
+    /// `current_fold_version`, newest recording first. The complement of
+    /// [`Self::missing_or_stale`], which lists the `sessions` table's.
+    pub async fn recording_only_missing_or_stale(
+        pool: &AnyPool,
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT r.session_id AS session_id FROM recording_summaries r \
+             LEFT JOIN sessions s ON s.id = r.session_id \
+             LEFT JOIN session_wait_state w ON w.session_id = r.session_id \
+             WHERE s.id IS NULL \
+               AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+             ORDER BY r.recording_modified_ms DESC, r.session_id DESC LIMIT ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// How far the rows are from covering every session the server knows (a
+    /// `sessions` row or a recording summary): `total` such sessions, `done`
+    /// those with a complete row of `current_fold_version`, and `unknown`
+    /// those with no row or a `partial` one. A row of an older fold version
+    /// is neither done (the backfill refolds it) nor unknown (it is read as
+    /// it is meanwhile).
+    pub async fn progress(
+        pool: &AnyPool,
+        current_fold_version: i64,
+    ) -> crate::Result<WaitStateProgress> {
+        let sql = portable(
+            pool,
+            "SELECT COUNT(*) AS total, \
+                    COALESCE(SUM(CASE WHEN w.session_id IS NOT NULL AND w.origin <> 'partial' \
+                                       AND w.fold_version = ? THEN 1 ELSE 0 END), 0) AS done, \
+                    COALESCE(SUM(CASE WHEN w.session_id IS NULL OR w.origin = 'partial' \
+                                      THEN 1 ELSE 0 END), 0) AS unknown \
+             FROM (SELECT id AS session_id FROM sessions \
+                   UNION SELECT session_id FROM recording_summaries) known \
+             LEFT JOIN session_wait_state w ON w.session_id = known.session_id",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(current_fold_version).fetch_one(pool).await?;
+        let count = |column: &str| -> crate::Result<u64> {
+            let value: i64 = row.try_get(column)?;
+            Ok(u64::try_from(value).unwrap_or_default())
+        };
+        Ok(WaitStateProgress {
+            total: count("total")?,
+            done: count("done")?,
+            unknown: count("unknown")?,
+        })
+    }
+
+    /// The rows whose `status` is not the `sessions` row's status now, with
+    /// that status: a status some writer put in the `sessions` table without
+    /// going through the row (the daemon's own status writes, a start-up
+    /// reconciliation). `session_ids` narrows the check; `None` checks every
+    /// row. Sessions without a `sessions` row (recording-only) never drift.
+    pub async fn status_drift(
+        pool: &AnyPool,
+        session_ids: Option<&[String]>,
+    ) -> crate::Result<Vec<StatusDrift>> {
+        const SELECT: &str = "SELECT w.session_id AS session_id, w.status AS row_status, \
+             s.status AS session_status FROM session_wait_state w \
+             JOIN sessions s ON s.id = w.session_id \
+             WHERE (w.status IS NULL OR w.status <> s.status)";
+        let map = |row: &sqlx::any::AnyRow| -> crate::Result<StatusDrift> {
+            Ok(StatusDrift {
+                session_id: row.try_get("session_id")?,
+                row_status: row.try_get("row_status")?,
+                session_status: row.try_get("session_status")?,
+            })
+        };
+        let Some(session_ids) = session_ids else {
+            let sql = portable(pool, SELECT).await?;
+            return sqlx::query(&sql).fetch_all(pool).await?.iter().map(map).collect();
+        };
+        let mut drift = Vec::new();
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!("{SELECT} AND w.session_id IN ({placeholders})"),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                drift.push(map(&row)?);
+            }
+        }
+        Ok(drift)
     }
 
     /// Remove the row of `session_id`, if any.
@@ -449,6 +625,7 @@ mod tests {
                 alive: None,
                 runner_lease_until: None,
                 manager_due_at: None,
+                version: 0,
                 updated_at: String::new(),
             };
             SessionWaitStateStore::upsert_in_tx(conn, &row).await?;

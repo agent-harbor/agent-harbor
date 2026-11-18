@@ -401,6 +401,20 @@ impl WaitFold {
         }
     }
 
+    /// Whether a tool call or user input can still release this fold's
+    /// wait: only while the recorder has published no state (module docs).
+    /// Once one is published it never resets, so those events never change
+    /// the fold again.
+    pub fn input_releases(&self) -> bool {
+        !self.state_published
+    }
+
+    /// Whether `event` is one that changes a fold only through
+    /// [`Self::input_releases`]: a tool call or a user input.
+    pub fn releases_on_input_only(event: &SessionEvent) -> bool {
+        matches!(event, SessionEvent::UserInput(_) | SessionEvent::ToolUse(_))
+    }
+
     /// Whether `event` parks a session (starts or refines a wait).
     pub fn parks(event: &SessionEvent) -> bool {
         matches!(

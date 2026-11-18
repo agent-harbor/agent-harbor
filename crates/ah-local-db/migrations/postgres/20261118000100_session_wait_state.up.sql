@@ -9,8 +9,8 @@
 -- No foreign key to `sessions`: a recording-only session has no store row.
 --
 -- Hosted posture (Hosted-Tenant-Isolation.md): no hosted serving path reads
--- or writes this table yet. The REST server keeps the rows only when it is
--- not real-hosted, so `ah-migrate` converges the table to the forced tenant
+-- or writes this table yet. The REST server keeps the rows only in a
+-- single-user deployment, so `ah-migrate` converges the table to the forced tenant
 -- floor on `org_id` with no serving principal holding any authority on it
 -- (`UNSERVED_TENANT_TABLES`). Serving it hosted needs the request and
 -- delivery-worker grants designed first: both logins append session events,
