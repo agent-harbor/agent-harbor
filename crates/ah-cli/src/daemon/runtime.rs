@@ -971,6 +971,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             "could not raise the daemon's open-file soft limit; running at the inherited limit"
         ),
     }
+    // APR-AREQ6 (milestone AQ10): a daemon that provisions approval surfaces
+    // holds the server's ends of each surface browser's debugging channel,
+    // so it is made non-dumpable before it opens anything: another process of
+    // the user can then neither attach to it nor read its `/proc/<pid>`
+    // entries (`fd/`, `environ`, `mem`). The cost, which is why this is gated
+    // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
+    // creates daemon-held surface ends) rather than done for every daemon: no
+    // core dump when it crashes, no debugger or profiler attach without root,
+    // and the same-user `/proc` introspection of the daemon falls to its
+    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
+    // count, `ah_server::current_build::runs_this_package`,
+    // `daemon::upgrade::predecessor_path_env`,
+    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // process that creates the ends non-dumpable regardless, so a daemon
+    // started without the setting still never holds one dumpable.
+    #[cfg(target_os = "linux")]
+    if std::env::var("AH_LOGIN_AUTO_PROVISION").ok().as_deref() == Some("1") {
+        match ah_approval_surface::nodump::make_process_non_dumpable() {
+            Ok(()) => {
+                info!("the daemon provisions approval surfaces and is non-dumpable (APR-AREQ6)")
+            }
+            Err(error) => warn!(
+                error = %error,
+                "could not make the daemon non-dumpable; approval surfaces will be refused (APR-AREQ6)"
+            ),
+        }
+    }
     // The activation store's runtime-root pin is part of the Unix packaging /
     // hot-upgrade story (live references + Nix GC roots), which has no Windows
     // counterpart. Skipping it there costs nothing: `AH_ACTIVATION_STORE` is

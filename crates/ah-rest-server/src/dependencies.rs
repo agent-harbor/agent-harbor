@@ -119,7 +119,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
 /// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 20] = [
+/// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
+/// and given a new counter or disabled by the person-passkey routes; nothing
+/// deletes one (no DELETE, no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 21] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
     ("chat_org_installs", "INSERT,SELECT,UPDATE", "USAGE"),
@@ -142,6 +145,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 20] = [
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
+    ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];

@@ -132,6 +132,7 @@ pub mod outbound_address;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod person_credential;
+pub mod person_passkey;
 pub mod placement;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;

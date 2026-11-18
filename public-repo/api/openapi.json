@@ -17584,6 +17584,201 @@
           "reject_always"
         ]
       },
+      "PersonPasskeyAssertion": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionCredential",
+            "description": "The credential `navigator.credentials.get()` returned."
+          }
+        }
+      },
+      "PersonPasskeyAssertionCredential": {
+        "type": "object",
+        "description": "The credential an assertion used (`AuthenticationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAssertionOptionsRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion/options`.",
+        "required": [
+          "purpose"
+        ],
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What the assertion will confirm."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request, for [`PersonPasskeyPurpose::ApprovalRequest`]\n(the challenge carries it); absent otherwise."
+          }
+        }
+      },
+      "PersonPasskeyAssertionResponse": {
+        "type": "object",
+        "description": "The `response` of an assertion (`AuthenticatorAssertionResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "The authenticator data, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          },
+          "signature": {
+            "type": "string",
+            "description": "The DER-encoded ECDSA signature, base64url."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user handle, base64url, when the authenticator returned one."
+          }
+        }
+      },
+      "PersonPasskeyAttestationCredential": {
+        "type": "object",
+        "description": "The credential a registration created (`RegistrationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAttestationResponse": {
+        "type": "object",
+        "description": "The `response` of a registration (`AuthenticatorAttestationResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "The CBOR attestation object, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          }
+        }
+      },
+      "PersonPasskeyConfirmation": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/assertion`: the confirmation the\nserver now holds for the caller's credential.",
+        "required": [
+          "purpose",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When it lapses unused (RFC 3339)."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What it confirms."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request it is bound to, for\n[`PersonPasskeyPurpose::ApprovalRequest`]."
+          }
+        }
+      },
+      "PersonPasskeyOptions": {
+        "type": "object",
+        "description": "Response of the two options routes: the WebAuthn options to pass to\n`navigator.credentials.create()` or `.get()` as `publicKey`\n(`PublicKeyCredentialCreationOptionsJSON` or\n`PublicKeyCredentialRequestOptionsJSON`), whose `challenge` the server\nissued for this caller and this purpose, single use, for a few minutes.",
+        "required": [
+          "publicKey",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the challenge stops being accepted (RFC 3339)."
+          },
+          "publicKey": {
+            "type": "object",
+            "description": "The options, as the WebAuthn JSON types spell them."
+          }
+        }
+      },
+      "PersonPasskeyPurpose": {
+        "type": "string",
+        "description": "What a passkey assertion confirms.",
+        "enum": [
+          "approval_request",
+          "payment_capability",
+          "passkey_registration"
+        ]
+      },
+      "PersonPasskeyRegistered": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credentialId",
+          "nickname"
+        ],
+        "properties": {
+          "credentialId": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "nickname": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
+      },
       "PinnedSandboxProfile": {
         "type": "object",
         "description": "The sandbox profile a contract pins.",
@@ -19008,6 +19203,26 @@
           "rootBranchPath": {
             "type": "string",
             "description": "Absolute filesystem path that this editor window is rooted at."
+          }
+        }
+      },
+      "RegisterPersonPasskey": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationCredential",
+            "description": "The credential `navigator.credentials.create()` returned."
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name for the passkey in the person's list (at most 64 characters)."
           }
         }
       },

@@ -282,8 +282,12 @@ fn lock_holder_is(pid_file: &Path, pid: u32) -> Option<bool> {
         });
         // SAFETY: getuid(2) has no preconditions.
         let own_uid = unsafe { libc::getuid() };
-        let same_user =
-            std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|proc| proc.uid() == own_uid);
+        // The real uid from `/proc/<pid>/status`, not the owner of
+        // `/proc/<pid>`: a non-dumpable process's entries are owned by root
+        // (proc(5)), and a daemon that provisions approval surfaces is
+        // non-dumpable (APR-AREQ6), so the owner would make it someone else's.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let same_user = status_real_uid(&status) == Some(own_uid);
         Some(holds && same_user)
     }
     #[cfg(not(target_os = "linux"))]
@@ -291,6 +295,17 @@ fn lock_holder_is(pid_file: &Path, pid: u32) -> Option<bool> {
         let _ = (pid_file, pid);
         None
     }
+}
+
+/// The real uid on the `Uid:` line of a `/proc/<pid>/status` text (real,
+/// effective, saved, filesystem; proc_pid_status(5)).
+#[cfg(target_os = "linux")]
+fn status_real_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().next())
+        .and_then(|uid| uid.parse().ok())
 }
 
 /// The `daemon.sqlite` file the daemon `pid` has open, from `/proc/<pid>/fd`;
@@ -369,6 +384,18 @@ mod tests {
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command};
     use std::time::Duration;
+
+    /// The owner check reads the real uid, which a non-dumpable process (owned
+    /// by root in `/proc`) still reports as its user's.
+    #[test]
+    fn the_real_uid_is_read_from_the_status_text() {
+        let status = "Name:\tah\nUmask:\t0022\nUid:\t1000\t1001\t1002\t1003\nGid:\t100\n";
+        assert_eq!(status_real_uid(status), Some(1000));
+        assert_eq!(status_real_uid("Name:\tah\n"), None);
+        let own = std::fs::read_to_string("/proc/self/status").unwrap();
+        // SAFETY: getuid(2) has no preconditions.
+        assert_eq!(status_real_uid(&own), Some(unsafe { libc::getuid() }));
+    }
 
     /// A stand-in isolated daemon: a process holding the instance lock of
     /// `<state>/<dir>/server.pid` itself, with a PID file

@@ -1645,7 +1645,7 @@ Must land before any session is granted the payment capability.
 
 ** AQ10: Hosted person credential and the /proc pipe hardening
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ9
 :complexity: medium
 :END:
@@ -1660,11 +1660,11 @@ before the payment capability is first granted there; that run is part of the
 grant, not of this milestone.
 
 *** Deliverables
-- [ ] On a hosted deployment the person credential is a WebAuthn passkey
+- [X] On a hosted deployment the person credential is a WebAuthn passkey
   assertion with user verification, bound to the request (challenge carries
   the request id), required by the same routes as the local credential; the
   payment capability becomes grantable there once a passkey is registered.
-- [ ] The daemon and the approval-surface browser are non-dumpable on Linux
+- [X] The daemon and the approval-surface browser are non-dumpable on Linux
   (=PR_SET_DUMPABLE= 0; the browser through a preloaded constructor, since
   =execve= resets it), so another process of the same user cannot open the
   debugging pipe through =/proc=; the macOS and Windows equivalents are
@@ -1673,11 +1673,182 @@ grant, not of this milestone.
 *** Verification
 - test_name: hosted_decision_requires_passkey_with_user_verification
   description: On a hosted server a decision without a passkey assertion, with an assertion lacking the UV flag, or with an assertion bound to another request is refused and audited; a UV assertion bound to the request succeeds.
-  status: pending
+  status: passing 2026-11-17
 - test_name: payment_capability_grantable_hosted_only_with_passkey
   description: Granting the payment capability on a hosted server is refused until the person has a registered passkey, then allowed with a UV assertion.
-  status: pending
+  status: passing 2026-11-17
 - test_name: approval_surface_pipe_not_openable_through_proc
   description: A second process of the same user cannot open the surface browser's debugging pipe file descriptors through /proc/<pid>/fd, while the server's driver still can.
-  status: pending
+  status: passing 2026-11-17
+- test_name: hosted_assertion_refuses_each_failed_relying_party_check
+  description: Each relying-party check of the hosted assertion refuses an assertion that fails it alone (RP ID hash, UP, UV, challenge never issued / issued to another session / consumed, origin, webauthn.create, another key, authenticator data or clientDataJSON changed after signing, equal non-zero and lower counters; 0 after 0 accepted), and only the counter disables the passkey.
+  status: passing 2026-11-17
 
+*** Progress (2026-11-17, uncommitted on branch aq10-passkey-proc)
+- Implemented, not yet verified: both deliverables (see the issue's
+  Resolution section for the /proc design, and =crates/ah-rest-server/src/person_passkey.rs=
+  for the passkey design). The server now confirms the browser named by
+  =SystemInfo.getProcessInfo= is non-dumpable and untraced before it drives
+  it (=ApprovalSurfaceHosts::driver=).
+- =just test-rust-package-focused ah-approval-surface=: 42 passed, 0 failed
+  (2026-11-17, home-pc).
+- =public-repo/api/openapi.json= regenerated with the =dump_openapi= example
+  (schemas only; additions).
+- Stopped: =/home= fell below 40 GB free (32 GB, other workspaces' builds)
+  before the ah-rest-server binaries were built. Remaining: the three named
+  tests (=approval_person_passkey=, =approval_surfaces=), the
+  approval_person_credential, approval_requests and compute_orders binaries,
+  =just test-rust-package ah-local-db=, the rest-client vitest, the three
+  revert checks, then closing the issue.
+- 2026-11-17 (second session, home-pc): =ah-rest-server= and the five focused
+  test binaries (approval_person_passkey, approval_surfaces,
+  approval_person_credential, approval_requests, compute_orders) compile
+  without errors (one =unused_mut= warning in =approval_surfaces.rs= fixed).
+  The run was cut by the session's own 50-minute timeout during the cold
+  build, before any test ran; stopped again when =/home= fell to 17 GB free.
+  Not yet run: everything listed above. Not done here:
+  =issues/2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package.org=
+  (its fix adds fields to =DaemonPidFile=, ~30 struct literals across
+  ah-cli, and an ah-cli build: outside AQ10's scope).
+- 2026-11-17 (third session, home-pc): the second session's "compiles"
+  did not hold for =tests/approval_person_passkey.rs=: it used a
+  =CapabilityLimits::per_use_minor= field that does not exist and missed
+  =CeilingEntry::min_cancel_window_seconds=; fixed (=max_per_step_minor=,
+  =min_cancel_window_seconds: None=). Then:
+  - =just test-rust-package-focused ah-rest-server -E 'binary(approval_person_passkey) | binary(approval_surfaces) | binary(approval_person_credential) | binary(approval_requests) | binary(compute_orders)'=:
+    32 passed, 0 failed, among them the three named tests (real headless
+    Chromium; =SystemInfo.getProcessInfo= answers and names the browser, and
+    the preloaded browser and its children start and drive the page, so
+    neither feared failure, the CDP pid query nor the zygote's namespace
+    setup, occurred; no change was made for either).
+  - =just test-rust-package-focused ah-local-db -E 'binary(person_passkeys) | binary(migration_policy)'=:
+    8 passed, 0 failed.
+  - =yarn workspace @agent-harbor/rest-client test:run= (in =scripts/nix-env.sh=,
+    after =yarn install --immutable= in this worktree): 31 files, 262 passed.
+  - Revert checks, each restored afterwards:
+    (a) the multi-tenant branch of =require_person_credential= made to
+    return =Ok= at once: =hosted_decision_requires_passkey_with_user_verification=
+    fails at =approval_person_passkey.rs:595= (200 instead of 403 for a
+    decision without an assertion); the payment test still passes.
+    (b) =require_hosted_person_for_payment= made to return =Ok= at once:
+    =payment_capability_grantable_hosted_only_with_passkey= fails at
+    =approval_person_passkey.rs:852= (200 instead of 403 for a grant by a
+    person with no passkey); the decision test still passes.
+    (c) the preload's constructor made a no-op: 7 of the 8 =approval_surfaces=
+    tests, =approval_surface_pipe_not_openable_through_proc= among them, fail
+    at =approval_surfaces.rs:639= (attach refused: "the surface browser is not
+    non-dumpable ... process N is dumpable"), the server-side gate
+    (=SurfaceBrowser::driver=) refusing the dumpable browser; the eighth does
+    not start a browser.
+  - Not run: a variant of (c) that also bypasses =confirm_surface_browser=,
+    to show the /proc test's own assertion (approval_surfaces.rs ~1543) fail;
+    clippy =-D warnings= on the changed crates; prek on the changed files.
+    Stopped when =/home= fell to 36 GB free (other workspaces' builds). The
+    build cache last built =ah-approval-surface= with the (c) mutation, so
+    the next build rebuilds it from the restored source.
+
+
+*** Review and close-out (2026-11-17, review agent, home-pc)
+- The hosted assertion reuses the repository's own WebAuthn relying-party
+  verifier (=webui_passkey::verify_registration= / =verify_assertion=, the
+  single-user hub's passkey sign-in) rather than a WebAuthn library (operator
+  approval, on the condition below). It is built on established RustCrypto
+  and CBOR crates (=p256= for ES256, =sha2=, =ciborium= for the attestation
+  object and COSE key), pulls in no OpenSSL, and keeps one verifier for both
+  passkey paths. The condition: each relying-party check has a negative test.
+  The review read the verifier, found every check present and correct, and
+  added =hosted_assertion_refuses_each_failed_relying_party_check=
+  (=crates/ah-rest-server/tests/approval_person_passkey.rs=), which sends
+  through the real hosted routes an assertion that fails exactly one check
+  and asserts the 403 names that check:
+
+  | # | Check                                                               | Negative test (all in =approval_person_passkey=)                                                                                                                                               |
+  |---+---------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+  | 1 | RP ID hash                                                          | =hosted_assertion_refuses_each_failed_relying_party_check= ("another RP ID's hash")                                                                                                             |
+  | 2 | UP and UV flags                                                     | same test ("UV without UP", "UP without UV"); =hosted_decision_requires_passkey_with_user_verification= and =payment_capability_grantable_hosted_only_with_passkey= (UV missing)                 |
+  | 3 | Challenge bound to this request, single use                         | same test (never issued, issued to another session, spent by a failed assertion); =hosted_decision_requires_passkey_with_user_verification= (another request's assertion, a replayed assertion) |
+  | 4 | Origin in =clientDataJSON=                                          | same test ("another origin")                                                                                                                                                                    |
+  | 5 | =type= is =webauthn.get=                                            | same test (=webauthn.create=)                                                                                                                                                                   |
+  | 6 | Signature over authenticatorData ‖ SHA-256(clientDataJSON), its key | same test (another key; a byte of authenticatorData, and clientDataJSON, changed after signing)                                                                                                 |
+  | 7 | Sign counter increases unless both are 0                            | same test (0 after 0 accepted, equal non-zero 3 after 3 refused, lower refused and disables); =hosted_decision_requires_passkey_with_user_verification= (equal non-zero)                         |
+
+  The counter rule (=verify_assertion=): refused when
+  =(stored != 0 || presented != 0) && presented <= stored=, so an equal
+  non-zero counter is refused, not only a lower one. Mutation check: with
+  =<== changed to =<=, the new test fails at =approval_person_passkey.rs:1028=
+  (3 after 3 accepted, 200 instead of 403). Restored.
+- Focused run after adding the test:
+  =just test-rust-package-focused ah-rest-server -E 'binary(approval_person_passkey) | binary(approval_surfaces) | binary(approval_person_credential) | binary(approval_requests) | binary(compute_orders)'=:
+  33 passed, 0 failed (the 32 of the third session plus the new test).
+- Revert check (c), the variant the third session did not run: the preload
+  constructor made a no-op AND =confirm_surface_browser= made to return =Ok=
+  at once. =approval_surface_pipe_not_openable_through_proc= then fails at
+  its own =/proc= assertion, =approval_surfaces.rs:1543= ("the browser is
+  non-dumpable": =process_is_non_dumpable= read =/proc/<browser>/exe= and
+  got =Some(false)=). Restored.
+- Security read of the preload and memfd: the constructor =_exit(125)=s when
+  =PR_SET_DUMPABLE= 0 fails or does not hold; an existing =LD_PRELOAD= (the
+  command's own override, else the process's) is chained after the object;
+  the memfd is =MFD_CLOEXEC= and sealed (write, grow, shrink, seal), and only
+  that one browser child gets it on fd 201 (=pre_exec= =dup2=). The daemon
+  never puts it in its own environment or on an inherited descriptor, so
+  agents the daemon spawns get neither fd 201 nor the =LD_PRELOAD=. The
+  object is compiled by =build.rs= and embedded with =include_bytes!=, so
+  every package that ships the binary ships it. Chromium's own children
+  inherit the =LD_PRELOAD= entry. They should not get fd 201, because
+  Chromium maps only the descriptors it names, so ld.so would skip the entry
+  there with a warning. This is read from the design, not observed here; the
+  surface tests drive real Chromium with the preload in place.
+- Accepted residual (operator): between the browser's =execve= and its
+  preload constructor the browser is dumpable. A ptrace attach in that
+  instant is caught by the =TracerPid= check before the server drives it.
+  A =/proc/<pid>/mem= descriptor opened in that instant keeps reading the
+  browser's memory, and nothing outside the browser can detect it. The full
+  fix starts the browser as a separate user or in a user namespace whose
+  =/proc= the user's other processes cannot open.
+- Resolution of
+  =issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=
+  (moved here; the issue file is deleted with this milestone):
+  - Linux, done:
+    - The debugging channel is two Unix stream socket pairs
+      (=socketpair(2)=), not =pipe(2)=. Opening a socket's
+      =/proc/<pid>/fd/<n>= fails with =ENXIO= whatever the holder's
+      dumpability.
+    - These are made non-dumpable (=PR_SET_DUMPABLE= 0): the daemon that
+      provisions surfaces (=AH_LOGIN_AUTO_PROVISION=1=), any process that
+      creates a channel (=debugging_pipe=), and
+      =ah desktop login-session --approval-surface=.
+    - The browser becomes non-dumpable through =preload/nodump_preload.c=:
+      - compiled by =crates/ah-approval-surface/build.rs= and embedded;
+      - handed over as a sealed memfd on fd 201;
+      - named first in =LD_PRELOAD=;
+      - its constructor exits if it cannot become non-dumpable.
+    - The server trusts the channel only after the browser named by
+      =SystemInfo.getProcessInfo= is confirmed non-dumpable and untraced
+      (=TracerPid= 0): =CdpConnection::confirm_browser_non_dumpable=,
+      =ApprovalSurfaceHosts::driver=, =SurfaceBrowser::driver=.
+    - Residual: the =/proc/<pid>/mem= window above.
+    - Trade-off: a non-dumpable daemon writes no core dump, and without root
+      no debugger or profiler can attach to it.
+  - macOS, recorded, not done:
+    - There is no =/proc=. Another process reaches a process's descriptors
+      only through =task_for_pid=, which needs =get-task-allow= on the target
+      or root.
+    - The notarized hardened-runtime builds already refuse it.
+    - For a binary that is not hardened, the equivalent is
+      =ptrace(PT_DENY_ATTACH)=. The packaged Chromium should instead be signed
+      with the hardened runtime and without =get-task-allow=.
+  - Windows, recorded, not done:
+    - A same-user process can =DuplicateHandle= out of the browser through
+      =PROCESS_DUP_HANDLE=.
+    - The equivalent is a restricted process DACL denying
+      =PROCESS_DUP_HANDLE=, =PROCESS_VM_READ=, =PROCESS_VM_WRITE= and
+      =PROCESS_CREATE_THREAD=, on the browser and the daemon, or an
+      AppContainer or separate user.
+    - The surface channel is Unix-only today.
+- Left open, outside AQ10:
+  =issues/2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package.org=.
+  A non-dumpable daemon's =/proc/<pid>/exe= and =environ= are refused to the
+  client, so =runs_this_package= may answer "not the same package" and
+  restart a daemon it should keep. The fix is daemon-published identity in
+  the PID file or the control-socket handshake.
