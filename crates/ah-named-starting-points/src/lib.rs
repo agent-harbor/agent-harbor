@@ -12,11 +12,15 @@
 //!   `WorkspaceStartingPointDescriptor` through the materializer's
 //!   `describe` and `plan`.
 //! - [`stale`]: whether a prepared starting point is still current.
+//! - [`prepare`]: preparing a starting point end to end (materialize,
+//!   produce through the cache backend, record, publish a baseline) and
+//!   keeping it current, one updater per key (NSP3).
 
 #![deny(missing_docs)]
 
 pub mod catalog;
 pub mod definition;
+pub mod prepare;
 pub mod resolve;
 pub mod stale;
 
@@ -25,5 +29,12 @@ pub use definition::{
     CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
     parse_definition,
 };
+pub use prepare::{
+    PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
+    UpdaterKey, WhenBusy,
+};
 pub use resolve::{NamedStartingPointResolution, PathFocus, ResolveError, resolve_definition};
-pub use stale::{Freshness, GitLsRemote, PreparationStamp, StaleReason, StampStore};
+pub use stale::{
+    Freshness, GitLsRemote, PreparationStamp, RecordedRefHeads, StaleReason, StampStore,
+    TrackedRefHeads,
+};
