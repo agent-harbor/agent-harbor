@@ -18,16 +18,55 @@ use ah_rest_api_contract::areq_ledger::{
     MarkConversationReadRequest, PostTurnRequest, RenameConversationRequest,
     SettleConversationRequest, TurnAuthor,
 };
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::manager_conversations::ListFilter;
 use crate::state::AppState;
+
+/// Who is calling a conversation route. An agent session is known only by
+/// its capability token ([`DataPrincipal::AgentSession`]), never by what the
+/// body claims: the author of a turn and whether a conversation is the
+/// Manager's are derived here (agent-upgrades P3, 2026-11-18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Caller {
+    /// No agent credential: the operator (the WebUI, or `ah` outside a session).
+    Operator,
+    /// A session of the workspace's Manager (its task carries `ah.manager.role`).
+    Manager { session_id: String },
+}
+
+async fn caller(state: &AppState, principal: Option<&DataPrincipal>) -> ServerResult<Caller> {
+    let Some(DataPrincipal::AgentSession { session_id, .. }) = principal else {
+        return Ok(Caller::Operator);
+    };
+    let session = state.session_store.get_session(session_id).await.map_err(|error| {
+        ServerError::Internal(format!("look up the calling session: {error:#}"))
+    })?;
+    let is_manager = session.is_some_and(|internal| {
+        internal
+            .session
+            .task
+            .labels
+            .contains_key(crate::manager_session::MANAGER_ROLE_LABEL)
+    });
+    if is_manager {
+        Ok(Caller::Manager {
+            session_id: session_id.clone(),
+        })
+    } else {
+        Err(ServerError::Forbidden(format!(
+            "session {session_id} is not a session of the workspace's Manager; only the Manager \
+             and the operator take part in Manager conversations"
+        )))
+    }
+}
 
 /// The proposed AREQs of each conversation, by conversation id.
 async fn proposals_by_conversation(state: &AppState) -> HashMap<String, Vec<String>> {
@@ -84,13 +123,36 @@ pub async fn list_conversations(
 /// (`ah agent conversation start`), and its message is a Manager turn.
 pub async fn create_conversation(
     State(state): State<AppState>,
-    Json(request): Json<CreateConversationRequest>,
+    principal: Option<Extension<DataPrincipal>>,
+    Json(mut request): Json<CreateConversationRequest>,
 ) -> ServerResult<(StatusCode, Json<Conversation>)> {
-    let author = match request.origin.unwrap_or(ConversationOrigin::Operator) {
-        ConversationOrigin::Operator => TurnAuthor::Operator,
-        _ => TurnAuthor::Manager,
+    let author = match caller(&state, principal.as_deref()).await? {
+        Caller::Operator => {
+            if request.origin.is_some_and(|o| o != ConversationOrigin::Operator) {
+                return Err(ServerError::Forbidden(
+                    "only the Manager starts a conversation on an event, a schedule or a split"
+                        .into(),
+                ));
+            }
+            TurnAuthor::Operator
+        }
+        Caller::Manager { .. } => {
+            // The Manager never starts one as the operator; `event` is its default.
+            if request.origin.is_none_or(|o| o == ConversationOrigin::Operator) {
+                request.origin = Some(ConversationOrigin::Event);
+            }
+            TurnAuthor::Manager
+        }
     };
     let conversation = state.config.manager_conversations.create(request, author, Utc::now())?;
+    // The operator's first message is answered by a Manager fork (FM-AREQ47);
+    // a conversation the Manager started waits for the operator.
+    if author == TurnAuthor::Operator {
+        crate::manager_conversation_reply::spawn_reply(
+            state.clone(),
+            conversation.summary.id.clone(),
+        );
+    }
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
@@ -133,22 +195,41 @@ pub async fn list_turns(
 /// `POST /api/v1/manager/conversations/{id}/turns`
 pub async fn post_turn(
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
     Path(id): Path<String>,
     Json(request): Json<PostTurnRequest>,
 ) -> ServerResult<(StatusCode, Json<ConversationTurn>)> {
-    let author = request.author.unwrap_or(TurnAuthor::Operator);
-    if author == TurnAuthor::System {
-        return Err(ServerError::BadRequest(
-            "`system` turns are the server's own".into(),
-        ));
-    }
+    // The body's `author` may only confirm what the credential says.
+    let (author, fork_session_id) = match caller(&state, principal.as_deref()).await? {
+        Caller::Operator => match request.author {
+            None | Some(TurnAuthor::Operator) => (TurnAuthor::Operator, None),
+            Some(_) => {
+                return Err(ServerError::Forbidden(
+                    "a Manager turn is posted by a Manager session with its own credential".into(),
+                ));
+            }
+        },
+        Caller::Manager { session_id } => match request.author {
+            None | Some(TurnAuthor::Manager) => (TurnAuthor::Manager, Some(session_id)),
+            Some(_) => {
+                return Err(ServerError::Forbidden(
+                    "a Manager session posts only Manager turns".into(),
+                ));
+            }
+        },
+    };
     let turn = state.config.manager_conversations.post_turn(
         &id,
         author,
         &request.text,
-        request.fork_session_id,
+        fork_session_id,
         Utc::now(),
     )?;
+    // An operator's turn is answered by a Manager fork, in the background:
+    // the reply arrives as a later `manager` turn (FM-AREQ47).
+    if author == TurnAuthor::Operator {
+        crate::manager_conversation_reply::spawn_reply(state.clone(), id.clone());
+    }
     Ok((StatusCode::CREATED, Json(turn)))
 }
 

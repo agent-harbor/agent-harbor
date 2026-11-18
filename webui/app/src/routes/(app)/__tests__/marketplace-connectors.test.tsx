@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Department SaaS Connectors M6 — the Marketplace **Department Connectors**
- * tab: the connector and preset catalog grouped by department, and the
- * read-only cards of held write-gated tool calls.
+ * tab: the connector and preset catalog grouped by department with each
+ * connector's vault credential health badge (operator decision R), and the
+ * read-only cards of held write-gated tool calls with their role spend
+ * envelope.
  *
  * Mock justification: `~/lib/api` is replaced by `vi.fn` stand-ins (the
  * repo's pattern for route tests, as in `marketplace.install.test.tsx`)
@@ -12,12 +14,13 @@
  * answers. The catalog endpoint is tested over a real server against the real
  * built-in manifests in `crates/ah-rest-server/tests/connector_catalog.rs`,
  * the proposal endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`,
- * and the client's requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
+ * the credential status over a real server and vault in
+ * `crates/ah-rest-server/tests/connector_credentials.rs`, and the client's
+ * requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
  *
- * Not covered, because operator decisions govern them and nothing renders
- * them: vault health badges and a remaining envelope (decision R), the
- * Configure Credentials wizard (H, F) and Approve / Reject actions (Q). The
- * test asserts that no decision control is rendered.
+ * Not covered, because nothing renders them yet: the Configure Credentials
+ * wizard (decisions H, F) and Approve / Reject actions (Q). The test asserts
+ * that no decision control is rendered.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +28,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { MetaProvider } from '@solidjs/meta';
 import {
   CONNECTORS,
+  CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
   PENDING_REFUND,
   PRESETS,
@@ -35,6 +39,7 @@ const listExtras = vi.hoisted(() => vi.fn());
 const listSaasConnectors = vi.hoisted(() => vi.fn());
 const listDepartmentPresets = vi.hoisted(() => vi.fn());
 const listConnectorProposals = vi.hoisted(() => vi.fn());
+const getExtensionCredentialStatus = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
@@ -43,6 +48,7 @@ vi.mock('~/lib/api', () => ({
     listSaasConnectors,
     listDepartmentPresets,
     listConnectorProposals,
+    getExtensionCredentialStatus,
   },
 }));
 
@@ -68,6 +74,11 @@ describe('renders department connectors catalog and write-gated proposal approva
     listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
     listSaasConnectors.mockResolvedValue(CONNECTORS);
     listDepartmentPresets.mockResolvedValue(PRESETS);
+    getExtensionCredentialStatus.mockImplementation(async (name: string) => {
+      const status = CREDENTIAL_STATUSES[name];
+      if (!status) throw Object.assign(new Error('Not Found'), { status: 404 });
+      return status;
+    });
     listConnectorProposals.mockImplementation(async (query: { status?: string }) => ({
       proposals: [PENDING_REFUND, EXECUTED_REFUND].filter(
         p => query.status === undefined || p.status === query.status,
@@ -142,6 +153,51 @@ describe('renders department connectors catalog and write-gated proposal approva
     );
   });
 
+  it('badges each connector card from its credential status', async () => {
+    await openConnectorsTab();
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-badge-stripe-finance').textContent).toBe('Connected'),
+    );
+    expect(getExtensionCredentialStatus).toHaveBeenCalledWith('stripe-finance');
+    expect(screen.getByTestId('credential-health-stripe-finance').textContent).toContain(
+      'released to api.stripe.com',
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-badge-hubspot-crm').textContent).toBe('Token Expired'),
+    );
+    expect(screen.getByTestId('credential-health-hubspot-crm').textContent).toContain(
+      'token expires 2025-11-15T00:00:00.000Z',
+    );
+    const docusign = screen.getByTestId('credential-health-docusign-pandadoc-legal');
+    await waitFor(() =>
+      expect(
+        within(docusign).getByTestId('credential-badge-docusign-pandadoc-legal').textContent,
+      ).toBe('Needs Setup'),
+    );
+    expect(docusign.textContent).toContain('docusign-oauth (oauth_subscription): missing');
+    expect(docusign.textContent).toContain('not sealed in the vault');
+
+    // No badge: nothing declared, a locked vault, and a connector with no status (404).
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-health-mercury-brex-treasury').textContent).toContain(
+        'No credentials needed',
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-unavailable-notion-knowledge').textContent).toContain(
+        'cannot unlock its vault',
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-unavailable-acme-hris').textContent).toContain(
+        'does not report credential status',
+      ),
+    );
+    for (const name of ['mercury-brex-treasury', 'notion-knowledge', 'acme-hris']) {
+      expect(screen.queryByTestId(`credential-badge-${name}`)).toBeNull();
+    }
+  });
+
   it('renders held proposals read-only with parameters, authority, route and receipt', async () => {
     await openConnectorsTab();
     await waitFor(() =>
@@ -160,13 +216,16 @@ describe('renders department connectors catalog and write-gated proposal approva
     expect(args.textContent).toContain('metadata.reason');
     expect(within(pending).getByTestId('proposal-route').textContent).toContain('finance_lead');
     expect(within(pending).getByTestId('proposal-route').textContent).toContain('notified');
+    expect(within(pending).getByTestId('proposal-spend-envelope').textContent).toContain(
+      "finance_lead's per-request envelope covers $150.00",
+    );
     expect(within(pending).queryByTestId('proposal-receipt')).toBeNull();
 
     // No decision control and no CLI fallback anywhere on the tab (decision Q).
     const tab = screen.getByTestId('department-connectors');
     expect(within(tab).queryByRole('button', { name: /approve|reject/i })).toBeNull();
     expect(tab.textContent).not.toMatch(/ah proposals (approve|reject)/);
-    expect(within(tab).queryByText(/Configure Credentials|Needs Setup|Token Expired/)).toBeNull();
+    expect(within(tab).queryByText(/Configure Credentials/)).toBeNull();
 
     // The status filter shows decided proposals with their receipts.
     fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'approved' } });
