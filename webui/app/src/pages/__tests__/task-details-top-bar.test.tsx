@@ -75,7 +75,7 @@ function renderPage(
       </MemoryRouter>
     </StorybookProviders>
   ));
-  return { navigated, vm: () => vm! };
+  return { navigated, history, vm: () => vm! };
 }
 
 describe('the task details top bar', () => {
@@ -220,6 +220,27 @@ describe('the task details top bar', () => {
     await within(header).findByTestId('session-breadcrumbs');
     expect(within(header).queryByTestId('breadcrumb-progress')).toBeNull();
     expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+  });
+});
+
+describe("the task page's left sidebar at the full width", () => {
+  it('widens in place from its full-width button and narrows back: no navigation, the URL stays', async () => {
+    const { navigated, history } = renderPage();
+    const button = await screen.findByTestId('left-sidebar-fullscreen');
+    const shell = screen.getByTestId('task-details-shell');
+    const before = history.get();
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    // Widened, the sidebar shows the dashboard's cards.
+    expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(navigated).toEqual([]);
+    expect(history.get()).toBe(before);
   });
 });
 

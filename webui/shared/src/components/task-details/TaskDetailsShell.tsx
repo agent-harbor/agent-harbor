@@ -128,6 +128,9 @@ export function fitSidebarWidths(input: {
   return { left, right };
 }
 
+/** How far past the centre's minimum a drag must go to widen a sidebar to the full width. */
+export const FULL_WIDTH_OVERSHOOT = 80;
+
 /** How far an arrow key moves a handle. */
 export const RESIZE_KEY_STEP = 24;
 
@@ -264,16 +267,26 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
         : 0;
   const toggleFull = (side: 'left' | 'right') =>
     props.onExpandedChange?.(props.expanded === side ? null : side);
-  // Dragging a sidebar past the centre's minimum widens it to the full width.
+  // Where the pointer would have put the edge, unclamped, since the drag began:
+  // the width stops at the centre's minimum, but the pointer goes on.
+  let raw: number | undefined;
+  // Dragging a sidebar past the centre's minimum (by FULL_WIDTH_OVERSHOOT)
+  // widens it to the full width, with the fast animation.
   const drag = (side: 'left' | 'right', dx: number) => {
     setDragging(true);
     if (props.expanded) return;
-    const raw = side === 'left' ? left() + dx : right() - dx;
-    if (raw > width() - otherWidth(side) - MIN_CENTER + 80) {
+    raw = (raw ?? (side === 'left' ? left() : right())) + (side === 'left' ? dx : -dx);
+    if (raw > width() - otherWidth(side) - MIN_CENTER + FULL_WIDTH_OVERSHOOT) {
+      raw = undefined;
+      setDragging(false);
       props.onExpandedChange?.(side);
       return;
     }
     (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+  };
+  const dragEnd = () => {
+    raw = undefined;
+    setDragging(false);
   };
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -291,7 +304,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
       width: full ? '100%' : hidden ? '0px' : `${fitted()[side]}px`,
-      transition: dragging() ? 'none' : 'width 160ms ease-out',
+      transition: dragging() ? 'none' : 'width 150ms ease-out',
     };
   };
   const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
@@ -324,7 +337,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             min={MIN_SIDEBAR}
             max={width() - otherWidth('left') - MIN_CENTER}
             onDrag={dx => drag('left', dx)}
-            onDragEnd={() => setDragging(false)}
+            onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('left')}
             class={leftNarrowHidden() ? 'hidden md:block' : undefined}
           />
@@ -347,7 +360,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             min={MIN_SIDEBAR}
             max={width() - otherWidth('right') - MIN_CENTER}
             onDrag={dx => drag('right', dx)}
-            onDragEnd={() => setDragging(false)}
+            onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('right')}
             class={rightNarrowHidden() ? 'hidden md:block' : undefined}
           />

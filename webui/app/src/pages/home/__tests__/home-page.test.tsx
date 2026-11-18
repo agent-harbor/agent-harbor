@@ -163,14 +163,32 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
 
-  it('widens the sidebar to the full width from its full-width button, and back (WHOME-AREQ3)', async () => {
-    setup();
+  it('widens the sidebar in place from its full-width button, and back, never navigating (WHOME-AREQ3)', async () => {
+    const { navigate } = setup();
     const shell = await screen.findByTestId('home-page');
     expect(shell.getAttribute('data-expanded')).toBeNull();
     fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
     expect(shell.getAttribute('data-expanded')).toBe('left');
+    // At the full width the rows are the dashboard's cards.
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('left-sidebar').querySelector('[data-testid="task-card"]'),
+      ).toBeTruthy(),
+    );
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('widens the sidebar from a double-click on its edge, without navigating', async () => {
+    const { navigate } = setup();
+    const shell = await screen.findByTestId('home-page');
+    fireEvent.dblClick(screen.getByTestId('task-details-left-resize-handle'));
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it('widens the changes sidebar from its header button', async () => {
@@ -368,6 +386,11 @@ describe('robustness (review of increment 1)', () => {
     const tree = await screen.findByTestId('left-sidebar');
     const chat = screen.getByTestId('home-chat');
     await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(
+        tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]'),
+      ).toBeTruthy(),
+    );
     const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
     const turn = chat.querySelector('[data-turn="1"]');
     expect(row && turn).toBeTruthy();
