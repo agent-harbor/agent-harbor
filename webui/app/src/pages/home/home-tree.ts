@@ -50,7 +50,9 @@ export interface CampaignNode {
 export interface InitiativeNode {
   id: string;
   title: string;
-  branch?: string;
+  state: Initiative['state'];
+  /** Undelivered AREQs whose record names it. */
+  undeliveredAreqs: number;
   campaigns: CampaignNode[];
   /** Sessions waiting on the operator anywhere under it. */
   inbox: number;
@@ -134,7 +136,7 @@ export function buildHomeTree(input: {
   // stays under its parent, wherever that is.
   const claimed = new Set<string>();
   const initiatives = input.initiatives
-    .filter(i => i.state === 'active')
+    .filter(i => i.state !== 'completed')
     .map<InitiativeNode>(i => {
       const campaigns = i.campaigns.map<CampaignNode>(c => {
         const sessions = c.sessionIds
@@ -155,7 +157,8 @@ export function buildHomeTree(input: {
       return {
         id: i.id,
         title: i.title,
-        ...(i.branch ? { branch: i.branch } : {}),
+        state: i.state,
+        undeliveredAreqs: i.undeliveredAreqs,
         campaigns,
         inbox: campaigns.reduce((n, c) => n + sumInbox(c.sessions), 0),
       };

@@ -21,7 +21,14 @@ import { HomeProblemError } from '../types';
 
 afterEach(() => cleanup());
 
-function setup(opts: { conversationId?: string; mocked?: string[]; api?: Partial<HomeApi> } = {}) {
+function setup(
+  opts: {
+    conversationId?: string;
+    mocked?: string[];
+    api?: Partial<HomeApi>;
+    changesSidebar?: HomeServices['changesSidebar'];
+  } = {},
+) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
   const navigate = vi.fn();
   const [conversationId, setConversationId] = createSignal(opts.conversationId);
@@ -31,6 +38,7 @@ function setup(opts: { conversationId?: string; mocked?: string[]; api?: Partial
     navigate,
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
+    ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -90,7 +98,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
   it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
     const { navigate } = setup();
     fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
-    expect(navigate).toHaveBeenCalledWith('/dashboard');
+    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
   });
 
   it('starts a Manager conversation from the first message and opens it', async () => {
@@ -151,6 +159,12 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
         ),
       ).toHaveLength(1),
     );
+  });
+
+  it('links the live fork serving the current turn (TDP-AREQ17)', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    const link = await screen.findByTestId('home-live-fork');
+    expect(link.getAttribute('href')).toBe('/tasks/fork-b7');
   });
 
   it('marks the open conversation selected in the tree', async () => {
@@ -298,5 +312,25 @@ describe('robustness (review of increment 1)', () => {
     await new Promise(r => setTimeout(r, 0));
     expect(screen.queryByRole('alert')).toBeNull();
     expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  describe('the changes sidebar (WHOME-AREQ6)', () => {
+    it("mounts ux-changes' sidebar in the right column with the page's scope", async () => {
+      const { setConversationId } = setup({
+        changesSidebar: props => (
+          <div data-testid="fake-changes" data-scope={JSON.stringify(props.scope)} />
+        ),
+      });
+      const fake = await screen.findByTestId('fake-changes');
+      expect(screen.queryByTestId('home-changes-placeholder')).toBeNull();
+      expect(JSON.parse(fake.getAttribute('data-scope')!)).toEqual({ kind: 'manager' });
+      setConversationId('conv-areq-ledger');
+      await waitFor(() =>
+        expect(JSON.parse(screen.getByTestId('fake-changes').getAttribute('data-scope')!)).toEqual({
+          kind: 'manager',
+          conversationId: 'conv-areq-ledger',
+        }),
+      );
+    });
   });
 });
