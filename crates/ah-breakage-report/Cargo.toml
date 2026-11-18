@@ -30,30 +30,30 @@ test-registry = []
 client = ["dep:ah-config-types", "dep:rand", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
+
+# `client` only. The `[breakage-reports]` keys and the policy floor that
+# resolves them (the consent gate is their only consumer).
+ah-config-types = { workspace = true, optional = true }
 # `secret_patterns::contains_secret`, the canonical secret detector that DS5
 # reuses (shared with chat-history indexing and REST redaction).
 ah-domain-types = { workspace = true }
+# `client` only. The jitter of the retry backoff and the 0-10 minute delay
+# after each hour, drawn from the OS generator (`rand::rngs::OsRng`). Already
+# in the lock through `ah-automation-pacing`.
+rand = { version = "0.8", optional = true }
 # The grammars of registry ids, versions and field-path segments.
 regex = "1"
+# `client` only. The HTTPS client of the sender (rustls, no native TLS).
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # SHA-256 of the shape fingerprint and the group key (spec § Grouping and
 # aggregation); the workspace's version, already in the lock file.
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-utoipa = { version = "5", optional = true }
-
-# `client` only. The `[breakage-reports]` keys and the policy floor that
-# resolves them (the consent gate is their only consumer).
-ah-config-types = { workspace = true, optional = true }
-# `client` only. The jitter of the retry backoff and the 0-10 minute delay
-# after each hour, drawn from the OS generator (`rand::rngs::OsRng`). Already
-# in the lock through `ah-automation-pacing`.
-rand = { version = "0.8", optional = true }
-# `client` only. The HTTPS client of the sender (rustls, no native TLS).
-reqwest = { workspace = true, optional = true }
 # `client` only. The sender's sleeps (`tokio::time`).
 tokio = { workspace = true, optional = true }
+utoipa = { version = "5", optional = true }
 
 [[test]]
 name = "client_gate"

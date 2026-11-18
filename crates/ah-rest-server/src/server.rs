@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
@@ -457,6 +458,11 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // FM-AREQ40: the AREQ ledger converges without events, recomputed
+        // every `areq-ledger.refresh-interval`.
+        let refresher = state.config.areq_ledger.start_refresher();
+        dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
 
         // Spend Circuit-Breakers M5: a session whose recorder reports a
         // tripped budget is moved to `paused_by_budget` and its approver is
@@ -1806,6 +1812,48 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // The AREQ ledger and the operator's decisions on proposals
+            // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
+            // FM-AREQ39..44).
+            .route("/areqs", get(handlers::areqs::list_areqs))
+            .route(
+                "/areqs/:key",
+                get(handlers::areqs::get_areq).patch(handlers::areqs::reword_areq),
+            )
+            .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
+            .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
+            // WHOME-AREQ2: initiatives with per-campaign progress, from the
+            // workspace's milestones files.
+            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Manager conversations (specs/REST-Service/API.md § Manager
+            // Conversations; Manager-Agent.md FM-AREQ45..48).
+            .route(
+                "/manager/conversations",
+                get(handlers::manager_conversations::list_conversations)
+                    .post(handlers::manager_conversations::create_conversation),
+            )
+            .route(
+                "/manager/conversations/:id",
+                get(handlers::manager_conversations::get_conversation)
+                    .patch(handlers::manager_conversations::rename_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/turns",
+                get(handlers::manager_conversations::list_turns)
+                    .post(handlers::manager_conversations::post_turn),
+            )
+            .route(
+                "/manager/conversations/:id/settle",
+                post(handlers::manager_conversations::settle_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/reopen",
+                post(handlers::manager_conversations::reopen_conversation),
+            )
+            .route(
+                "/manager/conversations/:id/read",
+                post(handlers::manager_conversations::mark_read),
+            )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
             // approve/reject decisions that run the held call once.

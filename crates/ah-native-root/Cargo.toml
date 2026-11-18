@@ -12,14 +12,6 @@ repository.workspace = true
 
 [dependencies]
 ah-process-output = { workspace = true }
-# M9's seam: `LocalDeviceSecretSource`, `ClientRoot`, `DeviceSecretRequest`.
-# M23 implements it; M9 must not implement any of the mechanism.
-ah-vault = { workspace = true }
-
-# HKDF-SHA-256 with a mandatory domain-separation label — the same primitive the
-# vault's own combiner uses, so the device secret is bound to the measured hash
-# by the crate that already owns key derivation rather than by a second HKDF.
-ah-vault-crypto = { workspace = true }
 
 # M13's RFC 6962 transparency log. Deliberately a dependency rather than a
 # second implementation: an inclusion proof this crate verified against a root
@@ -45,18 +37,26 @@ ah-vault-crypto = { workspace = true }
 # (`platform/specs/Third-Party-Web-Integration.part4-M21-M24.milestones.org` §M24 "verifiable-client browser executor",
 # M24's edge entry), which is prose and not a manifest, so neither gate reads it.
 ah-transparency-log = { workspace = true }
+# M9's seam: `LocalDeviceSecretSource`, `ClientRoot`, `DeviceSecretRequest`.
+# M23 implements it; M9 must not implement any of the mechanism.
+ah-vault = { workspace = true }
+
+# HKDF-SHA-256 with a mandatory domain-separation label — the same primitive the
+# vault's own combiner uses, so the device secret is bound to the measured hash
+# by the crate that already owns key derivation rather than by a second HKDF.
+ah-vault-crypto = { workspace = true }
 
 # The release entry a log leaf is taken over, and the on-disk pin policy.
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
-thiserror = { workspace = true }
-zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
-
 # OPTIONAL, and only the `test-support` feature turns it on. M23 shipped this as
 # a regular dependency because `src/test_support.rs` was always compiled; M24
 # (residual 8) puts the module behind a feature, so the dependency follows it.
 tempfile = { workspace = true, optional = true }
+
+thiserror = { workspace = true }
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
 [features]
 # The fixture surface: `test_support`, `StoreRoot::for_fixture` and

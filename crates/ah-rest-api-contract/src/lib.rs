@@ -10,6 +10,7 @@
 pub mod account_limits;
 pub mod account_picker;
 pub mod approvals;
+pub mod areq_ledger;
 pub mod bindings;
 pub mod budget_approval;
 pub mod channels;

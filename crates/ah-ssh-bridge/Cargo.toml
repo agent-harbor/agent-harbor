@@ -12,14 +12,14 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+
+# Optional dependencies for real SSH implementation
+ah-remote-exec = { workspace = true, optional = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt"] }
 tracing = { workspace = true }
-
-# Optional dependencies for real SSH implementation
-ah-remote-exec = { workspace = true, optional = true }
 whoami = { workspace = true, optional = true }
 
 [dev-dependencies]

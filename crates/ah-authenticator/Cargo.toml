@@ -11,26 +11,27 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Envelope encryption + the zeroizing SymmetricKey: 2FA seeds are sealed exactly
-# like every other vault secret, in a separate stricter-tier collection.
-ah-vault-crypto = { workspace = true }
 
 # Reuse the existing requestHumanAttention bridge + NotificationRouter for the
 # human-attention authenticator (kind: two_factor, structured response_schema).
 ah-notification-routing = { workspace = true }
+# Envelope encryption + the zeroizing SymmetricKey: 2FA seeds are sealed exactly
+# like every other vault secret, in a separate stricter-tier collection.
+ah-vault-crypto = { workspace = true }
 
 # Async trait surface for AuthenticatorService::satisfy.
 async-trait = { workspace = true }
 
-# RFC 6238 / RFC 4226: HOTP is HMAC-SHA1 (default) over the moving factor;
-# RFC 6238 §1.2 also permits SHA-256 / SHA-512.
-hmac = "0.12"
-sha1 = "0.10"
-sha2 = { workspace = true }
+# Provenance + audit metadata.
+chrono = { workspace = true }
 
 # Base32 decoding of the otpauth/key-uri seed (RFC 4648, no padding) and
 # base64url encoding of WebAuthn assertion fields.
 data-encoding = "2"
+
+# RFC 6238 / RFC 4226: HOTP is HMAC-SHA1 (default) over the moving factor;
+# RFC 6238 §1.2 also permits SHA-256 / SHA-512.
+hmac = "0.12"
 
 # M16 production WebAuthn assertion signer: ES256 (COSE alg -7,
 # ECDSA-P256-SHA256) is the universal WebAuthn assertion algorithm. p256 (with
@@ -41,19 +42,18 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 # OsRng for soft-token credential key generation.
 rand_core = { version = "0.6", features = ["getrandom"] }
 
-# Memory hygiene for decrypted seed bytes.
-zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
-
-# Provenance + audit metadata.
-chrono = { workspace = true }
-uuid = { workspace = true }
-
 # Structured audit rows + the human response_schema.
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha1 = "0.10"
+sha2 = { workspace = true }
 
 # Error handling.
 thiserror = { workspace = true }
+uuid = { workspace = true }
+
+# Memory hygiene for decrypted seed bytes.
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
