@@ -47,7 +47,9 @@
 //!   the project settings of the session's working directory (Claude Code
 //!   applies a project's `settings.json` `env` over the process environment;
 //!   `--settings` takes precedence over it). The installed `claude` must list
-//!   at least one of them in `--help`, or verification is refused. `--bare`
+//!   at least one of them in `--help`, or verification is refused -- and a
+//!   `--help` that could not be run at all is refused as that, not as a
+//!   `claude` too old for the flags. `--bare`
 //!   (no hooks, keychain or CLAUDE.md discovery) and `--strict-mcp-config` are
 //!   added when listed.
 //! - Every proxy variable points at a blocking proxy served here (loopback
@@ -63,6 +65,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ah_proc_contain::bounded_output::BoundedOutputError;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -80,7 +83,8 @@ use super::session_store::ClaudeSessionStore;
 /// transcript takes seconds; the endpoint answers at once.
 pub const CLAUDE_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// How long `claude --help` (the hardening-flag probe) may take.
+/// How long `claude --help` (the hardening-flag probe) may take, capped by
+/// the budget the caller gave the whole verification.
 const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The fixed reply the loopback endpoint gives every request.
@@ -160,6 +164,15 @@ pub enum ClaudeVerifyError {
         .binary.display()
     )]
     Unsupported { binary: PathBuf },
+
+    #[error(
+        "`{} --help` could not be run, so whether it supports --settings or --setting-sources \
+         is unknown ({}); verification refused, nothing was run (retry, or migrate without \
+         --verify)",
+        .binary.display(),
+        .reason
+    )]
+    HelpProbe { binary: PathBuf, reason: String },
 
     #[error(
         "administrator-managed Claude Code settings in {} {}, which could route claude away \
@@ -830,17 +843,41 @@ pub fn verify_args(
     args
 }
 
-async fn hardening_flags(binary: &Path) -> ClaudeHardeningFlags {
-    let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
-    command.arg("--help").env_clear().envs(passed_env());
-    // Bounded; a timed-out probe is killed with its process group.
-    match crate::installed_version::bounded_probe_output(command, HELP_PROBE_TIMEOUT).await {
-        Ok(output) => ClaudeHardeningFlags::from_help(&format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )),
-        _ => ClaudeHardeningFlags::default(),
+/// Attempts at the hardening probe before its failure is the answer.
+///
+/// CAREFUL: a probe that could not be run says nothing about the installed
+/// binary, and must not be read as "it does not support the flags" -- that
+/// refusal names the wrong cause and sends the operator after their Claude
+/// Code version. It took one loaded runner to show it: run 44226093686, job
+/// 134541997841 on m3-agent-harbor-001, 21194 tests on 16 cores, where a
+/// stand-in `/bin/sh` that answers `--help` in a millisecond did not answer
+/// within the probe's budget, and the verification refused with "the
+/// installed `.../truncated/claude` lists neither --settings nor
+/// --setting-sources in its --help". One retry covers that; a second
+/// failure is reported as what it is, by [`ClaudeVerifyError::HelpProbe`].
+const HELP_PROBE_ATTEMPTS: u32 = 2;
+
+async fn hardening_flags(
+    binary: &Path,
+    budget: Duration,
+) -> Result<ClaudeHardeningFlags, BoundedOutputError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
+        command.arg("--help").env_clear().envs(passed_env());
+        // Bounded; a timed-out probe is killed with its process group.
+        match crate::installed_version::bounded_probe_output(command, budget).await {
+            Ok(output) => {
+                return Ok(ClaudeHardeningFlags::from_help(&format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Err(error) if attempt >= HELP_PROBE_ATTEMPTS => return Err(error),
+            Err(_) => {}
+        }
     }
 }
 
@@ -908,7 +945,15 @@ async fn verify_claude_resume_checked(
             reason,
         });
     }
-    let flags = hardening_flags(binary).await;
+    // Never longer than the verification the caller asked for: the probe is
+    // the first thing it does, and a caller with a 300 ms budget means it.
+    let flags =
+        hardening_flags(binary, HELP_PROBE_TIMEOUT.min(timeout))
+            .await
+            .map_err(|error| ClaudeVerifyError::HelpProbe {
+                binary: binary.to_path_buf(),
+                reason: error.to_string(),
+            })?;
     if !flags.settings && !flags.setting_sources {
         return Err(ClaudeVerifyError::Unsupported {
             binary: binary.to_path_buf(),
@@ -1498,6 +1543,22 @@ mod tests {
             "{err}"
         );
         assert!(!ran.exists(), "the verification run did not start");
+
+        // A `--help` that does not answer is a probe that failed, not a
+        // claude that lacks the flags: the two refusals name different
+        // causes, and the one about the installed version would send the
+        // operator after the wrong thing. The budget here is the caller's,
+        // so this takes milliseconds rather than the probe's own 15 s.
+        let silent = dir.path().join("silent");
+        std::fs::create_dir_all(&silent).unwrap();
+        let unanswering = silent.join("claude");
+        ah_test_process_tree::write_executable(&unanswering, "#!/bin/sh\nsleep 600\n").unwrap();
+        let err =
+            verify_claude_resume_checked(&unanswering, request, Duration::from_millis(200), None)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, ClaudeVerifyError::HelpProbe { .. }), "{err}");
+        assert!(err.to_string().contains("could not be run"), "{err}");
 
         // Routing managed settings refuse before claude runs at all.
         let err = verify_claude_resume_checked(
