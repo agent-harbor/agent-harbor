@@ -300,11 +300,52 @@ config root at all [verified].
 
 Outside HOME-relative XDG paths:
 
-- `~/Library/Application Support/Muse/session-name-authority/` (session-name
-  allocation) exists on a macOS host where the TUI had run [verified directory
-  name]. Offline `exec`/`serve` runs did not create it in a synthetic HOME; it
-  is HOME-relative, so a synthetic HOME relocates it [inferred; M3 checks with
-  the TUI].
+- **Session-name authority** (session-name allocation): the directory
+  `session-name-authority/` holds `authority.json` and `session-names.db`
+  (SQLite).
+  - **macOS:** `Library/Application Support/Muse/session-name-authority/`
+    under the **account's home from the password database**, not under
+    `$HOME`: the binary imports `getpwuid`/`getpwuid_r`, and with 1.4.15 an
+    offline `muse exec --provider echo` in a synthetic HOME, XDG roots and
+    `TMPDIR` reaches the real account's `Library/Application Support/Muse`
+    every time (a Seatbelt profile that kills the process on any read or
+    write there killed it; with a plain deny the run completes and no
+    authority appears in the synthetic HOME) [verified, 1.4.15, m4,
+    2026-11-17]. The 1.4.15 real-binary test runs created and wrote the real
+    authority (the earlier 1.4.8 observation that offline runs created none
+    in the synthetic HOME is consistent with this). Nothing relocates
+    it: `HOME`, the `XDG_*` roots, `CFFIXED_USER_HOME`,
+    `MUSE_EXPERIMENTAL_MACOS_SANDBOX_USER_LOOKUP=0|1`,
+    `MUSE_EXPERIMENTAL_SESSION_NAMES_METADATA`,
+    `MUSE_EXPERIMENTAL_LOCAL_SESSION_MESSAGING`,
+    `MUSE_EXPERIMENTAL_INDEPENDENT_SESSION_ORCHESTRATION=0` and top-level
+    `experimental`/`features` members in `settings.json` (refused as
+    "unknown top-level member") all left it in place, and no `MUSE_*`
+    variable names its directory [verified, 1.4.15]. It is therefore
+    **host-global per account**, like the Keychain and the managed
+    preferences below: every Muse that AH launches on macOS with a synthetic
+    HOME, sandboxed or not, shares the host account's authority, and its
+    session names are allocated against the operator's own sessions
+    [inferred]. A Seatbelt-sandboxed launch that denies the directory runs
+    without it (see Tests below).
+  - **Linux:** `~/.local/share/muse/session-name-authority/`, under the XDG
+    data root [verified location, 1.4.15, gpu-server-002]. An offline
+    `muse exec --provider echo` in a synthetic HOME, XDG roots and `TMPDIR`,
+    run under `strace -f -e trace=%file` in a mount namespace with a tmpfs
+    over the real `~/.local/share/muse`, made no access at all to the real
+    data root and touched no `session-name-authority` path, real or
+    synthetic [verified, 1.4.15, gpu-server-002, 2026-11-18], so the Linux
+    real-binary tests leave the real authority alone. Whether a run that
+    does allocate a name follows `$XDG_DATA_HOME` is not known [inferred].
+  - **Tests:** the real-binary tests in `crates/ah-agents` launch `muse` on
+    macOS through a wrapper that runs it under `/usr/bin/sandbox-exec` with
+    a profile denying reads and writes (`file-read*`, `file-write*`) under
+    the `Library/Application Support/Muse` subpath of the password-database
+    home
+    (`crates/ah-agents/src/test_support/muse_seatbelt.rs`); Muse 1.4.15
+    tolerates the denial, including tool use against the scenario LLM mock
+    and its own tool sandbox [verified]. Where `sandbox-exec` is missing
+    those tests record a tracked skip rather than run Muse unconfined.
 - **Enterprise configuration planes** (`muse config status`): a system file and
   **macOS managed preferences**, each with a `defaults` and a `policy` plane
   [verified]. These are machine-wide and are not isolated by a synthetic HOME.

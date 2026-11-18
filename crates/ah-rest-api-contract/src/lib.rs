@@ -33,6 +33,7 @@ pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod person_passkeys;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -90,6 +91,7 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use person_passkeys::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
     ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
@@ -570,6 +572,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FirstEmailStatus,
             EmailSuppressionView,
             EmailSuppressionList,
+            // The hosted person credential: WebAuthn passkeys (APR-AREQ6)
+            PersonPasskeyPurpose,
+            PersonPasskeyOptions,
+            PersonPasskeyAttestationResponse,
+            PersonPasskeyAttestationCredential,
+            RegisterPersonPasskey,
+            PersonPasskeyRegistered,
+            PersonPasskeyAssertionOptionsRequest,
+            PersonPasskeyAssertionResponse,
+            PersonPasskeyAssertionCredential,
+            PersonPasskeyAssertion,
+            PersonPasskeyConfirmation,
             // Tracked correspondence (EML-AREQ3)
             EmailThreadTurn,
             EmailThreadOutcome,

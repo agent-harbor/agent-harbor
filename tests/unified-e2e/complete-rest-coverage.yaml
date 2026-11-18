@@ -117,6 +117,26 @@ endpoints:
       [approval_request_blocks_until_person_approves, approval_request_refuses_agent_approver]
   - endpoint: POST /api/v1/approval-requests/{param}/withdraw
     scenarios: [approval_request_expires_and_withdraws]
+  - endpoint: POST /api/v1/person-passkeys/registration/options
+    scenarios: [hosted_decision_requires_passkey_with_user_verification]
+  - endpoint: POST /api/v1/person-passkeys/registration
+    scenarios:
+      [
+        hosted_decision_requires_passkey_with_user_verification,
+        payment_capability_grantable_hosted_only_with_passkey,
+      ]
+  - endpoint: POST /api/v1/person-passkeys/assertion/options
+    scenarios:
+      [
+        hosted_decision_requires_passkey_with_user_verification,
+        payment_capability_grantable_hosted_only_with_passkey,
+      ]
+  - endpoint: POST /api/v1/person-passkeys/assertion
+    scenarios:
+      [
+        hosted_decision_requires_passkey_with_user_verification,
+        payment_capability_grantable_hosted_only_with_passkey,
+      ]
   - endpoint: POST /api/v1/email/outbound
     scenarios: [email_first_message_to_new_address_waits_for_approval]
   - endpoint: GET /api/v1/email/outbound/{param}

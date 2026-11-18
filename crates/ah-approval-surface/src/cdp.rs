@@ -167,7 +167,7 @@ pub struct CdpConnection {
     pending: Arc<Pending>,
     next_id: AtomicU64,
     #[cfg(unix)]
-    commands: tokio::sync::Mutex<tokio::net::unix::pipe::Sender>,
+    commands: tokio::sync::Mutex<tokio::net::UnixStream>,
     #[cfg(unix)]
     _reader: AbortOnDrop,
 }
@@ -184,15 +184,20 @@ impl CdpConnection {
     /// Speak CDP over the server's ends of a debugging pipe
     /// ([`crate::browser::ServerPipeEnds`]): `commands` is written to the
     /// browser's file descriptor 3, `replies` is read from its file
-    /// descriptor 4. Must be called inside a Tokio runtime (the reader is a
-    /// task of it).
+    /// descriptor 4. Both are Unix stream sockets
+    /// ([`crate::browser::debugging_pipe`]). Must be called inside a Tokio
+    /// runtime (the reader is a task of it).
     #[cfg(unix)]
     pub fn open(ends: crate::browser::ServerPipeEnds) -> std::io::Result<Arc<Self>> {
         use tokio::io::AsyncReadExt;
-        use tokio::net::unix::pipe;
 
-        let commands = pipe::Sender::from_owned_fd(ends.commands)?;
-        let mut replies = pipe::Receiver::from_owned_fd(ends.replies)?;
+        let stream = |fd: std::os::fd::OwnedFd| {
+            let stream = std::os::unix::net::UnixStream::from(fd);
+            stream.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(stream)
+        };
+        let commands = stream(ends.commands)?;
+        let mut replies = stream(ends.replies)?;
         let pending = Arc::new(Pending::default());
         let reader = {
             let pending = Arc::clone(&pending);
@@ -232,6 +237,36 @@ impl CdpConnection {
     /// Whether the browser's end of the pipe is gone (it exited or closed it).
     pub fn is_closed(&self) -> bool {
         self.pending.closed.load(Ordering::SeqCst)
+    }
+
+    /// Confirm that the browser behind this connection is out of reach of
+    /// another process of the user before anything trusts the channel
+    /// (APR-AREQ6, [`crate::nodump::confirm_surface_browser`]): the browser
+    /// names its own process (`SystemInfo.getProcessInfo`, the entry of type
+    /// `browser`,
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/SystemInfo/#method-getProcessInfo>),
+    /// which must be non-dumpable and untraced. The server learns the pid
+    /// this way because the daemon does not start the browser itself (`ah
+    /// desktop login-session` does), and the server's ends are a socket pair
+    /// it created, whose peer credentials name the daemon. Returns the pid.
+    /// Off Linux nothing is checked and `0` is returned.
+    pub async fn confirm_browser_non_dumpable(&self) -> Result<u32, DriverError> {
+        if !cfg!(target_os = "linux") {
+            return Ok(0);
+        }
+        let info = self.call(None, "SystemInfo.getProcessInfo", json!({})).await?;
+        let pid = info["processInfo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|process| process["type"] == "browser")
+            .and_then(|process| process["id"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(|| {
+                DriverError::Protocol("the browser did not name its own process".into())
+            })?;
+        crate::nodump::confirm_surface_browser(pid).map_err(DriverError::Exposed)?;
+        Ok(pid)
     }
 
     /// Send `method` (to the flattened `session`, if any) and wait for its
@@ -634,8 +669,10 @@ mod tests {
     #[cfg(unix)]
     fn slow_starting_browser(first_reply_after: Duration) -> Arc<CdpConnection> {
         use std::io::{BufRead, Write};
-        let (browser_reads, commands) = std::io::pipe().expect("the command pipe");
-        let (replies, mut browser_writes) = std::io::pipe().expect("the reply pipe");
+        let (browser, server) = crate::browser::debugging_pipe().expect("the pipe");
+        let (browser_reads, browser_writes) = browser.into_fds();
+        let browser_reads = std::fs::File::from(browser_reads);
+        let mut browser_writes = std::fs::File::from(browser_writes);
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(browser_reads);
             let mut first = true;
@@ -666,11 +703,7 @@ mod tests {
                 }
             }
         });
-        CdpConnection::open(crate::browser::ServerPipeEnds {
-            commands: commands.into(),
-            replies: replies.into(),
-        })
-        .expect("the connection")
+        CdpConnection::open(server).expect("the connection")
     }
 
     /// A browser that takes longer to start than one command may take still
