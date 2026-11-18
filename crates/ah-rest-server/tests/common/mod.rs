@@ -3,5 +3,6 @@
 
 pub mod acp;
 pub mod acp_scenario;
+pub mod isolated_home;
 pub mod rest_harness;
 pub mod test_controller;

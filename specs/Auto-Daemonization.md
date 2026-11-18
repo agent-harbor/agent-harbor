@@ -1886,6 +1886,34 @@ Four properties are non-negotiable:
   off, every local feature still works through on-demand spawn. Nothing in the
   product may treat "off" as an error state to nag about.
 
+**Tests never change the real login registration or the real user
+configuration.** The registration is resolved from the real OS user's home,
+not `$HOME`, because the desktop session and launchd never see a process's
+`$HOME`; a test that redirected only `HOME` and `AH_HOME` therefore used to
+register an enabled unit whose `ExecStart` named the test executable in the
+developer's own `~/.config/systemd/user`. So the engine for the real host
+(`AutostartEngine::for_current_host`, `ah_core::resident::RealHostGuard`)
+refuses `enable` and `disable`, before writing a file or running a supervisor
+command, in a **test process** (`NEXTEST` or `AH_TEST_HARNESS` in the
+environment, or an executable cargo built into a `deps` directory:
+`ah_domain_types::test_harness::under_test_process`) unless `_AH_TEST_HOME`
+redirects the home; reading `status` stays allowed. Likewise
+`ah server autostart` and `remote-tasks`, and the onboarding wizard's
+`daemon.autostart` answer, refuse, in a test process, to write their setting
+into the real user's configuration directory. Both refusals
+are errors naming the remedy: point `AH_HOME` (or `HOME` and
+`XDG_CONFIG_HOME`) and `_AH_TEST_HOME` at a per-test directory, or drive the
+engine through `AutostartPaths::for_test` with an injected command runner.
+The real `ah` is not a test process and is unaffected. Two known limits
+remain. `_AH_TEST_HOME` moves the files only: the per-user supervisor
+commands (`systemctl --user daemon-reload`, `launchctl bootstrap`, …) still
+reach the real service manager, so a test that lets them run puts
+record-only stand-ins for `systemctl`, `loginctl` and `launchctl` first on
+`PATH`. And on Windows the registration is a value under the real
+`HKEY_CURRENT_USER` Run key, written with `reg.exe`, which `_AH_TEST_HOME`
+does not redirect and a `PATH` stand-in cannot shadow; a Windows test must
+drive the engine through an injected command runner.
+
 `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may start
 the daemon at login and still let it idle out once it holds no active fleet
 enrollment. While "accept remote tasks" keeps an enrollment live the daemon
