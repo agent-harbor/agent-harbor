@@ -733,7 +733,8 @@ pub async fn materialize_into_registry(
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     for id in ids.iter().filter(|id| id.starts_with("acct_")) {
-        let mut one = materialize_one(vault, config, id, previous.get(id), passphrase).await?;
+        let mut one =
+            register_account_object(vault, config, id, previous.get(id), passphrase).await?;
         let tier = pulled_tier(vault, id);
         one.derive_outcomes(&tier);
         report.merge(one);
@@ -762,7 +763,26 @@ fn pulled_tier(vault: &mut Vault, id: &str) -> String {
     "unclassified".to_string()
 }
 
-async fn materialize_one(
+/// Register the sealed account object `id` of `vault` (unlocked) in this
+/// device's registry: the one registration of an account from its vault
+/// object, shared by `ah credentials pull` (through
+/// [`materialize_into_registry`], once per pulled object) and by
+/// `ah accounts enable --from-vault` (`specs/Account-Onboarding.md`
+/// § Restore from the vault), so a restored account is left exactly as a
+/// pull leaves it.
+///
+/// With no local entry of the account, a live envelope becomes a new entry
+/// whose name, agent (the provider), credential kind, aliases (those not
+/// already taken here), at-rest encryption and standing are the sealed
+/// object's ([`RegistryVaultPayload::to_account`]), and its credential is
+/// written to the key file first and the registry second. A deletion
+/// tombstone removes this device's copy, a holder tombstone retires local
+/// copies, a sealed copy of a single-holder login is refused (Q60), and an
+/// existing local entry is reconciled by the freshness rules of
+/// [`materialize_into_registry`]. `previous` is the object's pre-pull
+/// snapshot, when the caller has one. Every outcome is in the returned
+/// report; only an I/O failure of the registry is an error.
+pub async fn register_account_object(
     vault: &mut Vault,
     config: &CredentialsConfig,
     id: &str,

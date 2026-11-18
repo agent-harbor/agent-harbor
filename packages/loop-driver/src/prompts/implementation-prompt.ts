@@ -15,6 +15,7 @@
 import type { Milestone, StatusFile } from '../types.js';
 import type { FeedbackRecord } from '../feedback/types.js';
 import { renderLearnedContextSection } from '../learned-context.js';
+import { ADDRESSED_LINE_RULE, formatDeliverableLines } from './deliverables.js';
 
 // =============================================================================
 // Types
@@ -73,6 +74,7 @@ work on the current milestone's deliverables and ensure they meet the verificati
 
 As you complete deliverables:
 - Change \`- [ ]\` to \`- [x]\` for completed items
+- ${ADDRESSED_LINE_RULE}
 - Update the \`*** Implementation Details\` section with key decisions
 - Remove completed items from \`*** Outstanding Tasks\`
 - Add any new discovered tasks to the outstanding list
@@ -148,9 +150,7 @@ export function buildMilestoneSection(options: ImplementationPromptOptions): str
   const { milestone, statusFile, statusFilePath, iteration } = options;
 
   // Format deliverables
-  const deliverables = milestone.deliverables
-    .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
-    .join('\n');
+  const deliverables = formatDeliverableLines(milestone);
 
   // Format verification entries
   const verification = milestone.verification
@@ -298,9 +298,7 @@ export function buildImplementationPrompt(options: ImplementationPromptOptions):
  * @returns Minimal prompt string
  */
 export function buildMinimalImplementationPrompt(taskPrompt: string, milestone: Milestone): string {
-  const deliverables = milestone.deliverables
-    .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
-    .join('\n');
+  const deliverables = formatDeliverableLines(milestone);
 
   return `# Implementation Task
 

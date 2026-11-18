@@ -572,13 +572,26 @@ impl ResolvedServer {
 /// whether it came from `--server` or from the configured `remote-server`; an
 /// unknown name is an error that says how to register it.
 fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<ResolvedServer> {
+    resolve_server_entry_with(
+        flag,
+        config,
+        crate::server_catalog::CatalogRead::MigrateInlineKeys,
+    )
+}
+
+/// [`resolve_server_entry`], reading the user's catalog as `read` says.
+fn resolve_server_entry_with(
+    flag: Option<&str>,
+    config: &ConfigResult,
+    read: crate::server_catalog::CatalogRead,
+) -> Result<ResolvedServer> {
     let candidate = flag
         .map(ToString::to_string)
         .or_else(|| config.config.startup().remote_server.clone())
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-    let mut catalog = crate::server_catalog::load_user_catalog(&config.paths.user)
+    let mut catalog = crate::server_catalog::load_user_catalog_with(&config.paths.user, read)
         .context("read the [servers] catalog")?;
     // Entries the other host layers carry — the managed file a deployment
     // tool writes for a headless host (Configuration.md §"The managed layer",
@@ -618,8 +631,9 @@ fn host_catalog(
 fn resolve_server_entry_in(
     candidate: Option<String>,
     user_config_path: &std::path::Path,
+    read: crate::server_catalog::CatalogRead,
 ) -> Result<ResolvedServer> {
-    let catalog = crate::server_catalog::load_user_catalog(user_config_path)
+    let catalog = crate::server_catalog::load_user_catalog_with(user_config_path, read)
         .context("read the [servers] catalog")?;
     resolve_server_entry_from(candidate, &catalog)
 }
@@ -692,13 +706,16 @@ pub fn resolve_login_target(
 /// This is the resolver every REST-backed command shares
 /// ([`crate::server_access`]): `agent start`, the `session` commands and
 /// `attach` reach the same URL with the same catalog credentials `ah login`
-/// would, because they ask the same function.
+/// would, because they ask the same function. `read` says whether an inline
+/// key in the catalog is migrated first ([`crate::server_catalog::CatalogRead`];
+/// the daemon passes `ReadOnly`).
 pub fn resolve_named_server(
     value: &str,
     user_config_path: &std::path::Path,
+    read: crate::server_catalog::CatalogRead,
 ) -> Result<LoginTarget> {
     login_target_for(
-        resolve_server_entry_in(Some(value.to_string()), user_config_path)?,
+        resolve_server_entry_in(Some(value.to_string()), user_config_path, read)?,
         None,
     )
 }
@@ -745,6 +762,19 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
 /// only need the URL (logout, credential sharing) do not depend on a key file.
 pub fn resolve_server(flag: Option<&str>, config: &ConfigResult) -> Result<String> {
     Ok(resolve_server_entry(flag, config)?.url().to_string())
+}
+
+/// [`resolve_server`] for the daemon: it reads the user's catalog as it is and
+/// never migrates an inline key ([`crate::server_catalog::CatalogRead::ReadOnly`]).
+pub(crate) fn resolve_server_read_only(
+    flag: Option<&str>,
+    config: &ConfigResult,
+) -> Result<String> {
+    Ok(
+        resolve_server_entry_with(flag, config, crate::server_catalog::CatalogRead::ReadOnly)?
+            .url()
+            .to_string(),
+    )
 }
 
 /// The credentials storage directory (`{config-dir}/credentials`), matching

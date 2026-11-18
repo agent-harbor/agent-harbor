@@ -754,8 +754,32 @@ function parseMilestonesSection(section: OrgHeading): Milestone[] {
 function parseDeliverables(section: OrgHeading): Deliverable[] {
   return topLevelItems(section).flatMap(item => {
     const completed = getCheckboxState(item);
-    return completed === undefined ? [] : [{ description: getListItemText(item), completed }];
+    return completed === undefined ? [] : [deliverableFromText(getListItemText(item), completed)];
   });
+}
+
+/** The prefix of a deliverable row's `addressed:` line (Milestones-Files.md "Deliverable Rows"). */
+const ADDRESSED_PREFIX = 'addressed:';
+
+/**
+ * A deliverable from its item's own text. The row's first `addressed:` line
+ * (a continuation line, never the row's first line) is lifted out of the
+ * description into `addressed`, so the description stays as the plan wrote
+ * it and the writer can put the line back under the row. A second one stays
+ * in the description, where the schema rule reports it.
+ */
+function deliverableFromText(text: string, completed: boolean): Deliverable {
+  const lines = text.split('\n');
+  const index = lines.findIndex(
+    (line, position) => position > 0 && line.trim().startsWith(ADDRESSED_PREFIX),
+  );
+  if (index < 0) return { description: text, completed };
+  const addressed = (lines[index] ?? '').trim().slice(ADDRESSED_PREFIX.length).trim();
+  const description = lines
+    .filter((_, position) => position !== index)
+    .join('\n')
+    .trim();
+  return { description, completed, addressed };
 }
 
 /**
