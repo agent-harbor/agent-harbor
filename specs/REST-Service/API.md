@@ -5193,9 +5193,16 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 }
 ```
 
-The AREQ shows `stage: "approved"` as soon as the approval is recorded; the spec
-edit then lands through the landing queue (repos with `agents`) or a PR to
-`latest` (spec repos). The server never commits it directly to a mainline.
+The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
+then prepares the spec edit at once: one commit adding the card
+(`### <ID>: <Title> [status:approved]`) after the last card of its namespace, on a
+branch `areq/approve-<id>` on top of the repo's integration branch, built without
+touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
+lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
+registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
+it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
+branch the ledger reports `landed`. A failure at any step is `failed` with its reason;
+the approval stands. The server never commits to a mainline.
 
 ###### `GET /api/v1/areqs`
 
