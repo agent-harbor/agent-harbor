@@ -2181,7 +2181,11 @@ something this needs, the section says so.
     ([Tenant-Data-Moves.md](./Tenant-Data-Moves.md#identity-mapping)).
 - On PostgreSQL:
   - The transaction is signed for the organization and for the member, as
-    the hosted vault signs its transactions (`begin_vault_tx`).
+    the hosted vault signs its transactions (`begin_vault_tx`), and, as
+    there, it re-checks inside that transaction that the member holds an
+    active `org_members` row in an active organization (manager decision
+    2026-11-17): access tokens outlive membership changes. A removed member
+    is refused (`MembershipInactive`, `403`).
   - Each history relation carries the forced tenant floor. It also carries
     a RESTRICTIVE policy for the request role,
     `owner_user_id = '' OR owner_user_id = current_user_id()`. On a
@@ -2189,10 +2193,17 @@ something this needs, the section says so.
     below) the policy is `owner_user_id = current_user_id()`.
   - A CHECK refuses `''` on every row except a coding session's. A member's
     row can therefore never become tenant-wide.
-  - Not settled: a single-user server on PostgreSQL (`DeploymentMode` can
-    be set to `SingleUser` over a PostgreSQL URL). Its one user has no
-    platform user id, so its chats would carry `''`, which this CHECK
-    refuses.
+  - A single-user server on PostgreSQL (the single-owner hub,
+    `DeploymentMode::SingleUser` over a PostgreSQL URL) writes its rows under
+    its owner principal, `single-user` (`SINGLE_OWNER_PRINCIPAL`, the id its
+    executor enrollment, badges and placement already anchor the owner to),
+    and the CHECK stays strict (manager decision 2026-11-17). The store maps
+    the single-user scope to it on PostgreSQL (`for_scope`). No `''` row
+    exists to migrate: the PostgreSQL relations carried the CHECK from the
+    migration that created them. Until SDS3's PostgreSQL content store exists, the
+    chat-history store does not open over PostgreSQL at all (its content
+    schema is SQLite's), so the single-owner hub's chat-history routes fail
+    to open the store, as a multi-tenant server's answer `501`.
   - Together these follow the class R pattern with owner policies that the
     organization vault uses.
 - Every query names both the tenant and the owner. On PostgreSQL the

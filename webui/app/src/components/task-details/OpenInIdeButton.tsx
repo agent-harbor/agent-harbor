@@ -5,6 +5,7 @@
 
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
+import { EditorMark } from './EditorMark';
 import { apiClient, type Session, type UserPreferences } from '../../lib/api';
 import {
   DEFAULT_OPEN_IDE_PREFERENCE,
@@ -195,7 +196,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
 
   const editorLabel = () =>
     ideChosen() ? (OPEN_IDE_OPTIONS.find(option => option.id === selectedIde())?.label ?? '') : '';
-  const iconTitle = () => (editorLabel() ? `Open in IDE (${editorLabel()})` : 'Open in IDE');
+  const iconTitle = () => (editorLabel() ? `Open in ${editorLabel()}` : 'Open in IDE');
 
   return (
     <div
@@ -238,7 +239,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           type="button"
           class={
             variant() === 'icon'
-              ? `inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`
+              ? `inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`
               : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
           }
           title={variant() === 'icon' ? iconTitle() : undefined}
@@ -275,21 +276,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
               </svg>
             }
           >
-            {/* Code brackets: "open the code". */}
-            <svg
+            {/* The stored editor's mark, else a code window with an arrow out. */}
+            <EditorMark
+              editor={ideChosen() ? selectedIde() : undefined}
               class={props.small ? 'h-3.5 w-3.5' : 'h-4 w-4'}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
-              />
-            </svg>
+            />
           </Show>
           <Show when={variant() !== 'icon'}>
             <span>Open IDE</span>

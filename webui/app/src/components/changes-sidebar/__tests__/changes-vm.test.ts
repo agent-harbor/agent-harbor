@@ -231,6 +231,11 @@ describe('chooseInitialTab (RS-AREQ13)', () => {
   it('falls back to AREQs when there is nothing at all', () => {
     expect(chooseInitialTab(none)).toBe('areqs');
   });
+
+  it("falls back to the page's own Code view when it has one", () => {
+    expect(chooseInitialTab({ ...none, fallback: 'code' })).toBe('code');
+    expect(chooseInitialTab({ ...none, needsApproval: 1, fallback: 'code' })).toBe('areqs');
+  });
 });
 
 describe('ageInStage', () => {

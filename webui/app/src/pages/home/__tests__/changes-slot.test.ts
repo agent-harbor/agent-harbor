@@ -7,7 +7,7 @@
  * (`/api/v1/manager/changes`, ux-changes) and the Manager's conversations
  * (`/api/v1/manager/conversations`, where comments go) are probed separately, a group
  * whose route answers uses the REST client, the other ux-changes' mock, and
- * the page is told which group is mock. An explicit `?mock=` still decides.
+ * the page is told which group is mock.
  */
 
 import { describe, expect, it, vi } from 'vitest';

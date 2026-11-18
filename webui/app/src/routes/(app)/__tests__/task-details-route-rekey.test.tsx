@@ -79,7 +79,7 @@ vi.mock('@solidjs/router', async () => {
         return id();
       },
     }),
-    // The sidebar's history query lives in `?q=`; these tests start without one.
+    // The page reads `?at=` (a moment of the session); these tests start without one.
     useSearchParams: () => [{}, () => undefined],
   };
 });
@@ -182,10 +182,6 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/MilestoneProgress', () => ({
-  MilestoneDetailView: () => <div data-testid="milestone-detail" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackBadge', () => ({
   FeedbackBadge: () => <button data-testid="feedback-badge" />,
 }));
@@ -226,12 +222,6 @@ vi.mock('../../../components/task-details/SnapshotBrowser', () => ({
 
 vi.mock('../../../components/task-details/TaskHealthChips', () => ({
   TaskHealthChips: () => <div data-testid="task-health-chips" />,
-}));
-
-vi.mock('../../../components/task-details/TaskListItem', () => ({
-  TaskListItem: (props: { sessionId?: string }) => (
-    <div data-testid="task-list-item">session:{props.sessionId}</div>
-  ),
 }));
 
 vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({

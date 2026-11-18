@@ -77,6 +77,13 @@ pub(super) fn owner_column_alters(table: &str) -> [String; 2] {
 /// platform user id (Encrypted-Chat-History-Database.md, "Visibility").
 pub const SINGLE_USER_OWNER: &str = "";
 
+/// The owner principal of a single-user deployment, as a stored owner id:
+/// the one id its executor enrollment, badges and placement anchor the owner
+/// to. A single-user server on PostgreSQL (the single-owner hub) writes its
+/// history rows under it, because the PostgreSQL owner rule refuses `''`
+/// (FSA12, manager decision 2026-11-17: keep the rule strict).
+pub const SINGLE_OWNER_PRINCIPAL: &str = "single-user";
+
 /// The tenant and the member a store's sync-state statements are scoped to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryScope {
@@ -148,6 +155,21 @@ impl HistoryScope {
     pub fn is_single_user(&self) -> bool {
         self.org_id == DEFAULT_TENANT_ID && self.owner_user_id == SINGLE_USER_OWNER
     }
+
+    /// The scope as rows of a `postgres` (or SQLite) database store it: over
+    /// PostgreSQL the single-user scope's member is [`SINGLE_OWNER_PRINCIPAL`],
+    /// because the PostgreSQL owner rule refuses `''`; every other scope is
+    /// unchanged.
+    pub fn stored_for(self, postgres: bool) -> Self {
+        if postgres && self.is_single_user() {
+            Self {
+                org_id: self.org_id,
+                owner_user_id: SINGLE_OWNER_PRINCIPAL.to_string(),
+            }
+        } else {
+            self
+        }
+    }
 }
 
 /// Bind a [`HistoryScope`] to the `org_id = ? AND owner_user_id = ?` of a
@@ -165,6 +187,16 @@ impl<'q> BindHistoryScope<'q> for sqlx::query::Query<'q, Any, AnyArguments<'q>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_single_user_scope_is_stored_under_the_owner_principal_on_postgres_only() {
+        let postgres = HistoryScope::single_user().stored_for(true);
+        assert_eq!(postgres.org_id(), DEFAULT_TENANT_ID);
+        assert_eq!(postgres.owner_user_id(), SINGLE_OWNER_PRINCIPAL);
+        assert!(HistoryScope::single_user().stored_for(false).is_single_user());
+        let member = HistoryScope::new("org-invented", "user-invented").expect("a scope");
+        assert_eq!(member.clone().stored_for(true), member);
+    }
 
     #[test]
     fn single_user_scope_is_tenant_zero_and_the_empty_owner() {

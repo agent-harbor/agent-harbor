@@ -103,6 +103,23 @@ pub enum AreqCommands {
     List(ListArgs),
     /// One AREQ of the ledger
     Show(ShowArgs),
+    /// Hand an approved AREQ's prepared spec edit to its repository's landing
+    /// route: the landing queue, or a pull request to `latest` (run it in the
+    /// repository's dev shell: pushing runs its pre-push gate)
+    Land(LandArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LandArgs {
+    #[command(flatten)]
+    pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// `proposal:<slug>` of an approved proposal
+    pub key: String,
+    /// The handle the landing queue sends its notices to, `<host>:<window>@<manager>`
+    #[arg(long, value_name = "HANDLE", env = "AH_LAND_QUEUE_SESSION")]
+    pub session: String,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -178,6 +195,8 @@ pub struct WithdrawArgs {
 pub struct ListArgs {
     #[command(flatten)]
     pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
     /// Only this stage (repeatable)
     #[arg(long = "stage", value_parser = parse_stage)]
     pub stages: Vec<AreqStage>,
@@ -194,6 +213,8 @@ pub struct ListArgs {
 pub struct ShowArgs {
     #[command(flatten)]
     pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
     pub key: String,
 }
 
@@ -202,6 +223,34 @@ fn parse_stage(value: &str) -> Result<AreqStage, String> {
         let names: Vec<&str> = AreqStage::ALL.iter().map(|s| s.as_str()).collect();
         format!("unknown stage `{value}`; one of {}", names.join(", "))
     })
+}
+
+/// The ledger as the daemon serves it, which carries the stage ages and the
+/// stuck flag its stage clock keeps; computed from the workspace here when
+/// `--workspace-root` names one, when no daemon answers, or when the daemon
+/// reads no workspace.
+async fn ledger_for(
+    root: &WorkspaceRootArg,
+    rest: &RestTargetArgs,
+    config: &Config,
+) -> Result<AreqListResponse> {
+    if root.workspace_root.is_none() {
+        let served = async {
+            Daemon::connect(rest, config)
+                .await?
+                .get_json::<AreqListResponse>("/api/v1/areqs")
+                .await
+        }
+        .await;
+        match served {
+            Ok(ledger) if ledger.complete || !ledger.items.is_empty() => return Ok(ledger),
+            Ok(_) => tracing::info!("the daemon reads no workspace; computing the ledger here"),
+            Err(error) => {
+                tracing::info!(error = %format!("{error:#}"), "no daemon ledger; computing it here")
+            }
+        }
+    }
+    Ok(ledger_at(&root.resolve()?))
 }
 
 /// Compute the ledger from the workspace, as the server does.
@@ -393,7 +442,7 @@ fn show_record_result(json: bool, key: &str, verb: &str) -> Result<()> {
 pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Result<()> {
     match command {
         AreqCommands::List(args) => {
-            let ledger = ledger_at(&args.root.resolve()?);
+            let ledger = ledger_for(&args.root, &args.rest, config).await?;
             let filter = AreqFilter {
                 stages: args.stages,
                 repo: args.repo,
@@ -418,7 +467,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             Ok(())
         }
         AreqCommands::Show(args) => {
-            let ledger = ledger_at(&args.root.resolve()?);
+            let ledger = ledger_for(&args.root, &args.rest, config).await?;
             let entry = ledger
                 .items
                 .iter()
@@ -487,6 +536,27 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             )?;
             refresh_daemon(&args.rest, config).await;
             show_record_result(json, &args.key, "tracked")
+        }
+        AreqCommands::Land(args) => {
+            let root = args.root.resolve()?;
+            let key = record_key(&args.key)?;
+            let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
+            let landing = ah_areq_ledger::landing::land(&root, &input, &key, &args.session)?;
+            refresh_daemon(&args.rest, config).await;
+            if json {
+                return print_json(&serde_json::json!({
+                    "key": args.key,
+                    "state": landing.state,
+                    "branch": landing.branch,
+                    "url": landing.url,
+                    "message": landing.message,
+                }));
+            }
+            write_stdout_line(format!(
+                "{}: {}",
+                landing.state,
+                landing.message.unwrap_or_default()
+            ))
         }
         AreqCommands::Withdraw(args) => {
             require_manager_session("areq withdraw")?;

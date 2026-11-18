@@ -12,7 +12,7 @@
  * structural rules are not code: they are declared in
  * `ah-lib/specs/manager-journal.schema.toml` and evaluated by the `oq` CLI
  * (`oq validate --schema`), the same schema `ah lint` evaluates through the
- * `oq-core` crate.
+ * `org-query` crate.
  *
  * This is the TypeScript counterpart of the Rust wrapper
  * `crates/ah-domain-types/src/manager_journal.rs`, with the same accept/reject

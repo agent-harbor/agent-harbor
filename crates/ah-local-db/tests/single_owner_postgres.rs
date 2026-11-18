@@ -297,3 +297,47 @@ async fn single_owner_mode_refuses_a_non_postgres_or_unreachable_database() {
         "unexpected: {unreachable}"
     );
 }
+
+/// FSA12, manager decision 2026-11-17: a single-user server on PostgreSQL
+/// (the single-owner hub) stores its history's rows under its owner
+/// principal (`SINGLE_OWNER_PRINCIPAL`, the scope `HistoryScope::stored_for`
+/// gives on PostgreSQL), and the owner rule stays strict: on a migrated
+/// single-owner database the sync-state relations refuse `''` and admit the
+/// owner principal. No `''` row can exist to migrate, since the rule came with
+/// the relations. (The chat-history store itself does not open on PostgreSQL
+/// before SDS3's content store; the rule is checked on a relation directly.)
+#[tokio::test]
+async fn a_single_owner_database_admits_the_owner_principal_and_refuses_the_empty_owner() {
+    use ah_local_db::{HistoryScope, SINGLE_OWNER_PRINCIPAL};
+
+    let database = OwnedDatabase::create("so_history").await;
+    let db = Database::open_single_owner_postgres(&database.url, &pool())
+        .await
+        .expect("open the single-owner database");
+    let scope = HistoryScope::single_user().stored_for(true);
+    assert_eq!(scope.owner_user_id(), SINGLE_OWNER_PRINCIPAL);
+
+    let insert = |owner: &'static str| {
+        sqlx::query(
+            "INSERT INTO chat_backfill_cursors (org_id, owner_user_id, provider, profile_name) \
+             VALUES ($1, $2, 'chatgpt', 'profile-invented')",
+        )
+        .bind(scope.org_id().to_string())
+        .bind(owner)
+    };
+    let refused = insert("").execute(db.pool()).await.expect_err("the owner rule refuses ''");
+    assert!(refused.to_string().contains("check"), "{refused}");
+    insert(SINGLE_OWNER_PRINCIPAL)
+        .execute(db.pool())
+        .await
+        .expect("the owner rule admits the owner principal");
+    let empty: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_backfill_cursors WHERE owner_user_id = ''")
+            .fetch_one(db.pool())
+            .await
+            .expect("count empty owners");
+    assert_eq!(empty, 0);
+
+    db.pool().close().await;
+    database.drop().await;
+}

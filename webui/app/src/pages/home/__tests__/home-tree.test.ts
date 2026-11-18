@@ -244,6 +244,22 @@ describe('sessionToTreeSession', () => {
       kind: 'session',
     });
   });
+
+  it('carries the handle the server sent, as sent (WSID-AREQ1)', () => {
+    const node = sessionToTreeSession({
+      id: 'x',
+      status: 'running',
+      prompt: 'p',
+      handle: {
+        scope: 'host',
+        qualifier: 'ci-1',
+        name: 'oauth',
+        display: 'ci-1:oauth',
+        superseded: true,
+      },
+    } as never);
+    expect(node.handle).toEqual({ text: 'ci-1:oauth', superseded: true });
+  });
 });
 
 describe('reusing the task page components', () => {
