@@ -49,7 +49,7 @@
   | Linux host        | the Linux half of STL-M1, STL-M2, STL-M13, STL-M16, STL-M17 | tray and D-Bus: needs Xvfb, a session bus and a StatusNotifierWatcher test host           |
   | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
   | m3 console session | STL-M17 (macOS pass), STL-M13 live checks       | Q16: the operator's agreement is needed for EACH live run; ask the manager, who asks the operator; never start a GUI run unasked |
-  | Windows host      | STL-M20, STL-M21                                 | eli-pc (Windows 11, has a desktop) or win-ci-bare-001 (headless CI; no tray); the manager confirms the host before launch (~/dotfiles/docs/home-fleet.md) |
+  | win-ci-bare-001 | STL-M20, STL-M21 (non-visual parts) | Windows host named by the operator on 2026-11-19: a bare-metal Windows CI host, headless, nobody's desktop; checkout layout per ~/dotfiles/docs/home-fleet.md. It has no desktop session, so the tray, click and live checks of STL-M21 need a Windows desktop session that the manager names later. |
   | Linux desktop session | STL-M17 (Linux pass)                         | a Linux host with a real desktop session; chosen when STL-M17 starts, with the same per-run agreement |
 
   Rules for executors: =just= recipes must run through the dev shell. Unset
@@ -836,7 +836,7 @@
    names a named-pipe control channel.
 
 *** Deliverables
-    - [ ] The host is confirmed by the manager (eli-pc or win-ci-bare-001) and recorded here.
+    - [x] Host: win-ci-bare-001, named by the operator on 2026-11-19 (headless CI host). Launch its driver with fleet-campaign when STL-M3 and STL-M2 have landed.
     - [ ] Tests first on the Windows host: the daemon's control channel over a named pipe, restricted to the user.
     - [ ] Tier 1 submits a launch over the named pipe, with =origin: launcher=, and reports success and failure as on macOS and Linux.
     - [ ] A hidden daemon start on Windows (the =setsid= equivalent) so =ensure_daemon_running= works.
@@ -871,7 +871,7 @@
     - [ ] A primary click opens the Fleet popup and a secondary click the menu, anchored above the taskbar (STL-M13's rules on Windows).
     - [ ] Login registration for the Background Process through the one "Start at startup" toggle, with crash relaunch (STL-M4's rules on Windows).
     - [ ] Residency of the release build measured as in STL-M16 against the 120 MiB budget; if over, report and let the operator choose.
-    - [ ] A live pass in a real Windows desktop session on a host with one; it needs the operator's agreement for each run, as in STL-M17.
+    - [ ] A live pass in a real Windows desktop session. win-ci-bare-001 has none, so this needs a host with one (to be named by the operator, with his agreement for each run, as in STL-M17); the other STL-M21 deliverables run on win-ci-bare-001 where a headless test can show them.
 
 *** Verification
     - test_name: test_windows_tray_click_mapping
