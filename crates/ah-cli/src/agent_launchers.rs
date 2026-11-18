@@ -1662,13 +1662,57 @@ fn apply_secret_source_consent(
     }
 }
 
-/// `(--inject-node-extra-ca, --inject-curl-ca, --inject-codex-ca)` for `agent`.
+/// The trust variables the capture wrapper injects for `agent` launched as
+/// `program args` (`--inject-node-extra-ca`, `--inject-curl-ca`,
+/// `--inject-codex-ca`, `--inject-goose-ca`).
 ///
 /// The per-agent table lives in `llm_api_proxy::trust_env` so the local
-/// launch and the remote-proxy launch inject the same trust variables.
-fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
-    let flags = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
-    (flags.node_extra_ca, flags.curl_ca, flags.codex_ca)
+/// launch and the remote-proxy launch inject the same trust variables. An
+/// ACP client launch (`--agent acp`) starts the agent its `--acp-agent-cmd`
+/// names, which reads that agent's own variables: goose verifies against
+/// `GOOSE_CA_CERT_PATH` and codex against `CODEX_CA_CERTIFICATE`, since
+/// neither platform verifier reads `SSL_CERT_FILE` on macOS
+/// (`specs/SSH-Remote-Sessions.md` SRS-AREQ4). The launch keeps the ACP
+/// client's variables and adds the named agent's.
+fn request_capture_trust_flags(
+    agent: AgentSoftware,
+    args: &[String],
+) -> llm_api_proxy::trust_env::TrustEnvFlags {
+    let own = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
+    match acp_wrapped_agent_software(agent, args) {
+        Some(wrapped) => own.union(llm_api_proxy::trust_env::TrustEnvFlags::for_agent(wrapped)),
+        None => own,
+    }
+}
+
+/// The agent an ACP adapter command starts, by its program's file name
+/// (`codex-acp`, `/nix/store/…/bin/goose acp`, `claude-agent-acp`, …), or
+/// `None` for an adapter Agent Harbor does not recognise.
+pub(crate) fn acp_adapter_agent_software(acp_agent_cmd: &str) -> Option<AgentSoftware> {
+    let program = acp_agent_cmd.split_whitespace().next()?;
+    let binary = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
+    Some(match binary {
+        b if b.starts_with("claude") => AgentSoftware::Claude,
+        b if b.starts_with("codex") => AgentSoftware::Codex,
+        b if b.starts_with("gemini") => AgentSoftware::Gemini,
+        b if b.starts_with("opencode") => AgentSoftware::Opencode,
+        b if b.starts_with("goose") => AgentSoftware::Goose,
+        b if b.starts_with("grok") => AgentSoftware::Grok,
+        b if b.starts_with("qwen") => AgentSoftware::Qwen,
+        // `agy acp`, the Antigravity CLI's ACP mode.
+        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
+        _ => return None,
+    })
+}
+
+/// The agent behind an `--agent acp` launch whose client arguments are
+/// `args`, when its `--acp-agent-cmd` names one
+/// ([`acp_adapter_agent_software`]); `None` for any other launch.
+fn acp_wrapped_agent_software(agent: AgentSoftware, args: &[String]) -> Option<AgentSoftware> {
+    if agent != AgentSoftware::Acp {
+        return None;
+    }
+    acp_wrapped_agent_cmd(args).as_deref().and_then(acp_adapter_agent_software)
 }
 
 fn find_node_connect_shim() -> Option<PathBuf> {
@@ -2481,7 +2525,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     let (notification_socket, notification_sink) =
         request_capture_notification_endpoint(session_id, sandbox)?;
     let proxy_bin = find_llm_api_proxy_bin()?;
-    let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
+    let trust = request_capture_trust_flags(agent, &args);
     let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
         && acp_wrapped_command_has_basename(&args, &["cursor-agent", "cursor-agent.exe"]);
     let node_connect_shim = if acp_wraps_cursor {
@@ -2630,14 +2674,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     ) {
         wrapper_args.push("--populate-command-allowlist".to_string());
     }
-    if inject_node_ca {
-        wrapper_args.push("--inject-node-extra-ca".to_string());
-    }
-    if inject_curl_ca {
-        wrapper_args.push("--inject-curl-ca".to_string());
-    }
-    if inject_codex_ca {
-        wrapper_args.push("--inject-codex-ca".to_string());
+    for (enabled, flag) in [
+        (trust.node_extra_ca, "--inject-node-extra-ca"),
+        (trust.curl_ca, "--inject-curl-ca"),
+        (trust.codex_ca, "--inject-codex-ca"),
+        (trust.goose_ca, "--inject-goose-ca"),
+    ] {
+        if enabled {
+            wrapper_args.push(flag.to_string());
+        }
     }
     if matches!(agent, AgentSoftware::Claude) {
         wrapper_args.push("--child-env-template".to_string());
@@ -2860,6 +2905,7 @@ impl CollectionCapturePlan {
             "--inject-node-extra-ca".to_string(),
             "--inject-curl-ca".to_string(),
             "--inject-codex-ca".to_string(),
+            "--inject-goose-ca".to_string(),
         ];
         append_raw_mitm_proxy_child_env(&mut wrapper);
         for route in &self.routes {
@@ -3231,6 +3277,19 @@ pub(crate) fn with_account_limits_env(
 /// client process, but redirect and transport policy must still be selected for
 /// that nested binary.
 fn acp_wrapped_command_has_basename(args: &[String], basenames: &[&str]) -> bool {
+    let Some(cmd_str) = acp_wrapped_agent_cmd(args) else {
+        return false;
+    };
+    let Some(program) = cmd_str.split_whitespace().next() else {
+        return false;
+    };
+    let basename = std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    basenames.contains(&basename)
+}
+
+/// The first non-blank `--acp-agent-cmd` value in an ACP client's `args`
+/// (`--acp-agent-cmd <cmd>` or `--acp-agent-cmd=<cmd>`).
+fn acp_wrapped_agent_cmd(args: &[String]) -> Option<String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let cmd_str = if let Some(rest) = arg.strip_prefix("--acp-agent-cmd=") {
@@ -3240,17 +3299,11 @@ fn acp_wrapped_command_has_basename(args: &[String], basenames: &[&str]) -> bool
         } else {
             None
         };
-        if let Some(cmd_str) = cmd_str {
-            if let Some(program) = cmd_str.split_whitespace().next() {
-                let basename = std::path::Path::new(program)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                return basenames.contains(&basename);
-            }
+        if let Some(cmd_str) = cmd_str.filter(|cmd| !cmd.trim().is_empty()) {
+            return Some(cmd_str);
         }
     }
-    false
+    None
 }
 
 fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
@@ -7816,6 +7869,91 @@ mod tests {
             !args.iter().any(|arg| arg == "--shim"),
             "nested Cursor must not fall back to the native connect shim: {args:?}"
         );
+    }
+
+    /// SRS-AREQ4 (`specs/SSH-Remote-Sessions.md`): on macOS neither goose's nor
+    /// codex's platform verifier reads `SSL_CERT_FILE`, so the capture wrapper
+    /// must hand each its own CA variable, both when it is launched natively
+    /// and when an ACP client launch names it. An ACP launch keeps the ACP
+    /// client's own variables, and an adapter that names no known agent gets
+    /// neither agent-specific one.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_gives_goose_and_codex_their_own_ca_variable() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::unset("AH_NODE_CONNECT_SHIM_PATH");
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let _codex_key = EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "unused");
+
+        let acp = |adapter: &str| {
+            (
+                AgentSoftware::Acp,
+                "ah".to_string(),
+                vec![
+                    "tui".to_string(),
+                    "acp-client".to_string(),
+                    "--acp-agent-cmd".to_string(),
+                    adapter.to_string(),
+                ],
+            )
+        };
+        // (launch, goose CA, codex CA)
+        let cases = [
+            (
+                (
+                    AgentSoftware::Goose,
+                    "goose".to_string(),
+                    vec!["run".to_string()],
+                ),
+                true,
+                false,
+            ),
+            (acp("/nix/store/x/bin/goose acp"), true, false),
+            (
+                (
+                    AgentSoftware::Codex,
+                    "codex".to_string(),
+                    vec!["exec".to_string()],
+                ),
+                false,
+                true,
+            ),
+            (acp("/nix/store/x/bin/codex-acp"), false, true),
+            (acp("my-custom-acp --flag"), false, false),
+        ];
+        for ((agent, program, child_args), goose_ca, codex_ca) in cases {
+            let label = format!("{agent:?} {program} {child_args:?}");
+            let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+                agent,
+                program,
+                child_args,
+                "trust-session",
+                None,
+            )
+            .unwrap_or_else(|| panic!("{label}: wrapper should be configured"));
+            // Only the wrapper's own options, not the agent command after `--`.
+            let options: Vec<&String> = args.iter().take_while(|arg| *arg != "--").collect();
+            let has = |flag: &str| options.iter().any(|arg| *arg == flag);
+            assert_eq!(has("--inject-goose-ca"), goose_ca, "{label}: {args:?}");
+            assert_eq!(has("--inject-codex-ca"), codex_ca, "{label}: {args:?}");
+            if agent == AgentSoftware::Acp {
+                assert!(
+                    has("--inject-node-extra-ca") && has("--inject-curl-ca"),
+                    "{label}: the ACP client keeps its own variables: {args:?}"
+                );
+            }
+        }
     }
 
     // Grok Build is a Rust/native binary. Its transparent capture path must use

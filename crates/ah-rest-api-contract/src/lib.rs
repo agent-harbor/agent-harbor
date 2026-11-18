@@ -10,6 +10,7 @@
 pub mod account_limits;
 pub mod account_picker;
 pub mod approvals;
+pub mod areq_ledger;
 pub mod bindings;
 pub mod budget_approval;
 pub mod channels;
@@ -33,6 +34,7 @@ pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod named_starting_points;
 pub mod org;
+pub mod person_passkeys;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -91,6 +93,7 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use named_starting_points::*;
+pub use person_passkeys::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
     ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
@@ -262,6 +265,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxBudgetApproval,
+            InboxBudgetSpend,
+            BudgetTokenBreakdown,
+            BudgetSpendShare,
             BudgetPauseState,
             ApproveBudgetRequest,
             ApproveBudgetResponse,
@@ -568,6 +574,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FirstEmailStatus,
             EmailSuppressionView,
             EmailSuppressionList,
+            // The hosted person credential: WebAuthn passkeys (APR-AREQ6)
+            PersonPasskeyPurpose,
+            PersonPasskeyOptions,
+            PersonPasskeyAttestationResponse,
+            PersonPasskeyAttestationCredential,
+            RegisterPersonPasskey,
+            PersonPasskeyRegistered,
+            PersonPasskeyAssertionOptionsRequest,
+            PersonPasskeyAssertionResponse,
+            PersonPasskeyAssertionCredential,
+            PersonPasskeyAssertion,
+            PersonPasskeyConfirmation,
             // Tracked correspondence (EML-AREQ3)
             EmailThreadTurn,
             EmailThreadOutcome,

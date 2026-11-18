@@ -6,21 +6,21 @@
 
 ## Implementation Status
 
-| Component                                                                | Status | Notes                                                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                                                                         |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                                                                            |
-| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                                                               |
-| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                                                                      |
-| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                   |
-| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                |
-| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                              |
-| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                         |
-| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                                                              |
-| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                         |
-| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                   |
-| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                                                                         |
-| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ⚠     | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)): sync state scoped to the tenant and member in both dialects, its hosted posture, `open_store_for_tenant` (SDS3-independent part); the content store and multi-tenant routes after SDS3 |
+| Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                                                                                                                                                             |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                                                                                                                                                                |
+| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                                                                                                                                                   |
+| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                                                                                                                                                          |
+| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                                                                                                       |
+| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                                                                                                    |
+| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                                                                                                                  |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                             |
+| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` store, migration and keyed `daemon.sqlite` open built and tested on Linux (SDS3), not yet wired into the daemon ([Page-level encryption](#-page-level-encryption-of-the-history-database-sds2-sds3)); the lockable key is planned |
+| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                                                                                                             |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                                                                                                       |
+| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                                                                                                                                                             |
+| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ⚠     | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)): sync state scoped to the tenant and member in both dialects, its hosted posture, `open_store_for_tenant` (SDS3-independent part); the content store and multi-tenant routes after SDS3                                                                                     |
 
 ## Known Defects
 
@@ -164,6 +164,47 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
 - Sandboxed sessions cannot read the key file or the databases: they are in
   the sensitive-data path set every sandbox profile hides
   ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)).
+
+##### Keys in tests
+
+Added by SDS3 (2026-11-17). No test reads or creates the real OS-store entry
+of the chat-history master key (`agent-harbor.chat-history` /
+`master-key-v1`) or of the daemon key (`agent-harbor.daemon-db` /
+`daemon-key-v1`). Every production loader is built by
+`ChatHistoryMasterKeyLoader::new` (the daemon's, the CLI's, the daemon-key
+loader, and those of servers a test starts in its own process), which applies
+the process's test custody (`TestKeyCustody`):
+
+- **Injected keys.** A test harness sets `AH_TEST_INJECTED_KEYS_DIR` to an
+  absolute directory. Each entry's key is then the file
+  `<service>.<account>.key` in that directory (any other character than ASCII
+  letters, digits, `.`, `-` and `_` replaced by `_`), read as a key file is
+  read, and created owner-only and atomically on first use like every key
+  file. No OS store and no other key file is consulted. A value that is not
+  an absolute path fails every load; it never falls back to the OS store.
+  The shared daemon harness (`tests/common/private_daemon.rs`) gives every
+  namespace one, and the variable reaches every process a test starts with
+  that environment, the daemon it auto-starts included.
+- **A test run without injected keys** (the process inherits cargo-nextest's
+  `NEXTEST_RUN_ID` or `scripts/run-test-suite.sh`'s `AH_TEST_SUITE_RUN_ID`)
+  treats the process-default OS store as absent: on Linux the loader uses
+  its key file, as on a host without a Secret Service; on macOS and Windows
+  the key is unavailable. A harness that gave the process a private store (a
+  login Keychain in the test's own `HOME`, a Secret Service on a private bus)
+  sets `AH_TEST_ISOLATED_OS_STORE=1` to use it. A loader given an explicit
+  store (`with_store`, the `keyring_core` mock in unit tests) uses that store.
+- **Only debug builds read these variables**, as the proxy CA's
+  `AH_TEST_PROXY_CA_KEY_IN_FILE`
+  ([Remote-LLM-Proxy-Trust.md](./Remote-LLM-Proxy-Trust.md)): they are read
+  under `debug_assertions` only, so no setting of a shipped (release) install
+  can move its keys out of the OS store, and outside a test run a debug build
+  (a developer's daemon) keeps the production policy.
+
+`crates/ah-local-db/tests/sds3_test_key_custody_guard.rs` is the guard: it
+points the process-default store at the `keyring_core` mock, runs the
+production constructors with injected keys and in a test run without them,
+checks that the mock never received either production entry, and then, as
+its control, declares the store private and sees the same loader use it.
 
 ##### Key storage configuration
 
@@ -1430,6 +1471,126 @@ encryption that hides its structure. That means encrypting the database pages.
   literals joined by `AND`, prefixes, `unicode61` and `trigram` tables),
   the model and every caller are unchanged. The cursor table moves with the
   history into `history.sqlite`.
+- **The key of `history.sqlite` (settled by SDS3, 2026-11-17).** The
+  SQLCipher key is derived from the history master key (tenant zero's
+  `agent-harbor.chat-history` / `master-key-v1`, the key SDS4's passphrase
+  wraps) with HKDF-SHA-256, an empty salt and the label
+  `AH/chat-history/history-sqlite-key/v1`
+  (`history::history_database_key`). The derivation takes nothing from
+  `daemon.sqlite` (not its `db_salt`), so `history.sqlite` opens with the
+  master key alone, and its own label keeps the page key apart from every
+  key of the SDS8 hierarchy. The file is `history.sqlite` in the directory
+  of `daemon.sqlite` (`history::history_database_path_beside`).
+- **The SDS3 store behind the whole seam (2026-11-17).**
+  `Fts5HistoryStore` implements every method of `HistoryStore` with the
+  SDS8 store's semantics: the same page checks (one shared function), the
+  same caps on what a read decodes (`MAX_SEARCH_CANDIDATES` candidates,
+  `MAX_SCAN` listed), the same listing order, and the same merge of an
+  adapter source's conversation written again. An adapter conversation's id
+  is still the keyed HMAC of its platform identity; the key is kept in the
+  file's `history_meta`, and a store that takes over the SDS8 store's
+  conversations adopts the SDS8 store's key, so migrated conversations keep
+  their ids and a later sync merges into them. A store that already mints
+  with another key and holds adapter conversations refuses the takeover.
+  Partitions are stored in the clear inside the encrypted file; the keyed
+  partition tag is not needed there. A conversation of Agent Harbor's own
+  sources (`llm-chat-history`, `session-history`) written through the seam
+  is kept as written, while the SDS8 store keeps it as a `chat_sessions` row
+  and reads it back through that row's columns, which rewrites some fields
+  (the unit, the authors' ids). Only the history adapters write through the
+  seam in production (`ah_history_adapters::run_sync`); the own sources are
+  written by the chat-history store and reach `history.sqlite` through the
+  migration, as the SDS8 store reads them. `tests/sds3_history_store_seam.rs`
+  writes the same pages to both stores and compares every read.
+- **Sync cursors (decided by this section, 2026-11-17).** With page
+  encryption the per-row AEAD envelope is dropped, and a cursor's sealed
+  position is such an envelope, so `history.sqlite` keeps positions in the
+  clear inside the file. The SDS8 sealing path stays only in the SDS8 store,
+  which the migration reads, and goes with it. The migration copies each
+  cursor under its partition; the SDS8 store keys an adapter source's cursor
+  by the keyed tag of its partition, so the partition is recovered from the
+  tags of the migrated conversations' partitions. A cursor of an account with
+  no conversation cannot be named and is not copied (the migration reports
+  it); that account syncs again from the start, which duplicates nothing,
+  because a conversation written again merges into the stored one.
+- **Migration size.** The copy reads every id from the SDS8 store's
+  plaintext columns, without the `MAX_SCAN` cap of a listing, and decrypts
+  and copies them `MAX_SCAN` at a time, so a store of any size migrates
+  whole.
+- **What the live cutover still needs (open, 2026-11-17).** The daemon
+  does not open `history.sqlite` yet, and the migration does not run on
+  upgrade, for three reasons found while wiring it:
+  1. The `/api/v1/chat-history/*` tree, the WebUI sidebar, `ah chat-history`,
+     the backfill, `ah ask` capture, the coding-session index and the bundle
+     export read and write `chat_sessions` through `EncryptedChatHistoryStore`,
+     not through `HistoryStore`, and `/api/v1/history/*` reads the two own
+     sources from the same table. The migration drops that table, so running
+     it before those readers and writers move to `history.sqlite` would empty
+     them. The conversation model has no columns for what that store keeps
+     beside the transcript (the origin and surface, the profile, the account
+     key, the source capture, the summary), so moving it needs either those
+     fields in `history.sqlite` or a design that keeps them in `daemon.sqlite`
+     by session id. That is a design decision this section does not make.
+  2. Keying `history.sqlite` declares the process the history-key holder
+     (the SDS2 isolation rule above), so the daemon process must open no
+     foreign database: after the first history read a foreign open would
+     fail with `KeyHolderProcess`, or the history read would fail after the
+     first foreign open. Partly done (2026-11-17), see "Foreign opens leave
+     the daemon" below: the session writers moved to a helper process, and
+     the resumed-session sources were found to run in the agent's launch
+     process already. Other daemon paths still open foreign databases and
+     block keying `history.sqlite` in the daemon.
+  3. The history key is loaded lazily, when history is first read, because
+     on macOS loading it may show a Keychain dialog. The migration should
+     therefore run on the first history open after an upgrade, not at
+     daemon start (proposed; not built).
+- **Foreign opens leave the daemon (SDS3, 2026-11-17).** The daemon process
+  must not parse a database Agent Harbor did not create, as
+  `ah history read-apple-messages` already ensures for Apple Messages.
+  - **The goose and opencode session writers** (the daemon's branch
+    handler, resume machinery and queued delivery all build them with
+    `register_production_session_writers`) parse foreign SQLite in
+    `trim_session_file` (the agent's store) and `inject_message` (the
+    database handed in, which opencode also writes as a schema template).
+    The daemon installs a helper at startup
+    (`ah_agents::session_writer_helper::install_for_process`, this build's
+    `ah`: `AH_BIN`, else the running executable), and every production
+    writer set built in that process wraps those two writers so the two
+    operations run in `ah session-file writer-helper` (hidden). The request
+    is one JSON document on standard input (at most 512 MiB), the answer one
+    on standard output (at most 512 MiB): the written content (bytes in
+    base64, the MIME type, the checksum, the native session id) or the
+    writer's own error message, which the caller rebuilds as the same error.
+    The helper exits 0 for both; any other exit, a start failure, a timeout
+    (120 seconds per operation, as one Apple Messages page) or an answer
+    that does not parse fails the operation with the helper's first 4 KiB of
+    standard error, and nothing is parsed in the daemon instead.
+    `generate_session_file` stays in the daemon: it creates a fresh database
+    itself, which is not foreign. Other processes (the CLI, the helper)
+    install nothing and run the writers in-process.
+    `crates/ah-cli/tests/sds3_session_writer_helper.rs` drives both writers
+    through the daemon's writer set and the real helper, checks that the
+    process opened no foreign database, and compares the histories, session
+    ids and errors with the in-process writers.
+  - **The resumed-session sources** (`carry_goose_session`,
+    `opencode_import_document`) run in the agent launch process
+    (`ah agent start`, which the daemon starts through `ah agent record`),
+    not in the daemon, so they did not move.
+  - **Still in the daemon** (open; recorded in
+    `issues/2026-11-17-the-daemon-still-opens-foreign-sqlite-databases.org`):
+    the `/ask` service's profile cookie check (`verify_profile_cookies`), its
+    login acquisition (the Chromium store classification of
+    `ah-browser-detect`, the importer's store validation and its `rookie`
+    read of a validated copy) and its agent discovery (Cursor's
+    `state.vscdb`); the `/onboard` browser-profile detection and cookie
+    migration (`browser-credentials-migration`, including the read-write
+    open of the managed profile's cookie store); the in-VM native-session
+    uploader of a fleet session the daemon's own enrollment pool runs as the
+    daemon's user (the goose, opencode and agy watchers); and
+    `ah-semantic-index`'s `.ah/semantic-index.db`, which Agent Harbor
+    creates but which lives in a workspace an agent can write, opened with a
+    plain read-write open. Until they move, the daemon must not key
+    `history.sqlite`.
 
 #### SDS2 spike results (SQLCipher compatibility)
 
@@ -1806,6 +1967,61 @@ with a separate **daemon key**. The daemon key is always available to the
 daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
 [Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md).
+
+Built on Linux (2026-11-17), not yet switched on:
+
+- `Database::open_sqlite_path_keyed` opens a database under a SQLCipher key.
+  Every connection of every pool the open builds (the read-only currency
+  probe, the migration pool, the runtime pool and the read pool) is keyed
+  before it runs anything else, with statement logging off. A new file is
+  created encrypted. A file that is still plaintext (its header is the plain
+  SQLite magic, `sqlite_file_is_plaintext`) is converted once with
+  `sqlcipher_export`, under the migration lock, before it is migrated.
+- **The daemon key does not trip the SDS2 isolation rule (amendment,
+  2026-11-17).** `daemon.sqlite` is keyed with
+  `sqlcipher::key_daemon_connection`, which keys and proves the key like
+  `key_connection` but does not declare the process the history-key holder.
+  The rule protects the history key, which SDS4 lets the user lock. The
+  daemon key is held by every process that opens `daemon.sqlite`, and it
+  protects the file against readers of the disk: a foreign-file exploit in
+  such a process could read the same rows through the open connection, and
+  could load the key from the OS store as the process itself does, so the
+  key adds nothing for it to steal. The recorder, the CLI and the daemon
+  all open foreign stores and `daemon.sqlite`; under the rule they could not.
+  The exemption holds only while `daemon.sqlite` keeps no history content
+  readable with the daemon key alone: its remaining `chat_sessions` rows are
+  sealed under the history key hierarchy, and SDS3 moves the history to
+  `history.sqlite`. A change that stores history in `daemon.sqlite` outside
+  that hierarchy must revisit this rule.
+- The daemon key's loader (`history::migration::daemon_database_key_loader`)
+  applies the chat-history key's storage policy to the
+  `agent-harbor.daemon-db` / `daemon-key-v1` entry, with its own Linux key
+  file, `daemon-db.key`, beside `daemon.sqlite`.
+
+Open questions before it is switched on (2026-11-17):
+
+1. **Converting a file other processes hold open.** The conversion replaces
+   the file. A process that still has the old file open (an agent session's
+   recorder survives a daemon restart, and an older build's recorder knows
+   nothing of the key) keeps writing into the replaced inode, and those
+   writes are lost. The migration lock serializes openers that migrate, not
+   every open connection. A safe conversion needs a rule for when it may run
+   (for example, only when no other process has the file open, which needs
+   a per-platform check, or only at a restart that stops every session).
+2. **Every opener needs the key.** About fifty call sites in the CLI, the
+   TUI, the recorder, the snapshot service and the daemon open
+   `daemon.sqlite` (`Database::open_daemon_default` and
+   `Database::default_daemon_path`), as do `open_sqlite_read_only` readers.
+   Each process would load the daemon key from the OS store; on macOS each
+   signed binary is then on the item's access list, and an ad-hoc-signed
+   build is asked once per update ([Keystore prompts](#keystore-prompts-and-updates)).
+   Whether the CLI and the recorder load the key themselves, or reach the
+   database only through the daemon, is not decided.
+3. **Tests.** Resolved (2026-11-17) by [Keys in tests](#keys-in-tests):
+   the daemon-key loader is built by `ChatHistoryMasterKeyLoader::new`, so a
+   harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
+   `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
+   a test run without injected keys never reaches the OS store.
 
 ### ☐ Key storage: remaining work (SDS3)
 

@@ -280,6 +280,14 @@ command = [
 ]
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[scripts.setup.build-workspace-bin-agentharborfs-e2e-test-helper]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'agentharborfs-e2e-test-helper',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [[profile.default.scripts]]
 # ah-cli's live Anti-Halting recording tests launch Claude Code stand-ins
 # through `ah agent start`, which starts them under `llm-api-proxy`'s request
@@ -307,6 +315,23 @@ setup = 'build-workspace-bin-ah'
 [[profile.default.scripts]]
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=host_home_credential_capture) | binary(=transparent_capture_ahr))'
 setup = 'build-workspace-bin-fake-agent-cli'
+
+# `launcher-commands-e2e`'s HL2 test replaces each agent CLI with
+# `ah-agents`' `fake_agent_cli`, another package's binary that
+# `-p launcher-commands-e2e` (and so `just test-rust-package-focused`) never
+# builds; the test takes it from this script.
+[[profile.default.scripts]]
+filter = 'package(=launcher-commands-e2e) & binary(=launcher_basic) & test(=launcher_forwards_passthrough_args_verbatim)'
+setup = 'build-workspace-bin-fake-agent-cli'
+
+# `ah-cli`'s remote agent matrix runs `agentharborfs-e2e-tests`'
+# `agentharborfs-e2e-test-helper` as the command its scenarios launch (the
+# canonical write and the remote-local read), another package's binary that
+# `-p ah-cli` (and so `just test-rust-package-focused`) never builds; the
+# tests take it from this script.
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & binary(=remote_agent_matrix)'
+setup = 'build-workspace-bin-agentharborfs-e2e-test-helper'
 
 # Account Limits AL43: the `ah tui` limits page's hub test
 # (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real

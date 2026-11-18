@@ -67,6 +67,9 @@ use std::sync::Arc;
 // session cookie is `__Host-`-prefixed to honour the production cookie
 // security contract (Secure + Path=/ + no Domain).
 const HOSTED_SESSION_COOKIE: &str = "__Host-ah_hosted_session";
+/// The hosted harness's browser session cookie, for the hosted person
+/// credential (`crate::person_passkey`), which binds a confirmation to it.
+pub(crate) const HOSTED_SESSION_COOKIE_NAME: &str = HOSTED_SESSION_COOKIE;
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
 /// Browser-selected team. This is an untrusted routing hint: the real hosted
 /// cookie resolver re-authorizes it against live team AND organization

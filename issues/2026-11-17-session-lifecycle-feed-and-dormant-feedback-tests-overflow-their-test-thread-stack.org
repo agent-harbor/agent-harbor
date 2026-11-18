@@ -56,3 +56,31 @@
   =#[inline(never)]= functions (=server::budget_approval_routes=, the usage
   routes), or running the body on =ah_core::async_entrypoint='s
   =ENTRYPOINT_STACK_BYTES= stack.
+
+* Also observed (2026-11-18)
+
+  macOS arm64, debug build (=CARGO_PROFILE_DEV_DEBUG=0=), in a clean detached
+  worktree of =origin/agents= at =8ba9f45269=, the same class aborts more of
+  the server-driving tests, each on its own test thread's stack:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server --test account_limits_api --test complete_rest_m12_time_travel --test complete_rest_m17_feedback --test complete_rest_m8_branches -E 'test(=e2e_mock_account_limits_routes_are_absent_from_the_real_server) | test(=test_session_timeline_seek_round_trip) | binary(complete_rest_m17_feedback) | test(=e2e_complete_rest_m8_branch_divergence)'
+
+  Summary [  42.677s] 17 tests run: 9 passed, 8 failed, 34 skipped
+  SIGABRT account_limits_api e2e_mock_account_limits_routes_are_absent_from_the_real_server
+  SIGABRT complete_rest_m12_time_travel test_session_timeline_seek_round_trip
+  SIGABRT complete_rest_m17_feedback test_a_derived_mockup_names_its_source_capture
+  SIGABRT complete_rest_m17_feedback test_an_anchored_comment_round_trips_with_its_location
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_delivers_over_live_transport
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_reports_pending_when_queued_behind_materializer
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_resumes_dormant_session
+  SIGABRT complete_rest_m8_branches e2e_complete_rest_m8_branch_divergence
+  #+end_example
+
+  Seen while reviewing the AQ6 terminal handoff-host routes, which build
+  their two routes in their own =#[inline(never)]= function
+  (=server::terminal_handoff_host_routes=) so as not to grow =build_app='s
+  frame; with that change the same run aborts the same tests except
+  =test_session_timeline_seek_round_trip=, which then passes, so where each
+  of these tests sits relative to the stack limit shifts with unrelated
+  frame sizes.

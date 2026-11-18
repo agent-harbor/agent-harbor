@@ -5108,6 +5108,314 @@ Response `200 OK`:
 }
 ```
 
+<a id="areq-ledger-and-manager-conversations"></a>
+
+☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
+[Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
+(`FM-AREQ39`..`FM-AREQ44`),
+[Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
+The links to those sections resolve once the `manager-ux-spec` branch, which
+adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
+`--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
+Problem+JSON.
+
+##### AREQ Ledger
+
+The ledger is computed (level-triggered) from the spec files of every workspace
+repository at its branch roles, the `.ah/areqs/` records in the workspace root
+repository, milestones files and release tags. The server recomputes it on
+start, every `areq-ledger.refresh-interval` (5 min) and after every write
+through this API. Clients poll (suggested 15 s) and compare `revision`.
+
+###### Stage values
+
+`proposed`, `approved`, `planned`, `implemented`, `reviewed`,
+`merged_into_agents`, `landed_on_mainline`, `shipped` (the path, in this order),
+and the terminal `rejected`, `superseded`, `withdrawn`.
+"Undelivered" = every stage from `approved` up to but excluding `shipped`.
+
+###### The AREQ key
+
+Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
+
+- committed AREQ: `<repo>:<ID>`, e.g. `agent-harbor:FM-AREQ39`;
+- proposal (no spec file yet): `proposal:<slug>`, e.g. `proposal:areq-ledger-in-tui`.
+
+###### `AreqEntry`
+
+```text
+{
+  "key": "agent-harbor:FM-AREQ39",
+  "id": "FM-AREQ39",                     // null for a proposal
+  "namespace": "FM",
+  "repo": "agent-harbor",
+  "specPath": "specs/Manager-Agent.md",  // governing spec file (a proposal: its target file)
+  "title": "Every operator requirement can be found and followed to delivery",
+  "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
+  "stage": "approved",
+  "stageSince": "2026-11-18T01:12:00Z",   // null when unknown
+  "stuck": false,
+  "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
+  "global": true,                        // shown in every session's changes sidebar
+  "branches": ["agents"],                // the role branches whose spec files hold the heading
+  "milestones": [
+    { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+      "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
+  ],
+  "sessions": ["ux-ledger"],             // record :SESSIONS: (aliases or ids)
+  "initiative": "Manager UX",            // record :INITIATIVE:, or null
+  "conversationId": "conv_01JD...",      // the conversation it was proposed in, or null
+  "origin": "the operator's words ...",  // record :ORIGIN:, or null
+  "proposedBy": "manager",               // proposals only, else null
+  "proposedAt": "2026-11-18T01:10:00Z",  // proposals only, else null
+  "approval": null,                      // see below
+  "rejection": null                      // { "reason": "...", "at": "..." } when rejected
+}
+```
+
+`approval`, once the operator approved:
+
+```text
+{
+  "at": "2026-11-18T09:00:00Z",
+  "assignedId": "FM-AREQ50",             // the number approval assigned (proposals)
+  "landing": {
+    "state": "pending" | "queued" | "landed" | "pr_open" | "merged" | "failed",
+    "repo": "agent-harbor",
+    "branch": "areq/approve-fm-areq50",  // the branch carrying the spec edit
+    "via": "land_queue" | "pull_request",
+    "url": null,                         // the PR, for pull_request
+    "message": null                      // why, for failed
+  }
+}
+```
+
+The AREQ shows `stage: "approved"` as soon as the approval is recorded; the spec
+edit then lands through the landing queue (repos with `agents`) or a PR to
+`latest` (spec repos). The server never commits it directly to a mainline.
+
+###### `GET /api/v1/areqs`
+
+Query (all optional, combinable):
+
+- `stage=<stage>` repeatable, or comma-separated;
+- `repo=<repo>`; `conversation=<conversationId>`;
+- `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
+- `stuck=true`;
+- `global=true` (only what the sidebar shows from every session);
+- `q=<text>` substring over id, title and text.
+- `refresh=true` recomputes before answering (the CLI uses it after a write; the
+  UI should not: it would recompute on every poll).
+
+`200`:
+
+```text
+{
+  "revision": "b3a1c9...",              // changes whenever any entry changes
+  "computedAt": "2026-11-18T09:00:03Z",
+  "complete": true,                     // false when a repo could not be read
+  "errors": [ { "repo": "infra", "message": "git ls-tree failed: ..." } ],
+  "counts": { "proposed": 3, "approved": 12, "planned": 40, ... , "undelivered": 61, "stuck": 2 },
+  "items": [ AreqEntry, ... ]           // proposed first (newest first), then by repo, id
+}
+```
+
+`counts` are over the whole ledger, not the filtered `items`.
+
+###### `GET /api/v1/areqs/{key}` → `200 AreqEntry`, `404`
+
+###### `PATCH /api/v1/areqs/{key}` (reword)
+
+Body: `{ "title"?: string, "text"?: string }` (at least one).
+`200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
+stage (its `detail` names the stage). For a proposal it rewrites the proposal
+record, which the Manager's next fork reads. For a committed heading tagged
+`[status:proposed]` the reworded text is a spec edit and lands the way approval's
+does, through the landing queue or a pull request to `latest`
+([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
+☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
+is, the server answers it with `409`.
+
+###### `POST /api/v1/areqs/{key}/approve`
+
+Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
+in one click. `200 AreqEntry` with `stage: "approved"` and `approval.landing`.
+`409 Conflict` when it is not proposed, or when the workspace could not be read
+completely (no number can be assigned safely; `detail` names what failed). The Manager may not call it
+(`403`): approval is the operator's.
+
+**Who may decide, and the session listener** (agent-upgrades P3, 2026-11-18;
+☐ sign-off by the SDS5 owner pending, `specs/Sensitive-Data-Sources.md` § Daemon
+authentication as implemented). Approve, reject and reword are the operator's: they
+need an organization `owner` or `operator`, and a request carrying an agent session's
+credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
+deployment grants (implemented). Planned next: the conversation routes and the AREQ
+reads are allowlisted on the daemon's token-only session listener, so a sandboxed
+Manager can use them, and a conversation turn's author and the Manager-only check
+derive from the session capability token (its session's `ah.manager.role` label),
+never from the request body. Until then the `author` field of a posted turn is
+trusted as sent.
+
+###### `POST /api/v1/areqs/{key}/reject`
+
+Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
+`stage: "rejected"`. `409` when not proposed.
+
+##### Manager Conversations
+
+###### `ConversationSummary`
+
+```text
+{
+  "id": "conv_01JD2X...",
+  "title": "AREQ ledger in the TUI",
+  "origin": "operator" | "event" | "schedule" | "split",
+  "originReason": null,                 // free text from the Manager for event/schedule
+  "splitFrom": null,                    // conversation id when origin = split
+  "state": "active" | "settled" | "hidden",
+  "createdAt": "...",
+  "lastActivityAt": "...",
+  "settledAt": null,
+  "settleNote": null,
+  "hidesAt": null,                      // settledAt + hide delay, when settled
+  "unread": true,                       // a Manager/system turn after the operator's last read
+  "turnCount": 4,
+  "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
+  "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
+  "summary": null,                      // written on expiry (FM-AREQ48), Markdown
+  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+}
+```
+
+###### `Turn`
+
+```text
+{
+  "seq": 3,                              // 1-based, dense per conversation
+  "author": "operator" | "manager" | "system",
+  "text": "Markdown",
+  "at": "...",
+  "forkSessionId": null                  // the event fork that served a manager turn
+}
+```
+
+###### `GET /api/v1/manager/conversations`
+
+Query: `state=active|settled|hidden|all` (default: what the tree shows =
+active + settled that are not yet hidden). `200`:
+
+```text
+{
+  "items": [ ConversationSummary, ... ], // active (newest activity first), then settled (newest settle first)
+  "hideSettledAfterSecs": 259200
+}
+```
+
+###### `POST /api/v1/manager/conversations`
+
+Body: `{ "message": string, "title"?: string, "origin"?: "operator"|"event"|"schedule"|"split",
+"splitFrom"?: string, "originReason"?: string }`. From the WebUI, `origin` is
+omitted (operator), and `title` defaults to the message's first line (≤ 80
+chars). The Manager (`ah agent conversation start`) sends `origin` and its
+first message becomes a `manager` turn. `201` `Conversation` (=
+`ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
+`splitFrom`, or `splitFrom` unknown.
+
+###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
+
+###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
+
+`200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
+live conversation.
+
+###### `POST /api/v1/manager/conversations/{id}/turns`
+
+Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
+The WebUI sends only `text` (an operator turn). The Manager's
+`ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
+makes it `active` again (FM-AREQ46). Where an operator turn goes
+(FM-AREQ27, FM-AREQ47): while the conversation is live, within
+`conversation-stickiness-secs`, to the conversation's own session (stickiness,
+independent of the event-fork knobs); once it has gone quiet, to a fresh fork
+from the latest journal whose kick-off prompt names the conversation and its
+history. ☐ TODO (ux-ledger): delivery is not wired yet; the sticky path follows
+the fresh-fork path. In either case the reply arrives as a later `manager` turn,
+so poll `turns?afterSeq=`.
+
+###### `POST /api/v1/manager/conversations/{id}/settle`
+
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
+conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
+forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
+
+###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
+
+###### `POST /api/v1/manager/conversations/{id}/read`
+
+Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
+`unread` flag. `204`.
+
+###### `PATCH /api/v1/manager/conversations/{id}`
+
+Body: `{ "title": string }`. `200 ConversationSummary`.
+
+##### Initiatives
+
+No spec declares where an initiative lives yet (open question). Until it does: a
+**campaign** is a `.milestones.org` plan of any workspace repository, read at its
+unstable branch (or mainline); an **initiative** is the plans whose `* Document`
+carries the same `:initiative:`, or one plan alone. State is computed from the
+milestones (most plans keep no document `:status:`).
+
+###### `GET /api/v1/initiatives?state=active|all`
+
+Default `active`: initiatives with a running or planned campaign. `200`:
+
+```text
+{
+  "computedAt": "...",
+  "items": [
+    {
+      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
+      "title": "Manager UX",
+      "state": "planned" | "running" | "completed",   // running first, then planned, then completed
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "campaigns": [
+        {
+          "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "title": "Fleet and Campaign Manager Architecture, ...",
+          "repo": "agent-harbor",
+          "planPath": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "branch": "agents",
+          "state": "running",
+          "milestonesCompleted": 7,
+          "milestonesTotal": 19,
+          "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
+          "manager": "@fm-mgr",                 // the plan's :manager:, or null
+          "sessionIds": []                      // sessions the AREQ records name for its milestones
+        }
+      ]
+    }
+  ]
+}
+```
+
+Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
+ux-home planned. Sessions in no initiative go under **Other sessions**.
+
+##### Changes (owned by ux-changes)
+
+`GET /api/v1/manager/changes` and `GET /api/v1/sessions/{id}/changes`, the changes
+sidebar's data in the Manager-conversation and branch-session scopes, are owned by
+ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
+Their shapes are specified with the sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
+not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
+
 #### TaskOrchestrationSDK
 
 Manager agents use raw HTTP with `Authorization: AhSdkToken <token>` or the

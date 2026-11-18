@@ -79,6 +79,7 @@ fn credentials_config_of(
 ) -> Result<ah_credentials::CredentialsConfig> {
     let mut credentials = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         crate::config::base_config_dir(&config.paths),
     )
     .context("resolve the credentials configuration")?;

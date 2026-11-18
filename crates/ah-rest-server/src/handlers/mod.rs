@@ -36,6 +36,7 @@ pub mod screen_activity;
 // never plaintext; Refresh-now via M2+M5).
 pub mod approval_surfaces;
 pub mod approvals;
+pub mod areqs;
 pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
@@ -73,6 +74,7 @@ pub mod login;
 pub mod login_mailboxes;
 pub mod manager_agent;
 pub mod manager_channels;
+pub mod manager_conversations;
 pub mod manager_thinking;
 pub mod matrix_oauth;
 pub mod messages;

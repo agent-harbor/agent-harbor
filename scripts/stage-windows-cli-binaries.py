@@ -6,7 +6,8 @@
 
 Cargo honors CARGO_TARGET_DIR, whereas electron-builder.yml reads target/ under
 the repository. Keep that packaging boundary explicit, including the resident
-Background Process, the sandbox DLL and the bundled oq. A missing fresh output
+Background Process, the sandbox DLL, the bundled oq and the built-in SaaS
+connector server (ah-mcp-connector.exe). A missing fresh output
 must fail even when an earlier build left a file at the destination.
 """
 
@@ -25,6 +26,10 @@ ARTIFACTS = (
     "ah-background.exe",
     "agentharborfs-winfsp-host.exe",
     "llm-api-proxy.exe",
+    # The built-in SaaS connector server, beside ah.exe: the Connector Tool
+    # Gateway starts it only from there (decision S,
+    # specs/Department-SaaS-Connectors.md § The connector server).
+    "ah-mcp-connector.exe",
     "ah_sandbox_interpose_shim.dll",
     # The bundled oq (scripts/build-oq-from-cargo-lock.py), beside ah.exe,
     # which names it in AH_OQ_BIN for the processes it starts.

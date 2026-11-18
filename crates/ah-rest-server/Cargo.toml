@@ -39,8 +39,6 @@ test-mocks = []
 agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
-ah-agent-activity = { workspace = true }
-ah-process-output = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
@@ -50,30 +48,34 @@ agentharborfs = { workspace = true }
 agentharborfs-cas = { workspace = true }
 agentharborfs-core = { workspace = true }
 
-# API contracts
-ah-acp-bridge = { workspace = true }
-# `bounded_output`: the bounded `git --version` probe of `git_invocation`.
-ah-proc-contain = { workspace = true, features = ["tokio"] }
-
-# AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
-# the required_executor_features set from the bound install's adapter
-# manifest and feeds them through the ExecutorPlacementMatcher.
-ah-ampa-placement = { workspace = true }
-# Multi-tenant bot/channel manager (M1 of Telegram-Chat initiative)
-ah-bot-manager = { workspace = true }
-
 # Core functionality
 ah-account-limits = { workspace = true }
 # The hub-view reader the device daemon relays its account limits reads
 # through (milestone AL40).
 ah-account-limits-hub = { workspace = true }
+
+# API contracts
+ah-acp-bridge = { workspace = true }
+ah-agent-activity = { workspace = true }
 ah-agents = { workspace = true }
+
+# AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
+# the required_executor_features set from the bound install's adapter
+# manifest and feeds them through the ExecutorPlacementMatcher.
+ah-ampa-placement = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
 # APR-AREQ3 / APR-AREQ5: the guard in front of an approval request's prepared
 # surface, and the payment method Agent Harbor fills from the vault.
 ah-approval-surface = { workspace = true }
+
+# Database
+ah-areq-ledger = { workspace = true }
+ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-badge-attribution = { workspace = true }
+# Multi-tenant bot/channel manager (M1 of Telegram-Chat initiative)
+ah-bot-manager = { workspace = true }
 # Breakage Ingestion BI5b: the daemon's outbox route validates events with the
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
@@ -96,6 +98,7 @@ ah-credentials = { workspace = true }
 ah-delegated-agent-session = { workspace = true }
 ah-delegated-agent-workspace = { workspace = true }
 ah-devcontainer = { workspace = true }
+ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 # Egress (domain) broker: the domain-approval endpoints bridge to the reused
 # PendingRegistry<DomainApprovalRequest> seam (EG1).
@@ -127,41 +130,21 @@ ah-ipc = { workspace = true }
 # under the workflow-command contract (EP2).
 ah-lib-loader = { workspace = true }
 ah-llm-cost = { workspace = true }
-# The wire usage record's ledger feed: the usage summary counts each request
-# once through the same conversion every other ledger reader uses.
-ah-llm-usage = { workspace = true }
-# Project materializers: the closure a profile preview plans (WA2/WA4).
-ah-named-starting-points = { workspace = true }
-ah-project-materializer = { workspace = true }
-# Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
-ah-prompt-assembly = { workspace = true }
-ah-recovery-capability = { workspace = true }
-ah-spend-gate = { workspace = true }
-ah-subscriptions = { workspace = true }
-# Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
-# in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
-# PolicyScope vocabulary the sudo-approval endpoints bridge to.
-ah-sudo-broker = { workspace = true }
-ah-user-presence = { workspace = true }
-# SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
-ah-vault = { workspace = true }
-ah-workflows = { workspace = true }
-ah-workspace-template = { workspace = true }
-config-core = { workspace = true }
-
-# Database
-ah-auth = { path = "../../platform/crates/ah-auth" }
-ah-badge-attribution = { workspace = true }
-ah-device-id = { workspace = true }
 # The LLM traffic visualizer's model behind `/sessions/{id}/llm-traffic`
 # (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true, features = ["utoipa"] }
+# The wire usage record's ledger feed: the usage summary counts each request
+# once through the same conversion every other ledger reader uses.
+ah-llm-usage = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Manager-Decision-Making M1: the delivery layer that carries out a Manager
 # decision (from `ah-manager-agent::decision`) through the unified
 # `Session::deliver` seam with `deliverer = Manager`.
 ah-manager-agent = { workspace = true }
+# Named starting points: the catalog the `/workspaces/{id}/starting-points`
+# routes read and resolve (`specs/Named-Starting-Points.md`).
+ah-named-starting-points = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
@@ -182,9 +165,20 @@ ah-passthrough-protocol = { workspace = true }
 # runs on startup so the M0b foundation is no longer runtime-dead.
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-plugin-protocol = { workspace = true }
+# `bounded_output`: the bounded `git --version` probe of `git_invocation`.
+ah-proc-contain = { workspace = true, features = ["tokio"] }
+ah-process-output = { workspace = true }
+# Project materializers: the closure a profile preview plans (WA2/WA4).
+ah-project-materializer = { workspace = true }
+# Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
 ah-recorder = { workspace = true }
+ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+
+# HTTP client for internal calls
+ah-rest-client = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-running-agent = { workspace = true }
 ah-sandbox-windows = { workspace = true }
@@ -205,19 +199,33 @@ ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 # start fence through the coordinator before it spawns an agent.
 ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
+ah-spend-gate = { workspace = true }
 ah-starting-point = { workspace = true }
+ah-subscriptions = { workspace = true }
+# Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
+# in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
+# PolicyScope vocabulary the sudo-approval endpoints bridge to.
+ah-sudo-broker = { workspace = true }
 # TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
 # event-stream payload through `ah_third_party_sinks::ahr_event_stream`, so a
 # session under a third-party grant records the event's tag, index, correlation
 # digest, length and SHA-256 instead of the serialized event. A trusted-local
 # session's payload is unchanged, byte for byte.
 ah-third-party-sinks = { workspace = true }
+ah-user-presence = { workspace = true }
+# SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
+ah-vault = { workspace = true }
 ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
+ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true, features = ["remote"] }
+ah-workspace-template = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
+
+# Authentication
+argon2 = { version = "0.5", features = ["std", "password-hash"] }
 
 # Async traits
 async-trait = { workspace = true }
@@ -230,53 +238,11 @@ axum = { version = "0.7", features = [
   "ws",
 ] }
 axum-extra = { version = "0.9", features = ["typed-header"] }
-
-# Authentication
-argon2 = { version = "0.5", features = ["std", "password-hash"] }
 base64 = { workspace = true }
 blake3 = "1.8"
-similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }
-# The host's IANA zone name, which the passive agent-output collector checks
-# a limit message's named zone against (milestone AL19b; already in the tree
-# through chrono).
-iana-time-zone = "0.1.65"
-
-# CLI parsing
-clap = { workspace = true }
-
-# Concurrent hash maps with fine-grained locking
-dashmap = { workspace = true }
-data-encoding = "2.10"
-
-# XDG / platform config directories
-dirs = { workspace = true }
-
-# Windows-safe canonicalize (avoids \\?\ prefix)
-dunce = "1.0"
-
-# Durable terminal-inspection store locking
-fs2 = { workspace = true }
-
-# SSE streaming
-futures = { workspace = true }
-
-# Remote-Mode M4: the resident daemon's multi-server tray aggregator subscribes
-# to each connected server's `GET /api/v1/metrics/tokens` SSE stream through this
-# reconnecting client (same client the `ah-rest-client` session-event stream
-# uses).
-eventsource-client = "0.13"
-
-# RFC 2616 / IMF-fixdate parsing for the context-files API's
-# `Last-Modified` and `If-Unmodified-Since` headers.
-httpdate = "1.0"
-hyper = "1.5"
-jsonwebtoken = { version = "10.0", default-features = false, features = [
-  "rust_crypto",
-] }
-libc = { workspace = true }
 
 # M13 cloud-VM enrollment: in-process SVID CA, AWS-IID Ed25519
 # signature verification, and X.509 leaf-cert minting for the
@@ -287,48 +253,48 @@ libc = { workspace = true }
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
 ciborium = "0.2"
+
+# CLI parsing
+clap = { workspace = true }
+config-core = { workspace = true }
+
+# Concurrent hash maps with fine-grained locking
+dashmap = { workspace = true }
+data-encoding = "2.10"
+
+# XDG / platform config directories
+dirs = { workspace = true }
+
+# Windows-safe canonicalize (avoids \\?\ prefix)
+dunce = "1.0"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
 ] }
+
+# Remote-Mode M4: the resident daemon's multi-server tray aggregator subscribes
+# to each connected server's `GET /api/v1/metrics/tokens` SSE stream through this
+# reconnecting client (same client the `ah-rest-client` session-event stream
+# uses).
+eventsource-client = "0.13"
+
+# Durable terminal-inspection store locking
+fs2 = { workspace = true }
+
+# SSE streaming
+futures = { workspace = true }
 hex = { workspace = true }
 # Inbound message API request signatures (HMAC-SHA256, constant-time verify).
 hmac = "0.12"
-# Inbound Email M8: SendGrid signs Inbound Parse webhooks with ECDSA P-256 /
-# SHA-256 (DER signature, SubjectPublicKeyInfo key). p256 is already in the
-# workspace lockfile (ah-authenticator).
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-rand = "0.8"
-rcgen = { workspace = true }
-rustls-pemfile = { workspace = true }
-sha2 = { workspace = true }
-time = "0.3"
-whoami = { workspace = true }
-x509-parser = { version = "0.16", features = ["verify"] }
-# Inbound message API adapter keys are wiped from memory on drop.
-zeroize = "1.6"
 
-# Embedded static assets for the WebUI
-mime_guess = "2"
-proptest = "1.4"
-
-# QUIC transport (M15 — required for QuicPullClient inside `executor_routing`).
-quinn = { workspace = true }
-
-# HTTP client for internal calls
-ah-rest-client = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
-  "json",
-  "blocking",
-] }
-rusqlite = { workspace = true }
-rust-embed = { workspace = true }
-# Blocking HTTP client for the server-side paid-Extra entitlement check (EX9).
-# `ureq` (unlike `reqwest::blocking`) carries no nested tokio runtime, so the
-# synchronous `EntitlementSource::is_entitled` seam is safe to call from inside
-# the executor's async materialization task.
-ureq = { workspace = true }
+# RFC 2616 / IMF-fixdate parsing for the context-files API's
+# `Last-Modified` and `If-Unmodified-Since` headers.
+httpdate = "1.0"
+hyper = "1.5"
+# The host's IANA zone name, which the passive agent-output collector checks
+# a limit message's named zone against (milestone AL19b; already in the tree
+# through chrono).
+iana-time-zone = "0.1.65"
 
 # Serialization
 # The ONE JSON Schema engine on the server: `submitResult` and `ask` share it
@@ -341,12 +307,30 @@ ureq = { workspace = true }
 # behind and drops it. Sitting where the sorter already wants it is what lets the
 # rationale survive `prek run`.
 jsonschema = "0.29"
-serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-ssz = { package = "ethereum_ssz", version = "0.8" }
-tempfile = { workspace = true }
-thiserror = { workspace = true }
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
+libc = { workspace = true }
+
+# Embedded static assets for the WebUI
+mime_guess = "2"
+# Inbound Email M8: SendGrid signs Inbound Parse webhooks with ECDSA P-256 /
+# SHA-256 (DER signature, SubjectPublicKeyInfo key). p256 is already in the
+# workspace lockfile (ah-authenticator).
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+proptest = "1.4"
+
+# QUIC transport (M15 — required for QuicPullClient inside `executor_routing`).
+quinn = { workspace = true }
+rand = "0.8"
+rcgen = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls",
+  "json",
+  "blocking",
+] }
+rusqlite = { workspace = true }
+rust-embed = { workspace = true }
 
 # Async runtime
 # Inbound Email M8: rustls, rustls-native-certs and tokio-rustls give the IMAP
@@ -354,6 +338,26 @@ thiserror = { workspace = true }
 # here rather than in ah-bot-manager, whose dependencies platform/ locks too.
 rustls = { workspace = true, features = ["std", "tls12", "ring"] }
 rustls-native-certs = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+similar = "2.5"
+
+# sqlx AnyPool reference for the F.13 audit-log reaper system-task
+# handler.  The handler takes a pool reference so it can call into
+# `ah_local_db::ScheduledTasksStore` + the reaper helper without
+# importing the binary's full Database wrapper.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "any",
+] }
+ssz = { package = "ethereum_ssz", version = "0.8" }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = "0.3"
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = [
   "logging",
@@ -383,6 +387,11 @@ tower_governor = "0.4"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tungstenite = "0.23"
+# Blocking HTTP client for the server-side paid-Extra entitlement check (EX9).
+# `ureq` (unlike `reqwest::blocking`) carries no nested tokio runtime, so the
+# synchronous `EntitlementSource::is_entitled` seam is safe to call from inside
+# the executor's async materialization task.
+ureq = { workspace = true }
 
 # URL handling
 url = { workspace = true }
@@ -406,16 +415,10 @@ uuid = { workspace = true }
 
 # Validation
 validator = { workspace = true }
-
-# sqlx AnyPool reference for the F.13 audit-log reaper system-task
-# handler.  The handler takes a pool reference so it can call into
-# `ah_local_db::ScheduledTasksStore` + the reaper helper without
-# importing the binary's full Database wrapper.
-sqlx = { version = "0.8", default-features = false, features = [
-  "runtime-tokio",
-  "sqlite",
-  "any",
-] }
+whoami = { workspace = true }
+x509-parser = { version = "0.16", features = ["verify"] }
+# Inbound message API adapter keys are wiped from memory on drop.
+zeroize = "1.6"
 
 [dev-dependencies]
 # Login-First Onboarding M3: the onboarding vault-sync tests build the managed

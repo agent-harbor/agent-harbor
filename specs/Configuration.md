@@ -628,6 +628,18 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[credentials] storage-path` and `[credentials.minting]
+on-demand-accounts` — honoured only from trusted scopes. A repository
+    could otherwise point the credentials registry at a directory it
+    controls, or opt accounts in to unattended minting, which
+    `Vault-Account-Credentials-Operations.md` restricts to this device's
+    user configuration. An untrusted value is ignored and reported by
+    `ah config --explain-security` (decided 2026-11-16).
+  - `[credentials.crypto] memory-kib`, `iterations` and `parallelism` — the
+    Argon2id cost of a written encrypted key. A lower-trust scope may only
+    raise them: a lower value is clamped to the strictest trusted value, or
+    to the default (64 MiB, 3, 1) when no trusted scope names one (decided
+    2026-11-16). The other `[credentials]` keys are ordinary preferences.
   - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
@@ -3449,7 +3461,7 @@ enroll = true
 
 `ah login --server <name>` and `ah logout --server <name>` resolve a name against the user file's catalog and the managed and system layers' entries, merged key by key, so a name the managed file declares resolves too.
 
-`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). Not yet implemented: today the key goes to `keys/` only when the user config is a symlink (or sits in a symlinked directory), and is written inline into a plain config file. `ah servers list` never prints key material.
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
 The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
 

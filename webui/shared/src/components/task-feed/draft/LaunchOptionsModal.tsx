@@ -7,7 +7,16 @@
  * and delivery settings.
  */
 
-import { Show, For, createMemo, createResource, createSignal } from 'solid-js';
+import {
+  Show,
+  For,
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+} from 'solid-js';
 
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
@@ -146,6 +155,30 @@ export interface LaunchOptionsModalProps {
    * draft. Absent or with no agent, the dialog shows no Account row.
    */
   accounts?: LaunchAccountSource;
+  /**
+   * The **Send to** choice of the Advanced Launch Task dialog
+   * (specs/WebUI-PRD.md, WHOME-AREQ4): where the home page's next message
+   * goes. Absent: no Send to section (the dashboard's draft cards).
+   */
+  sendTo?: LaunchSendToSource;
+  /** The dialog's title; "Advanced Launch Options" when absent. */
+  title?: string;
+}
+
+/** One destination the Send to section offers. */
+export interface LaunchSendToChoice {
+  value: string;
+  label: string;
+}
+
+export interface LaunchSendToSource {
+  choices: LaunchSendToChoice[];
+  /** The choice selected when the dialog opens. */
+  initial: string;
+  /** The models offered for the message; empty or absent shows no Model row. */
+  models?: string[];
+  /** The model selected when the dialog opens; empty for the default. */
+  initialModel?: string;
 }
 
 export interface LaunchOptions {
@@ -178,6 +211,10 @@ export interface LaunchOptions {
    * ACCP-AREQ2); empty when the dialog offers no Account row.
    */
   accountChoices: LaunchAccountChoice[];
+  /** The Send to choice, when the dialog offered one (WHOME-AREQ4). */
+  sendTo?: string;
+  /** The model chosen for the message; empty for the default. */
+  sendToModel?: string;
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -261,6 +298,8 @@ export function buildExtrasRequest(
 
 export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   const [options, setOptions] = createSignal<LaunchOptions>({ ...DEFAULT_OPTIONS });
+  const [sendTo, setSendTo] = createSignal(props.sendTo?.initial ?? '');
+  const [sendToModel, setSendToModel] = createSignal(props.sendTo?.initialModel ?? '');
 
   const updateOption = <K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
@@ -381,6 +420,22 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     void unsubscribe;
   }
 
+  // A modal dialog: Escape closes it without applying. Listened for on the
+  // document (focus may be on the page behind), in the bubble phase so a
+  // picker opened inside it handles its own Escape first, and consumed so a
+  // page-level handler does not act on the same press.
+  const titleId = createUniqueId();
+  createEffect(() => {
+    if (!props.isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      props.onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+
   const handleApply = () => {
     // Fold the per-task Extras toggle state into the structured `extras` request
     // carried on the task-create request (EX13).
@@ -389,6 +444,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       extras: buildExtrasRequest(offeredExtras(), extrasState()),
       fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
       accountChoices: accountChoices(),
+      ...(props.sendTo ? { sendTo: sendTo(), sendToModel: sendToModel() } : {}),
     };
     if (schedulingEnabled() && props.onSchedule) {
       props.onSchedule(current);
@@ -406,11 +462,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       >
         <div
           class="w-full max-w-2xl rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
           <div class="flex items-center justify-between border-b border-bdr px-6 py-4">
-            <h2 class="text-lg font-bold text-heading">Advanced Launch Options</h2>
+            <h2 id={titleId} class="text-lg font-bold text-heading">
+              {props.title ?? 'Advanced Launch Options'}
+            </h2>
             <button
               onClick={() => props.onClose()}
               class="text-secondary hover:text-heading transition-colors"
@@ -424,6 +485,32 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
           <div class="grid grid-cols-1 md:grid-cols-2 gap-6 p-6">
             {/* Left column - Options */}
             <div class="space-y-6">
+              <Show when={props.sendTo}>
+                {source => (
+                  <OptionSection title="Send to">
+                    <div class="space-y-3" data-testid="launch-send-to-section">
+                      <SelectOption
+                        label="Destination"
+                        value={sendTo()}
+                        options={source().choices.map(c => c.value)}
+                        labels={source().choices.map(c => c.label)}
+                        onChange={setSendTo}
+                        testId="launch-send-to"
+                      />
+                      <Show when={(source().models ?? []).length > 0}>
+                        <SelectOption
+                          label="Model"
+                          value={sendToModel()}
+                          options={['', ...(source().models ?? [])]}
+                          labels={['Default', ...(source().models ?? [])]}
+                          onChange={setSendToModel}
+                          testId="launch-send-to-model"
+                        />
+                      </Show>
+                    </div>
+                  </OptionSection>
+                )}
+              </Show>
               <OptionSection title="Sandbox & Environment">
                 <SelectOption
                   label="Sandbox Profile"
@@ -762,12 +849,15 @@ function SelectOption(props: {
   options: string[];
   labels: string[];
   onChange: (v: string) => void;
+  testId?: string;
 }) {
   return (
     <div class="flex items-center justify-between">
       <span class="text-sm text-primary">{props.label}</span>
       <div class="relative">
         <select
+          aria-label={props.label}
+          data-testid={props.testId}
           value={props.value}
           onChange={e => props.onChange(e.currentTarget.value)}
           class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
