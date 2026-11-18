@@ -138,7 +138,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   const params = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { capabilities } = usePlatform();
+  const { capabilities, webSession } = usePlatform();
   return {
     api: apiClient,
     events: subscribeToSession,
@@ -169,6 +169,6 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       searchParams: () => searchParams as Record<string, string | string[] | undefined>,
       setSearchParams: (next, options) => setSearchParams(next, options),
     },
-    platform: { capabilities },
+    platform: { capabilities, signedInToHub: () => webSession() !== null },
   };
 }

@@ -22,6 +22,7 @@ import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
 import { FileDiff } from '../task-details/FileDiff';
 import { ModifiedFiles } from '../task-details/ModifiedFiles';
 import { TaskDiffSummary } from '../task-details/TaskDiffSummary';
+import type { FilePreviewState } from '../task-details/FileDiff';
 import type { ModifiedFile } from '../task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 
@@ -38,6 +39,8 @@ export interface ChangedFilesPanelProps {
   /** Lazy loading, as on the task page; without it a file with no diff says so. */
   onLoadDiff?: (file: ModifiedFile) => void;
   onLoadFullFile?: (file: ModifiedFile) => void;
+  /** The fetched full file ("Load Full File"), shown under its diff. */
+  previewFor?: (path: string) => FilePreviewState | undefined;
   title?: JSX.Element;
   /** Under the title, e.g. the repository and session. */
   subtitle?: string;
@@ -162,6 +165,62 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
     </div>
   );
 
+  const diffs = () => (
+    <div
+      class="grid min-w-0 grid-cols-1"
+      classList={{
+        '@6xl:grid-cols-2': !pinned() && shown().length > 1,
+        '@7xl:grid-cols-2': pinned() && shown().length > 1,
+        '@4xl:h-full @4xl:overflow-y-auto': !!props.scroll,
+      }}
+      data-testid="changed-files-diffs"
+    >
+      <For each={shown()}>
+        {(file, index) => (
+          <div
+            class="min-w-0 border-bdr-subtle"
+            data-file-path={file.path}
+            ref={el => {
+              refs[file.path] = el;
+            }}
+          >
+            <Show
+              when={props.diffFor(file.path) || props.onLoadDiff}
+              fallback={
+                <div class="flex items-center gap-2 border-b border-bdr px-4 py-2 text-xs">
+                  <span class={`h-1.5 w-1.5 rounded-full ${dotClass(file.status)}`} />
+                  <span class="min-w-0 truncate font-mono text-secondary">{file.path}</span>
+                  <span class="ml-auto flex-none text-muted">no diff in the record</span>
+                </div>
+              }
+            >
+              <FileDiff
+                file={file}
+                index={index()}
+                totalFiles={shown().length}
+                onNavigate={(direction, current) => {
+                  const target =
+                    shown()[direction === 'next' ? current + 1 : current - 1] ?? shown()[current];
+                  if (target) scrollTo(target.path);
+                }}
+                diffContent={props.diffFor(file.path)}
+                diffState={props.diffStateFor?.(file.path)}
+                {...(props.onLoadDiff ? { onLoadDiff: props.onLoadDiff } : {})}
+                {...(props.onLoadFullFile ? { onLoadFullFile: props.onLoadFullFile } : {})}
+                {...(props.previewFor?.(file.path) !== undefined
+                  ? { preview: props.previewFor(file.path)! }
+                  : {})}
+              />
+            </Show>
+          </div>
+        )}
+      </For>
+      <Show when={shown().length === 0 && props.files.length > 0}>
+        <p class="p-4 text-xs text-muted">No files match the current filters.</p>
+      </Show>
+    </div>
+  );
+
   return (
     <section
       class={`@container flex min-h-0 flex-col ${props.class ?? ''}`}
@@ -265,67 +324,22 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
         classList={{ 'overflow-y-auto @4xl:overflow-hidden': !!props.scroll }}
       >
         <Show when={pinned()}>{pinnedList()}</Show>
-        <SelectionComment<DiffRange>
-          class="min-w-0 flex-1 @4xl:min-h-0"
-          describe={describe}
-          {...(props.commentDestination ? { destination: props.commentDestination } : {})}
-          onSend={(selection, comment) =>
-            props.onComment ? props.onComment(selection, comment) : Promise.resolve()
-          }
-          {...(props.initialComment ? { initial: props.initialComment } : {})}
+        <Show
+          when={props.onComment}
+          fallback={<div class="min-w-0 flex-1 @4xl:min-h-0">{diffs()}</div>}
         >
-          <div
-            class="grid min-w-0 grid-cols-1"
-            classList={{
-              '@6xl:grid-cols-2': !pinned() && shown().length > 1,
-              '@7xl:grid-cols-2': pinned() && shown().length > 1,
-              '@4xl:h-full @4xl:overflow-y-auto': !!props.scroll,
-            }}
-            data-testid="changed-files-diffs"
-          >
-            <For each={shown()}>
-              {(file, index) => (
-                <div
-                  class="min-w-0 border-bdr-subtle"
-                  data-file-path={file.path}
-                  ref={el => {
-                    refs[file.path] = el;
-                  }}
-                >
-                  <Show
-                    when={props.diffFor(file.path) || props.onLoadDiff}
-                    fallback={
-                      <div class="flex items-center gap-2 border-b border-bdr px-4 py-2 text-xs">
-                        <span class={`h-1.5 w-1.5 rounded-full ${dotClass(file.status)}`} />
-                        <span class="min-w-0 truncate font-mono text-secondary">{file.path}</span>
-                        <span class="ml-auto flex-none text-muted">no diff in the record</span>
-                      </div>
-                    }
-                  >
-                    <FileDiff
-                      file={file}
-                      index={index()}
-                      totalFiles={shown().length}
-                      onNavigate={(direction, current) => {
-                        const target =
-                          shown()[direction === 'next' ? current + 1 : current - 1] ??
-                          shown()[current];
-                        if (target) scrollTo(target.path);
-                      }}
-                      diffContent={props.diffFor(file.path)}
-                      diffState={props.diffStateFor?.(file.path)}
-                      {...(props.onLoadDiff ? { onLoadDiff: props.onLoadDiff } : {})}
-                      {...(props.onLoadFullFile ? { onLoadFullFile: props.onLoadFullFile } : {})}
-                    />
-                  </Show>
-                </div>
-              )}
-            </For>
-            <Show when={shown().length === 0}>
-              <p class="p-4 text-xs text-muted">No files match the current filters.</p>
-            </Show>
-          </div>
-        </SelectionComment>
+          {onComment => (
+            <SelectionComment<DiffRange>
+              class="min-w-0 flex-1 @4xl:min-h-0"
+              describe={describe}
+              {...(props.commentDestination ? { destination: props.commentDestination } : {})}
+              onSend={(selection, comment) => onComment()(selection, comment)}
+              {...(props.initialComment ? { initial: props.initialComment } : {})}
+            >
+              {diffs()}
+            </SelectionComment>
+          )}
+        </Show>
       </div>
     </section>
   );

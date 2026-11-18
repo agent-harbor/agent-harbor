@@ -346,6 +346,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     exportError,
     exportingFormat,
     filteredCodingTaskHistoryItems,
+    filePreviews,
     filteredModifiedFiles,
     focusedAgentLabel,
     focusedSessionHandle,
@@ -1333,6 +1334,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       ? { onLoadDiff: requestSessionFileDiff }
                       : {})}
                     {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
+                    previewFor={path => filePreviews()[path]}
                     notice={
                       <Show
                         when={filteredModifiedFiles().length === 0 || sessionFilesComparisonNote()}

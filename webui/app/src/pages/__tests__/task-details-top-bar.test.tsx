@@ -16,7 +16,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { Suspense } from 'solid-js';
+import { Suspense, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -31,6 +31,7 @@ import {
   type TaskDetailsPageVM,
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
+import type { TaskDetailsServices } from '../task-details/services';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -47,9 +48,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderPage(fixture: TaskDetailsFixture = defaultTaskDetailsFixture()) {
+function renderPage(
+  fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
+  tweak: (services: TaskDetailsServices) => void = () => undefined,
+) {
   const navigated: string[] = [];
   const services = createMockTaskDetailsServices(fixture, navigated);
+  tweak(services);
   const history = createMemoryHistory();
   history.set({ value: `/tasks/${fixture.taskId}` });
   let vm: TaskDetailsPageVM | undefined;
@@ -111,6 +116,21 @@ describe('the task details top bar', () => {
     // The fixture's timeline draws the strip, with a marker per event.
     const strip = await within(header).findByTestId('task-details-activity-strip');
     await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+  });
+
+  it("offers Sign out in the menu only while signed in to a hub, as the app's Navbar", async () => {
+    const [signedIn, setSignedIn] = createSignal(false);
+    const { vm } = renderPage(undefined, services => {
+      services.platform = { ...services.platform, signedInToHub: signedIn };
+    });
+    await screen.findByTestId('task-details-header');
+    const names = () =>
+      vm()
+        .menuSections()
+        .flatMap(section => section.items.map(i => i.name));
+    expect(names()).not.toContain('Sign out');
+    setSignedIn(true);
+    expect(names()).toContain('Sign out');
   });
 
   it('without a plan or a branch, the breadcrumb has no progress and no copy button', async () => {

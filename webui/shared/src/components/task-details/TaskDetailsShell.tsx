@@ -90,37 +90,99 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 const MIN_SIDEBAR = 220;
 const MIN_CENTER = 360;
 
-/** A drag handle between two columns; double-click widens its sidebar to the full width. */
+/** How far an arrow key moves a handle. */
+export const RESIZE_KEY_STEP = 24;
+
+/** Whether `el` takes typed text, where Escape belongs to the field. */
+const isEditable = (el: EventTarget | null) =>
+  el instanceof HTMLElement &&
+  (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+
+/**
+ * A drag handle between two columns; double-click widens its sidebar to the
+ * full width. It is a focusable separator too: ArrowLeft and ArrowRight move
+ * it by {@link RESIZE_KEY_STEP} pixels, Enter toggles the full width.
+ */
 function ResizeHandle(props: {
   side: 'left' | 'right';
+  /** The sidebar's width and its bounds, for assistive technology. */
+  value: number;
+  min: number;
+  max: number;
   onDrag: (dx: number) => void;
   onDragEnd: () => void;
   onToggleFull: () => void;
 }): JSX.Element {
-  const start = (e: PointerEvent) => {
+  let stop: (() => void) | undefined;
+  onCleanup(() => stop?.());
+  const start = (e: PointerEvent & { currentTarget: HTMLDivElement }) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    stop?.();
+    const handle = e.currentTarget;
+    const pointerId = e.pointerId;
+    // Captured, the handle keeps the pointer's events while it is over an
+    // iframe or off the window, and a lost capture ends the drag.
+    let captured = false;
+    try {
+      handle.setPointerCapture(pointerId);
+      captured = handle.hasPointerCapture(pointerId);
+    } catch {
+      captured = false;
+    }
+    const target: HTMLElement | Window = captured ? handle : window;
     let last = e.clientX;
-    const move = (ev: PointerEvent) => {
-      props.onDrag(ev.clientX - last);
-      last = ev.clientX;
+    const move = (ev: Event) => {
+      const pe = ev as PointerEvent;
+      if (pe.pointerId !== pointerId) return;
+      props.onDrag(pe.clientX - last);
+      last = pe.clientX;
     };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
+    const end = () => {
+      if (stop !== end) return;
+      stop = undefined;
+      target.removeEventListener('pointermove', move);
+      target.removeEventListener('pointerup', end);
+      target.removeEventListener('pointercancel', end);
+      handle.removeEventListener('lostpointercapture', end);
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // already released
+      }
       props.onDragEnd();
     };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    stop = end;
+    target.addEventListener('pointermove', move);
+    target.addEventListener('pointerup', end);
+    target.addEventListener('pointercancel', end);
+    handle.addEventListener('lostpointercapture', end);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      props.onDrag(e.key === 'ArrowLeft' ? -RESIZE_KEY_STEP : RESIZE_KEY_STEP);
+      props.onDragEnd();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      props.onToggleFull();
+    }
   };
   return (
     <div
       role="separator"
+      tabIndex={0}
       aria-orientation="vertical"
       aria-label={props.side === 'left' ? 'Resize the left sidebar' : 'Resize the right sidebar'}
-      title="Drag to resize; double-click for full width"
-      class="group relative w-1 flex-none cursor-col-resize bg-bdr-subtle/40 transition-colors hover:bg-brand/50"
+      aria-valuenow={Math.round(props.value)}
+      aria-valuemin={Math.round(props.min)}
+      aria-valuemax={Math.round(Math.max(props.min, props.max))}
+      title="Drag or use the arrow keys to resize; double-click or Enter for full width"
+      class="group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none"
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
+      onKeyDown={onKeyDown}
       onDblClick={() => props.onToggleFull()}
     />
   );
@@ -157,7 +219,8 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   };
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && props.expanded && !e.defaultPrevented) {
+      // Escape in a field is the field's (a draft, a composition), not the layout's.
+      if (e.key === 'Escape' && props.expanded && !e.defaultPrevented && !isEditable(e.target)) {
         e.preventDefault();
         props.onExpandedChange?.(null);
       }
@@ -192,6 +255,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
         <Show when={!props.expanded}>
           <ResizeHandle
             side="left"
+            value={left()}
+            min={MIN_SIDEBAR}
+            max={width() - otherWidth('left') - MIN_CENTER}
             onDrag={dx => drag('left', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('left')}
@@ -211,6 +277,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
         <Show when={!props.expanded}>
           <ResizeHandle
             side="right"
+            value={right()}
+            min={MIN_SIDEBAR}
+            max={width() - otherWidth('right') - MIN_CENTER}
             onDrag={dx => drag('right', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('right')}

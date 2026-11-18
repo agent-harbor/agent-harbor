@@ -165,7 +165,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
   };
 
   return (
-    <div class="relative flex items-center gap-1" data-testid="open-ide-control">
+    <div
+      class="relative flex items-center gap-1"
+      // The status bar's editor select and the top bar's icon are on one page: distinct ids.
+      data-testid={variant() === 'editor' ? 'open-ide-editor-select' : 'open-ide-control'}
+    >
       <Show when={variant() !== 'icon'}>
         <label class="sr-only" for={controlId()}>
           Preferred IDE

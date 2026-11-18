@@ -8,9 +8,11 @@
  * conversations and the task pages.
  *
  * Its data comes from the server where the server has the routes: the AREQ
- * ledger (`GET /api/v1/areqs`, ux-ledger) and the branch changes
- * (`GET /api/v1/manager/changes`, ux-changes) are probed once each; a group
- * whose route answers uses ux-changes' REST client, the other its mock, and
+ * ledger (`GET /api/v1/areqs`, ux-ledger), the branch changes
+ * (`GET /api/v1/manager/changes`, ux-changes) and the Manager's conversations
+ * (`GET /api/v1/manager/conversations`, where a range comment is sent) are
+ * probed once each; a group whose route answers uses ux-changes' REST client,
+ * the other its mock, and
  * `mocked()` names what is mock for the page's banner. `?mock=1|0` in the URL
  * still forces one or the other (ux-changes' switch).
  */
@@ -27,8 +29,10 @@ import type { ChangesSidebarScope } from './services';
 const AREQ_PROBE_QUERY = '?stage=withdrawn';
 const AREQ_PROBE = '/api/v1/areqs';
 const CHANGES_PROBE = '/api/v1/manager/changes';
+const CONVERSATIONS_PROBE = '/api/v1/manager/conversations';
 const AREQS_LABEL = 'AREQs';
 const CHANGES_LABEL = 'changes (branches, needs you)';
+const COMMENTS_LABEL = 'comments to the Manager';
 
 export type ProbedChangesApi = ChangesApi & { mocked: () => string[] };
 
@@ -75,6 +79,7 @@ export function createProbedChangesApi(opts: {
     );
   const areqs = choose(AREQ_PROBE, AREQS_LABEL);
   const changes = choose(CHANGES_PROBE, CHANGES_LABEL);
+  const conversations = choose(CONVERSATIONS_PROBE, COMMENTS_LABEL);
   return {
     mocked,
     listAreqs: () => areqs.then(a => a.listAreqs()),
@@ -84,9 +89,9 @@ export function createProbedChangesApi(opts: {
     managerChanges: conversationId => changes.then(a => a.managerChanges(conversationId)),
     sessionChanges: sessionId => changes.then(a => a.sessionChanges(sessionId)),
     needsYou: scope => changes.then(a => a.needsYou(scope)),
-    // A comment on a range goes to the Manager the way the ledger goes: the
-    // server's conversations when the ledger is the server's, else the mock.
-    sendToManager: input => areqs.then(a => a.sendToManager!(input)),
+    // A comment on a range (an AREQ's or a diff's) goes to the server's
+    // conversations whenever the server has them, whatever the ledger is.
+    sendToManager: input => conversations.then(a => a.sendToManager!(input)),
   };
 }
 

@@ -81,5 +81,9 @@ export interface TaskDetailsServices {
    */
   contextBreakdown: ContextBreakdownServices;
   router: RouterService;
-  platform: { capabilities: Accessor<PlatformCapabilities> };
+  platform: {
+    capabilities: Accessor<PlatformCapabilities>;
+    /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */
+    signedInToHub?: Accessor<boolean>;
+  };
 }

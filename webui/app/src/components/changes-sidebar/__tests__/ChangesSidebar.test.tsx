@@ -99,6 +99,7 @@ describe('ChangesSidebar', () => {
     fireEvent.click(screen.getByTestId('areq-title-' + PROPOSED_A));
     input = screen.getByTestId('areq-title-editor-' + PROPOSED_A) as HTMLInputElement;
     input.value = 'A plan stuck on an approval is raised';
+    input.focus(); // the window has focus: leaving the field for the page saves
     fireEvent.blur(input);
     await waitFor(() =>
       expect(api.state.areqs.find(a => a.key === PROPOSED_A)?.title).toBe(

@@ -9,9 +9,11 @@
  *
  * A proposed AREQ is edited in place: a click on its title or its expanded
  * text turns it into an editor; Enter or leaving the field saves through the
- * reword route (`PATCH /api/v1/areqs/{key}`), Escape cancels. Approve and
- * Reject are one click each. Selecting a range of the title or text offers a
- * comment sent to the Manager in the conversation the AREQ came from.
+ * reword route (`PATCH /api/v1/areqs/{key}`), Escape cancels. Leaving the
+ * window does not save, nor does moving to the card's own buttons: Approve and
+ * Reject are one click each, and while editing they drop the unsaved edit.
+ * Selecting a range of the title or text offers a comment sent to the Manager
+ * in the conversation the AREQ came from (only with `onComment`).
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
@@ -116,8 +118,30 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     setEditing(undefined);
   }
 
+  // The card's buttons: focus moving there (an Approve click) is not "leaving the field".
+  let actions: HTMLElement | undefined;
+  const blurSave =
+    (field: AreqField) =>
+    (e: FocusEvent & { currentTarget: HTMLInputElement | HTMLTextAreaElement }) => {
+      // The window lost focus (another app, a devtools click): the field keeps it on return.
+      if (typeof document !== 'undefined' && !document.hasFocus()) return;
+      const next = e.relatedTarget;
+      if (next instanceof Node && actions?.contains(next)) return;
+      void save(field, e.currentTarget.value);
+    };
+
+  /** Approve or reject; an edit in progress is dropped, as Escape would. */
+  function act(action: (api: ChangesApi) => Promise<unknown>): void {
+    const api = props.api;
+    if (!api) return;
+    if (editing()) cancel();
+    void run(() => action(api));
+  }
+
   const editKeys = (field: AreqField) => (e: KeyboardEvent & { currentTarget: HTMLElement }) => {
     const target = e.currentTarget as HTMLInputElement | HTMLTextAreaElement;
+    // An IME composition's Enter commits the composition, not the edit.
+    if (e.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       cancel();
@@ -141,6 +165,110 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       ? 'cursor-text rounded hover:bg-surface-hover/60 hover:outline-1 hover:outline-dashed hover:outline-bdr'
       : '';
 
+  const body = () => (
+    <>
+      <header class="flex items-start gap-1.5">
+        <Show
+          when={editing() === 'title' && proposed()}
+          fallback={
+            <h4
+              class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
+              data-areq-field="title"
+              data-testid={`areq-title-${key()}`}
+              title={proposed() ? 'Click to edit' : undefined}
+              onClick={() => startEditing('title')}
+            >
+              {a().title}
+            </h4>
+          }
+        >
+          <input
+            ref={el => setTimeout(() => el.focus(), 0)}
+            class="min-w-0 flex-1 rounded border border-cyan-500/60 bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
+            value={a().title}
+            disabled={busy()}
+            data-testid={`areq-title-editor-${key()}`}
+            aria-label="AREQ title"
+            onKeyDown={editKeys('title')}
+            onBlur={blurSave('title')}
+          />
+        </Show>
+        <span
+          class={`flex-none rounded px-1 text-[10px] uppercase tracking-wide ${
+            STAGE_CHIP[a().stage] ?? 'bg-surface-hover text-secondary'
+          }`}
+          data-testid={`areq-stage-${key()}`}
+        >
+          {stageLabel(a().stage)}
+        </span>
+        <Show when={a().stuck}>
+          <span
+            class="flex-none rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
+            data-testid={`areq-stuck-${key()}`}
+          >
+            stuck
+          </span>
+        </Show>
+      </header>
+
+      <Show
+        when={editing() === 'text' && proposed()}
+        fallback={
+          <Show
+            when={expanded()}
+            fallback={
+              <p
+                class="line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
+                data-areq-field="text"
+                data-testid={`areq-excerpt-${key()}`}
+                title="Click to expand"
+                onClick={() => {
+                  if (!selecting()) setExpanded(true);
+                }}
+              >
+                {excerpt()}
+              </p>
+            }
+          >
+            <div
+              class={`space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
+              data-areq-field="text"
+              data-testid={`areq-text-${key()}`}
+              title={proposed() ? 'Click to edit' : undefined}
+              onClick={() => startEditing('text')}
+            >
+              <For each={paragraphs()}>
+                {para => <p class="whitespace-pre-line break-words">{para}</p>}
+              </For>
+            </div>
+          </Show>
+        }
+      >
+        <textarea
+          ref={el =>
+            setTimeout(() => {
+              el.focus();
+              el.style.height = `${el.scrollHeight + 2}px`;
+            }, 0)
+          }
+          class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-xs leading-relaxed text-heading focus:outline-none"
+          rows={4}
+          value={reflowText(a().text)}
+          disabled={busy()}
+          data-testid={`areq-editor-${key()}`}
+          aria-label="AREQ text"
+          onInput={e => {
+            e.currentTarget.style.height = 'auto';
+            e.currentTarget.style.height = `${e.currentTarget.scrollHeight + 2}px`;
+          }}
+          onKeyDown={editKeys('text')}
+          onBlur={blurSave('text')}
+        />
+        <p class="text-[10px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
+      </Show>
+    </>
+  );
+
   return (
     <article
       class="flex min-w-0 flex-col gap-1 rounded-lg border bg-surface-page p-2.5"
@@ -151,117 +279,24 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >
-      <SelectionComment<AreqField>
-        describe={describe}
-        destination={
-          a().conversationId ? 'in the conversation it came from' : 'in a new conversation'
-        }
-        onSend={(selection, comment) =>
-          props.onComment ? props.onComment(a(), selection, comment) : Promise.resolve()
-        }
-        {...(props.initialComment ? { initial: props.initialComment } : {})}
-        class="flex min-w-0 flex-col gap-1"
+      <Show
+        when={props.onComment}
+        fallback={<div class="flex min-w-0 flex-col gap-1">{body()}</div>}
       >
-        <header class="flex items-start gap-1.5">
-          <Show
-            when={editing() === 'title'}
-            fallback={
-              <h4
-                class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
-                data-areq-field="title"
-                data-testid={`areq-title-${key()}`}
-                title={proposed() ? 'Click to edit' : undefined}
-                onClick={() => startEditing('title')}
-              >
-                {a().title}
-              </h4>
+        {onComment => (
+          <SelectionComment<AreqField>
+            describe={describe}
+            destination={
+              a().conversationId ? 'in the conversation it came from' : 'in a new conversation'
             }
+            onSend={(selection, comment) => onComment()(a(), selection, comment)}
+            {...(props.initialComment ? { initial: props.initialComment } : {})}
+            class="flex min-w-0 flex-col gap-1"
           >
-            <input
-              ref={el => setTimeout(() => el.focus(), 0)}
-              class="min-w-0 flex-1 rounded border border-cyan-500/60 bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
-              value={a().title}
-              disabled={busy()}
-              data-testid={`areq-title-editor-${key()}`}
-              aria-label="AREQ title"
-              onKeyDown={editKeys('title')}
-              onBlur={e => void save('title', e.currentTarget.value)}
-            />
-          </Show>
-          <span
-            class={`flex-none rounded px-1 text-[10px] uppercase tracking-wide ${
-              STAGE_CHIP[a().stage] ?? 'bg-surface-hover text-secondary'
-            }`}
-            data-testid={`areq-stage-${key()}`}
-          >
-            {stageLabel(a().stage)}
-          </span>
-          <Show when={a().stuck}>
-            <span
-              class="flex-none rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
-              data-testid={`areq-stuck-${key()}`}
-            >
-              stuck
-            </span>
-          </Show>
-        </header>
-
-        <Show
-          when={editing() === 'text'}
-          fallback={
-            <Show
-              when={expanded()}
-              fallback={
-                <p
-                  class="line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
-                  data-areq-field="text"
-                  data-testid={`areq-excerpt-${key()}`}
-                  title="Click to expand"
-                  onClick={() => {
-                    if (!selecting()) setExpanded(true);
-                  }}
-                >
-                  {excerpt()}
-                </p>
-              }
-            >
-              <div
-                class={`space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
-                data-areq-field="text"
-                data-testid={`areq-text-${key()}`}
-                title={proposed() ? 'Click to edit' : undefined}
-                onClick={() => startEditing('text')}
-              >
-                <For each={paragraphs()}>
-                  {para => <p class="whitespace-pre-line break-words">{para}</p>}
-                </For>
-              </div>
-            </Show>
-          }
-        >
-          <textarea
-            ref={el =>
-              setTimeout(() => {
-                el.focus();
-                el.style.height = `${el.scrollHeight + 2}px`;
-              }, 0)
-            }
-            class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-xs leading-relaxed text-heading focus:outline-none"
-            rows={4}
-            value={reflowText(a().text)}
-            disabled={busy()}
-            data-testid={`areq-editor-${key()}`}
-            aria-label="AREQ text"
-            onInput={e => {
-              e.currentTarget.style.height = 'auto';
-              e.currentTarget.style.height = `${e.currentTarget.scrollHeight + 2}px`;
-            }}
-            onKeyDown={editKeys('text')}
-            onBlur={e => void save('text', e.currentTarget.value)}
-          />
-          <p class="text-[10px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
-        </Show>
-      </SelectionComment>
+            {body()}
+          </SelectionComment>
+        )}
+      </Show>
 
       <div class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
         <span class="flex-none text-secondary">{a().id ?? 'new'}</span>
@@ -318,14 +353,21 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
 
       <Show when={failure()}>{message => <p class="text-[11px] text-red-400">{message()}</p>}</Show>
 
-      <footer class="mt-0.5 flex flex-wrap items-center gap-1.5">
+      <footer
+        ref={el => (actions = el)}
+        // Safari does not focus a clicked button: keep the field's focus so no blur saves first.
+        onMouseDown={e => {
+          if (editing()) e.preventDefault();
+        }}
+        class="mt-0.5 flex flex-wrap items-center gap-1.5"
+      >
         <Show when={proposed()}>
           <button
             type="button"
             class={BTN_PRIMARY}
             disabled={busy()}
             data-testid={`areq-approve-${key()}`}
-            onClick={() => void run(() => props.api!.approveAreq(key()))}
+            onClick={() => act(api => api.approveAreq(key()))}
           >
             Approve
           </button>
@@ -334,7 +376,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             class={BTN}
             disabled={busy()}
             data-testid={`areq-reject-${key()}`}
-            onClick={() => void run(() => props.api!.rejectAreq(key()))}
+            onClick={() => act(api => api.rejectAreq(key()))}
           >
             Reject
           </button>

@@ -18,6 +18,7 @@ import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptio
 
 import { HomeTree } from '../../components/home/HomeTree';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { InboxNavigation } from '../../components/common/InboxNavigation';
 import {
   PageTopBar,
   TopBarIconButton,
@@ -187,6 +188,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         actions={
           <>
+            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
+                nothing without the app's InboxProvider (Storybook, tests). */}
+            <InboxNavigation />
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}

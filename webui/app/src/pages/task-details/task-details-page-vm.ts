@@ -411,8 +411,13 @@ export function createTaskDetailsPageVM(
   } as Record<string, string | undefined>;
   const navigate = services.router.navigate;
   const { capabilities } = services.platform;
-  // Every navigation destination, for the hamburger menu (TDP-AREQ8).
-  const menuSections = createMemo(() => getAppMenuSections(capabilities()));
+  // Every navigation destination, for the hamburger menu (TDP-AREQ8), and Sign out when the
+  // browser is signed in to a hub (WSIGN-AREQ3), as the app's Navbar builds it.
+  const menuSections = createMemo(() =>
+    getAppMenuSections(capabilities(), {
+      signedInToHub: services.platform.signedInToHub?.() ?? false,
+    }),
+  );
 
   // Session-Sharing WS9: the Share control's scope policy is server-driven,
   // sourced from the platform capabilities `sharing` object (mirroring the
