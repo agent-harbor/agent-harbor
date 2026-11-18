@@ -558,8 +558,9 @@ refused before the backend asks the cloud launcher for anything when:
   host it resolves to the operator's own key);
 - the session's key is not in memory and the vault cannot give it;
 - the agent takes its key or endpoint only on the command line
-  (`--llm-api-key`, or Muse's `--llm-api`), which a VM session launch does
-  not carry;
+  (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI),
+  which a VM session launch does not carry, or reads no provider endpoint or
+  key at all (`agy`, which uses its own login);
 - the task requests Extras.
 
 Each refusal fails the session with a diagnostic naming what is missing.

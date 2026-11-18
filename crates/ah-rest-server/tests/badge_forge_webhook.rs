@@ -54,7 +54,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::state::AppState;
 use ah_rest_server::telemetry_badges::{
-    BadgeOwner, save_telemetry_badge_config, user_badge_rollup,
+    BadgeOwner, save_org_badge_opt_out, save_telemetry_badge_config, user_badge_rollup,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1476,8 +1476,9 @@ async fn reingested_frames_change_no_row_and_count_as_the_materialization_does()
 /// Organizations"): its uploaded frames are not in the stored session events
 /// the materialization replays, so the ingest is their only way into the
 /// ledger. The rollup leaves its rows out while the organization is hidden
-/// and counts them once the owner shows it again. A session of an
-/// organization that opted out of badges records nothing.
+/// and counts them once the owner shows it again.
+/// `opted_out_organization_sessions_are_recorded_and_count_once_opted_back_in`
+/// covers an organization that opted out.
 #[tokio::test(flavor = "multi_thread")]
 async fn hidden_organization_sessions_are_recorded_and_count_once_shown_again() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1549,36 +1550,89 @@ async fn hidden_organization_sessions_are_recorded_and_count_once_shown_again() 
         log.hint()
     );
 
-    // The organization opts out: a new session's frames record nothing.
-    ah_local_db::BadgeOrgSettingsStore::new(h.state.db.pool())
-        .save(DEFAULT_TENANT_ID, true)
+    for (table, rows) in h.snapshot().await.badge_tables() {
+        assert_no_private_names(&log, table, &rows.join("\n"));
+    }
+    assert_no_private_names(&log, "the server's log", &captured_text());
+}
+
+/// A session of an organization that opted out of badges is recorded at
+/// ingest under that organization, as a hidden one's is (§2 "Ledger timing",
+/// § "Badge Scope Across Organizations" item 1, operator decision of
+/// 2026-11-17): its uploaded frames are not in the stored session events the
+/// materialization replays, so the ingest is their only way into the ledger.
+/// No badge counts its rows while the organization stays opted out, and they
+/// count once it opts back in. Before that decision the ingest recorded
+/// nothing of such a session, so opting back in gave back nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn opted_out_organization_sessions_are_recorded_and_count_once_opted_back_in() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(dir.path(), "opted_out_organization_sessions");
+    let h = Harness::start().await;
+    let now = unix_now();
+    let at = now - 3_600;
+    let (widgets, head) = repository(
+        dir.path(),
+        "widgets",
+        "git@github.com:Acme-Private/Secret-Widgets.git",
+    );
+    let counted = |rollup: &ah_analytics::UserBadgeRollup| {
+        let git = &rollup.window(BadgeWindow::Days7).git;
+        (git.commits, git.pull_requests_opened)
+    };
+
+    // The organization alice's sessions run in opts out, then a session's
+    // frames arrive and its recording is finalized.
+    save_org_badge_opt_out(&h.state.db, DEFAULT_TENANT_ID, true)
         .await
         .expect("opt out");
-    let before = h.snapshot().await;
-    let opted_out = h.session_of(&h.task_id).await;
-    let other = CommitStats {
-        sha: "c".repeat(40),
-        patch_id_sha256: Some("f".repeat(64)),
-        ..commit(&head)
-    };
-    let events = commit_events(&opted_out, &widgets, &other, at);
-    assert_eq!(
-        h.append(&opted_out, 1, &events).await,
-        200,
-        "{}",
-        log.hint()
-    );
+    let session = h.session_of(&h.task_id).await;
+    let mut events = commit_events(&session, &widgets, &commit(&head), at);
+    events.push(pull_request_event(
+        &session,
+        &opened(&widgets, BadgeForgeKind::Github, 42, &head),
+        at,
+    ));
+    assert_eq!(h.append(&session, 1, &events).await, 200, "{}", log.hint());
     let last_seq = u64::try_from(events.len()).expect("count");
+    assert_eq!(h.finalize(&session, last_seq).await, 200, "{}", log.hint());
+    let ingested = h.snapshot().await;
+    log.line(format!("opted-out ingest: {ingested:#?}"));
     assert_eq!(
-        h.finalize(&opted_out, last_seq).await,
-        200,
-        "{}",
+        (
+            ingested.rows("badge_attributed_commits"),
+            ingested.rows("badge_attributed_prs"),
+        ),
+        (1, 1),
+        "recorded under the opted-out organization; {}",
         log.hint()
     );
+    let orgs: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT org_id FROM badge_attributed_commits WHERE user_id = ? \
+         UNION ALL SELECT org_id FROM badge_attributed_prs WHERE user_id = ?",
+    )
+    .bind(ALICE)
+    .bind(ALICE)
+    .fetch_all(h.state.db.pool())
+    .await
+    .expect("row organizations");
+    assert_eq!(orgs, vec![Some(DEFAULT_TENANT_ID.to_string()); 2]);
     assert_eq!(
-        h.snapshot().await,
-        before,
-        "an opted-out organization's session records nothing; {}",
+        counted(&h.rollup(now).await),
+        (0, 0),
+        "opted out: not counted; {}",
+        log.hint()
+    );
+
+    // Opted back in: the opt-in drops the materialized rollup, and the rows
+    // recorded while the organization was opted out count.
+    save_org_badge_opt_out(&h.state.db, DEFAULT_TENANT_ID, false)
+        .await
+        .expect("opt in");
+    assert_eq!(
+        counted(&h.rollup(now).await),
+        (1, 1),
+        "opted back in: counted; {}",
         log.hint()
     );
 

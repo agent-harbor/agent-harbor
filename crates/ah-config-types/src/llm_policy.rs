@@ -483,7 +483,7 @@ pub struct CredentialSelectionConfig {
     /// constant `τ` and scale `B` of the expiry-weighted ordering, per agent,
     /// and the target per account (`MAS-AREQ7`,
     /// `specs/Credentials-Management.md` § Expiry-weighted ordering). Unset,
-    /// the defaults apply: 2 days, 1 day and the dominant scale.
+    /// the defaults apply: 2 days, half a day and the dominant scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overdue_boost: Option<OverdueBoostConfig>,
 }

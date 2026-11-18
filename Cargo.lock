@@ -1081,6 +1081,7 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
+ "cc",
  "libc",
  "serde",
  "serde_json",
@@ -1090,6 +1091,22 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -1242,6 +1259,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
@@ -1387,6 +1405,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1488,6 +1507,7 @@ dependencies = [
  "ah-static-inject",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -3976,6 +3996,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",
@@ -4785,6 +4806,7 @@ dependencies = [
  "ah-server",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",

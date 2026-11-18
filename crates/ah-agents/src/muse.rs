@@ -1071,10 +1071,23 @@ impl AgentExecutor for MuseAgent {
 /// credential backend and telemetry off, and points `HTTPS_PROXY` /
 /// `HTTP_PROXY` / `ALL_PROXY` at a local listener that must see no connection.
 /// No real credential file is read and no token is printed.
+///
+/// On macOS a throwaway HOME does not confine Muse: 1.4.15 keeps its
+/// session-name authority under the real account's `Library/Application
+/// Support/Muse`, resolved from the password database rather than `$HOME`,
+/// and nothing relocates it (specs/3rd-Party-Agents/Muse.md § "Outside
+/// HOME-relative XDG paths"). Every real-binary launch therefore goes through
+/// a Seatbelt wrapper (`crate::test_support::muse_seatbelt`) that denies all
+/// reads and writes under that directory; the arguments and environment the
+/// launcher builds are unchanged. Without `/usr/bin/sandbox-exec` those tests
+/// record a tracked skip instead of running Muse unconfined.
 #[cfg(all(test, feature = "muse"))]
 mod tests {
     use super::*;
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    // Only the macOS-only Seatbelt tests run commands of their own.
+    #[cfg(target_os = "macos")]
+    use ah_process_output::ReliableOutput as _;
     use std::collections::{BTreeMap, HashMap};
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
@@ -1131,6 +1144,25 @@ mod tests {
         test runs the real binary with its offline echo provider. Install it (llm-agents \
         `muse-code`); it joins the dev shell in milestones/Muse-Build-Integration.milestones.org \
         M12.";
+
+    /// The binary a real-binary test launches: the real `muse`, behind the
+    /// Seatbelt wrapper written into `dir` on macOS
+    /// ([`crate::test_support::muse_seatbelt::confine_real_muse`]). `Err` is
+    /// the reason for a tracked skip: no binary, or no way to confine it.
+    fn launchable_muse(dir: &Path) -> Result<PathBuf, String> {
+        let muse = muse_binary().ok_or_else(|| NO_MUSE.to_string())?;
+        crate::test_support::muse_seatbelt::confine_real_muse(&muse, dir)
+    }
+
+    /// [`launchable_muse`], or a tracked skip of the calling test.
+    macro_rules! launchable_muse_or_skip {
+        ($dir:expr) => {
+            match launchable_muse($dir) {
+                Ok(muse) => muse,
+                Err(reason) => ci_skip_tracker::skip_void!(reason.as_str()),
+            }
+        };
+    }
 
     /// A throwaway HOME (with `TMPDIR` inside it) and a workspace beside it.
     struct Sandbox {
@@ -1650,11 +1682,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_muse_synthetic_home_isolation_echo() {
-        let Some(muse) = muse_binary() else {
-            ci_skip_tracker::skip_void!(NO_MUSE);
-        };
-        let log = TestLog::new("test_muse_synthetic_home_isolation_echo");
         let sandbox = Sandbox::new();
+        let muse = launchable_muse_or_skip!(sandbox.root.path());
+        let log = TestLog::new("test_muse_synthetic_home_isolation_echo");
+        log.record("launched binary", &muse.display().to_string());
         let home = sandbox.home("home");
         let tripwire = Tripwire::new();
         let real_roots = real_muse_roots();
@@ -1711,6 +1742,9 @@ mod tests {
         // roots are checked by this run's session id, while the config root
         // and the session-name authority, which a running Muse leaves alone,
         // must gain no entry at all. Every change is in the log either way.
+        // On macOS the authority's root is the real account's `Library/
+        // Application Support/Muse`, which no environment relocates; the
+        // Seatbelt wrapper denying it is what keeps this check green.
         let after = real_muse_snapshot(&real_roots);
         let changed: Vec<_> = after
             .iter()
@@ -1752,9 +1786,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_muse_detect_version_real_binary() {
-        let Some(muse) = muse_binary() else {
-            ci_skip_tracker::skip_void!(NO_MUSE);
-        };
+        let scratch = TempDir::new().expect("create the wrapper directory");
+        let muse = launchable_muse_or_skip!(scratch.path());
         let log = TestLog::new("test_muse_detect_version_real_binary");
         let version = MuseAgent::with_binary(muse.to_string_lossy())
             .detect_version()
@@ -1827,11 +1860,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_muse_session_export_import_roundtrip() {
-        let Some(muse) = muse_binary() else {
-            ci_skip_tracker::skip_void!(NO_MUSE);
-        };
-        let log = TestLog::new("test_muse_session_export_import_roundtrip");
         let sandbox = Sandbox::new();
+        let muse = launchable_muse_or_skip!(sandbox.root.path());
+        let log = TestLog::new("test_muse_session_export_import_roundtrip");
         let (home_a, home_b) = (sandbox.home("home-a"), sandbox.home("home-b"));
         let tripwire = Tripwire::new();
         let agent = MuseAgent::with_binary(muse.to_string_lossy());
@@ -2068,9 +2099,7 @@ done
         );
 
         // The real binary accepts both and starts the servers.
-        let Some(muse) = muse_binary() else {
-            ci_skip_tracker::skip_void!(NO_MUSE);
-        };
+        let muse = launchable_muse_or_skip!(sandbox.root.path());
         if cfg!(windows) {
             ci_skip_tracker::skip_void!("the invented MCP server is a POSIX shell script");
         }
@@ -2366,11 +2395,9 @@ done
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_muse_snapshot_hook_fires_after_tool_use() {
-        let Some(binary) = muse_binary() else {
-            ci_skip_tracker::skip_void!(NO_MUSE);
-        };
-        let log = TestLog::new("test_muse_snapshot_hook_fires_after_tool_use");
         let sandbox = Sandbox::new();
+        let binary = launchable_muse_or_skip!(sandbox.root.path());
+        let log = TestLog::new("test_muse_snapshot_hook_fires_after_tool_use");
         let home = sandbox.home("home");
         let work = sandbox.workspace();
         std::fs::write(work.join("notes.txt"), "The code word is periwinkle.\n")
@@ -2480,6 +2507,238 @@ done
         log.check(
             !tripwire.was_contacted(),
             "no request may reach the proxy tripwire",
+        );
+    }
+
+    /// The Seatbelt profile and wrapper spell awkward paths exactly: the SBPL
+    /// literal escapes `\` and `"`, a control character or a relative path is
+    /// refused, and every word of the wrapper's `exec` line reads back, under
+    /// POSIX shell quoting, as the word it was built from. Elsewhere than on
+    /// macOS the real binary is launched as it is.
+    ///
+    /// @spec specs/3rd-Party-Agents/Muse.md#where-are-chat-sessions-stored
+    #[test]
+    fn test_muse_seatbelt_wrapper_escapes_awkward_paths() {
+        use crate::test_support::muse_seatbelt::{
+            SANDBOX_EXEC, sbpl_string_literal, seatbelt_profile, seatbelt_wrapper_script,
+        };
+        let log = TestLog::new("test_muse_seatbelt_wrapper_escapes_awkward_paths");
+        let awkward = Path::new(r#"/tmp/it's "odd" \ dir/Library/Application Support/Muse"#);
+        let literal = sbpl_string_literal(awkward).unwrap();
+        log.record("literal", &literal);
+        log.check(
+            literal == r#""/tmp/it's \"odd\" \\ dir/Library/Application Support/Muse""#,
+            &format!("the SBPL literal escapes \\ and \": {literal}"),
+        );
+        log.check(
+            sbpl_string_literal(Path::new("/tmp/new\nline")).is_err(),
+            "a newline is refused",
+        );
+        log.check(
+            seatbelt_profile(Path::new("relative/Muse")).is_err(),
+            "a relative path is refused",
+        );
+
+        let profile = seatbelt_profile(awkward).unwrap();
+        log.check(
+            profile.contains(&format!(
+                "(deny file-read* file-write* (subpath {literal}))"
+            )),
+            &format!("the profile denies the literal: {profile}"),
+        );
+        let real = Path::new(r#"/opt/invented 'muse' "bin"/muse"#);
+        let script = seatbelt_wrapper_script(real, awkward).unwrap();
+        log.record("script", &script);
+        // The profile is multi-line, so the `exec` command runs from its
+        // `exec ` to the end of the script, not to the end of that line.
+        let exec_line = script
+            .find("\nexec ")
+            .map(|start| script[start + 1..].trim_end())
+            .unwrap_or_else(|| log.fail("the wrapper has an exec line"));
+        let words = shell_words::split(exec_line)
+            .unwrap_or_else(|e| log.fail(&format!("the exec line is valid shell: {e}")));
+        log.check(
+            words
+                == [
+                    "exec",
+                    SANDBOX_EXEC,
+                    "-p",
+                    profile.as_str(),
+                    real.to_str().unwrap(),
+                    "$@",
+                ],
+            &format!("the exec line reads back word for word: {words:?}"),
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let confined = crate::test_support::muse_seatbelt::confine_real_muse(
+                real,
+                Path::new("/nonexistent"),
+            );
+            log.check(
+                confined.as_deref() == Ok(real),
+                &format!("the real binary is launched as it is: {confined:?}"),
+            );
+        }
+    }
+
+    /// The generated profile does what the real-binary tests rely on, checked
+    /// with `/usr/bin/sandbox-exec` against a synthetic home (no real Muse
+    /// data is involved) under a directory whose name needs every escape:
+    /// nothing at or under the denied `Library/Application Support/Muse` can
+    /// be read, written or created, a sibling outside it still can, and the
+    /// wrapper passes its arguments through to the binary it confines.
+    ///
+    /// @spec specs/3rd-Party-Agents/Muse.md#where-are-chat-sessions-stored
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_muse_seatbelt_profile_denies_the_muse_account_dir() {
+        use crate::test_support::muse_seatbelt::{
+            SANDBOX_EXEC, denied_muse_dir, seatbelt_profile, write_seatbelt_wrapper,
+        };
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            ci_skip_tracker::skip_void!("/usr/bin/sandbox-exec is missing on this macOS host");
+        }
+        let log = TestLog::new("test_muse_seatbelt_profile_denies_the_muse_account_dir");
+        let root = TempDir::new().unwrap();
+        let base = root.path().join(r#"it's "odd" \ dir"#);
+        let home = base.join("home");
+        let denied = denied_muse_dir(&home);
+        let authority = denied.join("session-name-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let secret = authority.join("invented.json");
+        std::fs::write(&secret, "{\"invented\":true}\n").unwrap();
+        let outside = home.join("outside.txt");
+        std::fs::write(&outside, "readable\n").unwrap();
+        let fresh_home = base.join("fresh-home");
+        std::fs::create_dir_all(&fresh_home).unwrap();
+        let fresh_denied = denied_muse_dir(&fresh_home);
+        log.check(
+            denied.starts_with(std::fs::canonicalize(root.path()).unwrap()),
+            &format!(
+                "the denied directory is a resolved path: {}",
+                denied.display()
+            ),
+        );
+
+        let profile = seatbelt_profile(&denied).unwrap();
+        let fresh_profile = seatbelt_profile(&fresh_denied).unwrap();
+        log.record("profile", &profile);
+        let confined = |profile: &str, program: &str, args: &[&std::ffi::OsStr]| {
+            let output = std::process::Command::new(SANDBOX_EXEC)
+                .arg("-p")
+                .arg(profile)
+                .arg(program)
+                .args(args)
+                .reliable_output()
+                .unwrap_or_else(|e| log.fail(&format!("run {SANDBOX_EXEC}: {e}")));
+            log.record(
+                &format!("{program} {args:?}"),
+                &format!(
+                    "{:?}\n{}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            );
+            output
+        };
+        let write = |path: &Path| -> Vec<std::ffi::OsString> {
+            vec![
+                "-c".into(),
+                "echo x > \"$1\"".into(),
+                "sh".into(),
+                path.into(),
+            ]
+        };
+        fn os(args: &[std::ffi::OsString]) -> Vec<&std::ffi::OsStr> {
+            args.iter().map(|a| a.as_os_str()).collect()
+        }
+
+        log.check(
+            !confined(&profile, "/bin/cat", &[secret.as_os_str()]).status.success(),
+            "a file under the denied directory cannot be read",
+        );
+        log.check(
+            !confined(&profile, "/bin/ls", &[denied.as_os_str()]).status.success(),
+            "the denied directory cannot be listed",
+        );
+        let new_file = authority.join("new.json");
+        log.check(
+            !confined(&profile, "/bin/sh", &os(&write(&new_file))).status.success()
+                && !new_file.exists(),
+            "no file can be created under the denied directory",
+        );
+        log.check(
+            !confined(&profile, "/bin/sh", &os(&write(&secret))).status.success()
+                && std::fs::read_to_string(&secret).unwrap() == "{\"invented\":true}\n",
+            "a file under the denied directory cannot be overwritten",
+        );
+        log.check(
+            !confined(
+                &fresh_profile,
+                "/bin/mkdir",
+                &["-p".as_ref(), fresh_denied.as_os_str()],
+            )
+            .status
+            .success()
+                && !fresh_denied.exists(),
+            "the denied directory itself cannot be created",
+        );
+        let read = confined(&profile, "/bin/cat", &[outside.as_os_str()]);
+        log.check(
+            read.status.success() && read.stdout == b"readable\n",
+            "a sibling outside the denied directory is still readable",
+        );
+        let sibling = home.join("written.txt");
+        log.check(
+            confined(&profile, "/bin/sh", &os(&write(&sibling))).status.success()
+                && sibling.is_file(),
+            "a sibling outside the denied directory is still writable",
+        );
+
+        // The wrapper confines the binary it names and passes every argument
+        // through intact.
+        let fake = base.join("invented muse.sh");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '[%s]\\n' \"$arg\"; done\nexec /bin/cat \"$1\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let wrapper = write_seatbelt_wrapper(&fake, &denied, &base)
+            .unwrap_or_else(|e| log.fail(&format!("write the wrapper: {e}")));
+        let through = |args: &[&std::ffi::OsStr]| {
+            let output = std::process::Command::new(&wrapper)
+                .args(args)
+                .reliable_output()
+                .unwrap_or_else(|e| log.fail(&format!("run the wrapper: {e}")));
+            log.record(
+                &format!("wrapper {args:?}"),
+                &format!(
+                    "{:?}\n{}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            );
+            output
+        };
+        let allowed = through(&[outside.as_os_str(), "two words \"'\\".as_ref()]);
+        let stdout = String::from_utf8_lossy(&allowed.stdout);
+        log.check(
+            allowed.status.success()
+                && stdout.contains("[two words \"'\\]\n")
+                && stdout.ends_with("readable\n"),
+            &format!("the wrapped binary runs with its arguments intact: {stdout:?}"),
+        );
+        log.check(
+            !through(&[secret.as_os_str()]).status.success(),
+            "the wrapped binary cannot read under the denied directory",
         );
     }
 }

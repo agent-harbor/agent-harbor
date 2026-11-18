@@ -10023,6 +10023,43 @@
           }
         }
       },
+      "CredentialOAuthStatus": {
+        "type": "object",
+        "description": "The secret-free facts of a sealed OAuth bundle.",
+        "required": [
+          "expired",
+          "refreshTokenStored"
+        ],
+        "properties": {
+          "expired": {
+            "type": "boolean",
+            "description": "Whether `expires_at` is at or before the server's clock."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the sealed access token expires, Unix seconds; absent when the\nbundle records no expiry.",
+            "minimum": 0
+          },
+          "refreshTokenStored": {
+            "type": "boolean",
+            "description": "Whether a refresh token is sealed beside the access token (whether,\nnever which)."
+          }
+        }
+      },
+      "CredentialVaultState": {
+        "type": "string",
+        "description": "Whether the daemon could read its device vault for a credential status.",
+        "enum": [
+          "readable",
+          "absent",
+          "locked",
+          "unreadable"
+        ]
+      },
       "DecideProposalRequest": {
         "type": "object",
         "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
@@ -10033,6 +10070,67 @@
               "null"
             ],
             "description": "The approver's note. Required to reject."
+          }
+        }
+      },
+      "DeclaredCredentialState": {
+        "type": "string",
+        "description": "Where a declared credential stands in the vault.",
+        "enum": [
+          "sealed",
+          "missing",
+          "ambiguous",
+          "unknown"
+        ]
+      },
+      "DeclaredCredentialStatus": {
+        "type": "object",
+        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "required": [
+          "name",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "intersectedHosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "For a sealed credential of a `saas-connector`: the hosts the egress\nbroker would release it to (the sealed list intersected with the\nmanifest's `allowed_egress_hosts`). Empty: released nowhere."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The declared kind: `api_key`, `oauth_subscription` or `bearer_token`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The declared credential name (the vault entry's sealed name)."
+          },
+          "oauth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CredentialOAuthStatus",
+                "description": "Present when the matched entry is an OAuth bundle."
+              }
+            ]
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service of the matched entry; present only when `sealed`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeclaredCredentialState",
+            "description": "Its state in the vault."
           }
         }
       },
@@ -12175,6 +12273,39 @@
           }
         ],
         "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+      },
+      "ExtensionCredentialStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions/{name}/credential-status`.",
+        "required": [
+          "name",
+          "vault",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredCredentialStatus"
+            },
+            "description": "Each declared credential, in manifest order."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name."
+          },
+          "vault": {
+            "$ref": "#/components/schemas/CredentialVaultState",
+            "description": "Whether the vault could be read."
+          },
+          "vaultProblem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the vault is `locked` or `unreadable`; never a secret."
+          }
+        }
       },
       "ExtraCredentialInfo": {
         "type": "object",
@@ -17718,6 +17849,201 @@
           "reject_always"
         ]
       },
+      "PersonPasskeyAssertion": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionCredential",
+            "description": "The credential `navigator.credentials.get()` returned."
+          }
+        }
+      },
+      "PersonPasskeyAssertionCredential": {
+        "type": "object",
+        "description": "The credential an assertion used (`AuthenticationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAssertionOptionsRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion/options`.",
+        "required": [
+          "purpose"
+        ],
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What the assertion will confirm."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request, for [`PersonPasskeyPurpose::ApprovalRequest`]\n(the challenge carries it); absent otherwise."
+          }
+        }
+      },
+      "PersonPasskeyAssertionResponse": {
+        "type": "object",
+        "description": "The `response` of an assertion (`AuthenticatorAssertionResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "The authenticator data, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          },
+          "signature": {
+            "type": "string",
+            "description": "The DER-encoded ECDSA signature, base64url."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user handle, base64url, when the authenticator returned one."
+          }
+        }
+      },
+      "PersonPasskeyAttestationCredential": {
+        "type": "object",
+        "description": "The credential a registration created (`RegistrationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAttestationResponse": {
+        "type": "object",
+        "description": "The `response` of a registration (`AuthenticatorAttestationResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "The CBOR attestation object, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          }
+        }
+      },
+      "PersonPasskeyConfirmation": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/assertion`: the confirmation the\nserver now holds for the caller's credential.",
+        "required": [
+          "purpose",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When it lapses unused (RFC 3339)."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What it confirms."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request it is bound to, for\n[`PersonPasskeyPurpose::ApprovalRequest`]."
+          }
+        }
+      },
+      "PersonPasskeyOptions": {
+        "type": "object",
+        "description": "Response of the two options routes: the WebAuthn options to pass to\n`navigator.credentials.create()` or `.get()` as `publicKey`\n(`PublicKeyCredentialCreationOptionsJSON` or\n`PublicKeyCredentialRequestOptionsJSON`), whose `challenge` the server\nissued for this caller and this purpose, single use, for a few minutes.",
+        "required": [
+          "publicKey",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the challenge stops being accepted (RFC 3339)."
+          },
+          "publicKey": {
+            "type": "object",
+            "description": "The options, as the WebAuthn JSON types spell them."
+          }
+        }
+      },
+      "PersonPasskeyPurpose": {
+        "type": "string",
+        "description": "What a passkey assertion confirms.",
+        "enum": [
+          "approval_request",
+          "payment_capability",
+          "passkey_registration"
+        ]
+      },
+      "PersonPasskeyRegistered": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credentialId",
+          "nickname"
+        ],
+        "properties": {
+          "credentialId": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "nickname": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
+      },
       "PinnedSandboxProfile": {
         "type": "object",
         "description": "The sandbox profile a contract pins.",
@@ -19142,6 +19468,26 @@
           "rootBranchPath": {
             "type": "string",
             "description": "Absolute filesystem path that this editor window is rooted at."
+          }
+        }
+      },
+      "RegisterPersonPasskey": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationCredential",
+            "description": "The credential `navigator.credentials.create()` returned."
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name for the passkey in the person's list (at most 64 characters)."
           }
         }
       },

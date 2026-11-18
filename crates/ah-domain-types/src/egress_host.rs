@@ -99,3 +99,118 @@ pub fn validate_egress_host(host: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// How a sealed service credential was stored, as far as its host list is
+/// concerned (`specs/Department-SaaS-Connectors.md` § "Vault Sealing & OAuth2
+/// Flows").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedCredentialShape {
+    /// An OAuth bundle: its hosts are the bundle's `oauth.allowed_egress_hosts`,
+    /// which sign-in always fills.
+    OAuthBundle,
+    /// A static `api_key` / `bearer_token`: its hosts are the payload's
+    /// top-level `allowed_egress_hosts`, which `--egress-host` may leave empty.
+    Static,
+}
+
+/// The hosts the egress broker releases a sealed service credential to: the
+/// hosts that **both** the credential's sealed list and the connector
+/// manifest's `[connector_policy] allowed_egress_hosts` name, so neither list
+/// can widen the other (`specs/Department-SaaS-Connectors.md` § "Vault Sealing
+/// & OAuth2 Flows", item 1).
+///
+/// - `manifest` is `None` when no manifest list applies (a credential bound
+///   outside a connector): the sealed list alone.
+/// - A static credential sealed with no list takes the manifest's list, and
+///   with neither list it is released nowhere. An OAuth bundle always carries
+///   its own list, so an empty one is released nowhere.
+///
+/// The result keeps the sealed list's order (the manifest's, when it is the
+/// manifest's list) without duplicates. An empty result means the credential
+/// can be released to no host: the broker refuses to bind it, and the REST
+/// credential status reports it with no intersected host. Both call this one
+/// function so that what the status reports is what the broker does.
+pub fn credential_release_hosts(
+    shape: SealedCredentialShape,
+    sealed: &[String],
+    manifest: Option<&[String]>,
+) -> Vec<String> {
+    let chosen: Vec<&String> = match (shape, manifest) {
+        (SealedCredentialShape::Static, Some(manifest)) if sealed.is_empty() => {
+            manifest.iter().collect()
+        }
+        (_, Some(manifest)) => sealed.iter().filter(|host| manifest.contains(host)).collect(),
+        (_, None) => sealed.iter().collect(),
+    };
+    let mut hosts: Vec<String> = Vec::with_capacity(chosen.len());
+    for host in chosen {
+        if !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    hosts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(hosts: &[&str]) -> Vec<String> {
+        hosts.iter().map(|host| (*host).to_string()).collect()
+    }
+
+    /// Every case of the release rule, against the documented outcome: the
+    /// intersection in the sealed list's order, a static credential with no
+    /// sealed list taking the manifest's, an OAuth bundle never doing so, and
+    /// no list at all releasing nowhere.
+    #[test]
+    fn credential_release_hosts_intersects_the_sealed_and_manifest_lists() {
+        use SealedCredentialShape::{OAuthBundle, Static};
+        let manifest = list(&[
+            "sheets.googleapis.com",
+            "www.googleapis.com",
+            "docs.googleapis.com",
+        ]);
+        let sealed = list(&[
+            "docs.googleapis.com",
+            "evil.example.com",
+            "www.googleapis.com",
+        ]);
+        for shape in [OAuthBundle, Static] {
+            assert_eq!(
+                credential_release_hosts(shape, &sealed, Some(&manifest)),
+                list(&["docs.googleapis.com", "www.googleapis.com"]),
+                "{shape:?}: only hosts in both lists, in the sealed order"
+            );
+            assert_eq!(
+                credential_release_hosts(shape, &sealed, None),
+                sealed,
+                "{shape:?}: no manifest list leaves the sealed list"
+            );
+            assert!(
+                credential_release_hosts(shape, &list(&["other.example.com"]), Some(&manifest))
+                    .is_empty(),
+                "{shape:?}: disjoint lists release nowhere"
+            );
+        }
+        assert_eq!(
+            credential_release_hosts(Static, &[], Some(&manifest)),
+            manifest,
+            "a static credential sealed with no list takes the manifest's"
+        );
+        assert!(
+            credential_release_hosts(OAuthBundle, &[], Some(&manifest)).is_empty(),
+            "an OAuth bundle never borrows the manifest's list"
+        );
+        assert!(credential_release_hosts(Static, &[], None).is_empty());
+        assert_eq!(
+            credential_release_hosts(
+                Static,
+                &list(&["api.stripe.com", "api.stripe.com"]),
+                Some(&list(&["api.stripe.com"]))
+            ),
+            list(&["api.stripe.com"]),
+            "duplicates are folded"
+        );
+    }
+}

@@ -2001,6 +2001,50 @@ mod tests {
         assert_eq!(xdg_cli_config["network"]["useHttp1ForAgent"], true);
     }
 
+    /// Agent Session Supervision M2 P9b: a REST launch hands Cursor CLI its
+    /// provider key as `CURSOR_API_KEY` and its endpoint as `--llm-api`
+    /// (`config.api_server`), with no key in the launch config. The key then
+    /// reaches `cursor-agent` in its environment and on no command line,
+    /// while the endpoint flags still point it at the provider.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_session_supervision_cursor_exported_key_stays_out_of_argv() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        const KEY: &str = "sk-canary-cursor-exported-key-6d1e";
+        let temp_dir = TempDir::new().expect("temp dir");
+        let endpoint = "http://127.0.0.1:18081";
+        let _api_guard = EnvVarGuard::set("CURSOR_API_KEY", KEY);
+        let _auth_guard = EnvVarGuard::remove("CURSOR_AUTH_TOKEN");
+        let _endpoint_guard = EnvVarGuard::remove("CURSOR_API_ENDPOINT");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .api_server(endpoint.to_string())
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        assert!(
+            !args.iter().any(|arg| arg.contains(KEY)),
+            "the key must not be in argv: {args:?}"
+        );
+        for flag in ["--api-key", "--auth-token"] {
+            assert!(!args.iter().any(|arg| arg == flag), "{flag} in {args:?}");
+        }
+        assert!(args.windows(2).any(|pair| pair[0] == "--endpoint" && pair[1] == endpoint));
+        let key_env = cmd
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == "CURSOR_API_KEY")
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()));
+        assert_eq!(key_env.as_deref(), Some(KEY));
+    }
+
     /// Verifies host-home launches can force Cursor file credentials without
     /// writing auth files into the user's real HOME.
     #[tokio::test]

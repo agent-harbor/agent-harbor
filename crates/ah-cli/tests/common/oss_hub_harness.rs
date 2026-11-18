@@ -294,6 +294,13 @@ impl Hub {
             .env_remove("AH_API_KEYS_DIR")
             .env_remove("AH_PLATFORM_BOT_TOKEN")
             .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
+            // No managed layer from the host (`/etc/agent-harbor/users/…`),
+            // whose servers this hub would otherwise enroll in: a file that
+            // does not exist (`ah_test_private_daemon::no_managed_config`).
+            .env(
+                ah_test_private_daemon::MANAGED_CONFIG_ENV,
+                ah_test_private_daemon::absent_managed_config(&self.ah_home),
+            )
             .stdin(Stdio::null())
             .stdout(log.stdio()?)
             .stderr(log.stdio()?);
@@ -475,6 +482,11 @@ impl ExecutorHost {
             .arg(token_file)
             .env("AH_HOME", &self.home)
             .env("HOME", &self.home)
+            // The host's managed file could name a server to enroll in.
+            .env(
+                ah_test_private_daemon::MANAGED_CONFIG_ENV,
+                ah_test_private_daemon::absent_managed_config(&self.home),
+            )
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
             .reliable_output()
@@ -517,6 +529,12 @@ impl ExecutorHost {
             // agent configuration) under HOME, which must never be the real
             // home directory of whoever runs the tests.
             .env("HOME", &self.home)
+            // Its enrollment is the one this host's `ah login` made, never a
+            // server the host's managed file declares.
+            .env(
+                ah_test_private_daemon::MANAGED_CONFIG_ENV,
+                ah_test_private_daemon::absent_managed_config(&self.home),
+            )
             .env("AH_INSECURE_TLS", "1")
             .env("AH_LOG_FILE", log.process_log(label))
             .env("RUST_LOG", "info")

@@ -1,0 +1,42 @@
+#+TITLE: =ah session resume= accepts =--approve-budget= / =--reason= but =specs/CLI/session.md= never declares them, so =cli_doc_flag_parity= fails on =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-17
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 71b0d224df
+  :area: specs/CLI/session.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/tests/cli_doc_flag_parity.rs
+  :END:
+
+* Observed
+
+  With the =ah session attach= row fixed
+  (=issues/2026-11-12-the-session-attach-spec-declares-the-hidden-viewer-upgrade-flags-so-cli-doc-flag-parity-fails.org=),
+  =every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented=
+  in =crates/ah-cli/tests/cli_doc_flag_parity.rs= still fails, on another row:
+
+  #+begin_example
+  `ah session resume`: the binary accepts ["--approve-budget", "--reason"] and the spec's block never declares them. Document them, or take them off the command.
+  #+end_example
+
+  =863b1ce352= (=feat(spend): approve a tripped budget ceiling and resume its
+  sessions=, Spend-Circuit-Breakers M5 round B) adds both flags to the resume
+  command in =crates/ah-cli/src/session_cmd.rs=, visible in =--help=, and
+  =specs/Spend-Circuit-Breakers.md= names the form
+  (=ah session resume <id> --approve-budget +$50=), but the commit leaves the
+  =ah session resume= block of =specs/CLI/session.md= unchanged.
+
+* Expected
+
+  Rule 2 of the flag test ("accepted ⇒ documented"): every flag the command's
+  =--help= lists is declared as an OPTIONS entry of its block.
+
+* Resolution (2026-11-17, found by Public-Telemetry-Badges M5)
+
+  The =ah session resume= block of =specs/CLI/session.md= now has a synopsis
+  form for the approval, a DESCRIPTION paragraph (raise the tripped ceiling
+  and resume every session paused on it; =spend.approve= authority within the
+  =[org.spend]= envelope) and OPTIONS entries for =--approve-budget <DELTA>=
+  and =--reason <NOTE>=, worded from the flags' own help text. No code
+  change.

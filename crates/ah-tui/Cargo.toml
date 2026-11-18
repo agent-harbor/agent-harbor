@@ -115,8 +115,6 @@ shell-words = "1.1"
 # expanded before it becomes a sandbox carve-out.
 shellexpand = "3"
 similar = "2.5"
-# Session and exchange ids in the traffic routes' paths.
-urlencoding = "2.1"
 
 # Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -134,6 +132,8 @@ tui-textarea = { workspace = true }
 unic-langid = "0.9"
 unicode-segmentation = "1.0"
 unicode-width = { workspace = true }
+# Session and exchange ids in the traffic routes' paths.
+urlencoding = "2.1"
 uuid = { version = "1.0", features = ["v4"] }
 vt100 = { workspace = true }
 
@@ -157,6 +157,10 @@ ah-server = { workspace = true, features = ["test-support"] }
 # `tests/account_limits_page_hub.rs` runs the `ah` binary the nextest setup
 # script `build-workspace-bin-ah` names (`ah_test_paths::require_workspace_binary`).
 ah-test-paths = { workspace = true }
+# `tests/account_limits_page_hub.rs` includes `ah-cli`'s
+# `tests/common/private_daemon.rs`, which keeps the host's managed
+# configuration away from the daemon it starts.
+ah-test-private-daemon = { workspace = true }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
 # `tests/account_limits_page_hub.rs` includes `ah-cli`'s account limits fleet

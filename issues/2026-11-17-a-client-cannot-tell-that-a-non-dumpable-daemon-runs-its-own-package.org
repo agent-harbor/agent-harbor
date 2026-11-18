@@ -1,0 +1,45 @@
+#+TITLE: A client cannot tell that a non-dumpable daemon runs its own package
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor AQ10 (branch aq10-passkey-proc), by reading the code; not reproduced on a host
+  :area: crates/ah-server/src/current_build.rs (runs_this_package); crates/ah-server/src/client.rs; crates/ah-cli/src/daemon/runtime.rs (run_unified_server_inner); crates/ah-cli/src/daemon/upgrade.rs (predecessor_path_env); crates/ah-cli/src/daemon/activate.rs (process_environment)
+  :END:
+
+* Observed
+
+  AQ10 makes a daemon that provisions approval surfaces
+  (=AH_LOGIN_AUTO_PROVISION=1=) non-dumpable at startup (APR-AREQ6), and
+  =ah_approval_surface::browser::debugging_pipe= makes any process that
+  creates a surface's debugging channel non-dumpable. A non-dumpable
+  process's =/proc/<pid>/exe= and =/proc/<pid>/environ= are refused to other
+  processes of the same user (=EACCES=, proc_pid(5) "ptrace access mode").
+
+  =ah_server::current_build::runs_this_package= reads exactly those two
+  entries to tell whether the live daemon runs the package the client would
+  start (same executable inode, same =AH_RUNTIME_ROOT=). Against such a daemon
+  it answers =None=, which =client.rs= reads as "not the same package". When
+  the PID file's version names another launcher identity of the same package
+  (the Nix wrapper script against the binary it execs, OD-18) and no current
+  build is recorded, =decide_replacement= then answers =Replace= instead of
+  =KeepSamePackage=, so the client would restart a daemon it should have kept.
+
+  The same holds, less consequentially, for
+  =daemon::upgrade::predecessor_path_env= (falls back to the client's
+  tolerance of host-tool drift) and =daemon::activate::process_environment=
+  (treated as matching), and for =ah daemon footprint='s fd count.
+
+* Expected
+
+  A client identifies the package of a daemon it may not inspect through
+  =/proc=: the daemon publishes what the client compares.
+
+* Possible directions
+
+  - Publish the daemon's executable identity (device and inode of
+    =/proc/self/exe=) and its =AH_RUNTIME_ROOT= in the PID file
+    (=ah_server::pidfile::DaemonPidFile=, optional fields), and have
+    =runs_this_package= fall back to them when =/proc= refuses.
+  - Or answer the same question over the control socket's handshake.

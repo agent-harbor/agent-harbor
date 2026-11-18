@@ -1,4 +1,4 @@
-#+TITLE: launcher_session_priority: signal cases fail under load, one Linux case is unrun, a kept stop can stop a quick resume
+#+TITLE: launcher_session_priority: signal cases fail under load on macOS, a kept stop can stop a quick resume
 
 * Issue
   :PROPERTIES:
@@ -11,7 +11,20 @@
   On m3 (macOS) on 2026-11-15, the full =launcher_session_priority= runs
   made under a host load average of 50 to 100 on 16 cores failed on timing
   (below). They have not been repeated on a quiet host, because the host's
-  free disk then fell under its 70 GB floor. Four things are left open.
+  free disk then fell under its 70 GB floor. Three things are left open.
+
+  On Linux the whole file passes: =nixos-ci-bare-001=, 2026-11-18,
+  =a997a163b39= plus that day's uncommitted test fixes, the repository's dev
+  shell, =cargo nextest run -p launcher-commands-e2e --test
+  launcher_session_priority= through =scripts/run-test-suite.sh=, under a
+  load average of 60 to 80 on 32 cores: 29 of 29. The first run went 28 of
+  29: =…_sandboxed_agent_start_relaunch_killed_settles_failed= still
+  expected =failed= for a relaunch killed by a signal nobody recorded a stop
+  for, which decision 2 of 2026-11-12 reads as =interrupted= (as the unit
+  test of =DelegatedRelaunchEnd::outcome= already did); it is now
+  =…_relaunch_killed_settles_interrupted=. The renamed Linux case
+  =…_sandboxed_agent_start_sigterm_settles_interrupted= passed in both runs.
+  The timing failures below have not been seen there.
 
   The recorder's exit after a requested stop, a fifth item until 2026-11-17,
   is specified by the operator's decision of that day
@@ -60,18 +73,18 @@
      within the supervisor's 2 s grace before its =SIGKILL=.
    - =…_recorder_sigterm_reaches_the_agent_once=: 137, as above.
 
+   On 2026-11-18 (m3, =a997a163b39= plus that day's test fixes, load
+   average 47 to 61) a full run went 19/22 the same way:
+   =…_sigterm_before_the_agent_spawns_settles_interrupted= (the probe
+   gone at the vacuity check), =…_sigterm_stops_agent_and_settles_row=
+   (only the tool command still running when the signal was due) and
+   =…_recorder_sigterm_reaches_the_agent_once= (137).
+
    The product code was the same as in the three earlier runs, where all of
    these passed except the two failures above. These failures follow the
    host's load, not the change. The cases could be made to tolerate load
    with longer bounds in the fixture, or the suite could run with fewer
    parallel tests.
-
-** The renamed Linux case has not been run on Linux
-
-   =e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted=
-   is =#[cfg(target_os = "linux")]=. It expected =stopped= until 2026-11-15.
-   Decision 1 of 2026-11-12 makes a =SIGTERM= that nobody recorded a stop for
-   =interrupted=. Run it on Linux.
 
 ** A kept stop can stop a quickly resumed execution
 

@@ -49,9 +49,42 @@ heartbeat goes to the daemon's audit log (`ah_audit` events
 `novnc_person_credential_refused` and `person_credential_refused`), so a
 retrying viewer cannot grow the request's record.
 
+## On a hosted deployment: your passkey
+
 A hosted (multi-tenant) deployment has no operating system of yours to ask.
-There a decision is still told from an agent's by the credential the server
-validated, and such a deployment does not offer the payment capability.
+There the same actions (deciding, opening the page, its remote view and
+heartbeat, and granting the payment capability) need a **passkey assertion
+with user verification**: Touch ID, Face ID, Windows Hello or your security
+key's PIN, checked by your authenticator before it signs (WebAuthn's UV flag).
+
+1. **Register a passkey** once, from your signed-in browser session
+   (`POST /api/v1/person-passkeys/registration/options`, then
+   `navigator.credentials.create()`, then
+   `POST /api/v1/person-passkeys/registration`). A bearer token (an API token
+   automation could hold) cannot register one, and once you have a passkey,
+   another is added only after you confirm it with an existing one (purpose
+   `passkey_registration`).
+2. **Confirm a request** before you decide it or open its page:
+   `POST /api/v1/person-passkeys/assertion/options` with
+   `{"purpose": "approval_request", "requestId": "<id>"}` (the challenge
+   carries the request id), `navigator.credentials.get()`, then
+   `POST /api/v1/person-passkeys/assertion`. The confirmation belongs to that
+   request and to the credential you used (that browser session), and lasts
+   ten minutes or until the request ends, as on a local daemon.
+3. **Grant the payment capability** (or make it a workspace default) with an
+   assertion of purpose `payment_capability` first; each grant uses one up.
+
+The server checks the assertion as a WebAuthn relying party: the origin and
+RP ID (the deployment's canonical `https` origin), the challenge it issued to
+you for that purpose (single use, five minutes), user presence and user
+verification, the ES256 signature, and a signature counter that must increase
+(a passkey whose counter goes backwards is disabled). Every refusal names
+APR-AREQ6 and is audited, on the request when it names one. Challenges and
+confirmations are kept in the memory of the server that issued them; a
+deployment of several replicas routes your ceremony and the action it
+confirms to the same one. The `@agent-harbor/rest-client` wrappers are
+`personPasskeyRegistrationOptions`, `registerPersonPasskey`,
+`personPasskeyAssertionOptions` and `assertPersonPasskey`.
 
 ## Linux: installing the polkit action
 
@@ -73,7 +106,9 @@ program running as you could in principle drive it; the step-up of
 
 A session can be granted the payment capability (Agent Harbor fills a payment
 from the vault within the grant's caps) only on a deployment where the person
-credential works: a single-user daemon whose host can confirm the person.
+credential works: a single-user daemon whose host can confirm the person, or
+a hosted deployment with an `https` canonical origin, by a person who has
+registered a passkey (and confirms each grant with it, above).
 Elsewhere, a grant of it, or a workspace default or capability profile that
 includes it, is refused with a message naming APR-AREQ6, and a payment grant
 recorded earlier covers nothing: the person pays on the prepared page.

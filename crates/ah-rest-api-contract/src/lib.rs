@@ -10,6 +10,7 @@
 pub mod account_limits;
 pub mod account_picker;
 pub mod approvals;
+pub mod areq_ledger;
 pub mod bindings;
 pub mod budget_approval;
 pub mod channels;
@@ -32,6 +33,7 @@ pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod person_passkeys;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -89,6 +91,7 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use person_passkeys::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
     ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
@@ -484,6 +487,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             connector_catalog::ConnectorCatalogExtension,
             connector_catalog::ConnectorCatalogResponse,
             connector_catalog::ExtensionCategoryCatalogResponse,
+            connector_catalog::CredentialVaultState,
+            connector_catalog::DeclaredCredentialState,
+            connector_catalog::CredentialOAuthStatus,
+            connector_catalog::DeclaredCredentialStatus,
+            connector_catalog::ExtensionCredentialStatusResponse,
             org::ApplyWorkspaceTemplateRequest,
             org::ApplyWorkspaceTemplateResponse,
             org::OrgRoleNode,
@@ -569,6 +577,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FirstEmailStatus,
             EmailSuppressionView,
             EmailSuppressionList,
+            // The hosted person credential: WebAuthn passkeys (APR-AREQ6)
+            PersonPasskeyPurpose,
+            PersonPasskeyOptions,
+            PersonPasskeyAttestationResponse,
+            PersonPasskeyAttestationCredential,
+            RegisterPersonPasskey,
+            PersonPasskeyRegistered,
+            PersonPasskeyAssertionOptionsRequest,
+            PersonPasskeyAssertionResponse,
+            PersonPasskeyAssertionCredential,
+            PersonPasskeyAssertion,
+            PersonPasskeyConfirmation,
             // Tracked correspondence (EML-AREQ3)
             EmailThreadTurn,
             EmailThreadOutcome,

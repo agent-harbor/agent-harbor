@@ -10,7 +10,9 @@
  * ones ("History"). Computed from records alone, with no LLM call (FM-AREQ11).
  */
 
-import type { Session } from '@agent-harbor/rest-client';
+import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
+
+import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
 
 import type {
   CampaignState,
@@ -73,7 +75,7 @@ const FINISHED = new Set([
   'cancelled',
   'finished',
   'stopped',
-  'released',
+  'reclaimed',
 ]);
 
 export const isFinished = (status: string) => FINISHED.has(status);
@@ -192,4 +194,54 @@ export function sessionToTreeSession(s: Session): TreeSession {
     ...(parent ? { parentId: parent } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
   };
+}
+
+/**
+ * A campaign as the task page's milestone progress (one `.milestones.org`
+ * file), for `MilestoneProgressBar`: the campaign records carry the counts and
+ * the current milestone, not the milestones themselves.
+ */
+export function campaignAsMilestoneProgress(c: CampaignNode): MilestoneProgressResponse {
+  return {
+    taskId: '',
+    files: [
+      {
+        path: c.planPath,
+        title: c.title,
+        status: c.state,
+        milestones: [],
+        summary: {
+          totalMilestones: c.total,
+          completedMilestones: c.completed,
+          progressPercent: c.total > 0 ? Math.round((c.completed / c.total) * 100) : 0,
+          ...(c.currentMilestone ? { currentMilestoneTitle: c.currentMilestone } : {}),
+        },
+      },
+    ],
+    pendingFeedback: [],
+  };
+}
+
+const TASK_LIST_STATUS: Record<string, TaskListItemProps['status']> = {
+  running: 'running',
+  provisioning: 'provisioning',
+  queued: 'queued',
+  paused: 'paused',
+  pausing: 'paused',
+  resuming: 'running',
+  stopping: 'stopping',
+  // Dormant and resumable, so shown as paused rather than cancelled.
+  stopped: 'paused',
+  interrupted: 'paused',
+  paused_by_budget: 'paused',
+  cancelled: 'cancelled',
+  completed: 'completed',
+  finished: 'completed',
+  reclaimed: 'completed',
+  failed: 'failed',
+};
+
+/** A session's status as the task page's list item shows it. */
+export function taskListStatus(status: string): TaskListItemProps['status'] {
+  return TASK_LIST_STATUS[status] ?? 'queued';
 }

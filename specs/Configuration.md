@@ -628,6 +628,18 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[credentials] storage-path` and `[credentials.minting]
+on-demand-accounts` — honoured only from trusted scopes. A repository
+    could otherwise point the credentials registry at a directory it
+    controls, or opt accounts in to unattended minting, which
+    `Vault-Account-Credentials-Operations.md` restricts to this device's
+    user configuration. An untrusted value is ignored and reported by
+    `ah config --explain-security` (decided 2026-11-16).
+  - `[credentials.crypto] memory-kib`, `iterations` and `parallelism` — the
+    Argon2id cost of a written encrypted key. A lower-trust scope may only
+    raise them: a lower value is clamped to the strictest trusted value, or
+    to the default (64 MiB, 3, 1) when no trusted scope names one (decided
+    2026-11-16). The other `[credentials]` keys are ordinary preferences.
   - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an

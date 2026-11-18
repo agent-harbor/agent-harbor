@@ -33,6 +33,7 @@ use ah_agents::codex_session::{
     CodexShellAction,
 };
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
+use ah_agents::session_writer_registry::has_production_session_writer;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -1000,23 +1001,22 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
             .unwrap_or_else(|e| panic!("Failed to re-parse line {}: {}", i, e));
     }
 
-    // 3k. Verify AgentSoftware capability flags are consistent
-    assert!(
-        AgentSoftware::Claude.supports_resume(),
-        "Claude should support resume"
-    );
-    assert!(
-        AgentSoftware::Codex.supports_resume(),
-        "Codex should support resume"
-    );
-    assert!(
-        AgentSoftware::Claude.has_session_writer(),
-        "Claude should have session writer"
-    );
-    assert!(
-        AgentSoftware::Codex.has_session_writer(),
-        "Codex should have session writer"
-    );
+    // 3k. Both agents resume a session Agent Harbor wrote, per the recovery
+    // capability registry (native resume recipe plus AHR import), and each
+    // has a registered production session writer.
+    for (software, agent_type) in [
+        (AgentSoftware::Claude, CoreAgentType::ClaudeCode),
+        (AgentSoftware::Codex, CoreAgentType::Codex),
+    ] {
+        assert!(
+            ah_recovery_capability::registry().seeded_resume(software).is_ok(),
+            "the registry must resume {software:?} from a session Agent Harbor writes"
+        );
+        assert!(
+            has_production_session_writer(&agent_type),
+            "{software:?} must have a production session writer"
+        );
+    }
 
     tracing::info!(
         "Cross-client resume test PASSED: {} AHR events -> {} Codex rollout lines \
@@ -1231,12 +1231,12 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
     );
 
     assert!(
-        AgentSoftware::Grok.supports_resume(),
-        "Grok should support resume after M10"
+        ah_recovery_capability::registry().seeded_resume(AgentSoftware::Grok).is_ok(),
+        "the registry must resume Grok from a session Agent Harbor writes (M10)"
     );
     assert!(
-        AgentSoftware::Grok.has_session_writer(),
-        "Grok should have a session writer after M10"
+        has_production_session_writer(&CoreAgentType::Grok),
+        "Grok must have a production session writer (M10)"
     );
 
     tracing::info!(
