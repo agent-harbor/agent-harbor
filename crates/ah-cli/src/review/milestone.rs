@@ -7,6 +7,7 @@
 //! closes a milestone.
 
 use super::ReviewMilestoneArgs;
+use ah_lib_loader::AhLib;
 use anyhow::Context as _;
 
 /// `ah review milestone <ID> [FILE]`: run the integrity + completion gate for a
@@ -15,9 +16,13 @@ use anyhow::Context as _;
 /// This delegates to the same `ah milestone complete` check-then-close logic so
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
 /// close step (implement → review), never a hand-edit of `:status:`.
+///
+/// `ah_lib` is the invocation's ah-lib chain; the structural-lint gate lints
+/// through it, as `ah milestone complete` does.
 pub(crate) async fn review_milestone(
     args: ReviewMilestoneArgs,
     config: &crate::config::Config,
+    ah_lib: &AhLib,
 ) -> anyhow::Result<()> {
     // A checkout whose `.git` Git cannot open is refused, not resolved to the
     // enclosing repository (`specs/CLI/review.md` § "WHAT A RUN REPORTS ABOUT
@@ -38,6 +43,11 @@ pub(crate) async fn review_milestone(
         &repo_root,
         args.run_tests,
         &config.milestones().cloned().unwrap_or_default(),
+        &crate::lint::LintContext::new(
+            &repo_root,
+            ah_lib.clone(),
+            &crate::lint::configured_journal_dirs(config),
+        ),
     )
     .await
     .map_err(|e| {

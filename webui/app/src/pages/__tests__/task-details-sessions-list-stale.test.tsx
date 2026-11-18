@@ -2,14 +2,15 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * TDP-AREQ12 (specs/WebUI-Task-Details-Page.md): when a read of the sessions list
- * fails, the sidebar keeps the last good list and says it is stale, with a Retry
+ * TDP-AREQ12 (specs/WebUI-Task-Details-Page.md): when a read of the history list
+ * fails, the left sidebar's History group keeps the last good list and says it
+ * is stale, with a Retry
  * that reads again; the notice goes when a read succeeds. "After I clicked many
  * times on the Next button, eventually the sidebar that lists the active
  * sessions got empty" (operator, 2026-11-05).
  *
- * The production route is rendered over fake services whose list store reads
- * through a function the test controls: first a success, then a network failure,
+ * The production route is rendered over fake services whose sidebar's history
+ * list reads through a function the test controls: first a success, then a network failure,
  * then a success again. The store itself (the state machine) is the production
  * one.
  *
@@ -22,27 +23,31 @@ import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/ro
 import { afterEach, describe, expect, it } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
-import { createSessionListStore } from '../../state/session-list-store';
+import {
+  createStandInWorkspaceSidebarServices,
+  standInHistoryItems,
+} from '../../components/sidebar/stand-in';
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
 } from '../../stories/pages/task-details-mock-services';
 import { TaskDetailsServicesProvider } from '../task-details/services-context';
-import type { ChatHistorySessionItemDto } from '../task-details/history-types';
 
 afterEach(cleanup);
 
-describe('the sessions sidebar when a list read fails', () => {
+describe('the left sidebar when a history read fails', () => {
   it('tdp_areq12_stale_notice_and_retry_render', async () => {
     const fixture = defaultTaskDetailsFixture();
-    const kept = fixture.sidebar[0]!;
+    const items = standInHistoryItems();
+    const kept = items[0]!;
     let mode: 'ok' | 'fail' = 'ok';
-    const sessionList = createSessionListStore<ChatHistorySessionItemDto>(async () =>
-      mode === 'ok'
-        ? { ok: true, items: fixture.sidebar }
-        : { ok: false, error: new TypeError('Failed to fetch') },
-    );
+    const sidebar = createStandInWorkspaceSidebarServices({
+      readHistory: async () =>
+        mode === 'ok'
+          ? { ok: true, items }
+          : { ok: false, error: new TypeError('Failed to fetch') },
+    });
     const base = createMockTaskDetailsServices(fixture);
     const history = createMemoryHistory();
     history.set({ value: `/tasks/${fixture.taskId}` });
@@ -57,7 +62,7 @@ describe('the sessions sidebar when a list read fails', () => {
                 <TaskDetailsServicesProvider
                   services={{
                     ...base,
-                    sessionList,
+                    sidebar,
                     router: { ...base.router, routeId: () => params['id'] },
                   }}
                 >
@@ -70,13 +75,14 @@ describe('the sessions sidebar when a list read fails', () => {
       </StorybookProviders>
     ));
 
-    // A good list is on screen, and nothing says it is stale.
+    // A good list is on screen once History is open, and nothing says it is stale.
+    fireEvent.click(await screen.findByTestId('sidebar-history-toggle'));
     expect(await screen.findByText(kept.title!)).toBeTruthy();
     expect(screen.queryByTestId('sessions-list-stale')).toBeNull();
 
     // A read fails (the network): the list stays, and the sidebar says so.
     mode = 'fail';
-    await sessionList.refresh({ q: 'again' });
+    await sidebar.history.list.refresh({ q: 'again' });
     expect(await screen.findByTestId('sessions-list-stale')).toBeTruthy();
     expect(screen.queryByText(kept.title!), 'the last good list is kept').toBeTruthy();
 

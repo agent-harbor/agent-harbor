@@ -18,14 +18,14 @@ import type { apiClient } from '../../lib/api.js';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { StepUpRequirement } from '../../lib/data-access';
 import type { CenterView } from '../../viewmodel/center-view-vm';
-import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
-import type { SessionListStore } from '../../state/session-list-store';
 import type { SessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
-import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+import type { ChatHistorySessionDetailDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -33,10 +33,8 @@ export type TaskDetailsApi = typeof apiClient;
 /** The live session event subscription (one multiplexed SSE per session). */
 export type SessionEvents = typeof subscribeToSession;
 
-/** The encrypted chat-history reads behind the left sidebar. */
+/** The encrypted chat-history read of a chat the route names (its transcript). */
 export interface HistoryService {
-  /** The facet values for completion and the advanced-search panel. */
-  facets(): Promise<HistoryFacets>;
   /** One chat transcript; `stepUp` is set when the daemon asks for a step-up. */
   detail(
     sessionId: string,
@@ -54,7 +52,7 @@ export interface RouterService {
   /** The route's id parameter (a task, session or chat id). */
   routeId: Accessor<string | undefined>;
   navigate(path: string): void;
-  /** The URL's query parameters (`?q=` carries the sidebar query). */
+  /** The URL's query parameters (`?at=` names a moment of the session). */
   searchParams: Accessor<Record<string, string | string[] | undefined>>;
   setSearchParams(
     params: Record<string, string | undefined>,
@@ -66,8 +64,8 @@ export interface TaskDetailsServices {
   api: TaskDetailsApi;
   events: SessionEvents;
   history: HistoryService;
-  /** The app-wide sessions sidebar list (TDP-AREQ12, TDP-AREQ14). */
-  sessionList: SessionListStore<ChatHistorySessionItemDto>;
+  /** The left sidebar's services, the same as the home page's. */
+  sidebar: WorkspaceSidebarServices;
   /** The sessions terminal links may name, app-wide (specs/WebUI-Terminal-Links.md). */
   terminalLinkDirectory: SessionLinkDirectoryStore;
   preferences: PreferencesService;
@@ -84,6 +82,12 @@ export interface TaskDetailsServices {
   router: RouterService;
   /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /**
+   * The right sidebar's reads and writes (the changes sidebar in the branch
+   * scope, RS-AREQ9..14): the AREQ ledger, the branch's changes and the
+   * milestones it changes. Production: the REST routes; Storybook: the stand-in.
+   */
+  changes: ChangesApi;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

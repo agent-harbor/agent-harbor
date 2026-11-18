@@ -2,27 +2,25 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the tree
- * on the left, the Manager conversation as a chat in the middle with an input
+ * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the left
+ * sidebar (the task page's own, `WorkspaceSidebar`), the Manager conversation as a chat in the middle with an input
  * that names no model or repository, and the changes sidebar on the right
  * (WHOME-AREQ1..WHOME-AREQ6, TDP-AREQ17). Renders only from its ViewModel and
  * from components (WTA-AREQ3).
  */
 
 import { Title } from '@solidjs/meta';
-import { Dynamic } from 'solid-js/web';
 import { For, Show, createEffect, on, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import { HomeTree } from '../../components/home/HomeTree';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
+import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
-import {
-  PageTopBar,
-  TopBarIconButton,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -97,7 +95,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
       data-testid="home-changes-sidebar"
     >
       <Show
-        when={props.vm.changesSidebar}
+        when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
@@ -108,7 +106,15 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           </div>
         }
       >
-        {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
+        {api => (
+          <ReviewSidebar
+            api={api()}
+            scope={scope()}
+            onOpenConversation={props.vm.openConversation}
+            onOpenSession={props.vm.openSession}
+            class="min-h-0 flex-1"
+          />
+        )}
       </Show>
     </aside>
   );
@@ -154,9 +160,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and initiatives tree"
+              label="Toggle the conversations and branches sidebar"
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
               {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
@@ -193,9 +201,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         actions={
           <>
-            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
-                nothing without the app's InboxProvider (Storybook, tests). */}
-            <InboxNavigation />
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
@@ -220,27 +225,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-            <TopBarIconButton
-              label="Changes at the full width"
-              pressed={vm.fullWidth() === 'right'}
-              testId="home-changes-fullscreen"
-              onClick={() => vm.toggleChangesFullScreen()}
-            >
-              <svg
-                class="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                />
-              </svg>
-            </TopBarIconButton>
           </>
         }
         right={
@@ -249,11 +233,13 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             label="Toggle the changes sidebar"
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
+            maximized={vm.fullWidth() === 'right'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }
       />
       {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
-          sidebars and toggles, with the home tree and the changes sidebar in them. */}
+          sidebars and toggles, with the left sidebar and the changes sidebar in them. */}
       <TaskDetailsShell
         class="min-h-0 flex-1"
         layout={vm.layout()}
@@ -263,24 +249,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
-        taskList={
-          <HomeTree
-            tree={vm.tree()}
-            selectedConversationId={vm.conversationId()}
-            isExpanded={vm.isExpanded}
-            onToggle={vm.toggle}
-            historyOpen={vm.historyOpen()}
-            onToggleHistory={vm.toggleHistory}
-            initiativesShown={vm.initiativesShown}
-            allInitiatives={vm.allInitiatives()}
-            onToggleAllInitiatives={vm.toggleAllInitiatives}
-            onNewConversation={vm.newConversation}
-            onOpenConversation={vm.openConversation}
-            onOpenSession={vm.openSession}
-            onFullScreen={vm.openFullScreen}
-            loading={!vm.loaded()}
-          />
-        }
+        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
             class="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -395,6 +364,10 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         files={<ChangesSidebar vm={vm} />}
       />
+      {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
+          Next › at its right end (operator, 2026-11-18); the inbox draws
+          nothing without the app's InboxProvider (tests). */}
+      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal

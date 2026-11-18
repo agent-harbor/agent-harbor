@@ -41,6 +41,21 @@ in a snapshot after the same modelled embed, the image's only CLI derivation
 must be the one the Nix-bundler `agent-harbor` package builds. A second,
 different modelled bundle must change that derivation, which is why the image
 is built in the job that built the CLI. Nix evaluation and Git are real.
+
+BPP-M2m adds two cases. `unified_packages_reuse_electron_linux_x64_app`:
+build-linux must wait for the Electron x64 job, receive the app it built as
+the `electron-linux-x64-app` artifact, check it before its WebUI embed and
+check the unified packages after building them, and build no Electron app
+itself; in the snapshot, the producer's record of the release derivations,
+packed by scripts/electron-linux-app-artifact.py, must pass the consumer's
+check, and a commit with one changed CLI source file must refuse it. The app
+tree packed there is a one-file fixture: the derivation check is the subject,
+and the archive itself is covered by tests/electron_linux_app_artifact_test.py.
+`electron_x64_recipe_builds_no_glibc_cli`: build-electron-linux-x64 no longer
+runs the glibc Cargo build whose outputs its portable staging overwrites.
+`release_staging_runs_before_webui_embed` now requires the Electron x64 job to
+be the only job that stages the release CLI, and also replays build-linux's
+evaluation of those derivations, which must precede its embed.
 """
 
 from __future__ import annotations
@@ -49,6 +64,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -69,6 +85,10 @@ EMBED_SCRIPT = "scripts/build-webui-csr-embed.sh"
 # embed) and recipes whose step stages the release portable CLI.
 EMBED_RECIPES = ("build-webui-csr-embed", "release-docker-image")
 STAGING_RECIPES = ("build-electron-linux-x64", RECIPE)
+# Recipes whose step evaluates, without building, the release CLI derivations
+# the Electron x64 app carries (BPP-M2m): the producer records them before its
+# build, and the Linux packages job checks them before it unpacks the app.
+EVALUATING_RECIPES = ("record-electron-linux-x64-derivations", "unpack-electron-linux-x64-app")
 # Every proxy variable curl reads, pointed at the discard port, which nothing
 # listens on: any download Nix attempts fails at once and never leaves the host.
 NO_NETWORK = {name: "http://127.0.0.1:9" for name in
@@ -110,11 +130,11 @@ class Harness:
         self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
         self.environment.pop("AH_BUILD_CHANNEL", None)
 
-    def run(self, command, *, cwd=None, env=None, expected=0):
+    def run(self, command, *, cwd=None, env=None, expected=0, timeout=180):
         self.log.write(f"command: {shlex.join(map(str, command))}\n")
         self.log.flush()
         result = subprocess.run(command, cwd=cwd or self.snapshot, env=env or self.environment,
-                                text=True, capture_output=True, timeout=180)
+                                text=True, capture_output=True, timeout=timeout)
         self.log.write(result.stdout + result.stderr + f"\nexit: {result.returncode}\n")
         self.log.flush()
         if expected is not None and result.returncode != expected:
@@ -400,14 +420,21 @@ def release_staging_runs_before_webui_embed(h):
                    if line.strip().startswith("git add --force ")]
     assert embed_lines == ["git add --force webui/app/dist/client/"], "embed index effect changed; update the model"
     jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
-    staging_jobs = {name: job for name, job in jobs.items()
+    staging_jobs = {name for name, job in jobs.items()
                     if any(runs_recipe(step, STAGING_RECIPES) for step in job["steps"])}
-    # Vacuity guard: both jobs that ship the x64 installer payload are found,
-    # and the reader sees the embed step the dry run tripped on.
-    assert {"build-linux", "build-electron-linux-x64"} <= set(staging_jobs), sorted(staging_jobs)
-    assert any(runs_recipe(step, EMBED_RECIPES) for step in staging_jobs["build-linux"]["steps"])
+    # BPP-M2m: the Electron x64 app, and with it the release portable CLI, is
+    # built once per run, by its own job. build-linux reuses that app and
+    # stages nothing, but it still evaluates the release derivations (to
+    # check the app it receives), so it is replayed too.
+    assert staging_jobs == {"build-electron-linux-x64"}, sorted(staging_jobs)
+    evaluating_jobs = {name: job for name, job in jobs.items()
+                       if any(runs_recipe(step, STAGING_RECIPES + EVALUATING_RECIPES) for step in job["steps"])}
+    # Vacuity guard: the producer and build-linux are found, and the reader
+    # sees the embed step the dry run tripped on.
+    assert set(evaluating_jobs) == {"build-linux", "build-electron-linux-x64"}, sorted(evaluating_jobs)
+    assert any(runs_recipe(step, EMBED_RECIPES) for step in evaluating_jobs["build-linux"]["steps"])
     client = h.snapshot / "webui/app/dist/client"
-    for name, job in sorted(staging_jobs.items()):
+    for name, job in sorted(evaluating_jobs.items()):
         assert job["release"], f"{name}: stages the release CLI without AH_BUILD_CHANNEL=release"
         assert not client.exists() and not h.git("status", "--porcelain").stdout
         staged = 0
@@ -418,7 +445,7 @@ def release_staging_runs_before_webui_embed(h):
                     (client / "index.html").write_text("<!doctype html><title>BPP-M2h embed model</title>\n")
                     h.run(["bash", "-euo", "pipefail", "-c", embed_lines[0]])
                     assert h.git("status", "--porcelain").stdout, "embed model did not change the index"
-                elif runs_recipe(step, STAGING_RECIPES):
+                elif runs_recipe(step, STAGING_RECIPES + EVALUATING_RECIPES):
                     result = h.inspect("release", expected=None)
                     assert result.returncode == 0, (
                         f"{name}: {step[0]!r} evaluates the release portable CLI after the WebUI embed "
@@ -437,6 +464,140 @@ def release_staging_runs_before_webui_embed(h):
             shutil.rmtree(h.snapshot / "webui/app/dist", ignore_errors=True)
         assert staged >= 1, f"{name}: no staging step replayed"
     assert not h.git("status", "--porcelain").stdout, "replay left the snapshot dirty"
+
+
+# BPP-M2m: build-linux reuses the Electron x64 app the Electron job built.
+APP_PRODUCER = "build-electron-linux-x64"
+APP_CONSUMER = "build-linux"
+APP_ARTIFACT = "electron-linux-x64-app"
+APP_SCRIPT = "scripts/electron-linux-app-artifact.py"
+# The four steps that build a unified `agent-harbor` package, whose Electron
+# tree is the unpacked app (scripts/build-lightweight-packages.sh ELECTRON_DIR).
+UNIFIED_BUNDLE_RECIPES = ("bundle-deb", "bundle-rpm", "bundle-apk", "bundle-archlinux")
+YARN_COMMAND = re.compile(r"(?:^|[\s;&|(])yarn\s+install(?:\s|$)", re.MULTILINE)
+
+
+def runs_exact_recipe(step, recipe):
+    """Whether the step runs `just <recipe>` itself, not a recipe whose name extends it."""
+    return re.search(rf"\bjust {re.escape(recipe)}(?![\w-])", step[0] + "\n" + step[1]) is not None
+
+
+def unified_packages_reuse_electron_linux_x64_app(h):
+    # Release dry runs 43771904139, 43882771512 and 44049785248 cancelled
+    # "Build Linux packages" at its 1080-minute limit; its first step built the
+    # Electron x64 app for 6 h 48 m to 10 h 05 m while "Build Electron Linux
+    # (x64)" built the same derivations on another runner. build-linux must
+    # wait for that job, receive its app, check it before the embed and check
+    # the unified packages after building them; it must build no Electron app.
+    jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
+    assert {APP_PRODUCER, APP_CONSUMER} <= set(jobs), sorted(jobs)
+    producer, consumer = jobs[APP_PRODUCER], jobs[APP_CONSUMER]
+    assert APP_PRODUCER in consumer["needs"], f"{APP_CONSUMER} needs {consumer['needs']}, not {APP_PRODUCER}"
+    for step in consumer["steps"]:
+        text = step[0] + "\n" + step[1]
+        assert not runs_recipe(step, STAGING_RECIPES) and "electron-builder" not in text \
+            and not YARN_COMMAND.search(text), f"{APP_CONSUMER}: {step[0]!r} builds the Electron app itself"
+
+    def find(job_name, description, predicate):
+        steps = jobs[job_name]["steps"]
+        found = [index for index, step in enumerate(steps) if predicate(step)]
+        assert len(found) == 1, f"{job_name}: expected one {description} step, found {len(found)}"
+        return found[0]
+
+    def transfers(action, step):
+        return f"actions/{action}-artifact@" in step[0] + step[1] and f"name: {APP_ARTIFACT}\n" in step[1]
+    download = find(APP_CONSUMER, "app download", lambda step: transfers("download", step))
+    unpack = find(APP_CONSUMER, "unpack", lambda step: runs_recipe(step, ("unpack-electron-linux-x64-app",)))
+    embed = find(APP_CONSUMER, "WebUI embed", lambda step: runs_recipe(step, EMBED_RECIPES))
+    bundles = [find(APP_CONSUMER, f"unified {recipe}", lambda step, recipe=recipe: runs_exact_recipe(step, recipe))
+               for recipe in UNIFIED_BUNDLE_RECIPES]
+    verify = find(APP_CONSUMER, "unified package check",
+                  lambda step: runs_recipe(step, ("verify-unified-electron-app",)))
+    assert download < unpack < embed < bundles[0] and max(bundles) < verify, (download, unpack, embed, bundles, verify)
+
+    record = find(APP_PRODUCER, "derivation record", lambda step: runs_recipe(step, ("record-electron-linux-x64-derivations",)))
+    build = find(APP_PRODUCER, "Electron build", lambda step: runs_recipe(step, ("build-electron-linux-x64",)))
+    pack = find(APP_PRODUCER, "pack", lambda step: runs_recipe(step, ("pack-electron-linux-x64-app",)))
+    upload = find(APP_PRODUCER, "app upload", lambda step: transfers("upload", step))
+    assert record < build < pack < upload, (record, build, pack, upload)
+    # The producer's own packages are still uploaded for verify-electron-linux.
+    find(APP_PRODUCER, "electron-linux-x64 upload", lambda step: "actions/upload-artifact@" in step[0] + step[1]
+         and "name: electron-linux-x64\n" in step[1])
+
+    # Evaluation half: the producer's record, packed, is accepted by the
+    # consumer's check in the same commit, and refused by a commit whose
+    # source differs. Release channel, clean committed snapshot, real Nix.
+    environment = {**h.environment, "AH_BUILD_CHANNEL": "release"}
+    work = h.snapshot.parent / "bpp-m2m-app"
+    app = work / "linux-unpacked"
+    (app / "resources/cli").mkdir(parents=True)
+    (app / "resources/cli/ah").write_text("BPP-M2m fixture CLI\n")
+    derivations = work / "derivations.tsv"
+    try:
+        h.run([sys.executable, APP_SCRIPT, "derivations", "--output", str(derivations)], env=environment,
+              timeout=900)
+        recorded = dict(line.split("\t") for line in derivations.read_text().splitlines())
+        expected = {base + "-release" for base in BASE_OUTPUTS} | {HELPER_OUTPUT + "-release"}
+        assert expected <= set(recorded), sorted(recorded)
+        assert not set(BASE_OUTPUTS) & set(recorded) and HELPER_OUTPUT not in recorded, \
+            f"a dev-channel output in the release record: {sorted(recorded)}"
+        h.log.write(f"recorded derivations: {recorded}\n")
+
+        def pack_and_unpack(label):
+            artifact = work / f"artifact-{label}"
+            h.run([sys.executable, APP_SCRIPT, "pack", "--app", str(app), "--derivations", str(derivations),
+                   "--output-dir", str(artifact)], env=environment)
+            return h.run([sys.executable, APP_SCRIPT, "unpack", "--artifact-dir", str(artifact),
+                          "--destination", str(work / f"unpacked-{label}")], env=environment, expected=None,
+                         timeout=900)
+        accepted = pack_and_unpack("same-source")
+        assert accepted.returncode == 0, accepted.stderr[-2000:]
+        assert (work / "unpacked-same-source/resources/cli/ah").is_file()
+
+        # Negative control: a manifest of this very commit whose derivations
+        # were evaluated from another source (one changed CLI source file).
+        with h.changed("crates/ah-cli/src/main.rs", lambda source: source + "\n// BPP-M2m negative control\n"):
+            refused = pack_and_unpack("changed-source")
+            assert refused.returncode == 1, refused.stderr[-2000:]
+            assert "the app's CLI derivations differ from this checkout's evaluation" in refused.stderr, \
+                refused.stderr[-2000:]
+            assert not (work / "unpacked-changed-source").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    assert not h.git("status", "--porcelain").stdout, "the case left the snapshot dirty"
+
+
+def electron_x64_recipe_builds_no_glibc_cli(h):
+    # BPP-M2m deliverable 7: build-electron-linux-x64 stages the portable musl
+    # CLI over every binary the glibc `cargo build` wrote (2 h 30 m and 1 h
+    # 25 m in release dry run 44049785248), so it no longer runs that build:
+    # it stages the Background Process alone and the portable CLI, then packs.
+    # The arm64 recipe keeps its cargo build (it has no portable staging).
+    commands = {}
+    for arch in ("x64", "arm64"):
+        expanded = h.run(["just", "--dry-run", f"build-electron-linux-{arch}"])
+        commands[arch] = (expanded.stdout + expanded.stderr).splitlines()
+    x64 = commands["x64"]
+    assert not any("cargo build" in line or "build-oq-from-cargo-lock" in line for line in x64), \
+        "build-electron-linux-x64 still builds the glibc CLI"
+    stage = [index for index, line in enumerate(x64) if "scripts/stage-linux-cli-binaries.sh" in line]
+    assert len(stage) == 1 and shlex.split(x64[stage[0]])[-2:] == ["x64", "--background-only"], \
+        [x64[index] for index in stage]
+    portable = [index for index, line in enumerate(x64) if f"just {RECIPE}" in line]
+    package = [index for index, line in enumerate(x64) if "yarn electron-builder" in line]
+    assert len(portable) == 1 and len(package) == 1 and stage[0] < package[0] and portable[0] < package[0]
+    arm64 = commands["arm64"]
+    cargo = [index for index, line in enumerate(arm64) if "cargo build --release --target aarch64" in line]
+    arm64_stage = [index for index, line in enumerate(arm64) if "scripts/stage-linux-cli-binaries.sh" in line]
+    assert len(cargo) == 1 and len(arm64_stage) == 1 and cargo[0] < arm64_stage[0], arm64
+    assert shlex.split(arm64[arm64_stage[0]])[-1] == "arm64", arm64[arm64_stage[0]]
+
+    # The background-only mode needs no Cargo output, and refuses a bad channel
+    # before building anything.
+    environment = {**h.environment, "AH_BUILD_CHANNEL": "invalid-channel",
+                   "CARGO_TARGET_DIR": str(h.snapshot.parent / "no Cargo outputs")}
+    failure = h.run(["bash", HELPER_STAGER, "x64", "--background-only"], env=environment, expected=2)
+    assert "Unsupported AH_BUILD_CHANNEL:" in failure.stderr, failure.stderr
 
 
 # BPP-M2l: the amd64 Docker image is built by its producer job from the CLI
@@ -608,6 +769,7 @@ def main():
     cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
              rejects_unwritten_override, release_platform_source_is_local, release_lock_path_is_canonical,
              release_staging_runs_before_webui_embed, docker_amd64_reuses_build_linux_cli,
+             unified_packages_reuse_electron_linux_x64_app, electron_x64_recipe_builds_no_glibc_cli,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)
     # Arguments select cases by name, for a focused local run.

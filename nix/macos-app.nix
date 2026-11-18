@@ -15,9 +15,12 @@
 # § "Nix-Built macOS App"; the summary:
 #
 #   - Electron is the exact version electron-app/package.json pins, fetched as
-#     the upstream release zip (fixed-output, hash below). nixpkgs no longer
-#     carries Electron 33, and moving the app to the nixpkgs Electron would
-#     ship a runtime the app is not tested against.
+#     the upstream release zip (fixed-output, hash below), so this app and the
+#     electron-builder DMG run the same Electron. It is 41.10.7 (Node.js 24),
+#     whose Node.js can require() ES modules, so the app's binary runs the
+#     ah-lib workflows itself (PKG-AREQ5 in specs/Packaging.md). The pinned
+#     nixpkgs carries an older 41 (41.3.0); the Agent Harbor nixpkgs fork
+#     carries this exact release, with the same hash.
 #   - `electronAppDist` builds the main/preload/renderer bundles with the same
 #     `yarn build:dev` the release pipeline runs, offline from the existing
 #     fixed-output yarn cache (nix/webui-csr.nix); it is plain JavaScript.
@@ -120,9 +123,12 @@ let
   # Electron in package.json fails evaluation here until the new version's
   # hash is added — the same version electron-builder downloads for the DMG.
   # https://github.com/electron/electron/releases
+  #
+  # 41.10.7: SHA-256 7497a1f3…cc4bbc, as in the release's SHASUMS256.txt and in
+  # the Agent Harbor nixpkgs fork's pkgs/development/tools/electron/binary/info.json.
   electronDarwinZipHashes = {
-    "33.4.11" = {
-      arm64 = "sha256-nHY3UcKAsg7JPOzcfzab7YdvxnKIY6m6XXQ1CWQB8Eg=";
+    "41.10.7" = {
+      arm64 = "sha256-dJeh85jHvKwgj86Wxz0pex1jkkYkNhoaIZMM1mbMS7w=";
     };
   };
 

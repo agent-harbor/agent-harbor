@@ -15,7 +15,7 @@ import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js'
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
-import type { ActiveAgent } from './agent-roles.js';
+import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
 // =============================================================================
 // Types
@@ -69,6 +69,12 @@ export interface SessionBreadcrumbsProps {
    * `c09a6c019:webui/app/src/stories/Pages.stories.tsx`).
    */
   trailing?: JSX.Element;
+  /**
+   * Drawn in front of the current crumb's name: the task page puts the plan's
+   * progress pie there (operator, 2026-11-18: "a pie indicator in front of the
+   * task/initiative name in the breadcrumbs").
+   */
+  leading?: JSX.Element;
 }
 
 // =============================================================================
@@ -98,25 +104,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
   const [isDropdownOpen, setIsDropdownOpen] = createSignal(false);
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
-  let managerPopupRef: HTMLDivElement | undefined;
-  let managerChevronRef: HTMLDivElement | undefined;
-
-  onMount(() => {
-    if (typeof document === 'undefined') return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (!props.isManagerPopupOpen) return;
-      const target = e.target as Node;
-      if (managerPopupRef?.contains(target)) return;
-      if (managerChevronRef?.contains(target)) return;
-      props.onCloseManagerPopup?.();
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    onCleanup(() => document.removeEventListener('mousedown', onMouseDown));
-  });
-
   const hasWorkspace = () => props.workspaceName !== undefined;
-  const managerAgent = () => props.activeAgents?.find(a => a.role === 'manager');
-  const leafAgents = () => props.activeAgents?.filter(a => a.role !== 'manager') ?? [];
 
   return (
     <nav
@@ -202,7 +190,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
               {/* Last: current session with SessionGraph dropdown */}
               <Show when={isLast() && !isEllipsis()}>
-                <div class="relative min-w-0 flex-1 sm:flex-none">
+                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-none">
+                  {props.leading}
                   <button
                     onClick={e => {
                       e.stopPropagation();
@@ -292,97 +281,196 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       </Show>
 
       <Show when={props.activeAgents && props.activeAgents.length > 0}>
-        <div
-          class="ml-1.5 flex flex-shrink-0 items-center gap-1.5 rounded-full border border-white/[0.06] bg-surface-page/60 px-1.5 py-0.5"
-          data-testid="active-agents-row"
-          aria-label={`${props.activeAgents!.length} active agents for this task`}
-        >
-          <span class="pl-0.5 text-[8px] uppercase tracking-wider text-muted/70">
-            {props.activeAgents!.length} live
-          </span>
-          <For each={leafAgents()}>
-            {agent => (
-              <AgentAvatar
-                agent={agent}
-                size="sm"
-                isSelected={agent.id === props.focusedAgentId}
-                onClick={() => props.onFocusAgent?.(agent.id)}
-              />
-            )}
-          </For>
-
-          <Present when={managerAgent()}>
-            {mgr => (
-              <div
-                ref={el => {
-                  managerChevronRef = el;
-                }}
-                class="relative flex-shrink-0"
-                data-testid="manager-chevron-group"
-              >
-                <div
-                  class={`flex items-center gap-0.5 rounded-full pl-0.5 pr-0.5 py-0.5 transition-colors ${
-                    props.isManagerPopupOpen
-                      ? 'bg-purple-400/15 border border-purple-400/50'
-                      : 'bg-purple-400/[0.06] border border-purple-400/25 hover:bg-purple-400/10'
-                  }`}
-                >
-                  <AgentAvatar
-                    agent={mgr()}
-                    size="sm"
-                    isSelected={mgr().id === props.focusedAgentId}
-                    onClick={() => props.onFocusAgent?.(mgr().id)}
-                  />
-                  <button
-                    type="button"
-                    onClick={e => {
-                      e.stopPropagation();
-                      props.onToggleManagerPopup?.();
-                    }}
-                    class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-purple-200/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
-                    aria-label="Message Manager"
-                    aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
-                    aria-haspopup="dialog"
-                    title="Message Manager (Ctrl+M)"
-                    data-testid="manager-chevron-button"
-                  >
-                    <svg
-                      class={`h-3 w-3 transition-transform ${
-                        props.isManagerPopupOpen ? 'rotate-180' : ''
-                      }`}
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
-                  </button>
-                </div>
-
-                <Show when={props.isManagerPopupOpen}>
-                  <div
-                    ref={el => {
-                      managerPopupRef = el;
-                    }}
-                    class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
-                    role="dialog"
-                    aria-label="Message Manager"
-                    data-testid="manager-popover"
-                  >
-                    {props.renderManagerPopup?.()}
-                  </div>
-                </Show>
-              </div>
-            )}
-          </Present>
-        </div>
+        <ActiveAgentsPill
+          agents={props.activeAgents!}
+          {...(props.focusedAgentId !== undefined ? { focusedAgentId: props.focusedAgentId } : {})}
+          {...(props.isManagerPopupOpen !== undefined
+            ? { isManagerPopupOpen: props.isManagerPopupOpen }
+            : {})}
+          {...(props.onFocusAgent ? { onFocusAgent: props.onFocusAgent } : {})}
+          {...(props.onToggleManagerPopup
+            ? { onToggleManagerPopup: props.onToggleManagerPopup }
+            : {})}
+          {...(props.onCloseManagerPopup ? { onCloseManagerPopup: props.onCloseManagerPopup } : {})}
+          {...(props.renderManagerPopup ? { renderManagerPopup: props.renderManagerPopup } : {})}
+        />
       </Show>
     </nav>
+  );
+}
+
+export interface ActiveAgentsPillProps {
+  agents: readonly ActiveAgent[];
+  /** Id of the agent currently targeted by the bottom InstructionsCard. */
+  focusedAgentId?: string;
+  /** Whether the Manager popup is open. */
+  isManagerPopupOpen?: boolean;
+  onFocusAgent?: (id: string) => void;
+  onToggleManagerPopup?: () => void;
+  onCloseManagerPopup?: () => void;
+  renderManagerPopup?: () => JSX.Element;
+}
+
+/** How many agents' avatars the live-agents pill shows before a "+N". */
+export const LIVE_AGENTS_SHOWN = 3;
+
+/**
+ * The live-agents pill: the task's running agents and the Manager's chevron
+ * that opens its popup. The breadcrumbs draw it at their tail; the task page
+ * draws it after its crumb icons (operator, 2026-11-18: "The active agents
+ * icons can come after the copy/share/adjust priority buttons").
+ *
+ * As small as the crumb icons, 24 px tall (operator, 2026-11-18: "make their
+ * graphic a bit simpler and make them a bit smaller"): one flat 16 px circle
+ * per agent, overlapping slightly, past {@link LIVE_AGENTS_SHOWN} a "+N" that
+ * shows the rest; liveness is a small dot with a slow pulse.
+ */
+
+export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
+  let managerPopupRef: HTMLDivElement | undefined;
+  let managerChevronRef: HTMLDivElement | undefined;
+
+  onMount(() => {
+    if (typeof document === 'undefined') return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (!props.isManagerPopupOpen) return;
+      const target = e.target as Node;
+      if (managerPopupRef?.contains(target)) return;
+      if (managerChevronRef?.contains(target)) return;
+      props.onCloseManagerPopup?.();
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    onCleanup(() => document.removeEventListener('mousedown', onMouseDown));
+  });
+
+  const managerAgent = () => props.agents.find(a => a.role === 'manager');
+  const leafAgents = () => props.agents.filter(a => a.role !== 'manager');
+  // Past LIVE_AGENTS_SHOWN avatars, a "+N" shows the rest on a click.
+  const [showAll, setShowAll] = createSignal(false);
+  const shownLeaves = () => {
+    const leaves = leafAgents();
+    if (showAll() || leaves.length <= LIVE_AGENTS_SHOWN) return leaves;
+    // The focused agent stays visible among the first ones.
+    const first = leaves.slice(0, LIVE_AGENTS_SHOWN);
+    const focused = leaves.find(a => a.id === props.focusedAgentId);
+    return focused && !first.includes(focused) ? [...first.slice(0, -1), focused] : first;
+  };
+  const hiddenLeaves = () => leafAgents().filter(a => !shownLeaves().includes(a));
+  const name = () => {
+    const n = props.agents.length;
+    // By role: an agent's own label (often the task's prompt) is its avatar's tooltip.
+    const roles = props.agents.map(a => ROLE_LABEL[a.role] ?? a.role);
+    return `${n} live agent${n === 1 ? '' : 's'}: ${roles.join(', ')}`;
+  };
+
+  return (
+    <div
+      class="ml-1 inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md px-1"
+      role="group"
+      data-testid="active-agents-row"
+      aria-label={name()}
+      title={name()}
+    >
+      <div class="flex items-center -space-x-1">
+        <For each={shownLeaves()}>
+          {agent => (
+            <AgentAvatar
+              agent={agent}
+              size="xs"
+              isSelected={agent.id === props.focusedAgentId}
+              onClick={() => props.onFocusAgent?.(agent.id)}
+            />
+          )}
+        </For>
+      </div>
+      <Show when={hiddenLeaves().length > 0 || showAll()}>
+        <button
+          type="button"
+          class="h-4 rounded px-0.5 font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          aria-expanded={showAll()}
+          title={
+            showAll()
+              ? 'Show fewer agents'
+              : `Show ${hiddenLeaves()
+                  .map(a => `${ROLE_LABEL[a.role] ?? a.role}: ${a.label}`)
+                  .join(', ')}`
+          }
+          data-testid="active-agents-more"
+          onClick={() => setShowAll(v => !v)}
+        >
+          {showAll() ? '−' : `+${hiddenLeaves().length}`}
+        </button>
+      </Show>
+
+      <Present when={managerAgent()}>
+        {mgr => (
+          <div
+            ref={el => {
+              managerChevronRef = el;
+            }}
+            class="relative flex-shrink-0"
+            data-testid="manager-chevron-group"
+          >
+            <div
+              class={`flex h-5 items-center rounded-full pl-0.5 transition-colors ${
+                props.isManagerPopupOpen ? 'bg-purple-400/15' : 'hover:bg-purple-400/10'
+              }`}
+            >
+              <AgentAvatar
+                agent={mgr()}
+                size="xs"
+                isSelected={mgr().id === props.focusedAgentId}
+                onClick={() => props.onFocusAgent?.(mgr().id)}
+              />
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onToggleManagerPopup?.();
+                }}
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-purple-300/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+                aria-label="Message Manager"
+                aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
+                aria-haspopup="dialog"
+                title="Message Manager (Ctrl+M)"
+                data-testid="manager-chevron-button"
+              >
+                <svg
+                  class={`h-2.5 w-2.5 transition-transform ${
+                    props.isManagerPopupOpen ? 'rotate-180' : ''
+                  }`}
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2.5"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </button>
+            </div>
+
+            <Show when={props.isManagerPopupOpen}>
+              <div
+                ref={el => {
+                  managerPopupRef = el;
+                }}
+                class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
+                role="dialog"
+                aria-label="Message Manager"
+                data-testid="manager-popover"
+              >
+                {props.renderManagerPopup?.()}
+              </div>
+            </Show>
+          </div>
+        )}
+      </Present>
+    </div>
   );
 }
 

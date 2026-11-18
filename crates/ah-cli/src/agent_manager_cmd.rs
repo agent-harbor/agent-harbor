@@ -195,6 +195,8 @@ pub struct WithdrawArgs {
 pub struct ListArgs {
     #[command(flatten)]
     pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
     /// Only this stage (repeatable)
     #[arg(long = "stage", value_parser = parse_stage)]
     pub stages: Vec<AreqStage>,
@@ -211,6 +213,8 @@ pub struct ListArgs {
 pub struct ShowArgs {
     #[command(flatten)]
     pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
     pub key: String,
 }
 
@@ -219,6 +223,34 @@ fn parse_stage(value: &str) -> Result<AreqStage, String> {
         let names: Vec<&str> = AreqStage::ALL.iter().map(|s| s.as_str()).collect();
         format!("unknown stage `{value}`; one of {}", names.join(", "))
     })
+}
+
+/// The ledger as the daemon serves it, which carries the stage ages and the
+/// stuck flag its stage clock keeps; computed from the workspace here when
+/// `--workspace-root` names one, when no daemon answers, or when the daemon
+/// reads no workspace.
+async fn ledger_for(
+    root: &WorkspaceRootArg,
+    rest: &RestTargetArgs,
+    config: &Config,
+) -> Result<AreqListResponse> {
+    if root.workspace_root.is_none() {
+        let served = async {
+            Daemon::connect(rest, config)
+                .await?
+                .get_json::<AreqListResponse>("/api/v1/areqs")
+                .await
+        }
+        .await;
+        match served {
+            Ok(ledger) if ledger.complete || !ledger.items.is_empty() => return Ok(ledger),
+            Ok(_) => tracing::info!("the daemon reads no workspace; computing the ledger here"),
+            Err(error) => {
+                tracing::info!(error = %format!("{error:#}"), "no daemon ledger; computing it here")
+            }
+        }
+    }
+    Ok(ledger_at(&root.resolve()?))
 }
 
 /// Compute the ledger from the workspace, as the server does.
@@ -410,7 +442,7 @@ fn show_record_result(json: bool, key: &str, verb: &str) -> Result<()> {
 pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Result<()> {
     match command {
         AreqCommands::List(args) => {
-            let ledger = ledger_at(&args.root.resolve()?);
+            let ledger = ledger_for(&args.root, &args.rest, config).await?;
             let filter = AreqFilter {
                 stages: args.stages,
                 repo: args.repo,
@@ -435,7 +467,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             Ok(())
         }
         AreqCommands::Show(args) => {
-            let ledger = ledger_at(&args.root.resolve()?);
+            let ledger = ledger_for(&args.root, &args.rest, config).await?;
             let entry = ledger
                 .items
                 .iter()
