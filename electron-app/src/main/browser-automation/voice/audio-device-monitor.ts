@@ -33,6 +33,35 @@ import { fileURLToPath } from 'url';
 
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), 'coreaudio-io-monitor.py');
 
+/**
+ * The system tools the monitor runs, by absolute path, never by a bare name
+ * looked up in PATH. Two reasons:
+ *
+ * - **The caller's event loop.** On macOS libuv starts a child with
+ *   posix_spawn(2) and, for a bare name, searches PATH itself by calling
+ *   posix_spawn once per PATH entry until one does not fail with ENOENT
+ *   (`uv__spawn_resolve_and_spawn`,
+ *   https://github.com/libuv/libuv/blob/v1.x/src/unix/process.c). That all
+ *   runs synchronously on the event loop's thread, and every failed attempt
+ *   costs the kernel a process setup. In agent-harbor's dev shell PATH has
+ *   222 entries and /usr/bin is the 203rd; on a loaded m4 (1-minute load
+ *   40-60) one `execFile('pmset')` blocked Node for 1-3 s, so the monitor,
+ *   sampling every 250 ms, kept the process that also drives the browser
+ *   (and, in the tests, serves the local voice page) stalled for most of a
+ *   run. With the absolute path the same spawn takes milliseconds.
+ * - **The evidence.** The isolation verdict should not depend on whichever
+ *   `ps` or `pmset` comes first in the caller's PATH (the dev shell's `ps`
+ *   is a Nix build).
+ *
+ * Both are part of the macOS base system (pmset(1), ps(1)); the monitor
+ * runs only on macOS.
+ */
+export const MONITOR_COMMANDS = Object.freeze({
+  pmset: '/usr/bin/pmset',
+  ps: '/bin/ps',
+  python3: '/usr/bin/python3',
+});
+
 /** Devices with a running CoreAudio stream, by direction. */
 export interface AudioDeviceActivity {
   out: string[];
@@ -135,7 +164,7 @@ export class AudioDeviceMonitor {
   constructor(intervalMs = 250, sample?: () => Promise<string>) {
     this.intervalMs = intervalMs;
     this.useHelper = !sample;
-    this.sample = sample ?? (() => run('pmset', ['-g', 'assertions']));
+    this.sample = sample ?? (() => run(MONITOR_COMMANDS.pmset, ['-g', 'assertions']));
   }
 
   private async takeSample(): Promise<AudioDeviceActivity | null> {
@@ -186,7 +215,7 @@ export class AudioDeviceMonitor {
         this.procs.set(pid, proc);
         // Name it while it still runs.
         this.lookups.push(
-          run('ps', ['-o', 'comm=', '-p', String(pid)])
+          run(MONITOR_COMMANDS.ps, ['-o', 'comm=', '-p', String(pid)])
             .then(out => {
               proc.command = out.trim() || null;
             })
@@ -199,7 +228,7 @@ export class AudioDeviceMonitor {
   private startHelper(): void {
     try {
       const child = spawn(
-        '/usr/bin/python3',
+        MONITOR_COMMANDS.python3,
         ['-I', HELPER, String(Math.min(this.intervalMs, 200))],
         {
           stdio: ['pipe', 'pipe', 'pipe'],

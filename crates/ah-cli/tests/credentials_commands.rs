@@ -2243,7 +2243,7 @@ fn real_ah_credentials_add_under_ah_test_harness_marker_is_refused()
     Ok(())
 }
 
-/// An ordinary interactive dev-shell invocation (`AH_DEV_MODE=1`, no
+/// An interactive invocation in dev mode (`AH_DEV_MODE=1`, no
 /// test-harness marker) must NOT be refused by CRED-AREQ10: it proceeds far
 /// enough to reach the (unrelated) "no vault on this device" error that a
 /// fresh, un-enrolled `$HOME` always produces for a service-credential add.

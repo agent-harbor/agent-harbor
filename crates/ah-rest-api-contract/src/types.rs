@@ -9656,6 +9656,13 @@ pub struct WorkspaceSourceRef {
     /// `db-only` source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The project materializer the workspace names: the id of a registered
+    /// materializer (`plain-git`, `reprobuild`, ...) that plans its
+    /// membership (`specs/Workspace-Repositories.md` "Tracked branches"). The
+    /// server looks it up in its own registry. Absent means the built-in
+    /// plain Git materializer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materializer: Option<String>,
 }
 
 /// A workspace's enrollment record.
@@ -9885,6 +9892,30 @@ pub struct FilterQuery {
     /// moved between its requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Only the sessions shown with this handle: a full handle
+    /// `<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in
+    /// every scope. A child session holds no handle of its own and matches
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Only the sessions whose handle's name ends in `@<manager>`: on a home
+    /// fleet, the manager that launched them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    /// Only the direct children of this session: those naming it among their
+    /// `parentSessionIds`.
+    #[serde(rename = "parentSessionId", skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+impl FilterQuery {
+    /// Whether the list is narrowed by who its sessions are (`handle`,
+    /// `manager` or `parentSessionId`): sources that cannot tell (a session
+    /// known only from its recording) list nothing under such a filter.
+    #[must_use]
+    pub fn has_identity_filter(&self) -> bool {
+        self.handle.is_some() || self.manager.is_some() || self.parent_session_id.is_some()
+    }
 }
 
 /// Query parameters for session logs

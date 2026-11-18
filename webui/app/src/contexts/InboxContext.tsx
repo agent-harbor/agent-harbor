@@ -101,7 +101,24 @@ export interface InboxContextValue {
     sessionId: string,
     request: ApproveBudgetRequest,
   ) => Promise<ApproveBudgetResponse>;
+  /**
+   * How the last read of the order went: one in flight (since when, by
+   * {@link InboxContextValue.localNow}'s clock), the last one failed (why), or
+   * the order is current. A slow or failed read must not look like an empty
+   * inbox (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
+   */
+  readStatus: () => InboxReadStatus;
+  /** Whether any read has succeeded since the app opened. */
+  loaded: () => boolean;
+  /** This browser's now, ticking once a second (a pending read's age reads it). */
+  localNow: () => number;
 }
+
+/** {@link InboxContextValue.readStatus}. */
+export type InboxReadStatus =
+  | { state: 'current' }
+  | { state: 'loading'; sinceMs: number }
+  | { state: 'failed'; message: string };
 
 export const InboxContext = createContext<InboxContextValue>();
 
@@ -184,6 +201,8 @@ export function InboxProvider(props: { children: JSX.Element }) {
   const [version, setVersion] = createSignal(0);
   const [tick, setTick] = createSignal(readNow());
   const [navigated, setNavigated] = createSignal<string | null>(null);
+  const [readStatus, setReadStatus] = createSignal<InboxReadStatus>({ state: 'current' });
+  const [loaded, setLoaded] = createSignal(false);
   // A place saved by the page that loaded this one (Prev / Next between two
   // task pages): the item it opened is on screen.
   const saved = isServer ? null : takePlace();
@@ -210,12 +229,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
       again = true;
       return;
     }
+    setReadStatus({ state: 'loading', sinceMs: readNow() });
     pending = (async () => {
       try {
         // The page's scope, as the session list reads it.
         const response = await apiClient.getInbox(currentRequestScope());
         if (disposed) return;
         navigator.update(response);
+        setLoaded(true);
+        setReadStatus({ state: 'current' });
         changed();
         if (nextChangeTimer) clearTimeout(nextChangeTimer);
         if (response.nextChangeAt) {
@@ -224,9 +246,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
           // spin; at most a day, the timer's range.
           nextChangeTimer = setTimeout(refresh, Math.min(Math.max(wait, 1000), 86_400_000));
         }
-      } catch {
-        // An inbox that cannot be read leaves the last order in place; the
-        // next session-list change tries again.
+      } catch (error) {
+        // An inbox that cannot be read leaves the last order in place, and
+        // says so, with a retry: the next session-list change tries again too.
+        if (!disposed) {
+          setReadStatus({
+            state: 'failed',
+            message: error instanceof Error && error.message ? error.message : String(error),
+          });
+        }
       } finally {
         pending = null;
         if (again) {
@@ -401,6 +429,9 @@ export function InboxProvider(props: { children: JSX.Element }) {
         throw error;
       }
     },
+    readStatus,
+    loaded,
+    localNow: () => tick(),
   };
 
   // The item on screen holds its place with the Manager while the tab is

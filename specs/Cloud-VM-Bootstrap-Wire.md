@@ -6,7 +6,7 @@
 
 title: Cloud VM Bootstrap Wire — per-platform credential injection
 status: Draft, Needs-Implementation
-last_updated: 2026-08-28
+last_updated: 2026-11-16
 
 ---
 
@@ -144,14 +144,19 @@ project_id, jti)` with `token_expires_at` ≤ 15 min from issuance. A
   specific VM's bootstrap through the server's logs.
 
 Payload SHOULD be ≤ 4 KB after rendering. The pickup-second-stage
-flow described in §5 lifts this limit when needed.
+flow described in §5 lifts this limit when needed, on the platforms
+that use it; AWS does not, and refuses a payload over 8 KiB rendered
+(§3).
 
 ## 3. Per-platform wire mapping
 
 Each row binds the canonical payload to the platform's first-boot
 configuration channel. Sizes are the platform's hard limit; **the
 adapter is responsible for switching to second-stage fetch (§5) before
-exceeding the limit**.
+exceeding the limit**, on the platforms that use it. A platform without
+second-stage fetch refuses a payload over its in-band limit instead;
+AWS is one, with an in-band limit of 8 KiB, below its hard limit (see
+the AWS note below the table).
 
 | Platform                        | API surface                                                                                         | Field                                         | Max size                            | Encoding                                    | In-guest source                                                                   | Auth on IMDS                                                        |
 | ------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -176,10 +181,41 @@ exceeding the limit**.
 
 Adapter notes per platform:
 
-- **AWS** — 16 KiB is the binding limit on the wire; once you account
-  for cloud-init's MIME wrapper and base64 inflation, real payloads
-  hit it fast. AWS adapters MUST default to second-stage fetch (§5)
-  for any payload > 8 KiB rendered.
+- **AWS** — AWS does not use second-stage fetch (§5). The bootstrap
+  payload always travels in band in `UserData`, and the rendered
+  payload MUST stay ≤ 8 KiB (8,192 bytes). The adapter measures the
+  rendered document it puts in `UserData`, the `#cloud-config`
+  document, as bytes before the base64 encoding EC2's API applies;
+  that is also the form in which AWS states its 16 KiB `UserData`
+  limit. A launch whose rendered payload is larger is refused before
+  any EC2 request is made (no `DescribeImages`, no `RunInstances`),
+  with an error that names the rendered size and the 8 KiB limit.
+  Anything large travels after enrollment, over the enrolled channel,
+  never in `UserData`: session secrets and credentials (as
+  [Cloud-VM-Adapters.md CVA-AREQ2](Cloud-VM-Adapters.md#cva-areq2-a-cloud-vm-image-launch-carries-only-the-sessions-own-provider-key)
+  requires for a session's provider key), and starting-point
+  carriers and bundles. The AWS adapter therefore advertises
+  `bootstrap_supports_second_stage = false` (§7) and an in-band
+  ceiling of 8 KiB.
+
+  _Operator decision, 2026-11-16_ (replaces "AWS adapters MUST
+  default to second-stage fetch (§5) for any payload > 8 KiB
+  rendered"). _Why:_ the payload is small. The real launch payload of
+  a REST cloud-image task is 1,459 bytes rendered (1,948 in base64;
+  the payload JSON is 1,342 bytes, its largest field the 726-byte
+  enrollment JWT), and the largest plausible one is about 3.5 KiB, so
+  the 8 KiB limit is more than twice the largest plausible payload and
+  half of AWS's own 16 KiB.
+  A pickup endpoint would also have no certificate the guest could
+  pin: the daemon's REST listener serves plain HTTP behind an
+  operator's proxy, so the daemon owns no certificate for it, and the
+  fleet listener's pin (Cloud-VM-Adapters.md § "Guest callbacks and
+  the server TLS pin") does not cover it. Keeping AWS in band avoids
+  exposing a new listener to the instances. The operator may reverse
+  this decision, for example once the daemon serves a pickup listener
+  with a TLS certificate of its own whose pin the descriptor can
+  carry; AWS would then use §5 above a threshold again.
+
 - **Azure** — prefer `customData` over `userData` for the bootstrap
   blob: `customData` is delivered at boot only, `userData` is
   mutable from the VM's IMDS over its full lifetime and would
@@ -340,8 +376,11 @@ identity.
 ## 5. Payload-too-large fallback (second-stage fetch)
 
 When the rendered payload exceeds the platform's user-data ceiling
-(AWS' 16 KiB is the most binding case), the adapter switches to
-two-stage delivery:
+(OCI's and Hetzner's 32 KiB are the most binding cases), the adapter
+of a platform that supports second-stage fetch switches to two-stage
+delivery. AWS does not use it (operator decision of 2026-11-16, §3):
+its payload stays in band, and one over 8 KiB rendered is refused
+before launch.
 
 **Stage 1** — first-stage user-data carries only the canonical
 `SecondStageDescriptor` (the one and only second-stage shape;
@@ -478,8 +517,10 @@ on second-stage fetch before sending `provision`:
 
   // §5: whether the adapter has a `bootstrap-pickup` route reachable
   // from the provisioned VMs. False for adapters whose network policy
-  // sandboxes the VM off from the server; those force everything
-  // in-band and accept a smaller payload ceiling.
+  // sandboxes the VM off from the server, and for AWS by the operator
+  // decision of 2026-11-16 (§3); those force everything in-band and
+  // refuse a payload over their carrier's `max_user_data_bytes`
+  // (8 KiB for AWS).
   bootstrap_supports_second_stage: bool,
 }
 ```

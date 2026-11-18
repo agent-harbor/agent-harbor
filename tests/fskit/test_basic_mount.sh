@@ -7,6 +7,11 @@
 
 set -e # Exit on any error
 
+# Select this checkout's test snapshots daemon (and the worktree-isolated state
+# paths): a test selects it itself, the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+export AH_DEV_MODE=1
+
 # Create a unique test log file
 TEST_LOG="/tmp/agentharborfs_fskit_test_$(date +%s).log"
 echo "Test log: $TEST_LOG" | tee "$TEST_LOG"

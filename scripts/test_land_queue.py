@@ -69,7 +69,9 @@ and what was checked out: the two facts the queue is responsible for.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import shutil
@@ -1049,6 +1051,118 @@ class QueueTests(Harness, unittest.TestCase):
                 self.assertEqual(q.acquire_lease(), taken)
                 self.assertEqual(q.metrics["landing_lease_reclaims_total"], int(taken))
                 clock[0] += q.c.lease_stale_seconds + 1  # let the next case start from a stale lease
+
+    def test_a_failed_lease_push_is_not_logged_as_another_holder(self) -> None:
+        """A lease push that fails says so; only a live other holder is "another instance" (hand-off, 07:21 on bare-004)."""
+
+        lines: list[str] = []
+        q = self.make_queue("q", use_lease=True)
+        q.log = lines.append
+        subprocess.run(["git", "-C", str(q.c.store), "remote", "set-url", "--push", "origin", str(self.tmp / "no-such-store")],
+                       check=True, capture_output=True)
+        self.assertFalse(q.step())
+        self.assertTrue(any("could not push the lease" in line for line in lines), lines)
+        self.assertFalse(any("another queue instance" in line for line in lines), lines)
+
+        lines.clear()
+        holder = self.make_queue("holder", use_lease=True, instance="elsewhere.example:42")
+        self.assertTrue(holder.acquire_lease())
+        other = self.make_queue("other", use_lease=True)
+        other.log = lines.append
+        self.assertFalse(other.step())
+        self.assertIn("another queue instance (elsewhere.example:42) holds the lease; standing by", lines)
+
+    # -- status: the queue's own health (§4) ------------------------------------
+
+    def status(self) -> str:
+        """What ``just land-status`` (no ``--branch``) prints, read from a manager's clone of the store."""
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(lq.main(["status", "--store", str(self.manager_store.path)]), 0)
+        return out.getvalue()
+
+    def test_status_without_a_branch_reports_the_queue_s_own_health(self) -> None:
+        """Gate host, unit and its level, running since, depth and last landing (agent-upgrades, 2026-11-17).
+
+        A system-level ``systemctl is-active`` on the gate host said ``inactive``
+        while the queue ran as a user unit; the status names the level.
+        """
+
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True, instance="gate-host:4242",
+                            service_unit=("agent-harbor-land-queue.service", "user"))
+        self.assertTrue(q.step())
+        first = self.status()
+        health = first.splitlines()[0]
+        self.assertIn("gate host gate-host (pid 4242)", health)
+        self.assertIn("user unit agent-harbor-land-queue.service (systemctl --user status agent-harbor-land-queue.service)", health)
+        self.assertIn("running since ", health)
+        self.assertRegex(first, r"\n  depth 1 ready candidate\(s\) measured at \d{4}-", "the depth collect measured is published at once, with when")
+        self.assertIn("last landing: one@", first)
+        self.assertIn("one [active]", first, "the branches are still listed")
+
+        self.assertFalse(q.step())
+        self.assertRegex(self.status(), r"\n  depth 0 ready", "a changed depth is published again")
+
+    def test_a_queue_that_cannot_republish_its_lease_stands_by_instead_of_landing(self) -> None:
+        """Publishing the measured depth renews the lease; losing it there stops the round (§4)."""
+
+        sha = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True)
+        real = q.acquire_lease
+        calls: list[int] = []
+
+        def first_only() -> bool:
+            calls.append(1)
+            return real() if len(calls) == 1 else False
+
+        q.acquire_lease = first_only
+        self.assertFalse(q.step())
+        self.assertEqual(len(calls), 2, "the depth changed, so the lease was renewed after collect")
+        self.assertEqual(self.landed_snapshots(self.base), [], f"{sha[:12]} must not land without the lease")
+
+    def test_status_says_when_no_queue_holds_the_lease_or_its_heartbeat_is_stale(self) -> None:
+        self.assertIn("no queue instance holds the lease", self.status().splitlines()[0])
+
+        clock = [time.time() - 3600]
+        q = self.make_queue("q", use_lease=True, clock=lambda: clock[0], service_unit=None)
+        self.assertTrue(q.acquire_lease())
+        health = self.status().splitlines()[0]
+        self.assertIn("not running under a systemd unit", health)
+        self.assertIn("heartbeat 60 min ago: STALE", health)
+
+    def test_a_lease_with_unreadable_fields_still_reports_the_rest(self) -> None:
+        """``status`` must not fail on a lease another version wrote (review, 2026-11-17)."""
+
+        store = self.manager_store.path
+        tree = lq.git(store, "mktree", input_text="").stdout.strip()
+        message = "landing queue lease\n\nholder=gate-host:7\nheartbeat=not-a-number\nstarted=\ndepth=3\n"
+        commit = lq.git(store, "commit-tree", tree, "-m", message, env={**os.environ, **lq._bot_identity()}).stdout.strip()
+        lq.git(store, "push", "-q", "--no-verify", "origin", f"{commit}:refs/landing/{lq.REPO}/lease")
+        health = self.status().splitlines()
+        self.assertIn("gate host gate-host (pid 7)", health[0])
+        self.assertIn("heartbeat unknown", health[0])
+        self.assertNotIn("running since", health[0])
+        self.assertTrue(any(line.startswith("  depth 3 ready") for line in health), health)
+
+    def test_the_service_unit_and_its_level_are_read_from_the_cgroup(self) -> None:
+        cases = {
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "0::/system.slice/agent-harbor-land-queue.service\n": ("agent-harbor-land-queue.service", "system"),
+            "0::/user.slice/user-1004.slice/session-3.scope\n": None,
+            # A unit that delegates its cgroup runs in a sub-cgroup of it.
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service/payload\n":
+                ("agent-harbor-land-queue.service", "user"),
+            # cgroup v1: no unified line; systemd's own hierarchy names the unit.
+            "12:pids:/user.slice\n1:name=systemd:/user.slice/user-1004.slice/user@1004.service/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(cgroup=text):
+                self.assertEqual(lq.service_unit_of(text), expected)
 
     def test_a_queue_that_stops_releases_its_lease(self) -> None:
         """A clean stop (SIGTERM ends ``run``) hands the lease over at once (§4)."""

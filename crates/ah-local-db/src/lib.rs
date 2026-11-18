@@ -175,6 +175,7 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
     PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
     TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -788,6 +789,7 @@ pub use models::{
     RequestKind,
     RuntimeRecord,
     RuntimeStore,
+    SessionHandleFilter,
     SessionListFilter,
     SessionListPage,
     SessionRecord,
@@ -859,6 +861,13 @@ pub use chat_history::{
     ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
     ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
     ChatStructuredSearchHit, EncryptedSessionRow,
+};
+/// The tenant and member of the chat history's sync state, and its hosted
+/// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
+/// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
+pub use chat_history::{
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
+    hosted_history_owner_predicate,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store

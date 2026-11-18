@@ -287,50 +287,47 @@ fn agent_launch_command(
         )
 }
 
-/// Spawn an agent process and perform the ACP initialize handshake.
-///
-/// This function handles the common initialization pattern:
-/// 1. Spawn the agent subprocess with piped stdin/stdout
-/// 2. Create framed readers/writers for line-based JSON-RPC communication
-/// 3. Send the initialize request with the provided configuration
-/// 4. Read and parse the initialize response
-/// 5. Return the stdin/stdout handles, subprocess, and response
-///
-/// # Arguments
-///
-/// * `command` - The agent launch command (binary + args)
-/// * `config` - Configuration for the initialize request
-///
-/// # Returns
-///
-/// An `AgentInitResult` containing:
-/// - `stdin_writer`: for sending messages to the agent
-/// - `stdout_reader`: for receiving messages from the agent
-/// - `child`: the agent subprocess handle
-/// - `init_response`: the parsed initialize response
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - The agent subprocess fails to spawn
-/// - Stdin/stdout cannot be obtained
-/// - The initialize request fails to send
-/// - The initialize response is not received or cannot be parsed
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let command = AcpLaunchCommand::from_command_string("mock-agent")?;
-/// let config = AgentInitConfig::new();
-/// let result = spawn_and_initialize(&command, &config).await?;
-///
-/// // Now use result.stdin_writer to send messages
-/// // and result.stdout_reader to receive responses
-/// ```
-pub async fn spawn_and_initialize(
+/// Run the agent with this process's stdin and stdout as its own, and wait
+/// for it to exit: the ACP stream passes straight between this process's
+/// parent and the agent, with no client in between (`ah tui acp-client
+/// --stdio-bridge`, under `ah agent start --acp-stdio`). The agent is
+/// launched as [`spawn_and_initialize`] launches it (environment, working
+/// directory, process group), and its group is retired once it exits, so a
+/// helper it left behind does not outlive it.
+pub async fn run_agent_with_inherited_stdio(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
-) -> Result<AgentInitResult> {
+) -> Result<std::process::ExitStatus> {
+    let mut cmd = build_agent_command(command, config);
+    cmd.stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    let spawned = crate::agent_process_group::global().spawn(&mut cmd);
+    #[cfg(not(unix))]
+    let spawned = cmd.spawn();
+    let spawned = spawned.with_context(|| {
+        format!(
+            "Failed to spawn agent process: {}",
+            command.to_command_string()
+        )
+    })?;
+    #[cfg(unix)]
+    let (mut child, process_group) = spawned;
+    #[cfg(not(unix))]
+    let mut child = spawned;
+    let status = child.wait().await.context("Failed to wait for the agent process")?;
+    #[cfg(unix)]
+    process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+    Ok(status)
+}
+
+/// The agent's command as [`spawn_and_initialize`] launches it, not yet
+/// spawned: its launch command, the environment `config` gives it with the
+/// control-plane keys and the command-trace skip-guard removed, its working
+/// directory, and piped stdin and stdout with stderr inherited. A caller
+/// that hands the agent's stdio on instead (`ah tui acp-client
+/// --stdio-bridge`) replaces the stdio, and spawns it in the agent process
+/// group as [`spawn_and_initialize`] does.
+pub fn build_agent_command(command: &AcpLaunchCommand, config: &AgentInitConfig) -> Command {
     let inherited_injection = std::env::var_os("DYLD_INSERT_LIBRARIES");
     let launch = agent_launch_command(command, &config.env_vars, inherited_injection.as_deref());
 
@@ -433,6 +430,55 @@ pub async fn spawn_and_initialize(
         // See `ah_core::child_working_dir`.
         ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
     }
+
+    cmd
+}
+
+/// Spawn an agent process and perform the ACP initialize handshake.
+///
+/// This function handles the common initialization pattern:
+/// 1. Spawn the agent subprocess with piped stdin/stdout
+/// 2. Create framed readers/writers for line-based JSON-RPC communication
+/// 3. Send the initialize request with the provided configuration
+/// 4. Read and parse the initialize response
+/// 5. Return the stdin/stdout handles, subprocess, and response
+///
+/// # Arguments
+///
+/// * `command` - The agent launch command (binary + args)
+/// * `config` - Configuration for the initialize request
+///
+/// # Returns
+///
+/// An `AgentInitResult` containing:
+/// - `stdin_writer`: for sending messages to the agent
+/// - `stdout_reader`: for receiving messages from the agent
+/// - `child`: the agent subprocess handle
+/// - `init_response`: the parsed initialize response
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The agent subprocess fails to spawn
+/// - Stdin/stdout cannot be obtained
+/// - The initialize request fails to send
+/// - The initialize response is not received or cannot be parsed
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let command = AcpLaunchCommand::from_command_string("mock-agent")?;
+/// let config = AgentInitConfig::new();
+/// let result = spawn_and_initialize(&command, &config).await?;
+///
+/// // Now use result.stdin_writer to send messages
+/// // and result.stdout_reader to receive responses
+/// ```
+pub async fn spawn_and_initialize(
+    command: &AcpLaunchCommand,
+    config: &AgentInitConfig,
+) -> Result<AgentInitResult> {
+    let mut cmd = build_agent_command(command, config);
 
     // ACP binaries are frequently distribution wrappers (Bubblewrap, npm
     // launchers, shell scripts) rather than the long-lived protocol process

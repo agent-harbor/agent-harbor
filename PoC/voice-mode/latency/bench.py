@@ -110,10 +110,15 @@ PRESETS = {
         "variants": {f"{p}-ctx{c}": {"prefill": p, "ctx": c} for p in ("commit", "incremental") for c in (2000, 8000)},
         "utts": ["question"],
     },
+    # The local talker (LFM2.5-Audio on MLX, ../talker) on the conductor host.
+    # Three utterances, as the operator's Q-local decision of 2026-11-17 (by
+    # Zahary Karadjov) asks: "3 utterances x 3 runs", each also in the gpu
+    # exports, so the local row compares like with like. STT still goes to
+    # --stt (gpu-server-002), whose load the run records as the talker host's.
     "local": {
         "about": "the talker on this Mac (skipped when nothing listens on :8770)",
         "variants": {"": {"path": "local"}},
-        "utts": ["smalltalk", "question"],
+        "utts": ["smalltalk", "question", "long"],
     },
     # VMP-M8: the cloud talker path. Runs only when named (never in `all`),
     # under ../keys/with-gemini-key, which puts the dev-credentials key in the
@@ -748,10 +753,16 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
             "steps_total": round(total, 4),
         }
     first = accepted[0]["bench"] if accepted else {}
+    # A local-talker session (every accepted run on the `local` path): the
+    # talker runs on the conductor host, and the host whose load the runs
+    # record as the talker host's (--talker-ssh) serves only STT.
+    local = bool(accepted) and all((r["bench"].get("config") or {}).get("path") == "local" for r in accepted)
+    server_host = (first.get("server_before") or {}).get("host")
     doc = {
         "schema": RESULTS_SCHEMA, "stamp": stamp, "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "conductor_host": (first.get("load_before") or {}).get("host"),
-        "talker_host": (first.get("server_before") or {}).get("host"),
+        "talker_host": (first.get("load_before") or {}).get("host") if local else server_host,
+        **({"talker_path": "local", "stt_host": server_host} if local else {}),
         "threshold": threshold.as_dict(), "chain": [label for label, _, _ in CHAIN],
         "host_mode": host_mode_of(threshold),
         "excluded": {"cases": ["/".join(k or "base" for k in c) for c in excluded or []], "why": why}
@@ -764,7 +775,9 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
 
     t = threshold
     everyday = isinstance(t, guard.EverydayThreshold)
-    lines = [f"# Latency bench: {doc['conductor_host']} conductor, {doc['talker_host']} talker", "",
+    title = (f"{doc['conductor_host']} conductor, local talker on {doc['talker_host']}, STT on {doc['stt_host']}"
+             if local else f"{doc['conductor_host']} conductor, {doc['talker_host']} talker")
+    lines = [f"# Latency bench: {title}", "",
              "<!-- cspell:ignore bargein nosmart minicpm -->", "",
              f"Bench session `{stamp}`, exported {doc['generated']}. Every run, accepted or rejected, with the "
              f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`"
@@ -795,6 +808,11 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
                   "Its protocol has no commit acknowledgement, so \"commit sent → committed\" and \"committed → "
                   "response.created\" are empty below and the wait between them is outside the steps' sum: "
                   "end → audible is the measure.", ""]
+    if local:
+        lines += [f"Local talker: the talker runs on the conductor host ({doc['talker_host']}), whose load is the "
+                  "conductor host's above. The \"talker host\" columns below are the STT host's "
+                  f"({doc['stt_host']}, `--stt`), which the conductor still uses; its GPU-idle condition applies "
+                  "to it, and the talker's client count is the local talker's own (GET /health).", ""]
     oom = [r for r in accepted if guard.talker_recovery(r)["oom_failures"]]
     if oom:
         answered = sum(1 for r in oom if "audible_playback" in ((r.get("utterances") or [{}])[-1]

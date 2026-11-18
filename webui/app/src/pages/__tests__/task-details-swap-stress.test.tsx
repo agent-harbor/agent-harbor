@@ -92,6 +92,13 @@ async function mount(
     serverNow: () => Date.now(),
     setPriority: async (_id: string, priority: unknown) => priority,
     refresh: () => undefined,
+    readStatus: () => ({ state: 'current' }),
+    loaded: () => true,
+    localNow: () => Date.now(),
+    budgetItemFor: () => null,
+    approveBudget: async () => {
+      throw new Error('no budget approval in this test');
+    },
     nextSessionId: next,
     prevSessionId: prev,
     openingSessionId: opening,

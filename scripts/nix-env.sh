@@ -53,8 +53,9 @@ if [ -d "${_nix_env_repo_root}/platform/crates" ]; then
 fi
 
 # If direnv or an existing dev-shell already exported the marker, skip re-entering.
-# Ensure AH_DEV_MODE is set for worktree-isolated daemon paths (may not be set if
-# the direnv cache predates the shellHook that exports it).
+# AH_DEV_MODE is not exported here: it selects the checkout's test snapshots
+# daemon, and a recipe that is not a test must reach the production daemon. The
+# test entry points select it themselves (see the note in nix/devshell.nix).
 # Flags you want to keep in one place
 flags=(
   --accept-flake-config
@@ -73,7 +74,6 @@ if [[ -z "${SSL_CERT_FILE:-}" ]]; then
 fi
 
 if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
-  export AH_DEV_MODE=1
   if [[ -z "${CI:-}" ]] &&
     [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
     [[ "$(uname -s)" == "Linux" ]] &&

@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CapabilityBroker, type CallContext, type TenancyScope } from './capabilities.js';
 import type { ContributionEvent, HostToWorker, WorkerToHost } from './plugin-api.js';
+import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type BrokeredCall,
   type CallOutcome,
@@ -51,6 +52,8 @@ export interface CollectedFrame {
   contributionId: string;
   html?: string;
   ansi?: string;
+  /** A web frame's placement hint, copied from its panel declaration. */
+  span?: PanelSpan;
 }
 
 /** A collected host-managed inline slot frame from a consumer worker. */
@@ -132,6 +135,8 @@ interface WorkerRec {
   inbox: CollectedInbox[];
   inboxRetracts: CollectedInboxRetract[];
   activity: CollectedActivity[];
+  /** The span of each panel the plugin declared or registered. */
+  spans: PanelSpans;
 }
 
 interface RateWindow {
@@ -406,7 +411,7 @@ export class LiveServiceHost {
 
   private spawn(
     dir: string,
-    _manifest: Record<string, unknown>,
+    manifest: Record<string, unknown>,
     pluginId: string,
     tenant: string | undefined,
     scope: TenancyScope,
@@ -414,8 +419,7 @@ export class LiveServiceHost {
     secrets: Record<string, string>,
     setup: (rec: WorkerRec) => void,
   ): Promise<WorkerRec> {
-    const main =
-      typeof _manifest['main'] === 'string' ? (_manifest['main'] as string) : 'index.mjs';
+    const main = typeof manifest['main'] === 'string' ? (manifest['main'] as string) : 'index.mjs';
     const worker = new Worker(fileURLToPath(WORKER_URL), {
       workerData: { pluginDir: dir, main, pluginId, clock: DEFAULT_CLOCK, secrets, tenant, scope },
     });
@@ -431,6 +435,7 @@ export class LiveServiceHost {
       inbox: [],
       inboxRetracts: [],
       activity: [],
+      spans: new PanelSpans(pluginId, manifest),
     };
     // Configure role fields synchronously, before the worker's messages are
     // handled on the event loop.
@@ -489,8 +494,16 @@ export class LiveServiceHost {
       case 'error':
         onError(new Error(m.message));
         break;
+      case 'registerPanel':
+        rec.spans.register(m.panel);
+        break;
       case 'webFrame': {
-        const frame: CollectedFrame = { contributionId: m.contributionId, html: m.html };
+        const span = rec.spans.spanOf(m.contributionId);
+        const frame: CollectedFrame = {
+          contributionId: m.contributionId,
+          html: m.html,
+          ...(span ? { span } : {}),
+        };
         rec.webFrames.push(frame);
         if (rec.role === 'consumer') this.onConsumerFrame?.(rec.pluginId, frame, originOf(rec));
         break;

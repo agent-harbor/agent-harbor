@@ -5,7 +5,9 @@
   "main": "index.mjs",
   "surfaces": ["web", "tui"],
   "contributes": {
-    "panels": [{ "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 } }]
+    "panels": [
+      { "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 }, "span": "row" }
+    ]
   },
   "capabilities": {
     "network": ["api.github.com"],

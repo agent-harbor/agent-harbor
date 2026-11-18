@@ -5525,14 +5525,12 @@ mod tests {
     }
 
     /// The sorted names a local server's dependency tasks should carry:
-    /// `names`, plus the workspace feed's commit sweep when this host has the
-    /// `ah` executable that serves the built-in materializer (without it the
-    /// server does not start the sweep).
+    /// `names`, plus the workspace feed's commit sweep, which starts whenever
+    /// the server has a project materializer directory (both callers give it
+    /// one of their own, so the sweep never reads this user's).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
-        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
-            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
-        }
+        expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.sort_unstable();
         expected
     }

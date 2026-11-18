@@ -92,6 +92,9 @@ function stubInbox(
     approveBudget: async () => {
       throw new Error('no budget approval in this test');
     },
+    readStatus: () => ({ state: 'current' }),
+    loaded: () => true,
+    localNow: () => Date.now(),
     nextSessionId: neighbours.next,
     openingSessionId: neighbours.opening,
     prevSessionId: neighbours.prev,

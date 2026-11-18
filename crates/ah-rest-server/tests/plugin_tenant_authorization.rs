@@ -181,6 +181,7 @@ fn frame_with(marker: &str) -> PanelWebFrameParams {
         viewer: Some("viewer-1".to_string()),
         html: format!("<section><p>{marker}</p></section>"),
         morph: Some("outer".to_string()),
+        span: None,
         extra: Default::default(),
     }
 }

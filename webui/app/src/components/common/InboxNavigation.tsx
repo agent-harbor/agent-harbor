@@ -17,17 +17,50 @@
  * item 3, specs/Agent-Harbor-GUI.md): a hub item names its server, and a
  * server the daemon could not read is named, so an unreachable hub does not
  * look like an empty inbox.
+ *
+ * Neither does a read that is slow or failed: until the first order arrives,
+ * and while a re-read takes longer than a few seconds, the bell says the inbox
+ * is loading and for how long (a cold hub reads every session's history and
+ * took minutes); a failed read says why and offers a retry
+ * (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
-import { useInbox } from '../../contexts/InboxContext';
+import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 
 const buttonClass =
   'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+
+/** How long a re-read of an order already shown runs before the bell says so. */
+export const SLOW_READ_MS = 3_000;
+
+/** The read status line, or `null` when the order shown is current. */
+export function readStatusText(
+  status: InboxReadStatus,
+  loaded: boolean,
+  nowMs: number,
+): { kind: 'loading' | 'failed'; text: string; hint?: string } | null {
+  if (status.state === 'failed') {
+    return { kind: 'failed', text: `The inbox could not be read: ${status.message}` };
+  }
+  if (status.state !== 'loading') return null;
+  const elapsedMs = Math.max(0, nowMs - status.sinceMs);
+  if (loaded && elapsedMs < SLOW_READ_MS) return null;
+  const seconds = Math.floor(elapsedMs / 1000);
+  const text = `Loading the inbox… ${seconds} s`;
+  // The server gives no progress; after a while the hint says what the wait is.
+  return seconds >= 10
+    ? {
+        kind: 'loading',
+        text,
+        hint: 'The server is reading every session’s history (after a restart this can take minutes).',
+      }
+    : { kind: 'loading', text };
+}
 
 export function InboxNavigation() {
   const inbox = useInbox();
@@ -58,6 +91,37 @@ export function InboxNavigation() {
             .items()
             .filter(item => item.kind !== 'async_feedback').length;
         const feedback = () => inbox().items().length - stopped();
+        const status = () =>
+          readStatusText(inbox().readStatus(), inbox().loaded(), inbox().localNow());
+        const statusLine = (where: 'bar' | 'list') => (
+          <Show when={status()}>
+            {line => (
+              <span
+                class={`flex items-center gap-2 text-xs ${
+                  line().kind === 'failed' ? 'text-amber-400' : 'text-muted'
+                } ${where === 'list' ? 'px-3 py-2' : 'px-1'}`}
+                role="status"
+                data-testid={`inbox-read-${line().kind}${where === 'list' ? '-list' : ''}`}
+                title={line().hint ?? line().text}
+              >
+                <span class={where === 'bar' ? 'max-w-[16rem] truncate' : ''}>{line().text}</span>
+                <Show when={where === 'list' && line().hint}>
+                  {hint => <span class="text-[11px] text-muted">{hint()}</span>}
+                </Show>
+                <Show when={line().kind === 'failed'}>
+                  <button
+                    type="button"
+                    class={buttonClass}
+                    onClick={() => inbox().refresh()}
+                    data-testid={`inbox-retry${where === 'list' ? '-list' : ''}`}
+                  >
+                    Retry
+                  </button>
+                </Show>
+              </span>
+            )}
+          </Show>
+        );
         return (
           <div class="relative flex items-center gap-0.5" data-testid="inbox-navigation" ref={root}>
             <button
@@ -71,6 +135,7 @@ export function InboxNavigation() {
             >
               ‹ Prev
             </button>
+            {statusLine('bar')}
             <InputRequiredIndicator
               blockedCount={stopped()}
               feedbackCount={feedback()}
@@ -94,6 +159,7 @@ export function InboxNavigation() {
                 aria-label="Waiting for you"
                 data-testid="inbox-list"
               >
+                {statusLine('list')}
                 <For each={inbox().degraded()}>
                   {missing => (
                     <p
@@ -108,7 +174,7 @@ export function InboxNavigation() {
                 <Show
                   when={inbox().items().length > 0}
                   fallback={
-                    <Show when={inbox().degraded().length === 0}>
+                    <Show when={inbox().degraded().length === 0 && inbox().loaded()}>
                       <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
                     </Show>
                   }

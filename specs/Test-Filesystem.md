@@ -109,7 +109,7 @@ platforms.
 
 ### Linux / macOS
 
-When `AH_DEV_MODE=1` (set automatically by the nix dev shell), `DaemonPaths`
+When `AH_DEV_MODE=1`, `DaemonPaths`
 appends a worktree-specific suffix derived from the git worktree root path:
 
 ```
@@ -129,7 +129,11 @@ Each worktree gets its own:
   `/run/user/1000/agentharborfs-main-583df8bb`
 
 This prevents conflicts when different worktrees contain incompatible daemon
-modifications. The daemon runs with `sudo` and the suffix is computed before
+modifications. The worktree's daemon is the test daemon: only the test entry
+points set `AH_DEV_MODE=1` (the test runner, the nextest guard, `cargo test`
+through `dev-bin/cargo`, the test-daemon scripts); the dev shell does not, so
+an `ah` started there outside a test reaches the production daemon
+([FS-Snapshots-Overview.md § Development Mode](FS-Snapshots/FS-Snapshots-Overview.md#development-mode-worktree-isolation)). The daemon runs with `sudo` and the suffix is computed before
 privilege escalation (since the root user cannot detect the git worktree
 context).
 
@@ -283,7 +287,7 @@ workspace at snapshot time.
 | `AH_TEST_FILESYSTEM_ROOT`          | ZFS mount point if available                    | Override test filesystem root (for ZFS/Btrfs tests)      |
 | `AH_FS_SNAPSHOTS_DAEMON_SOCKET`    | Computed via `DaemonPaths`                      | Override daemon socket path                              |
 | `AH_WIN_TEST_DRIVE`                | `T:`                                            | Drive letter for WinFsp mount on Windows                 |
-| `AH_DEV_MODE`                      | `0` (set by nix dev shell)                      | Enable worktree-specific path isolation                  |
+| `AH_DEV_MODE`                      | unset (set by the test entry points)            | Enable worktree-specific path isolation                  |
 | `AH_BTRFS_TEST_PATH`               | `~/.cache/agent-harbor/btrfs_mount/test_subvol` | Override the Btrfs test subvolume path                   |
 | `E2E_SKIP_REAL_AGENTS`             | unset                                           | Set to `1` to restrict E2E matrix to MockAgent only      |
 

@@ -22,9 +22,11 @@ Agent Harbor ships on three platforms:
 
 <!-- provenance: developer -->
 
-Namespace `PKG`. These requirements record the operator's decision of 2026-11-12 on
-public release channels. They apply to every channel in
-[Public Release Channels](#public-release-channels). Later milestones cite them by ID.
+Namespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-11-12
+on public release channels. They apply to every channel in
+[Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's
+decision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them
+by ID.
 
 ### Source
 
@@ -77,6 +79,32 @@ v0.4.0, so no release since then carries an Intel macOS artifact; a channel that
 implies otherwise sends users to a 404 or a broken install. _Observed by:_ a check that
 no channel's macOS entry names Intel, and that each channel's Apple Silicon wording is
 present.
+
+### PKG-AREQ5: The shipped macOS app runs on Electron 35 or newer, so it can run the workflows itself `[status:approved]`
+
+☐ Not yet implemented: the app still pins Electron 33 (Node.js 20.18) in
+`electron-app/package.json` and [`nix/macos-app.nix`](../nix/macos-app.nix).
+Operator decision of 2026-11-17, settling the choice in
+[the issue on Electron 33 and the ESM-only SDK](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+
+The macOS app that Agent Harbor ships (the electron-builder DMG and the Nix-built
+`agent-harbor-macos-app` alike) is upgraded to Electron 35 or newer, whose Node.js
+(22.14 or newer) can `require()` ES modules. The runtime probe of the automatic
+Node.js choice (`process.features.require_module`, see
+[macOS App Bundle Structure](#macos-app-bundle-structure)) is kept unchanged and then
+passes for the app, so a Mac with only the app installed and no system Node.js runs
+`ah review` and `ah exec` workflows on the app's own runtime. Explicitly rejected:
+giving the ESM-only SDK packages (`@agent-harbor/sdk`, `@agent-harbor/workflow-sdk`,
+`@agent-harbor/milestones-file`) a CommonJS entry point, and switching ah-lib to load
+them with `import()`.
+_Why:_ the bundled runtime exists so that no separate Node.js installation is needed
+([Computer-Use.md § Electron Node.js Runtime](Computer-Use/Computer-Use.md#electron-nodejs-runtime)); upgrading
+it meets the requirement the probe already tests, where the rejected options would
+remove the need for `require(esm)` and force the probe to be relaxed in the same
+change. _Observed by:_ `ELECTRON_RUN_AS_NODE=1` with the installed app's executable
+printing a Node.js version of 22.14 or newer and `process.features.require_module`
+true; the automatic choice selecting the app on a Mac with no `node` on `PATH`; and
+`ah review` and an `ah exec` workflow completing there.
 
 ## Public Release Channels
 
@@ -334,22 +362,37 @@ table below is the machine-checked inventory for package manifests.
 
 Every distributable artifact is composed from these components:
 
-| Component                         | Description                                 | Platforms             | Notes                                                                      |
-| --------------------------------- | ------------------------------------------- | --------------------- | -------------------------------------------------------------------------- |
-| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                  |
-| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI      |
-| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime              |
-| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions |
-| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                   |
-| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS  |
-| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)    |
-| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension            |
-| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app    |
-| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                       |
-| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                    |
-| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts             |
-| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)      |
-| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                |
+| Component                         | Description                                 | Platforms             | Notes                                                                        |
+| --------------------------------- | ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------- |
+| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                    |
+| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI        |
+| `oq`                              | Org query/schema CLI                        | All                   | Bundled with `ah` in every package (operator decision 2026-11-15); see below |
+| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime                |
+| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions   |
+| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                     |
+| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS    |
+| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)      |
+| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension              |
+| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app      |
+| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                         |
+| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                      |
+| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts               |
+| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)        |
+| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                  |
+
+`oq` (`github.com/agent-harbor/oq`) is the Org-document query and schema CLI
+that Agent Harbor's TypeScript workflows and loops run to read milestone plans
+and Manager Journal entries ([Milestones-Files.md § Declarative Org-Document
+Schema & oq](../ah-lib/specs/Milestones-Files.md#declarative-org-document-schema--oq-ah-libspecsmilestones-fileschematoml)).
+Every package builds it from the revision `Cargo.lock` pins for `oq-core` and
+installs it in the directory of the `ah` executable (`cli/` in the app
+bundles and installers, `bin/` elsewhere): Nix from `nix/packages.nix`
+(`oq`, and `oq-portable`, a static musl build, for the native Linux packages,
+the portable tarballs and the Electron Linux payload), and the cargo-built
+Electron payloads through `scripts/build-oq-from-cargo-lock.py`, which reads the
+pin from `Cargo.lock`. `ah` names the bundled file in `AH_OQ_BIN` for the
+processes it starts, so it need not be on `PATH`; no package adds an `oq`
+launcher to `/usr/bin`.
 
 ---
 
@@ -917,6 +960,7 @@ use the system dynamic linker. Distributed as `.tar.gz` — extract anywhere and
 agent-harbor-portable-<version>-x86_64-linux.tar.gz
   agent-harbor-portable-x86_64-linux/
     bin/ah
+    bin/oq                       # bundled oq (static musl), beside ah
     bin/agentharborfs-fuse
     bin/agentharborfs-daemon
     bin/ah-fs-snapshots-daemon
@@ -1049,6 +1093,9 @@ and takes the first that reports it. The Electron 33 the app pins embeds
 Node.js 20.18, which does not, so today the installed app is skipped and a
 system Node.js is required: see
 [the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+decides the fix: the app moves to Electron 35 or newer, and the probe stays as it
+is (pending).
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -1071,6 +1118,7 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         ah                           # CLI binary (with embedded webui)
         ah-fs-snapshots-daemon       # Privileged sandbox daemon (required)
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
+        oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         codex                        # AI coding agent
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
@@ -1207,7 +1255,7 @@ sandbox:
 | Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                                                                                                                                    |
 | Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists. `scripts/check-electron-app-payload.py` then checks the output against `electron-app/bundle-files.json` (every preload and renderer the main process loads), here and again on the finished bundle before signing; the DMG script runs the same check before electron-builder ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) DAPP-AREQ1). |
 | `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                                                                                        |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim and the flake's `oq` (the `oq-core` revision `Cargo.lock` pins). [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                        |
 | `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input).                                                                                                           |
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
@@ -1219,7 +1267,11 @@ The alternatives were rejected for these reasons:
 - **nixpkgs' `electron`.** The pinned nixpkgs ships Electron 35 to 41, while the
   app pins and is tested against 33. Building the app against a different
   Chromium/Node major than the DMG means the Nix-installed app and the
-  released app would behave differently. Fetching the upstream archive is
+  released app would behave differently. The pin to 33 is superseded by
+  [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+  (Electron 35 or newer, for both the DMG and this derivation); the upgrade is
+  pending. Both builds still move together, from the one `electron` version in
+  `electron-app/package.json`. Fetching the upstream archive is
   exactly what nixpkgs' own `electron-bin` does on Darwin, at the version the
   app requires.
 - **electron-builder inside the sandbox.** It downloads Electron and its
@@ -1382,7 +1434,7 @@ activation step is not implemented yet: the app starts `ah` directly from
 `Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
 an `ah` process started from the bundle may still need files at its path.
 Quitting the app does not stop these processes. The app runs `ah webui`, which
-starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+starts the per-user daemon (the hidden `ah daemon serve --daemon-child`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
 every `ah` client and exits by itself only after its idle timeout
@@ -2498,6 +2550,7 @@ the chosen installation directory, with the Electron app's auxiliary files in
       llm-api-proxy.exe               # LLM API proxy
       agentharborfs-winfsp-host.exe         # AgentHarborFS WinFsp adapter host
       ah_sandbox_interpose_shim.dll   # Sandbox interpose DLL (cdylib)
+      oq.exe                          # Org query/schema CLI (named in AH_OQ_BIN by ah.exe)
     voice-models/                     # Bundled voice runtime — see §Voice
       whisper/
         ggml-base.bin                 # Offline Whisper STT model (~141 MB)
@@ -2521,6 +2574,7 @@ the Windows activation store:
       llm-api-proxy.exe
       agentharborfs-winfsp-host.exe
       ah_sandbox_interpose_shim.dll
+      oq.exe
     voice-models\
       whisper\
       piper\
@@ -2689,6 +2743,7 @@ force-close active runner processes.
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |
 | `Justfile` `build-cli-windows-x64`                                              | Builds `ah.exe` with `--features ah-cli/voice`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `oq-core` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                   |
 | `Justfile` `provision-voice-models-windows`                                     | Downloads and checksum-verifies the bundled voice runtime into `resources/voice-models/`                                                  |
 | `scripts/provision-voice-local-models.py` (`windows-package` profile)           | Pinned URLs/checksums for the bundled Whisper model and Piper runtime/voice                                                               |
 | `crates/ah-voice/src/bundled.rs`                                                | Resolves bundled voice assets relative to `ah.exe` at runtime                                                                             |
