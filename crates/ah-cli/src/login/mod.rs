@@ -784,6 +784,7 @@ pub fn credentials_dir(config: &ConfigResult) -> Result<PathBuf> {
     use ah_credentials::CredentialsConfig;
     let cfg = CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         crate::config::base_config_dir(&config.paths),
     )
     .map_err(|e| anyhow::anyhow!("resolve credentials config: {e}"))?;

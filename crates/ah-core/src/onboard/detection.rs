@@ -272,7 +272,11 @@ pub fn onboarding_credentials_config() -> ah_credentials::CredentialsConfig {
                 .with_base_config_dir(base_config_dir);
         }
     };
-    ah_credentials::CredentialsConfig::from_resolved_config(&resolved.json, base_config_dir.clone())
+    ah_credentials::CredentialsConfig::from_resolved_config(
+        &resolved.json,
+        &resolved.provenance,
+        base_config_dir.clone(),
+    )
         .unwrap_or_else(|err| {
             warn!(error = %err, "[credentials] unreadable; credentials are looked for in the default location");
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir)
