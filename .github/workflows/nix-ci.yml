@@ -183,8 +183,32 @@ jobs:
       matrix:
         include:
           - name: x86_64-linux (NixOS, self-hosted)
-            # Any Linux x64 runner: Setup Nix provides Nix; no host NixOS state is used.
-            runner: [self-hosted, linux, x64]
+            # `bare-metal`, not any Linux x64 runner. Twelve draws of this job
+            # died on the ephemeral pool, and the twelfth printed why (run
+            # 44300241626, job 134790035376 on garm-dtpzjgqruezn): that pool's
+            # runners have **6 CPUs, 24 GiB and no swap**, with
+            # `cgroup memory.max: max` -- no limit, so nothing stops a build
+            # from taking the container down -- while Nix there is configured
+            # `max-jobs = 6`, `cores = 0`, planning up to thirty-six
+            # concurrent compilers. One rustc in this workspace peaks at
+            # 8.14 GiB (measured), so three at once exhaust the runner and the
+            # OOM killer ends the job at about 29 minutes.
+            #
+            # Bounding it to what 24 GiB holds -- two compilers, which is what
+            # AH_NIX_BUILD_MEM_PER_JOB_MIB chose -- removes the kill (that
+            # draw ran six hours without one, the first time ever) and then
+            # loses to GitHub's 360-minute ceiling, because two compilers on
+            # six CPUs cannot build this workspace in time. Neither
+            # parallelism survives there: the pool is too small for this
+            # package, and no setting in this repository changes that.
+            #
+            # The bare runners are 24 CPUs and 125 GiB (gpu-server-001/002,
+            # label `bare-metal`), where the same bound allows four compilers
+            # by six cores and this build has finished in about 2h40m. There
+            # are four of them, shared with `Rust tests` and `lint`, so this
+            # trades queueing for a job that can finish. `build-devshell`
+            # keeps the ephemeral pool: it builds only the devshell.
+            runner: [self-hosted, linux, x64, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
             runner: [self-hosted, nix-darwin, aarch64-darwin]
@@ -192,6 +216,13 @@ jobs:
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    # Explicit, because the implicit 360 is how the twelfth draw ended: at
+    # 18:32:03, exactly six hours after it began, with no message of its own
+    # and a conclusion of "cancelled" that says nothing about why. The Linux
+    # leg on bare metal has finished in about 2h40m, so 300 minutes is ample
+    # and fails loudly; the darwin leg legitimately took 5h41m on a host also
+    # running two other required checks, so it keeps the full 360.
+    timeout-minutes: ${{ matrix.system == 'x86_64-linux' && 300 || 360 }}
 
     steps:
       # Persistent macOS workspaces can retain read-only generated Nix output
