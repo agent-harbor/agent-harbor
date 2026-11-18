@@ -399,12 +399,26 @@ impl LayeredExtensionStore<'_> {
     /// [`ExtensionStore::extension_dir`] this never writes an embedded
     /// built-in's payload to disk.
     pub fn manifest(&self, name: &str) -> Result<Option<ExtraManifest>> {
+        Ok(self.resolve(name)?.map(|(manifest, _)| manifest))
+    }
+
+    /// [`Self::manifest`], together with where the name resolved: an
+    /// installed Extension (which shadows a built-in of the same name) or a
+    /// built-in. The Connector Tool Gateway needs the source because a
+    /// built-in connector's server is found only beside `ah`'s own executable
+    /// (`specs/Department-SaaS-Connectors.md` § The connector server,
+    /// decision S), while an installed Extension's command is resolved as
+    /// usual.
+    pub fn resolve(&self, name: &str) -> Result<Option<(ExtraManifest, ExtensionSource)>> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return read_installed_manifest(&dir)
-                .map(Some)
+                .map(|manifest| Some((manifest, ExtensionSource::Installed(dir.clone()))))
                 .with_context(|| format!("installed Extension {name} ({})", dir.display()));
         }
-        Ok(self.builtins.get(name).map(|entry| entry.manifest.clone()))
+        Ok(self
+            .builtins
+            .get(name)
+            .map(|entry| (entry.manifest.clone(), ExtensionSource::Builtin(entry.tier))))
     }
 }
 

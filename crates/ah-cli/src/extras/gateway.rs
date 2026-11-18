@@ -63,6 +63,17 @@
 //! filter (not JSON, over the line limit, no `result.tools` array) is replaced by
 //! a JSON-RPC error: an unfiltered list never reaches the agent.
 //!
+//! # Which server program runs
+//!
+//! A built-in connector's manifest declares the bare `ah-mcp-connector`. The
+//! gateway starts the one installed beside its own `ah` executable and never
+//! one found on `PATH`, because the server receives the connector's
+//! credential environment; when it is missing the gateway refuses to start
+//! (operator decision S, `specs/Department-SaaS-Connectors.md` § The connector
+//! server). An installed (third-party) Extension's command is spawned as
+//! declared, so a bare name is looked up on `PATH`
+//! ([`ah_extensions::gateway_launch::resolve_connector_server`]).
+//!
 //! # A tokenized argument in a `third_party_no_store` session
 //!
 //! The session's LLM proxy replaces connector data (IBANs, tax ids, contact
@@ -85,8 +96,9 @@ use ah_config_types::session_trust::{
     third_party_grant_presence_from_env,
 };
 use ah_extensions::ConnectorPolicy;
-use ah_extensions::builtin::InstalledWithBuiltins;
+use ah_extensions::builtin::{ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
+use ah_extensions::gateway_launch::{ConnectorOrigin, resolve_connector_server};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -746,18 +758,52 @@ pub struct GatewayArgs {
 /// Refuses (rather than passing everything through) when there is none: a
 /// gateway with no policy would be no gateway.
 pub fn load_connector_policy(name: &str) -> Result<ConnectorPolicy> {
+    load_connector(name).map(|(policy, _)| policy)
+}
+
+/// [`load_connector_policy`], together with whether `name` resolved to a
+/// built-in Extension or an installed one (which shadows a built-in of the
+/// same name). The origin decides where the connector's server program is
+/// found ([`ah_extensions::gateway_launch::resolve_connector_server`]).
+pub fn load_connector(name: &str) -> Result<(ConnectorPolicy, ConnectorOrigin)> {
     let store =
         InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots());
-    let manifest = store
+    let (manifest, source) = store
         .layered()
-        .manifest(name)?
+        .resolve(name)?
         .with_context(|| format!("Extension '{name}' is not installed"))?;
     if !manifest.has_category(ah_extensions::SAAS_CONNECTOR_CATEGORY) {
         bail!("Extension '{name}' is not a saas-connector, so it has no tool policy to enforce");
     }
-    manifest
+    let origin = match source {
+        ExtensionSource::Builtin(_) => ConnectorOrigin::BuiltIn,
+        ExtensionSource::Installed(_) => ConnectorOrigin::Installed,
+    };
+    let policy = manifest
         .connector_policy
-        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))
+        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))?;
+    Ok((policy, origin))
+}
+
+/// The program the gateway starts for the connector `extension` whose server
+/// command is `program`: a built-in connector's bare `ah-mcp-connector` only
+/// beside this `ah` executable, anything else as given
+/// (`specs/Department-SaaS-Connectors.md` § The connector server, decision S).
+fn connector_server_program(
+    extension: &str,
+    origin: ConnectorOrigin,
+    program: &str,
+) -> Result<std::path::PathBuf> {
+    // Only a built-in connector's server is looked for beside `ah`; an
+    // installed Extension's command keeps the ordinary resolution, which
+    // needs no executable.
+    let ah = match origin {
+        ConnectorOrigin::BuiltIn => std::env::current_exe().context(
+            "finding this `ah` executable, beside which a built-in connector's server is",
+        )?,
+        ConnectorOrigin::Installed => std::path::PathBuf::new(),
+    };
+    Ok(resolve_connector_server(extension, origin, program, &ah)?)
 }
 
 type SharedOut = Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>;
@@ -786,16 +832,19 @@ impl GatewayArgs {
             third_party_grant_presence_from_env(),
         )
         .map_err(|refusal| anyhow::anyhow!("refusing to start the connector gateway: {refusal}"))?;
-        let policy = load_connector_policy(&self.extension)?;
+        let (policy, origin) = load_connector(&self.extension)?;
+        // Before the daemon is reached, so a built-in connector whose server
+        // did not ship beside `ah` is refused without side effects.
+        let (program, arguments) = self.command.split_first().context("no server command given")?;
+        let program = connector_server_program(&self.extension, origin, program)?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
         let interceptor = Interceptor::new(self.extension.clone(), policy, self.session.clone())
             .with_trust_class(trust_class);
         let sink = RestProposalSink { target };
-        let (program, arguments) = self.command.split_first().context("no server command given")?;
         run_proxy(
             &interceptor,
             &sink,
-            program,
+            &program,
             arguments,
             tokio::io::stdin(),
             tokio::io::stdout(),
@@ -806,15 +855,20 @@ impl GatewayArgs {
 
 /// Spawn `program` and proxy between `agent_in`/`agent_out` and it.
 ///
+/// `program` is spawned as given: [`GatewayArgs::run`] has already resolved a
+/// built-in connector's server to the file beside `ah` (decision S), and a
+/// bare name here is looked up on `PATH`.
+///
 /// Split out of [`GatewayArgs::run`] so tests can drive it over pipes.
 pub async fn run_proxy(
     interceptor: &Interceptor,
     sink: &impl ProposalSink,
-    program: &str,
+    program: impl AsRef<std::ffi::OsStr>,
     arguments: &[String],
     agent_in: impl tokio::io::AsyncRead + Unpin,
     agent_out: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> Result<std::process::ExitStatus> {
+    let program = program.as_ref();
     let mut child = tokio::process::Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -822,7 +876,12 @@ pub async fn run_proxy(
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("starting the connector's MCP server `{program}`"))?;
+        .with_context(|| {
+            format!(
+                "starting the connector's MCP server `{}`",
+                program.to_string_lossy()
+            )
+        })?;
     let mut server_in = child.stdin.take().context("server stdin")?;
     let server_out = child.stdout.take().context("server stdout")?;
     let out: SharedOut = Arc::new(Mutex::new(Box::new(agent_out)));
