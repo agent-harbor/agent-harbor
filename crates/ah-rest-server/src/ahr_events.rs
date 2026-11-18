@@ -2062,18 +2062,19 @@ pub fn visit_session_info_events(
 
 /// [`visit_session_info_events`] over the records of one block, as
 /// [`SessionEventsTail::read_new_blocks`] hands them: the session-info and
-/// `error` events among them are visited. Returns the number of agent events
-/// in the block, of every kind.
+/// `error` events among them are visited, each with its AHR event index.
+/// Returns the number of agent events in the block, of every kind.
 pub fn visit_block_session_info_events(
     events_ahr_path: &Path,
     block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
-    mut visit: impl FnMut(SessionEvent),
+    mut visit: impl FnMut(u32, SessionEvent),
 ) -> usize {
     #[cfg(test)]
     session_info_decodes::observe(events_ahr_path);
     let mut agent_event_count = 0;
     for ahr_event in block_events {
         let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            event_idx,
             event_kind_tag,
             payload,
             ..
@@ -2086,7 +2087,7 @@ pub fn visit_block_session_info_events(
             continue;
         }
         match serde_json::from_slice::<SessionEvent>(&payload) {
-            Ok(event) => visit(event),
+            Ok(event) => visit(event_idx, event),
             Err(e) => {
                 warn!(
                     error = %e,

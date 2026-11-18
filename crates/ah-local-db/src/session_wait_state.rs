@@ -395,3 +395,147 @@ impl SessionWaitStateStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The hook's transaction contract, against a real SQLite database
+    //! migrated from genesis, through the production append paths. The hook
+    //! here is a small one that writes a real row through this store and then
+    //! fails: the REST fold is not visible from this crate, and what is under
+    //! test is the transaction, not the fold.
+
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        AppendedSessionEvent, Database, SessionDeliveryEvent, SessionDeliveryStore,
+        SessionEventHook, SessionEventStore,
+    };
+
+    /// Writes the session's row, then fails.
+    struct FailingHook;
+
+    #[async_trait::async_trait]
+    impl SessionEventHook for FailingHook {
+        async fn after_append(
+            &self,
+            conn: &mut AnyConnection,
+            event: AppendedSessionEvent<'_>,
+        ) -> crate::Result<()> {
+            let row = SessionWaitStateRecord {
+                session_id: event.session_id.to_string(),
+                org_id: None,
+                team_id: None,
+                state: Some(event.kind.to_string()),
+                state_source: None,
+                state_since: None,
+                needs_input: false,
+                kind: None,
+                entered_at: None,
+                question: None,
+                request_id: None,
+                budget: None,
+                counts: None,
+                unobservable: None,
+                sources: None,
+                status: None,
+                fold: "{}".to_string(),
+                fold_version: 1,
+                origin: WaitStateOrigin::Partial,
+                store_seq: event.seq,
+                recording_seq: 0,
+                route: None,
+                alive: None,
+                runner_lease_until: None,
+                manager_due_at: None,
+                updated_at: String::new(),
+            };
+            SessionWaitStateStore::upsert_in_tx(conn, &row).await?;
+            Err(crate::Error::generic("the wait-state write failed"))
+        }
+    }
+
+    async fn events_of(db: &Database, session_id: &str) -> usize {
+        SessionEventStore::new(db.pool())
+            .read_after(session_id, 0)
+            .await
+            .expect("read events")
+            .len()
+    }
+
+    async fn row_of(db: &Database, session_id: &str) -> Option<SessionWaitStateRecord> {
+        SessionWaitStateStore::get(db.pool(), session_id).await.expect("read row")
+    }
+
+    /// M16: an append whose wait-state write fails stores neither the event
+    /// nor the row, on every append path (`append`, `append_fenced`, the
+    /// delivery journal's projection append), and the store stays usable.
+    #[tokio::test]
+    async fn test_failed_wait_state_write_rolls_back_the_event() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-local-db-wait-state-rollback-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("log file");
+        let db = Database::open_in_memory().await.expect("open database");
+        let failing: crate::SharedSessionEventHook = Arc::new(FailingHook);
+
+        let appended = SessionEventStore::new(db.pool())
+            .with_hook(Some(failing.clone()))
+            .append("s-append", "status", Some("{}"))
+            .await;
+        writeln!(log, "append={appended:?}").expect("log");
+        assert!(
+            appended.is_err(),
+            "the write's error fails the append (log: {})",
+            log_path.display()
+        );
+        assert_eq!(
+            events_of(&db, "s-append").await,
+            0,
+            "the event is rolled back"
+        );
+        assert!(
+            row_of(&db, "s-append").await.is_none(),
+            "the row is rolled back"
+        );
+
+        let fenced = SessionEventStore::new(db.pool())
+            .with_hook(Some(failing.clone()))
+            .append_fenced("cell", "shard", 1, "s-fenced", "log", None)
+            .await;
+        writeln!(log, "append_fenced={fenced:?}").expect("log");
+        assert!(fenced.is_err());
+        assert_eq!(events_of(&db, "s-fenced").await, 0);
+        assert!(row_of(&db, "s-fenced").await.is_none());
+
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind("s-projection")
+            .bind("2026-11-17T00:00:00Z")
+            .execute(db.pool())
+            .await
+            .expect("seed session");
+        let projected = SessionDeliveryStore::new(db.pool())
+            .with_hook(Some(failing))
+            .append_projection_event_once(
+                "s-projection",
+                "projection-1",
+                0,
+                &SessionDeliveryEvent {
+                    kind: "user_input".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+            .await;
+        writeln!(log, "projection={projected:?}").expect("log");
+        assert!(projected.is_err());
+        assert_eq!(events_of(&db, "s-projection").await, 0);
+        assert!(row_of(&db, "s-projection").await.is_none());
+
+        // The store is still usable: the next append, without the failing
+        // write, takes seq 1.
+        let seq = SessionEventStore::new(db.pool()).append("s-append", "status", None).await;
+        assert_eq!(seq.expect("append"), 1);
+    }
+}

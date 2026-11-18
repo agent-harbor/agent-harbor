@@ -754,7 +754,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The persisted per-session wait state (Session-Activity-States.md; migration
 /// `20261118000100_session_wait_state`), which the REST server keeps only
-/// when it is not real-hosted: serving it hosted needs request and
+/// in a single-user deployment: serving it hosted needs request and
 /// delivery-worker grants designed first, since both logins append session
 /// events and the row is written in the append's transaction:
 ///

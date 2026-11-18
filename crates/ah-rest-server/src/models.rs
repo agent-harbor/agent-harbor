@@ -2348,6 +2348,13 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// Advances each session's persisted wait state (`session_wait_state`,
+    /// [`crate::wait_state`]) inside the transaction of every session event
+    /// this store appends, and is the switch for the store's other
+    /// wait-state writes (creation, status changes, deletion, AHR-only
+    /// events). `None` keeps no rows: a multi-tenant server
+    /// ([`Self::with_wait_state`]).
+    wait_state_hook: Option<ah_local_db::SharedSessionEventHook>,
     /// The agent notification channel's class-3 publisher, over the queue the
     /// recipient's `ah agent monitor` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
@@ -2620,6 +2627,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2678,6 +2686,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2713,6 +2722,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            wait_state_hook: self.wait_state_hook.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
@@ -2821,6 +2831,53 @@ impl DatabaseSessionStore {
 
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Re-project `session_id`'s wait-state row for `status`, which the
+    /// store just wrote without an event that carries it (a stop, a cancel, a
+    /// re-registration). A failure is logged: the session's row is then
+    /// stale until its next event or the backfill.
+    async fn wait_state_status_changed(&self, session_id: &str, status: SessionStatus) {
+        if self.wait_state_hook.is_none() {
+            return;
+        }
+        if let Err(error) =
+            crate::wait_state::set_status_now(self.db.pool(), session_id, status).await
+        {
+            warn!(session_id = %session_id, "re-projecting the wait state failed: {error:#}");
+        }
+    }
+
+    /// Give a session this store just created its empty, complete wait-state
+    /// row ([`crate::wait_state::create_live`]). A failure is logged: the
+    /// session's first relevant event then starts a `partial` row the
+    /// backfill rebuilds.
+    async fn wait_state_session_created(&self, session: &Session, team: Option<String>) {
+        if self.wait_state_hook.is_none() {
+            return;
+        }
+        if let Err(error) = crate::wait_state::create_live(
+            self.db.pool(),
+            &session.id,
+            session.org_id.clone(),
+            team,
+            Some(session.status.clone()),
+        )
+        .await
+        {
+            warn!(session_id = %session.id, "creating the wait-state row failed: {error:#}");
+        }
+    }
+
+    /// Whether this store keeps each session's persisted wait state
+    /// (`session_wait_state`, [`crate::wait_state`]). On by default; a
+    /// multi-tenant server turns it off until the table's hosted grants are
+    /// designed (`UNSERVED_TENANT_TABLES` in `ah-migrate`): its request and
+    /// background logins hold no authority on the table, and the row is
+    /// written in the transaction of every event append.
+    pub fn with_wait_state(mut self, enabled: bool) -> Self {
+        self.wait_state_hook = enabled.then(crate::wait_state::WaitStateHook::shared);
         self
     }
 
@@ -3775,7 +3832,8 @@ impl DatabaseSessionStore {
                 SessionDatabaseAccess::BackgroundWorker => {
                     DbSessionDeliveryStore::new(self.db.pool())
                 }
-            };
+            }
+            .with_hook(self.wait_state_hook.clone());
             let sequence = store
                 .append_projection_event_once(
                     parent_id,
@@ -3975,6 +4033,22 @@ impl DatabaseSessionStore {
         }
 
         let event_seq = i64::from(event_idx) + 1;
+        // Under `EventStoragePolicy::AhrOnly` no SQL event carries the wait
+        // state forward, so the recording position advances the row instead,
+        // in a transaction of its own. The event is already in the recording,
+        // so a failure here is logged; the backfill rebuilds the row.
+        if self.wait_state_hook.is_some() && !self.event_storage_policy.writes_to_sqlite() {
+            if let Err(error) = crate::wait_state::advance_recording(
+                self.db.pool(),
+                session_id,
+                &[(event_seq, event)],
+                None,
+            )
+            .await
+            {
+                warn!(session_id = %session_id, event_seq, "advancing the wait state failed: {error:#}");
+            }
+        }
         let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
             .to_string_lossy()
             .to_string();
@@ -4058,6 +4132,7 @@ impl DatabaseSessionStore {
                 match tenant.await {
                     Ok(tenant) => {
                         SessionEventStore::for_database(&self.db, tenant.org_id().as_str())
+                            .with_hook(self.wait_state_hook.clone())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4072,6 +4147,7 @@ impl DatabaseSessionStore {
                             "session event appended outside a signed tenant transaction: {error}"
                         );
                         SessionEventStore::new(self.db.pool())
+                            .with_hook(self.wait_state_hook.clone())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4081,6 +4157,7 @@ impl DatabaseSessionStore {
             // through its named cross-organization policies.
             SessionDatabaseAccess::BackgroundWorker => {
                 SessionEventStore::new(self.db.pool())
+                    .with_hook(self.wait_state_hook.clone())
                     .append(session_id, &kind, Some(&payload))
                     .await?;
             }
@@ -4558,12 +4635,17 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        Some(match self.database_access {
-            SessionDatabaseAccess::Request => {
-                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+        Some(
+            match self.database_access {
+                SessionDatabaseAccess::Request => {
+                    DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+                }
+                SessionDatabaseAccess::BackgroundWorker => {
+                    DbSessionDeliveryStore::new(self.db.pool())
+                }
             }
-            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
-        })
+            .with_hook(self.wait_state_hook.clone()),
+        )
     }
 
     fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
@@ -4571,7 +4653,9 @@ impl SessionStore for DatabaseSessionStore {
             self.database_access,
             SessionDatabaseAccess::BackgroundWorker
         )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+        .then(|| {
+            DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.wait_state_hook.clone())
+        })
     }
 
     async fn publish_delivered_inbound_message(
@@ -4673,6 +4757,11 @@ impl SessionStore for DatabaseSessionStore {
         match result {
             Ok(()) => {
                 uncommitted.committed();
+                self.wait_state_session_created(
+                    &session.session,
+                    team.map(|team| team.as_str().to_string()),
+                )
+                .await;
                 self.lifecycle.session_created(
                     &session.session,
                     Some(team.map(|team| team.as_str().to_string())),
@@ -4958,6 +5047,7 @@ impl SessionStore for DatabaseSessionStore {
         if !moved {
             return Ok(false);
         }
+        self.wait_state_status_changed(session_id, to.clone()).await;
         let updated = {
             let mut sessions = self.sessions.write().await;
             sessions.get_mut(session_id).map(|session| {
@@ -5102,6 +5192,7 @@ impl SessionStore for DatabaseSessionStore {
             }
             session_store.update(&record).await?;
         }
+        self.wait_state_status_changed(session_id, session.session.status.clone()).await;
         let team = self.lifecycle_team_scope(session_id).await;
         self.lifecycle.session_updated(&session.session, previous_status.as_ref(), team);
 
@@ -5192,6 +5283,11 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
+        if self.wait_state_hook.is_some() {
+            if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
+                warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
+            }
+        }
         self.lifecycle.session_removed(
             session_id,
             removed_session.as_ref().map(|removed| &removed.session),

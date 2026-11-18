@@ -205,12 +205,14 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// agent conducts with its replies (`20261114000100_email_correspondence`),
 /// and the write-gated connector proposals and their effect log
 /// (`20261113000900_connector_proposals`), which only a single-operator
-/// server keeps (a multi-tenant one answers `404` on every proposal route). The
-/// feed log itself has hosted
+/// server keeps (a multi-tenant one answers `404` on every proposal route),
+/// and the persisted per-session wait state
+/// (`20261118000100_session_wait_state`), which only a single-user server
+/// keeps. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "agents",
     "runtimes",
     "operations",
@@ -247,6 +249,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
     "connector_proposal_effects",
     "email_threads",
     "email_thread_replies",
+    "session_wait_state",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -4946,6 +4949,12 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        // The persisted per-session wait state (`crate::wait_state`) is kept
+        // by a single-user server only: a multi-tenant server's logins hold
+        // no authority on `session_wait_state` yet
+        // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
+        // shares this setting.
+        let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {

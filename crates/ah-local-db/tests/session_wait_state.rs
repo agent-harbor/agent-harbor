@@ -11,8 +11,9 @@
 //! runs: this crate does not know the REST fold, so the hook is the seam the
 //! REST server plugs it into, and the test hook writes a real
 //! `session_wait_state` row through the real store so that the transaction
-//! behaviour (commit together, roll back together) is observed in the
-//! database itself.
+//! behaviour (commit together) is observed in the database itself. The
+//! rollback half is `test_failed_wait_state_write_rolls_back_the_event` in
+//! `src/session_wait_state.rs`.
 
 #[path = "support/test_log.rs"]
 mod test_log;
@@ -60,9 +61,8 @@ fn record(session_id: &str, org: Option<&str>) -> SessionWaitStateRecord {
 
 /// A hook that records each event it is told of as the session's row
 /// (`store_seq` = the event's seq, `state` = its kind), through the real
-/// store, and then fails when `fail` is set.
+/// store.
 struct RowWritingHook {
-    fail: bool,
     calls: AtomicUsize,
 }
 
@@ -80,27 +80,15 @@ impl SessionEventHook for RowWritingHook {
         row.store_seq = event.seq;
         row.state = Some(event.kind.to_string());
         SessionWaitStateStore::upsert_in_tx(conn, &row).await?;
-        if self.fail {
-            return Err(ah_local_db::Error::generic("the hook refuses this event"));
-        }
         Ok(())
     }
 }
 
-fn hook(fail: bool) -> (Arc<RowWritingHook>, SharedSessionEventHook) {
+fn hook() -> (Arc<RowWritingHook>, SharedSessionEventHook) {
     let hook = Arc::new(RowWritingHook {
-        fail,
         calls: AtomicUsize::new(0),
     });
     (hook.clone(), hook)
-}
-
-async fn event_count(db: &Database, session_id: &str) -> usize {
-    SessionEventStore::new(db.pool())
-        .read_after(session_id, 0)
-        .await
-        .expect("read events")
-        .len()
 }
 
 async fn seed_session(db: &Database, session_id: &str, started_at: &str) {
@@ -257,7 +245,7 @@ async fn replace_if_unchanged_never_overwrites_a_row_a_live_event_moved() {
 async fn the_hook_writes_its_row_in_the_append_transaction_of_every_append_path() {
     let mut log = TestLog::new("wait-state-hook-paths");
     let db = Database::open_in_memory().await.expect("open database");
-    let (calls, shared) = hook(false);
+    let (calls, shared) = hook();
 
     let seq = SessionEventStore::new(db.pool())
         .with_hook(Some(shared.clone()))
@@ -313,62 +301,4 @@ async fn the_hook_writes_its_row_in_the_append_transaction_of_every_append_path(
         .await
         .expect("append");
     assert!(SessionWaitStateStore::get(db.pool(), "s-plain").await.expect("get").is_none());
-}
-
-#[tokio::test]
-async fn a_failing_hook_stores_neither_the_event_nor_the_row() {
-    let mut log = TestLog::new("wait-state-hook-rollback");
-    let db = Database::open_in_memory().await.expect("open database");
-    let (_, failing) = hook(true);
-
-    let appended = SessionEventStore::new(db.pool())
-        .with_hook(Some(failing.clone()))
-        .append("s-append", "status", Some("{}"))
-        .await;
-    log.record(format!("append={appended:?}"));
-    assert!(appended.is_err(), "the hook's error fails the append");
-    assert_eq!(
-        event_count(&db, "s-append").await,
-        0,
-        "the event is rolled back"
-    );
-    assert!(
-        SessionWaitStateStore::get(db.pool(), "s-append").await.expect("get").is_none(),
-        "the row is rolled back"
-    );
-
-    let fenced = SessionEventStore::new(db.pool())
-        .with_hook(Some(failing.clone()))
-        .append_fenced("cell", "shard", 1, "s-fenced", "log", None)
-        .await;
-    assert!(fenced.is_err());
-    assert_eq!(event_count(&db, "s-fenced").await, 0);
-    assert!(SessionWaitStateStore::get(db.pool(), "s-fenced").await.expect("get").is_none());
-
-    seed_session(&db, "s-projection", "2026-11-17T00:00:00Z").await;
-    let projected = SessionDeliveryStore::new(db.pool())
-        .with_hook(Some(failing))
-        .append_projection_event_once(
-            "s-projection",
-            "projection-1",
-            0,
-            &SessionDeliveryEvent {
-                kind: "user_input".to_string(),
-                payload: "{}".to_string(),
-            },
-        )
-        .await;
-    assert!(projected.is_err());
-    assert_eq!(event_count(&db, "s-projection").await, 0);
-    assert!(
-        SessionWaitStateStore::get(db.pool(), "s-projection")
-            .await
-            .expect("get")
-            .is_none()
-    );
-
-    // The store is still usable: the next append, without the failing
-    // hook, takes seq 1.
-    let seq = SessionEventStore::new(db.pool()).append("s-append", "status", None).await;
-    assert_eq!(seq.expect("append"), 1);
 }

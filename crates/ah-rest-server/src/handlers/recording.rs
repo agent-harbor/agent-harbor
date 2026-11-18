@@ -493,8 +493,9 @@ struct PersistedFrames {
     written: usize,
     frame_count: usize,
     max_written_seq: u64,
-    /// The decoded events not yet published ([`Publish::Deferred`]).
-    deferred: Vec<SessionEvent>,
+    /// The decoded events not yet published ([`Publish::Deferred`]), each
+    /// with its recording position ([`recording_position`]).
+    deferred: Vec<(i64, SessionEvent)>,
     /// The written `AgentEvent` frames, for the session index (a live
     /// session's append on a server that indexes uploads).
     indexed: Vec<session_index::IndexedFrame>,
@@ -552,7 +553,8 @@ async fn persist_frames(
             }
             persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
-        let decoded_session_event = session_event_from_record(&record);
+        let decoded_session_event =
+            session_event_from_record(&record).map(|event| (recording_position(&record), event));
         let indexed_frame = match (&record, collect_for_index) {
             (Record::AgentEvent(event), true) => Some(session_index::IndexedFrame {
                 event_idx: event.event_idx,
@@ -585,9 +587,41 @@ async fn persist_frames(
     Ok(persisted)
 }
 
-/// Hand uploaded events to the session's live subscribers.
-async fn publish_events(state: &AppState, session_id: &str, events: Vec<SessionEvent>) {
-    for event in events {
+/// The position of an uploaded event in its session's recording stream, as
+/// the persisted wait state numbers it ([`crate::wait_state::Stream::Recording`]):
+/// the frame's AHR event index plus one. The same numbering as the
+/// recording-summary maintainer's, which folds the same frames from the
+/// server's `events.ahr`, so the seq guard never applies a frame twice.
+/// `session_event_from_record` decodes only `AgentEvent` frames, so every
+/// published event has one.
+fn recording_position(record: &Record) -> i64 {
+    match record {
+        Record::AgentEvent(event) => i64::from(event.event_idx) + 1,
+        _ => 0,
+    }
+}
+
+/// Hand uploaded events to the session's live subscribers, after advancing
+/// the session's persisted wait state with them ([`crate::wait_state`]): the
+/// recording is stored outside SQL, so the row is written in a transaction
+/// of its own, before the events are broadcast. The frames are already in
+/// the recording, so a failed write is logged and the backfill rebuilds
+/// the row. A multi-tenant server keeps no rows yet.
+async fn publish_events(state: &AppState, session_id: &str, events: Vec<(i64, SessionEvent)>) {
+    if crate::wait_state::kept_on(&state.config) {
+        let positioned: Vec<(i64, &SessionEvent)> =
+            events.iter().map(|(pos, event)| (*pos, event)).collect();
+        if let Err(error) =
+            crate::wait_state::advance_recording(state.db.pool(), session_id, &positioned, None)
+                .await
+        {
+            warn!(
+                session_id = %session_id,
+                "recording append: advancing the wait state failed: {error:#}"
+            );
+        }
+    }
+    for (_, event) in events {
         if let Err(err) = state.session_store.publish_session_event(session_id, event).await {
             warn!(
                 session_id = %session_id,
