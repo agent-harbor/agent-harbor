@@ -1236,6 +1236,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           fallback={
             <PageStatusBar
               testId="task-details-status-bar"
+              active={active()}
               label="Session status"
               trailing={<StatusBarInbox />}
             />
@@ -1243,6 +1244,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         >
           <PageStatusBar
             testId="task-details-status-bar"
+            active={active()}
             trailing={<StatusBarInbox />}
             label="Session status"
             start={

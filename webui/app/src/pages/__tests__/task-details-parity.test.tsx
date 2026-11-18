@@ -21,6 +21,7 @@
  * the page's children read.
  */
 
+import { AppFrame } from '../../components/layout/AppFrame';
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import type { JSX } from 'solid-js';
@@ -70,11 +71,14 @@ async function renderAtRoute(
 
 function routePage(): JSX.Element {
   // The app gives the route an inbox (its InboxProvider); the stories give the fake one.
+  // The app frame, as the `(app)` layout gives it: the page's status bar is its footer's.
   return (
     <FakeInboxProvider>
-      <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
-        <TaskDetailsRoute />
-      </TaskDetailsServicesProvider>
+      <AppFrame>
+        <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
+          <TaskDetailsRoute />
+        </TaskDetailsServicesProvider>
+      </AppFrame>
     </FakeInboxProvider>
   );
 }

@@ -40,6 +40,7 @@ import { getAppMenuSections } from '../../lib/nav-registry';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
+import { AppFrame } from '../../components/layout/AppFrame';
 import { FakeInboxProvider } from '../fixtures/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
@@ -321,12 +322,17 @@ function ConversationBar(): JSX.Element {
   );
 }
 
-/** The status bar the task page puts at the bottom: one line, informational only. */
+/**
+ * The status bar the task page puts at the bottom: one line, informational
+ * only, in the app frame's footer beside its keyboard hints (ONE row). Narrow
+ * the window: the hints go first, then the session's chips, then its health
+ * and cost; the inbox, with its `[` / `]` shortcuts, stays to the last.
+ */
 function StatusBar(): JSX.Element {
   return (
     <StorybookProviders>
       <FakeInboxProvider>
-        <div class="flex h-[30rem] flex-col justify-end bg-surface-page">
+        <AppFrame>
           <PageStatusBar
             start={
               <>
@@ -346,7 +352,7 @@ function StatusBar(): JSX.Element {
             // stand-in inbox: the bell's list opens upward.
             trailing={<StatusBarInbox />}
           />
-        </div>
+        </AppFrame>
       </FakeInboxProvider>
     </StorybookProviders>
   );
