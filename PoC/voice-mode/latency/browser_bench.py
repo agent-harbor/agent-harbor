@@ -240,6 +240,30 @@ def run_reasons(threshold: guard.IdleThreshold, kind: str, run: dict, max_load: 
     """Why a finished run does not count (empty: it counts). `max_load`: a
     measurement's limit on the conductor host's 1-minute load before the run
     (--max-load), or None."""
+    out = turn_reasons(kind, run)
+    for k in ("load_before", "load_after"):
+        if "loadavg" not in (run.get(k) or {}):
+            out.append(f"conductor host {k} not recorded")
+    if kind == "measurement":
+        # IdleThreshold (m4): within its load and memory-pressure limits.
+        # EverydayThreshold (m1-mini): load and memory pressure recorded, on
+        # m1-mini, with no limit (the module docstring).
+        out += threshold.host_reasons(run.get("load_before"), "before")
+        out += threshold.host_reasons(run.get("load_after"), "after")
+        before = load_of(run, "load_before")
+        if max_load is not None and isinstance(before, (int, float)) and before > max_load:
+            out.append(f"conductor host load before {before:.2f} > --max-load {max_load:g}")
+    return out
+
+
+def turn_reasons(kind: str, run: dict) -> list[str]:
+    """Why a finished turn does not count, whatever the host's load (empty: it
+    counts): the driver failed or reported problems, the reply came before the
+    end of speech, the microphone was not the fake device or a real audio
+    device ran, the browser was not silenced, or (a provider) the page was not
+    signed in or the profile is not recorded. `run` is a `compact()` driver
+    report with the driver's exit (`rc`). Shared with the brain bench's
+    browser path (browser_brain.py)."""
     out = []
     if run.get("rc") not in (0, 1):
         out.append(f"driver exit {run.get('rc')}")
@@ -259,23 +283,11 @@ def run_reasons(threshold: guard.IdleThreshold, kind: str, run: dict, max_load: 
         out.append("not shown that no real audio device ran")
     if any(a not in (ev.get("args") or []) for a in CRITERION["silent_output_args"]):
         out.append("the browser was not started with the silent-output switches")
-    for k in ("load_before", "load_after"):
-        if "loadavg" not in (run.get(k) or {}):
-            out.append(f"conductor host {k} not recorded")
     if kind != "functional" and run.get("login") != "authenticated":
         out.append(f"the provider page was not signed in (login check: {run.get('login')})")
     if kind != "functional" and run.get("profile_source") not in VALID_PROFILE_SOURCES:
         out.append(f"the profile the run used is not recorded as the engine's session store or a "
                    f"profile directory: {run.get('profile_source')}")
-    if kind == "measurement":
-        # IdleThreshold (m4): within its load and memory-pressure limits.
-        # EverydayThreshold (m1-mini): load and memory pressure recorded, on
-        # m1-mini, with no limit (the module docstring).
-        out += threshold.host_reasons(run.get("load_before"), "before")
-        out += threshold.host_reasons(run.get("load_after"), "after")
-        before = load_of(run, "load_before")
-        if max_load is not None and isinstance(before, (int, float)) and before > max_load:
-            out.append(f"conductor host load before {before:.2f} > --max-load {max_load:g}")
     return out
 
 

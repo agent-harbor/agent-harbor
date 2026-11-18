@@ -41,6 +41,9 @@
  *   --silence-ms N       the page's end-of-turn silence (default 600)
  *   --reply-delay-ms N   the page's delay before replying (default 300)
  *   --user-text T, --reply-text T   the page's captions
+ *   --note-reply-wav PATH  what the page answers a typed message with (default
+ *                        the reply WAV); --note-reply-delay-ms N (default 300),
+ *                        --note-reply-text T
  *   providers only (one of --browser-profile and --profile-dir is required):
  *   --browser-profile N  the managed Agent Browser Profile N, the one `ah ask
  *                        --browser-profile N` uses (managed-profile.ts); always
@@ -52,6 +55,18 @@
  *                        challenge, voice-like controls; provider-probe.ts)
  *   --side-channel-text T  after the reply, type T into the composer while
  *                        voice mode is on and report it (side-channel.ts)
+ *   A thinking assistant's note (voice-browser.ts `brainNote`; the latency
+ *   bench's brain_bench.py --browser), any service:
+ *   --events-stdout      print live events as JSON lines on stdout
+ *                        ({"event": "true_speech_end", "at": <epoch s>, ...})
+ *   --brain-note-stdin   read the note from stdin, one JSON line
+ *                        {"note": "<text>" | null}, and type it into the voice
+ *                        conversation once the reply has been quiet for
+ *                        --note-grace-ms (default 600); end of input or null:
+ *                        no note. Exclusive with --side-channel-text
+ *   --note-wait-ms N     stop waiting for the note N ms after the reply
+ *                        started (default 120000)
+ *   --note-reply-wait-ms N  watch the page N ms after sending it (default 30000)
  *   --probe-click        --probe, then click the start control once and
  *                        describe the page again (the microphone is silent);
  *                        refused, like a turn, unless signed in and free of a
@@ -108,9 +123,25 @@ interface Args {
   probe: boolean;
   probeClick: boolean;
   sideChannelText?: string;
+  noteReplyWav?: string;
+  noteReplyDelayMs?: number;
+  noteReplyText?: string;
+  eventsStdout: boolean;
+  brainNoteStdin: boolean;
+  noteGraceMs?: number;
+  noteWaitMs?: number;
+  noteReplyWaitMs?: number;
 }
 
-const FLAGS = new Set(['--headed', '--chrome', '--copy-profile', '--probe', '--probe-click']);
+const FLAGS = new Set([
+  '--headed',
+  '--chrome',
+  '--copy-profile',
+  '--probe',
+  '--probe-click',
+  '--events-stdout',
+  '--brain-note-stdin',
+]);
 
 /** Parse `argv` (without node and the script). Throws on a usage error. */
 export function parseArgs(argv: string[]): Args {
@@ -171,6 +202,14 @@ export function parseArgs(argv: string[]): Args {
     probe,
     probeClick: raw.has('--probe-click'),
     sideChannelText: raw.get('--side-channel-text'),
+    noteReplyWav: raw.get('--note-reply-wav') ? resolve(raw.get('--note-reply-wav')!) : undefined,
+    noteReplyDelayMs: num('--note-reply-delay-ms'),
+    noteReplyText: raw.get('--note-reply-text'),
+    eventsStdout: raw.has('--events-stdout'),
+    brainNoteStdin: raw.has('--brain-note-stdin'),
+    noteGraceMs: num('--note-grace-ms'),
+    noteWaitMs: num('--note-wait-ms'),
+    noteReplyWaitMs: num('--note-reply-wait-ms'),
   };
   if (args.chrome && args.executable) {
     throw new Error('--chrome and --executable are exclusive');
@@ -180,6 +219,18 @@ export function parseArgs(argv: string[]): Args {
   }
   if (probe && service === 'local-test') {
     throw new Error('--probe is for provider pages');
+  }
+  if (args.brainNoteStdin && args.sideChannelText) {
+    throw new Error('--brain-note-stdin and --side-channel-text are exclusive');
+  }
+  if (probe && (args.brainNoteStdin || args.eventsStdout)) {
+    throw new Error('--brain-note-stdin and --events-stdout are for a turn, not a probe');
+  }
+  if (
+    service !== 'local-test' &&
+    (args.noteReplyWav || args.noteReplyDelayMs !== undefined || args.noteReplyText)
+  ) {
+    throw new Error('--note-reply-* are for the local test page');
   }
   if (service === 'local-test' && !args.replyWav) {
     throw new Error('--reply-wav is required for the local test page');
@@ -217,6 +268,41 @@ export function voiceBrowserPostureFor(
     return { posture: 'playwright-defaults', window: args.headed ? 'visible' : 'headless' };
   }
   return { posture: 'end-user', window: args.headed ? 'visible' : 'offscreen' };
+}
+
+/**
+ * The first JSON line `{"note": ...}` on `input`: its note (a non-empty
+ * string), or null for a null or empty note, a line that is not such JSON,
+ * or the end of input (the caller then types nothing).
+ */
+export function noteFromLines(input: NodeJS.ReadableStream): Promise<string | null> {
+  return new Promise(resolvePromise => {
+    let buffered = '';
+    let done = false;
+    const finish = (note: string | null) => {
+      if (done) return;
+      done = true;
+      input.removeListener('data', onData);
+      input.removeListener('end', onEnd);
+      // Nothing more is read: a paused stream does not keep the process alive.
+      input.pause();
+      resolvePromise(note);
+    };
+    const onData = (chunk: Buffer | string) => {
+      buffered += String(chunk);
+      const nl = buffered.indexOf('\n');
+      if (nl < 0) return;
+      try {
+        const msg = JSON.parse(buffered.slice(0, nl)) as { note?: unknown };
+        finish(typeof msg.note === 'string' && msg.note.trim() ? msg.note : null);
+      } catch {
+        finish(null);
+      }
+    };
+    const onEnd = () => finish(null);
+    input.on('data', onData);
+    input.on('end', onEnd);
+  });
 }
 
 /** Run one turn as the command line says; returns the exit status. */
@@ -264,7 +350,10 @@ export async function main(argv: string[]): Promise<number> {
     profileCopy = createIsolatedProfileCopy(profileDir, 'ah-voice-profile-');
   }
   const loginCheck = args.service === 'local-test' ? undefined : voiceLoginCheckFor(args.service);
-  const page = args.service === 'local-test' ? await startVoiceTestPage(args.replyWav!) : null;
+  const page =
+    args.service === 'local-test'
+      ? await startVoiceTestPage(args.replyWav!, { noteReplyWavPath: args.noteReplyWav })
+      : null;
   try {
     if (args.probe) {
       const probe = await probeProviderPage({
@@ -293,6 +382,8 @@ export async function main(argv: string[]): Promise<number> {
         replyDelayMs: args.replyDelayMs,
         userText: args.userText,
         replyText: args.replyText,
+        noteReplyDelayMs: args.noteReplyDelayMs,
+        noteReplyText: args.noteReplyText,
       });
     const report = await runVoiceTurn({
       controls,
@@ -305,6 +396,17 @@ export async function main(argv: string[]): Promise<number> {
       referenceReplyWav: args.service === 'local-test' ? args.replyWav : undefined,
       loginCheck,
       sideChannelText: args.sideChannelText,
+      brainNote: args.brainNoteStdin
+        ? {
+            note: noteFromLines(process.stdin),
+            graceMs: args.noteGraceMs,
+            waitMs: args.noteWaitMs,
+            replyWaitMs: args.noteReplyWaitMs,
+          }
+        : undefined,
+      onEvent: args.eventsStdout
+        ? event => process.stdout.write(`${JSON.stringify(event)}\n`)
+        : undefined,
       browser: {
         ...voiceBrowserPostureFor(args),
         channel: args.chrome ? 'chrome' : undefined,
