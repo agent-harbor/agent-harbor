@@ -449,9 +449,13 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         # credential: it tells `scripts/nix-pkg-build.sh` to plan for 1/N of
         # the host (see the CAREFUL note there -- `Build package |
         # x86_64-linux` was killed at exit 137 in eight consecutive draws).
-        # The number is meant to be tuned, so only its shape is pinned: a
-        # whole number, on the package publisher, for the Linux leg alone.
-        # The credential env itself must still match exactly.
+        # The value is meant to be tuned -- it is empty today, because one
+        # derivation on one core was killed just the same (job 134539507178)
+        # -- so only its shape is pinned: on the package publisher, for the
+        # Linux leg alone, and either a whole number written here or the
+        # repository variable of the same name, which the operator can set
+        # without a commit. The credential env itself must still match
+        # exactly.
         bound = env.pop("AH_NIX_BUILD_HOST_SHARE", None)
         if bound is not None:
             require(
@@ -460,12 +464,14 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
             )
             require(
                 re.fullmatch(
-                    r"\$\{\{ matrix\.system == 'x86_64-linux' && '[1-9][0-9]*' \|\| '' \}\}",
+                    r"\$\{\{ matrix\.system == 'x86_64-linux' && "
+                    r"(?:'[1-9][0-9]*'|vars\.AH_NIX_BUILD_HOST_SHARE) \|\| '' \}\}",
                     bound,
                 )
                 is not None,
                 f"nix-ci.yml/{publisher_name}: the build bound must stay a whole "
-                f"number on the Linux leg alone, got {bound!r}",
+                f"number (or the repository variable) on the Linux leg alone, "
+                f"got {bound!r}",
             )
         require(
             env == NIX_CI_PUBLISH_ENV,
@@ -1669,6 +1675,39 @@ exec "{REAL_MV}" "$@"
                 f"{label}: the bound must reach `nix build` as {expected}",
             )
             cases += 1
+
+        # A host whose CPU count cannot be read is refused, not bounded to
+        # one core: that is exactly what happened when `nproc` was missing
+        # from the step's PATH (job 134539507178), and a build bounded to a
+        # single core by accident wasted 49 minutes before it was killed
+        # anyway.
+        reset_fake_logs()
+        one_cpu = fake_bin.parent / "one-cpu-bin"
+        one_cpu.mkdir(exist_ok=True)
+        for probe in ("nproc", "getconf", "sysctl"):
+            tool = one_cpu / probe
+            tool.write_text("#!/bin/sh\necho 1\n", encoding="utf-8")
+            tool.chmod(0o755)
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "build",
+            "--no-push",
+            ".#agent-harbor",
+            env_updates={
+                "AH_NIX_BUILD_HOST_SHARE": "4",
+                "PATH": f"{one_cpu}{os.pathsep}{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            },
+        )
+        require(
+            result.returncode != 0,
+            "a host reporting one CPU must refuse the share, not bound to one core",
+        )
+        require(
+            nix_log.read_text(encoding="utf-8") == "",
+            "the one-CPU refusal must come before any build",
+        )
+        cases += 1
 
         for bad in ("0", "-1", "two", "4.5", ""):
             reset_fake_logs()

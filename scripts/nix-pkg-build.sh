@@ -363,6 +363,19 @@ EOF
   # macOS leg is deliberately not bounded (the workflow sets nothing for it):
   # it is the one that passes, in 160 minutes on a host with 14 runners, and
   # there is no evidence to spend on it.
+  #
+  # UPDATE, and read this before turning it on again: the one draw that ran
+  # bounded (run 44226093686, job 134539507178 on garm-tuuew6ihn3cq) settled
+  # the question against this lever. `nproc` was not on that step's PATH, so
+  # the detection below fell to its last resort and bounded the build to ONE
+  # derivation on ONE core -- the politest a build can be -- and 49 minutes
+  # later a single rustc compiling `ah-rest-server` was still killed by a
+  # deadly signal. One compiler at a time is already more memory than that
+  # host had to spare, so no `jobs x cores` this script can choose fixes it;
+  # the lever is the host's (a memory reservation for the incus runners, or
+  # fewer heavy builds at once on the bare hosts). The workflow therefore
+  # leaves AH_NIX_BUILD_HOST_SHARE empty, and the operator can set the
+  # repository variable of the same name to bound a build again.
   local -a parallelism=()
   local host_share="${AH_NIX_BUILD_HOST_SHARE:-}"
   local max_jobs="${AH_NIX_BUILD_MAX_JOBS:-}"
@@ -373,7 +386,28 @@ EOF
       return 1
     fi
     local cpus share
-    cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    # Four ways, each checked before the next is tried, because the first two
+    # were both absent on the GARM runner that ran this (job 134539507178)
+    # and the chain's last resort -- one CPU -- bounded the build to a single
+    # core by accident rather than saying it could not tell.
+    cpus="$(nproc 2>/dev/null || true)"
+    if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+      cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+    fi
+    if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+      cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+    fi
+    if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+      cpus="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    fi
+    if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+      error "could not read this host's CPU count (got \"$cpus\"), so the build cannot be bounded to a share of it"
+      return 1
+    fi
+    if ((cpus == 1)); then
+      error "this host reports a single CPU, which AH_NIX_BUILD_HOST_SHARE cannot divide; unset it, or set AH_NIX_BUILD_MAX_JOBS and AH_NIX_BUILD_CORES directly"
+      return 1
+    fi
     share=$((cpus / host_share))
     if ((share < 1)); then
       share=1

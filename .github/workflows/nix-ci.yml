@@ -317,14 +317,22 @@ jobs:
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
       #
-      # AH_NIX_BUILD_HOST_SHARE is set for the Linux leg only, and
-      # `scripts/nix-pkg-build.sh` carries the whole argument: this leg was
-      # killed in eight consecutive draws of the promotion branch, the last
-      # one (run 44164801831, job 134327858184) at exit 137 with six crate
-      # derivations compiling at once on a runner that has no memory
-      # reservation. 4 is the number of runners a CI host here co-schedules,
-      # so the build plans for a quarter of the machine instead of all of it.
-      # The macOS leg sets nothing: it is the one that passes.
+      # AH_NIX_BUILD_HOST_SHARE bounds the build to a share of its host
+      # (`scripts/nix-pkg-build.sh`). It is empty here, which bounds nothing,
+      # because the one draw that ran with it (run 44226093686, job
+      # 134539507178, garm-tuuew6ihn3cq) disproved the reason it was added:
+      # bounded to a single derivation on a single core, a single rustc
+      # compiling `ah-rest-server` was still killed by a deadly signal, 49
+      # minutes in. Nothing this build does to its own parallelism saves it,
+      # so the lever is the host's: incus runners here get no memory
+      # reservation (infra `services/garm-incus-runners.nix`), the bare hosts
+      # have 125 GiB with 32 of it in ZFS ARC, and the same job has been red
+      # on `dev` itself since 2026-10-11 across three host classes. Set the
+      # repository variable AH_NIX_BUILD_HOST_SHARE to a positive whole number
+      # to bound the build again without a commit (4 = a quarter of the
+      # host); unset, as it is now, nothing is bounded. The mechanism and
+      # its tests stay, and the script refuses a value that is not a positive
+      # whole number rather than guessing.
       - name: Build, push to Attic, and collect metadata
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
@@ -332,7 +340,7 @@ jobs:
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          AH_NIX_BUILD_HOST_SHARE: ${{ matrix.system == 'x86_64-linux' && '4' || '' }}
+          AH_NIX_BUILD_HOST_SHARE: ${{ matrix.system == 'x86_64-linux' && vars.AH_NIX_BUILD_HOST_SHARE || '' }}
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
