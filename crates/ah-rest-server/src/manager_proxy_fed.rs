@@ -87,11 +87,33 @@ pub trait FeedLedger: Send + Sync {
 ///
 /// ☐ Fleet mode keeps the ledger in the fleet proxy's capture-session
 /// directory, which this does not read.
-pub struct CaptureDirLedger;
+pub struct CaptureDirLedger {
+    /// The launch's agent as its capture directory names it
+    /// ([`ah_domain_types::AgentSoftware::cli_arg`]).
+    agent: &'static str,
+}
+
+impl CaptureDirLedger {
+    /// The ledger of a Claude Code launch (`--agent claude`): the proxy-fed
+    /// baseline's.
+    pub fn claude() -> Self {
+        Self {
+            agent: ah_domain_types::AgentSoftware::Claude.cli_arg(),
+        }
+    }
+
+    /// The ledger of an `--agent acp` launch: the long-lived ACP host's,
+    /// whose launch's session is the Manager session.
+    pub fn acp() -> Self {
+        Self {
+            agent: ah_domain_types::AgentSoftware::Acp.cli_arg(),
+        }
+    }
+}
 
 impl FeedLedger for CaptureDirLedger {
     fn answered(&self, session: &str, conversation: &str, since_ms: u64) -> anyhow::Result<bool> {
-        let path = ah_domain_types::capture_dir::session_out_dir("claude", session)
+        let path = ah_domain_types::capture_dir::session_out_dir(self.agent, session)
             .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
