@@ -389,6 +389,48 @@ pub(crate) fn browser_session_minter_for(
     })
 }
 
+/// `AH_MANAGER_WORKSPACE_ROOT`: the workspace root repository a Manager is
+/// seeded from (`specs/Manager-Agent.md` § The seed). Set, the server starts
+/// its Manager on the fresh-spawn mechanism with the default Manager context
+/// (`[manager_agent.context]`) and journal window, so Manager conversations
+/// get answers; unset, it starts none.
+pub const MANAGER_WORKSPACE_ROOT_ENV: &str = "AH_MANAGER_WORKSPACE_ROOT";
+
+/// The fresh-spawn Manager's settings from [`MANAGER_WORKSPACE_ROOT_ENV`], or
+/// `None` (logged) when it is unset or unusable. Its sessions' working
+/// directory and the proxy-fed feed state sit beside the daemon database,
+/// outside any git repository, as the fresh spawn requires.
+fn manager_spawn_from_env(
+    daemon_db_path: &std::path::Path,
+) -> Option<ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig> {
+    let root = std::env::var_os(MANAGER_WORKSPACE_ROOT_ENV).filter(|v| !v.is_empty())?;
+    let role_prompt = match ah_lib_loader::AhLib::embedded().agent_prompt("Manager-Agent") {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            warn!(%err, "no Manager role prompt; no Manager is started");
+            return None;
+        }
+    };
+    let workdir = daemon_db_path.with_file_name("manager-workdir");
+    let feed_state = daemon_db_path.with_file_name("manager-feed-state");
+    for dir in [&workdir, &feed_state] {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            warn!(path = %dir.display(), %err, "could not create a Manager directory; no Manager is started");
+            return None;
+        }
+    }
+    Some(ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig {
+        seed: std::sync::Arc::new(ah_manager_agent::spawn::ManagerContextSource {
+            root: std::path::PathBuf::from(root),
+            context: ah_config_types::manager::ManagerContextConfig::default(),
+            role_prompt,
+            window: ah_manager_agent::seed::JournalWindow::default(),
+        }),
+        workdir,
+        feed_state,
+    })
+}
+
 /// Removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -1737,6 +1779,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
+            // Opt-in: a Manager seeded from `AH_MANAGER_WORKSPACE_ROOT`
+            // answers Manager conversations (FM-AREQ47). Unset, no Manager
+            // session is made, as before.
+            manager_spawn: manager_spawn_from_env(&daemon_db_path),
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),

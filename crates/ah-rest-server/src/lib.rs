@@ -115,6 +115,7 @@ pub mod local_vm_image_launcher;
 pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_channel_handler;
+pub mod manager_conversation_reply;
 pub mod manager_conversations;
 pub mod manager_fresh_spawn;
 pub mod manager_proxy_fed;
