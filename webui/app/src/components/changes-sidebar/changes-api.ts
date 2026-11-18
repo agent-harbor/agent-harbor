@@ -70,7 +70,8 @@ export interface Areq {
   id: string | null;
   namespace?: string;
   repo: string;
-  specPath: string;
+  /** The governing spec file; `null` when the ledger does not know it. */
+  specPath: string | null;
   title: string;
   text: string;
   stage: AreqStage;
