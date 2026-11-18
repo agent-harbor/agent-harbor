@@ -100,6 +100,77 @@ A starting-point definition names the starting point and states:
 
 Definitions live in the workspace's configuration source, so they are versioned with it. A definition resolves to the descriptor that WA3 defines (source revision, repository commit map, dependency closure, materializer and version, recipe, platform and toolchain, tenant); this document adds only the definition and its mapping to the descriptor's inputs.
 
+#### Schema (✓ NSP1)
+
+A definition is one `[starting-points.<name>]` table. Its JSON form is defined by [`Schemas/starting-point-definition.v1.schema.json`](Schemas/starting-point-definition.v1.schema.json), with golden documents in `Schemas/starting-point-definition.v1.golden/`; the Rust type is `ah_config_types::starting_point_definitions::StartingPointDefinitionBody`, validated by `ah_named_starting_points::definition`.
+
+```toml
+[starting-points.web]
+description = "The web application and what it needs"   # optional
+materializer = "plain-git"            # a registered materializer id; default plain-git
+
+[starting-points.web.source]
+workspace = "ws_01JC0000000000000000000000"   # the workspace whose configuration holds it
+repositories = ["app"]                # exactly one of: repositories, paths, subset
+# paths = { repository = "mono", prefixes = ["services/api", "libs/core"] }
+# subset = "web"                      # a plain-Git project of the membership file
+
+[starting-points.web.recipe]          # optional; empty means a clean clone
+commands = [["make", "-j8"]]
+environment = { CC = "clang" }
+toolchain = { rustc = "1.94.1" }      # identities the recipe's outputs depend on
+
+[starting-points.web.cache]           # optional
+mode = "composable"                   # or "whole-workspace" (the default)
+
+[starting-points.web.track]           # optional: repository id -> branches kept warm
+app = ["main"]
+```
+
+- **Name.** The table key: 1 to 128 letters, digits, `.`, `_` or `-`, starting with a letter or digit. The name is not part of the descriptor: two definitions that differ only in their name resolve to the same descriptor.
+- **Source.** `workspace` is a `ws_<ULID>` identity and must be the workspace whose configuration holds the definition; a definition naming another workspace is reported and never resolved, so one workspace's configuration cannot select another's repositories. Exactly one selection form is given; naming two is refused (`two-sources`), and an empty list or name is refused (`empty-selection`).
+  - `repositories`: repository ids of the workspace.
+  - `paths`: path prefixes of **one** repository (`repository`, `prefixes`). A prefix is relative to that repository's root, `/`-separated, with no empty, `.` or `..` component, no leading `/` and no `.git` component; one that could name a path outside the repository is refused (`path-outside-repository`), and one that names no directory of the repository at the resolved commit is refused when the selection is planned. A path-prefix selection is **focus-only** (NSP-AREQ11): the whole repository is present and the excluded paths stay readable. `paths.isolation` may be written only as `"focus-only"`; `"enforced"` is refused (`enforced-path-isolation`) with a reason naming this limit, because enforced isolation applies to whole repositories only.
+  - `subset`: the name of an externally defined subset. The plain Git adapter's projects (`[projects.<name>]` of the membership file) are the first source; the name is looked up in the catalog the materializer's `plan` reports at the resolved revision, so renaming a project in the file changes what the definition resolves to without editing it, and a name the catalog lacks is refused with the available names listed.
+- **Materializer.** The id of a registered materializer ([Workspace Repositories](Workspace-Repositories.md#project-materializer-protocol)); an id the registry does not hold is refused (`unknown-materializer`).
+- **Recipe.** `commands` (each an argv, run in order), `environment` and `toolchain`. They become the descriptor's recipe and the toolchain of its platform.
+- **Cache algebra.** `mode` is `composable` or `whole-workspace`; any other value is refused (`unknown-cache-mode`). Absent, the mode is whole-workspace (the safe default below).
+- **Tracked refs.** A map from repository id to branch names, each checked by the rules of the membership file's `track`. Absent, a definition keeps warm the branches the materializer's plan reports as each closure repository's `track`.
+- Any other key is refused, naming it. Each refusal names the field it concerns (`source.subset`, `cache.mode`, …) and its reason; a structural error (a wrong type) is reported as a schema violation of that field.
+
+**Where definitions are read.** Definitions are collected from two configuration layers only: the workspace file (the workspace's configuration source, [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)) and the DB workspace layer. A definition is taken whole from the highest-precedence of those layers that defines its name (the DB workspace layer above the workspace file); its fields are not merged across layers, because a definition decides what is built and a partial override would build something no layer states. A `[starting-points]` table in any other layer (system, user, repository scopes, the environment) is reported and ignored. The REST server reads the DB workspace layer (it has no checkout of the workspace file); the workspace file's definitions are read where the checkout is.
+
+#### Resolution to the descriptor (✓ NSP1)
+
+`ah_named_starting_points::resolve` maps a definition to WA3's descriptor through the materializer's operations, never by reading the membership itself:
+
+1. `describe` gives the materializer's version (and, for a path-prefix selection, its schema version; below).
+2. A resolution snapshot of the workspace source: `resolve` where the caller may fetch (the CLI in a checkout), or the snapshot the preparer recorded for the enrolled commit (the REST server, which never fetches; a commit nobody resolved yet is reported as unresolved).
+3. `plan` with no project gives the catalog. The selection then becomes the plan request: `subset` selects that project; `repositories` selects the catalog projects that hold them, narrowed to them; `paths` selects its repository the same way and passes the prefixes (below).
+4. The descriptor: the tenant (the organization), the source (`ws_<ULID>` and the snapshot's commit), the commit map and closure of the plan, the materializer's id, `describe` version and protocol version, the definition's recipe, and the host's OS and architecture with the definition's toolchain. A path-prefix selection is reported beside the descriptor as its **focus** (repository, prefixes, `isolation: focus-only`) and is not part of the descriptor: the prepared baseline holds the whole repository either way.
+
+#### Staleness (✓ NSP1)
+
+A prepared starting point records a **preparation stamp**: the definition's content digest (the canonical JSON of its body without `description`), the materializer id and version, the commit and path of every closure repository, and the commit of every tracked ref. A starting point is **stale** when the stamp of its current resolution differs from the recorded one, and the report names what changed (definition, materializer, repository commits, tracked refs). The workspace source's own commit is not part of the stamp: a commit that changes only files outside the selected repositories (a README of the membership repository) does not make a starting point stale, while editing a definition's selection or moving one of its tracked refs makes that starting point, and no other, stale. Stale is what triggers preparation (NSP3). The heads of tracked refs are read with `git ls-remote` against each repository's URL; on a server the workspace feed's records will supply them (NSP3).
+
+#### Command line and REST (✓ NSP1)
+
+The existing `ah starting-points` group serves named definitions when given `--workspace <ws_ULID>`; no second command group is added:
+
+```text
+ah starting-points list --workspace <WS> [--json]          # the definitions of a workspace
+ah starting-points show <NAME> --workspace <WS> [--json]   # one definition
+ah starting-points resolve <NAME> --workspace <WS> [--json] # its descriptor and cache key
+```
+
+They read through the REST server (the `--server`/`--remote-server` target options), whose read endpoints are scoped by the caller's team: another team's workspace is not found.
+
+| Endpoint                                                        | Answers                                                                                        |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET /api/v1/workspaces/{id}/starting-points`                   | every definition of the workspace, with its origin and diagnostics                             |
+| `GET /api/v1/workspaces/{id}/starting-points/{name}`            | one definition                                                                                 |
+| `GET /api/v1/workspaces/{id}/starting-points/{name}/resolution` | its descriptor, cache key and focus, planned from the recorded snapshot of the enrolled commit |
+
 ### Cache algebra (serves NSP-AREQ4)
 
 A cache backend implements a small contract that Agent Harbor uses without interpreting cache contents:

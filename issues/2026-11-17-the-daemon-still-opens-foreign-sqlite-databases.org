@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-18)
   :recorded: 2026-11-17
   :observed_in: agent-harbor @ fc7fac0fda2c (`session-archive`, origin/agents), with SDS3 step 1 applied
   :area: crates/ah-cli/src/daemon/runtime.rs (the processes that run the REST server), and the call sites below
@@ -64,3 +64,16 @@
   - The semantic index is a judgement call on "foreign": it may instead be
     opened with =ah_foreign_sqlite='s hardening as an untrusted file, but the
     isolation condition still requires another process.
+
+* Resolution (2026-11-18)
+
+  Every path listed above now runs in a helper process: the generic
+  =ah_foreign_helper= (=ah foreign-helper <operation>=) for Cursor,
+  the cookie stores, the =v11= probe, the profile cookie check, the importer
+  and the semantic index; the native-session child for the watchers without
+  a drop target. The daemon and the standalone =ah-rest-server= declare
+  =require_isolation= and install the helpers; in such a process a routed
+  operation without a helper fails, and the hardened open itself refuses
+  (=ForeignSqliteError::IsolatedProcess=), so any missed path is an error.
+  See specs/Encrypted-Chat-History-Database.md, "Foreign opens leave the
+  daemon".

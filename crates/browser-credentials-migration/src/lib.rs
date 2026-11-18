@@ -277,6 +277,21 @@ pub struct MigrationReport {
 // Errors
 // ---------------------------------------------------------------------------
 
+/// The `ah foreign-helper` operations of the cookie stores: each parses a
+/// browser's cookie database, so a process that must not parse a foreign file
+/// itself (the daemon, SDS3) runs them in a helper (`ah_foreign_helper`).
+pub const CHROMIUM_COOKIES_READ_OPERATION: &str = "chromium-cookies-read";
+/// [`chromium::ChromiumCookieStore::read_all_cookies`].
+pub const CHROMIUM_COOKIES_READ_ALL_OPERATION: &str = "chromium-cookies-read-all";
+/// [`chromium::ChromiumCookieStore::read_cookie_metadata`].
+pub const CHROMIUM_COOKIES_METADATA_OPERATION: &str = "chromium-cookies-metadata";
+/// [`CookieWriter::write_cookies`] on a Chromium store.
+pub const CHROMIUM_COOKIES_WRITE_OPERATION: &str = "chromium-cookies-write";
+/// [`CookieReader::read_cookies`] on a Firefox store.
+pub const FIREFOX_COOKIES_READ_OPERATION: &str = "firefox-cookies-read";
+/// [`firefox::FirefoxCookieStore::read_cookie_metadata`].
+pub const FIREFOX_COOKIES_METADATA_OPERATION: &str = "firefox-cookies-metadata";
+
 /// Errors that can occur during cookie operations.
 #[derive(Debug, thiserror::Error)]
 pub enum CookieError {
@@ -305,6 +320,14 @@ pub enum CookieError {
     /// Other errors.
     #[error("{0}")]
     Other(String),
+}
+
+/// A cookie-store operation the foreign-database helper could not run, or
+/// whose error arrived from the helper as a message.
+impl From<ah_foreign_helper::HelperError> for CookieError {
+    fn from(error: ah_foreign_helper::HelperError) -> Self {
+        CookieError::Other(error.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +398,7 @@ pub fn discover_browsers_in(locations: &BrowserLocations) -> Vec<BrowserInstalla
 /// Produced by the stores' `read_cookie_metadata` methods for read-only
 /// surveys such as `ah credentials scan --browsers`, which must never read
 /// cookie values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CookieMetadata {
     /// Host or domain key (e.g., `.claude.ai`, `mail.google.com`).
     pub host: String,

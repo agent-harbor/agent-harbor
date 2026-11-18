@@ -131,7 +131,12 @@ Codex's unattended real-provider refusal. The registry does not confer trusted
 REST task provenance. Complete REST agent contracts carry resolved credentials
 in environment variables and keep them out of argv; only explicitly classified
 legacy agent families retain the `--llm-api-key` compatibility handoff until
-their nested launcher has a complete endpoint/credential contract.
+their nested launcher has a complete endpoint/credential contract. No agent
+with a Supported recovery entry
+([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §6) is among
+them: Cursor CLI gets its key as `CURSOR_API_KEY`, which `ah cursor-cli`
+passes on to `cursor-agent` in the environment, and `agy`, which reads no
+provider key, gets none on its command line.
 
 Note what the REST server's stand-in means: a deployment that declares a default
 **endpoint** (`execution.default-llm-provider-url`) has not thereby declared a

@@ -12,7 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildHomeTree, sessionToTreeSession } from '../home-tree';
+import { buildHomeTree, sessionToTreeSession, taskListStatus } from '../home-tree';
 import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
 const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
@@ -242,6 +242,60 @@ describe('sessionToTreeSession', () => {
       agent: 'claude',
       parentId: 'p',
       kind: 'session',
+      // The record the dashboard's session card draws (WHOME-AREQ3).
+      record: expect.objectContaining({ id: 'x', prompt: 'Fix the tree\nand more' }),
     });
+  });
+
+  it('carries the handle the server sent, as sent (WSID-AREQ1)', () => {
+    const node = sessionToTreeSession({
+      id: 'x',
+      status: 'running',
+      prompt: 'p',
+      handle: {
+        scope: 'host',
+        qualifier: 'ci-1',
+        name: 'oauth',
+        display: 'ci-1:oauth',
+        superseded: true,
+      },
+    } as never);
+    expect(node.handle).toEqual({ text: 'ci-1:oauth', superseded: true });
+  });
+});
+
+describe('reusing the task page components', () => {
+  it("maps every session status onto the task list's", () => {
+    const expected: Record<string, string> = {
+      queued: 'queued',
+      provisioning: 'provisioning',
+      running: 'running',
+      pausing: 'paused',
+      paused: 'paused',
+      resuming: 'running',
+      stopping: 'stopping',
+      // Dormant and resumable, not cancelled.
+      stopped: 'paused',
+      interrupted: 'paused',
+      paused_by_budget: 'paused',
+      completed: 'completed',
+      finished: 'completed',
+      reclaimed: 'completed',
+      failed: 'failed',
+      cancelled: 'cancelled',
+    };
+    for (const [status, shown] of Object.entries(expected)) {
+      expect([status, taskListStatus(status)]).toEqual([status, shown]);
+    }
+    expect(taskListStatus('something-new')).toBe('queued');
+  });
+
+  it('puts reclaimed sessions in History', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [sess({ id: 'r', status: 'reclaimed' })],
+    });
+    expect(tree.history.map(s => s.id)).toEqual(['r']);
   });
 });

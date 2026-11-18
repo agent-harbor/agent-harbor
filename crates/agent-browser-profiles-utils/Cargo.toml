@@ -15,9 +15,12 @@ agent-browser-profiles = { workspace = true }
 # SDS2: every browser cookie store is opened with the untrusted-database
 # hardening (read-only, trusted_schema off, cell_size_check, defensive,
 # quick_check).
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 browser-credentials-migration = { workspace = true }
 rusqlite = { workspace = true }
+# The cookie check crosses into the foreign-database helper as JSON.
+serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

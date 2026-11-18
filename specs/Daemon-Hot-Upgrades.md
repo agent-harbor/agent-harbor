@@ -721,7 +721,11 @@ serving after it. There is no hand-over when a live daemon that already runs wha
 and only the current pointer is published: its identity executable is the
 daemon binary the activation would hand over to and, where the process's
 environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
-version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+version and its `AH_ACTIVATION_STORE` the store. Where the kernel refuses the
+environment (a non-dumpable daemon, APR-AREQ6), the `runtime_root` and
+`activation_store` its PID file publishes must name them instead; a PID file
+that predates those fields leaves the identity executable to decide, as an
+unreadable environment does. `home-switch` activates on
 every switch, so without this rule an unchanged pin restarted the daemon
 every time (issue
 `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
@@ -1230,6 +1234,19 @@ through the same store, so a client retry across an upgrade drain does not
 double-apply the mutation. SSE clients must reconnect with a `since` cursor or
 `Last-Event-Id` equivalent. Session event streams replay from `events.ahr` plus
 runner backlog.
+
+A reconnect is not immediate on every failure. Decided (operator, 2026-11-18, adopting the recommendation), from the operator's decision of
+2026-11-18 that "ah in general should note have high CPU usage": the first
+reconnect after a drain close or a generation change is immediate. After
+that, every failed attempt (refused, closed before the first event, timed out,
+answered `5xx` or undecodable) backs off by the policy of
+[REST-Service/API.md HCC-AREQ4](REST-Service/API.md#hcc-areq4-against-a-peer-it-cannot-fully-serve-a-side-degrades-or-refuses-clearly-and-never-spins),
+whether the server is this machine's daemon or an upstream hub. A successor of
+another build is a server of another build like any other: the follower reads
+its version again before using a capability the predecessor had
+(HCC-AREQ2). _Observed 2026-11-18:_ recorder wrappers on m4 reconnected to the
+hub's event stream with no pause after the hub moved to pin 22, on 6 to 7
+cores.
 
 ### ACP
 

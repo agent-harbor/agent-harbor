@@ -13798,7 +13798,12 @@ impl AgentStartArgs {
         // Set API key if provided (will be overridden if using proxy)
         if let Some(key) = &self.llm_api_key {
             config = config.api_key(key.clone());
-        } else if self.should_use_custom_llm_api_placeholder_key(resolved_credentials) {
+        } else if self.should_use_custom_llm_api_placeholder_key(resolved_credentials)
+            && !Self::exported_credential_reaches_custom_endpoint(
+                agent_software,
+                &ah_agents::llm_credentials::exported_in_process_env,
+            )
+        {
             // Custom endpoints are explicit backend overrides. Do not require
             // ambient provider credentials for local mocks, and do not leak
             // stored user credentials to arbitrary compatible endpoints.
@@ -15384,6 +15389,34 @@ impl AgentStartArgs {
 
     fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {
         self.llm_api.is_some() && self.account.is_none()
+    }
+
+    /// Whether `agent` takes the credential the operator (or the REST server
+    /// that launched this process) exported for it to a custom `--llm-api`
+    /// endpoint itself, so the custom-endpoint placeholder must not be
+    /// configured in its place.
+    ///
+    /// Cursor CLI only. Its launcher treats a placeholder key as the remote
+    /// LLM proxy's (`CursorAgent`: no endpoint override, the placeholder as
+    /// `--api-key`), so a placeholder would take the session off the endpoint
+    /// and hide the exported key. Without one, the launcher points
+    /// `cursor-agent` at the endpoint and passes `CURSOR_API_KEY` on in the
+    /// environment, never in argv (Agent Session Supervision M2 deliverable 2:
+    /// the REST executor hands Cursor CLI its provider key as
+    /// `CURSOR_API_KEY`, the credential its recovery registry entry declares,
+    /// not as `--llm-api-key`). Any exported form of the role counts
+    /// (`specs/LLM-Request-Capture.md` §"Credential precedence for a proxied
+    /// agent", rule 2). `exported` answers what the environment holds, blank
+    /// counting as unset.
+    fn exported_credential_reaches_custom_endpoint(
+        agent: AgentSoftware,
+        exported: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        agent == AgentSoftware::CursorCli
+            && ah_agents::llm_credentials::launch_credential_roles(agent.cli_arg())
+                .iter()
+                .flat_map(|role| role.vars.iter().chain(role.equivalents.iter()))
+                .any(|name| exported(name).is_some())
     }
 
     fn should_use_custom_llm_api_placeholder_key(

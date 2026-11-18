@@ -1,0 +1,421 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The task details page's top bar, view switch and status bar after the
+ * redesign of 2026-11-18 (operator: "the header has gone overcrowded"), over
+ * the fake services, as the Storybook page story renders it:
+ *  - the breadcrumb has its workspace crumb, the copy-branch button and the
+ *    milestone progress that opens the progress viewer again (the April design,
+ *    `c09a6c019:webui/app/src/stories/Pages.stories.tsx`);
+ *  - the session's activity strip is the bar's bottom edge;
+ *  - the informational chips are in the status bar, the health chips only when
+ *    they have something to count;
+ *  - the Terminal view downloads the terminal's text, built in the browser.
+ */
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { Suspense, createSignal } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { StorybookProviders } from '../../stories/MockProviders';
+import {
+  createMockTaskDetailsServices,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stories/pages/task-details-mock-services';
+import {
+  createTaskDetailsPageVM,
+  terminalTranscriptText,
+  type TaskDetailsPageVM,
+} from '../task-details/task-details-page-vm';
+import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
+import type { TaskDetailsServices } from '../task-details/services';
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`the page reached the network: ${String(input)}`);
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function renderPage(
+  fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
+  tweak: (services: TaskDetailsServices) => void = () => undefined,
+) {
+  const navigated: string[] = [];
+  const services = createMockTaskDetailsServices(fixture, navigated);
+  tweak(services);
+  const history = createMemoryHistory();
+  history.set({ value: `/tasks/${fixture.taskId}` });
+  let vm: TaskDetailsPageVM | undefined;
+  render(() => (
+    <StorybookProviders>
+      <MemoryRouter history={history}>
+        <Route
+          path="/tasks/:id"
+          component={() => {
+            vm = createTaskDetailsPageVM(services);
+            return (
+              <Suspense fallback={<p data-testid="loading">loading</p>}>
+                <TaskDetailsPageView vm={vm} />
+              </Suspense>
+            );
+          }}
+        />
+      </MemoryRouter>
+    </StorybookProviders>
+  ));
+  return { navigated, history, vm: () => vm! };
+}
+
+describe('the task details top bar', () => {
+  it('leads the crumbs with the workspace switcher, then the copy-branch button and the milestone progress', async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
+
+    // The workspace switcher is the first crumb; it lists the services' workspaces and switches.
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    expect(
+      switcher.compareDocumentPosition(within(crumbs).getByTestId('session-breadcrumbs')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
+    expect(trigger.textContent).toContain('agent-harbor');
+    fireEvent.click(trigger);
+    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
+    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    fireEvent.click(within(list).getByText('Open Source'));
+    expect(trigger.textContent).toContain('Open Source');
+    // The services' template picker offers Create Workspace.
+    fireEvent.click(trigger);
+    expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
+    fireEvent.click(trigger);
+
+    // The branch is copied.
+    fireEvent.click(within(header).getByTestId('copy-branch-button'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('feature/oauth2'));
+
+    // The pie in front of the task name (no progress bar) opens the milestones and sessions.
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    expect(
+      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
+    ).toBe('0.4');
+    expect(progress.textContent).not.toContain('2/5');
+    const crumbName = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    expect(
+      progress.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('puts the live agents after the crumb icons, outside the crumbs', async () => {
+    const base = defaultTaskDetailsFixture();
+    const session = (id: string, role: string) => ({
+      id,
+      role,
+      status: 'running',
+      started_at: '2026-01-26T10:22:00Z',
+      prompt: base.session.prompt,
+    });
+    renderPage({
+      ...base,
+      sessions: {
+        task_id: base.taskId,
+        total: 3,
+        sessions: [
+          session('mgr-1', 'manager'),
+          session(base.session.id, 'implementation'),
+          session('rev-sec', 'reviewer'),
+        ],
+      } as TaskDetailsFixture['sessions'],
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const pill = await within(header).findByTestId('active-agents-row');
+    expect(within(header).getByTestId('session-breadcrumbs').contains(pill)).toBe(false);
+    const light = await within(header).findByTestId('priority-light');
+    expect(light.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('ends the crumbs with share, IDE and priority after the copy icon; the search stays on the right', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const controls = within(header).getByTestId('task-details-header-controls');
+    expect(within(controls).getByTestId('semantic-search-toggle')).toBeTruthy();
+    expect(within(controls).queryByTestId('share-button')).toBeNull();
+    expect(within(controls).queryByTestId('open-ide-button')).toBeNull();
+    expect(within(controls).queryByTestId('priority-light')).toBeNull();
+    const actions = await within(header).findByTestId('breadcrumb-actions');
+    // Outside the crumbs' nav, which clips sideways: their menus are never cut off.
+    expect(within(header).getByTestId('session-breadcrumbs').contains(actions)).toBe(false);
+    await waitFor(() => expect(within(actions).getByTestId('share-button')).toBeTruthy());
+    const ide = within(actions).getByTestId('open-ide-button');
+    expect(ide.getAttribute('aria-label')).toMatch(/^Open in IDE/);
+    const light = within(actions).getByTestId('priority-light');
+    const copy = within(header).getByTestId('copy-branch-button');
+    // In order: copy, share, IDE, priority; all as small as the copy icon.
+    const order = [copy, within(actions).getByTestId('share-button'), ide, light];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    for (const control of order) expect(control.className).toContain('h-6');
+    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    for (const cls of [
+      'rounded',
+      'text-muted',
+      'hover:bg-surface-hover',
+      'focus-visible:ring-brand/60',
+    ]) {
+      expect(light.className.split(/\s+/)).toContain(cls);
+      expect(copy.className.split(/\s+/)).toContain(cls);
+    }
+    // The editor stays reachable from the IDE icon's own caret.
+    fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
+    expect(within(actions).getByTestId('open-ide-editor-menu')).toBeTruthy();
+    // The fixture's timeline draws the strip, with a marker per event.
+    const strip = await within(header).findByTestId('task-details-activity-strip');
+    await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+  });
+
+  it("offers Sign out in the menu only while signed in to a hub, as the app's Navbar", async () => {
+    const [signedIn, setSignedIn] = createSignal(false);
+    const { vm } = renderPage(undefined, services => {
+      services.platform = { ...services.platform, signedInToHub: signedIn };
+    });
+    await screen.findByTestId('task-details-header');
+    const names = () =>
+      vm()
+        .menuSections()
+        .flatMap(section => section.items.map(i => i.name));
+    expect(names()).not.toContain('Sign out');
+    setSignedIn(true);
+    expect(names()).toContain('Sign out');
+  });
+
+  it('without a plan or a branch, the breadcrumb has no progress and no copy button', async () => {
+    const base = defaultTaskDetailsFixture();
+    const { milestones: _plan, ...withoutPlan } = base;
+    renderPage({ ...withoutPlan, session: { ...base.session, vcs: {} } });
+    const header = await screen.findByTestId('task-details-header');
+    await within(header).findByTestId('session-breadcrumbs');
+    expect(within(header).queryByTestId('breadcrumb-progress')).toBeNull();
+    expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+  });
+});
+
+describe("the task page's left sidebar at the full width", () => {
+  it('widens in place from its full-width button and narrows back: no navigation, the URL stays', async () => {
+    const { navigated, history } = renderPage();
+    const button = await screen.findByTestId('left-sidebar-fullscreen');
+    const shell = screen.getByTestId('task-details-shell');
+    const before = history.get();
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    // Widened, the sidebar shows the dashboard's cards.
+    expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
+    fireEvent.click(button);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.click(button);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(navigated).toEqual([]);
+    expect(history.get()).toBe(before);
+  });
+});
+
+/** The fake API, counting calls of the named methods before they answer. */
+function countReads(
+  api: TaskDetailsServices['api'],
+  counters: Record<string, () => void>,
+): TaskDetailsServices['api'] {
+  return new Proxy(api, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      const count = typeof property === 'string' ? counters[property] : undefined;
+      if (!count || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        count();
+        return (value as (...a: unknown[]) => unknown)(...args);
+      };
+    },
+  });
+}
+
+describe('the starting point (the operator, 2026-11-18: "The starting point is a timeline event")', () => {
+  it('is the first event of the activity timeline, with its build and image, read once', async () => {
+    let maintenanceReads = 0;
+    let imageGcReads = 0;
+    renderPage(defaultTaskDetailsFixture(), services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => maintenanceReads++,
+        getStartingPointImageGcStatus: () => imageGcReads++,
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    const feed = screen.getByTestId('activity-timeline-scroll-container');
+    // At the top: before every session event.
+    expect(
+      feed.querySelector('[data-testid="activity-card"]')?.getAttribute('data-card-type'),
+    ).toBe('started');
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    await waitFor(() =>
+      expect(within(event).getByTestId('starting-point-headline').textContent).toContain(
+        'build oauth2-build built',
+      ),
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).toContain('image');
+    // The fixture's cleanup has an unfinished intent: raised as pending.
+    expect(
+      within(event).getByTestId('starting-point-alert-image-cleanup').getAttribute('data-tone'),
+    ).toBe('pending');
+    // The build is healthy: not raised.
+    expect(within(event).queryByTestId('starting-point-alert-build')).toBeNull();
+    // The details the old chips' tooltips carried, behind the expand control.
+    fireEvent.click(within(event).getByTestId('card-expand-button'));
+    expect(within(event).getByTestId('starting-point-details').textContent).toContain(
+      'sha256:oauth2-layer4-selected',
+    );
+    // Read once for the session, not polled.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(maintenanceReads).toBe(1);
+    expect(imageGcReads).toBe(1);
+  });
+
+  it('does not wait on its build and image reads: the timeline and the event show while they are unanswered', async () => {
+    renderPage(defaultTaskDetailsFixture(), services => {
+      const never = () => new Promise<never>(() => undefined);
+      services.api = new Proxy(services.api, {
+        get(target, property, receiver) {
+          if (
+            property === 'getStartingPointBranchMaintenanceStatus' ||
+            property === 'getStartingPointImageGcStatus'
+          )
+            return never;
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    expect(screen.getByTestId('activity-timeline-scroll-container')).toBeTruthy();
+    expect(screen.queryByTestId('loading')).toBeNull();
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).not.toContain(
+      'build oauth2-build',
+    );
+  });
+
+  it('is absent, and nothing is read, for a session that did not start from one', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    const {
+      baseSnapshot: _base,
+      startingPointSelection: _selection,
+      startingPointFallbackReason: _fallback,
+      ...plain
+    } = fixture.session;
+    let reads = 0;
+    renderPage({ ...fixture, session: plain as typeof fixture.session }, services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => reads++,
+        getStartingPointImageGcStatus: () => reads++,
+      });
+    });
+    await screen.findByTestId('activity-timeline-scroll-container');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('starting-point-event')).toBeNull();
+    expect(reads).toBe(0);
+  });
+});
+
+describe('the task details status bar', () => {
+  it('is one line without the agent, priority, starting-point and editor chips; health only when counted', async () => {
+    renderPage();
+    const status = await screen.findByTestId('task-details-status-bar');
+    const header = screen.getByTestId('task-details-header');
+    await within(status).findByTestId('inbox-item-strip');
+    // The agent is the chat's avatars, the priority the breadcrumb's light, the
+    // editor the IDE icon's caret; the starting point is the timeline's first event.
+    for (const id of [
+      'task-details-agent-badge',
+      'priority-control',
+      'task-details-starting-point-summary',
+      'open-ide-preference',
+      'open-ide-editor-select',
+    ]) {
+      expect(within(status).queryByTestId(id)).toBeNull();
+    }
+    expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
+    expect(status.className).toContain('h-8');
+    // No halts and no snapshots in the fixture: neither chip.
+    expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
+    expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();
+  });
+});
+
+describe('the Terminal view download', () => {
+  it('downloads the terminal text built from the recording', async () => {
+    const blobs: Blob[] = [];
+    // jsdom has no object URLs; record the blob instead.
+    Object.assign(URL, {
+      createObjectURL: (blob: Blob) => {
+        blobs.push(blob);
+        return 'blob:mock';
+      },
+      revokeObjectURL: () => undefined,
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const { vm } = renderPage();
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBeNull();
+    expect(click).toHaveBeenCalled();
+    expect(blobs).toHaveLength(1);
+    // jsdom's Blob has no text(); read it the way a browser page could.
+    const text = await new Promise<string>(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(blobs[0]!);
+    });
+    expect(text).toContain('$ npx vitest run tests/auth.test.ts');
+    expect(text.endsWith('Tests  12 passed (12)\n')).toBe(true);
+  });
+
+  it('says so when the terminal recorded no text', async () => {
+    const { vm } = renderPage({ ...defaultTaskDetailsFixture(), terminalLines: [] });
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBe('The terminal recorded no text');
+  });
+
+  it('terminalTranscriptText trims trailing blanks and ends with one newline', () => {
+    expect(terminalTranscriptText(['a  ', 'b', '', '   '])).toBe('a\nb\n');
+    expect(terminalTranscriptText([])).toBe('\n');
+  });
+});

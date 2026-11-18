@@ -28,6 +28,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
+import { FakeInboxProvider } from '../../stories/fixtures/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -61,16 +62,20 @@ async function renderAtRoute(
   );
   // ...and the Manager hook's first read of the task's sessions arrived (the live-agents row).
   await screen.findByTestId('active-agents-row');
-  // ...and the modified files the events describe were listed with their diffs.
-  if (options.filesPanel) await screen.findAllByTestId('file-diff-header');
+  // ...and the right sidebar (the changes sidebar) read its scope and opened on what needs
+  // the operator (RS-AREQ13).
+  if (options.filesPanel) await screen.findAllByTestId('areqs-needs-approval');
   return root;
 }
 
 function routePage(): JSX.Element {
+  // The app gives the route an inbox (its InboxProvider); the stories give the fake one.
   return (
-    <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
-      <TaskDetailsRoute />
-    </TaskDetailsServicesProvider>
+    <FakeInboxProvider>
+      <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
+        <TaskDetailsRoute />
+      </TaskDetailsServicesProvider>
+    </FakeInboxProvider>
   );
 }
 

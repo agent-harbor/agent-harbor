@@ -1,0 +1,63 @@
+#+TITLE: Three voice PoC tests fail on Linux, because torch and tiktoken reach the conductor venv only through the macOS-only =mlx-whisper=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =agents= @ 9395813abc on home-pc (NixOS, x86_64), the conductor venv made by =PoC/voice-mode/latency/run.sh= (=uv sync --frozen= from =conductor/uv.lock=), Python 3.12.15
+  :area: =PoC/voice-mode/conductor/pyproject.toml= and =uv.lock=, =latency/tests/test_minicpm_pin.py=, =latency/tests/test_talker_oom.py=, =conductor/tests/test_screen_context.py=
+  :END:
+
+* Observed
+
+  With the change that landed with this issue (the voice-mode shell now puts
+  libstdc++ and zlib on =LD_LIBRARY_PATH= on Linux, so the venv's wheels
+  import at all), =latency/run.sh pytest --continue-on-collection-errors=
+  gives 434 passed, 6 skipped, 1 failed, 1 error, and =conductor/run.sh
+  pytest= gives 1 failed (2 in the first run; the second one,
+  =test_no_screen_item_while_the_talker_replies=, passed on re-run):
+
+  #+begin_example
+  ERROR tests/test_minicpm_pin.py                     ModuleNotFoundError: No module named 'torch'
+  FAILED tests/test_talker_oom.py::test_the_minicpm_backend_releases_the_conversation_and_keeps_the_warm_state
+                                                      ModuleNotFoundError: No module named 'torch'
+  FAILED tests/test_screen_context.py::test_talker_item_is_at_most_2000_tokens_and_deterministic
+                                                      assert ... 655 < 400
+  #+end_example
+
+  The same three fail at 9395813abc without that change's other files (a
+  clean worktree, the same venv), so they do not come from it.
+
+  - =torch=: =test_minicpm_pin.py= imports =talker/minicpm.py=, which imports
+    torch at module level; =test_talker_oom.py= says "torch is in the
+    conductor venv". It is, but only on macOS arm64: =conductor/uv.lock= has
+    torch as a dependency of =mlx-whisper= alone, and =pyproject.toml= limits
+    =mlx-whisper= to =sys_platform == 'darwin' and platform_machine == 'arm64'=.
+  - =tiktoken=: the same way, only through =mlx-whisper=. Without it
+    =screen.TokenCounter= falls back, as documented, to UTF-8 bytes, and the
+    test's "a normal reading is far under the cap" bound (=< 400=) holds only
+    for tiktoken's count (655 bytes).
+
+* Expected
+
+  =PoC/voice-mode/flake.nix= declares =x86_64-linux= and =aarch64-linux=
+  shells, and =latency/run.sh= and =conductor/run.sh= document their
+  =pytest= entries as the bench's and the conductor's tests, with no
+  platform named. So the suites pass, or skip with a reason, in the venv
+  they build on every declared system. Proposed: declare torch and tiktoken
+  where the tests need them (the conductor's =dev= dependency group), or
+  mark the tests that need them with =pytest.importorskip=, and make the
+  screen-context bound depend on =TokenCounter.name=, as the next test in
+  that file already does for exact arithmetic.
+
+* Evidence
+
+  - home-pc =~/ah/vmp-land/m11-logs/latency.log=, =conductor-1.log= (the
+    VMP-M11 landing; removed after the landing, the counts are above).
+
+* Related
+
+  - The implementer's run of the same suites on m4 (VMP-M11, a venv without
+    torch or pipecat) failed =test_talker_oom.py= and
+    =test_turn_bench.py::test_run_utterance_with_the_real_vad= for the
+    missing modules; with the lockfile's venv on macOS arm64 both are present.

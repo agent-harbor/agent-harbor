@@ -1527,8 +1527,14 @@ impl EncryptedChatHistoryStore {
     /// SQLite database keeps its keys, so it holds that member's sync state
     /// only, and has no row security that could keep two members apart. The
     /// database error when the backend cannot be determined.
+    ///
+    /// Over PostgreSQL, the single-user scope's member becomes
+    /// [`SINGLE_OWNER_PRINCIPAL`]: a single-user server there (the
+    /// single-owner hub) has one owner principal, and the owner rule of the
+    /// PostgreSQL relations refuses `''`.
     pub async fn for_scope(mut self, scope: HistoryScope) -> ChatHistoryResult<Self> {
-        if !scope.is_single_user() && !crate::db_time::backend_is_postgres(&self.pool).await? {
+        let postgres = crate::db_time::backend_is_postgres(&self.pool).await?;
+        if !scope.is_single_user() && !postgres {
             return Err(ChatHistoryError::ScopeRefused(format!(
                 "a SQLite history holds tenant zero's one member only; refusing tenant {} \
                  and member {:?}",
@@ -1536,7 +1542,7 @@ impl EncryptedChatHistoryStore {
                 scope.owner_user_id()
             )));
         }
-        self.scope = scope;
+        self.scope = scope.stored_for(postgres);
         Ok(self)
     }
 
@@ -3524,8 +3530,8 @@ struct PreparedUpsert {
 mod scope;
 pub(crate) use scope::BindHistoryScope;
 pub use scope::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
-    hosted_history_owner_predicate,
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
+    SYNC_STATE_TABLES, hosted_history_owner_predicate,
 };
 
 // Per-conversation sync state (HBR6), kept in its own file.

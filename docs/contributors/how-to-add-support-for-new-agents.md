@@ -241,7 +241,10 @@ Add at least minimal tests for the new agent:
 - `crates/ah-domain-types/src/agent.rs`: add `AgentSoftware::YourAgent` and update
   **every** helper match arm:
   - `cli_arg()`, `display_name()`, `from_str_flexible()`
-  - `has_direct_launcher()`, `supports_acp()`, `supports_resume()`
+  - `has_direct_launcher()`, `supports_acp()`
+  - resume and session writing are declared in the recovery capability
+    registry (`crates/ah-recovery-capability/src/registry.rs`), not by the
+    deprecated `supports_resume()` and `has_session_writer()`
   - `acp_binary_name()`, `acp_args()`, `to_acp_command_string()`
   - `proxy_agent_type()`, `supports_credentials()` (tier-1 only)
   - `all()` and any test fixtures that enumerate agents

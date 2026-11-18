@@ -213,3 +213,19 @@ pub fn remote_has_branch(dir: &Path, url: &str, branch: &str) -> Result<bool, St
         .lines()
         .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == reference)))
 }
+
+/// Every directory of `commit`'s tree in `repo`, relative to its root and
+/// `/`-separated (`git ls-tree -r -d --name-only -z`,
+/// <https://git-scm.com/docs/git-ls-tree>). Path-prefix selections are
+/// checked against this list (`specs/Workspace-Repositories.md`
+/// § "Path-prefix selections").
+pub fn tree_directories(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let listing = git(repo, &["ls-tree", "-r", "-d", "--name-only", "-z", commit])?;
+    let mut directories: Vec<String> = listing
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    directories.sort();
+    Ok(directories)
+}

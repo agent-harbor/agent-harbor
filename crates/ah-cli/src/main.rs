@@ -1301,6 +1301,7 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
+        Some(Commands::ForeignHelper(args)) => args.run(),
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,

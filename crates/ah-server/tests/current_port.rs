@@ -134,13 +134,7 @@ fn inproc_spawner(
                         host: "127.0.0.1".to_string(),
                         port: rest_port,
                     }),
-                    fleet: None,
-                    acp_sock: None,
-                    task_manager_sock: None,
-                    database: None,
-                    build: None,
-                    commit: None,
-                    log_file: None,
+                    ..Default::default()
                 },
             )?;
             Ok(())
@@ -245,13 +239,7 @@ async fn stale_pid_file_triggers_respawn() {
                 host: "127.0.0.1".to_string(),
                 port: 1, // intentionally not a real bound port
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .expect("plant stale PID file");

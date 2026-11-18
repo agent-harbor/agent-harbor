@@ -25,6 +25,7 @@ import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-p
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -44,11 +45,14 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
   return (
     <StorybookProviders>
-      <AppFrame>
-        <TaskDetailsPageView
-          vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-        />
-      </AppFrame>
+      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
+      <FakeInboxProvider>
+        <AppFrame>
+          <TaskDetailsPageView
+            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
+          />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
@@ -78,12 +82,20 @@ function manyAgentsFixture(): TaskDetailsFixture {
   };
 }
 
-/** The task details page as the operator reviews it: header, task list, activity, files. */
+/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
 
-/** The task list collapsed (the left sidebar toggle). */
+/** The left sidebar collapsed (the left sidebar toggle). */
 export const LeftCollapsed: Story = {
   render: () => page(defaultTaskDetailsFixture(), { taskListVisible: false }),
+};
+
+/**
+ * The left sidebar at the full width (its header's full-width button, the same
+ * sidebar as the home page's): the groups reflow into cards.
+ */
+export const LeftWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
 };
 
 /** The files panel collapsed (the right sidebar toggle). */
@@ -104,4 +116,57 @@ export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+/**
+ * The right sidebar's Code category widened to the full width (the full-width
+ * icon beside the right sidebar toggle): the session's continuous diff with the
+ * file list pinned beside it.
+ */
+export const CodeWide: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      expanded: 'right',
+      filesListPinned: true,
+      reviewTab: 'code',
+    }),
+};
+
+/** The Code category at the full width with the list unpinned: the diffs alone, side by side. */
+export const CodeWideDiffOnly: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'code' }),
+};
+
+/**
+ * The right sidebar opened on its AREQs category (RS-AREQ9): the proposals that
+ * need the operator (approve, reword, reject work over the stand-in), the
+ * branch's AREQ changes, and the undelivered inventory.
+ */
+export const ReviewAreqs: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+};
+
+/** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
+export const ReviewSpecChanges: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'spec' }),
+};
+
+/** Tests: the plan's Verification entries per milestone, failing first, the added ones marked. */
+export const ReviewTests: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'tests' }),
+};
+
+/** Implementation Details: each milestone's text as written and its Key Source Files. */
+export const ReviewImplementationDetails: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'implementation' }),
+};
+
+/** Code: the session's diff (Load Full File, the pinned list) and the context files. */
+export const ReviewCode: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'code' }),
+};
+
+/** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
+export const ReviewTestsWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
 };

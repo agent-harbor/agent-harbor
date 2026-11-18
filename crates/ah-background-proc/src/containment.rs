@@ -126,8 +126,13 @@ impl TreeContainment {
         self.inner.root_pid()
     }
 
-    /// The pids currently alive in the tree (re-walked each call), the root
+    /// The pids currently alive in the tree (re-observed each call), the root
     /// first. May be empty once the tree has exited.
+    ///
+    /// The watchdog calls this for every taken-over tree on every sampling
+    /// tick, so it observes the tree from its known members down and costs
+    /// the size of the tree, never a listing of the host's process table
+    /// (`specs/Agent-Anti-Halting.md` § "Membership refresh cost").
     #[must_use]
     pub fn members(&self) -> Vec<u32> {
         self.inner.members()
@@ -544,7 +549,15 @@ mod imp {
 
         pub(super) fn members(&self) -> Vec<u32> {
             self.with_state(|state| {
-                state.walker.remember(&mut state.guard);
+                // An observation, made on every watchdog tick for as long as
+                // the tree is taken over: it must cost the size of the tree,
+                // not a listing of the host's process table
+                // (`specs/Agent-Anti-Halting.md` § "Membership refresh
+                // cost"). The paths that signal keep the table walk.
+                if state.walker.remember_tree(&mut state.guard).is_none() {
+                    // A kernel without `/proc/<pid>/task/<tid>/children`.
+                    state.walker.remember(&mut state.guard);
+                }
                 // The guard is armed *at* the root and deliberately refuses
                 // to admit its own anchor (`walk::Refusal::Anchor`), so
                 // `survivors()` is the tree **below** the root. The tree is

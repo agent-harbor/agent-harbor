@@ -5193,9 +5193,16 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 }
 ```
 
-The AREQ shows `stage: "approved"` as soon as the approval is recorded; the spec
-edit then lands through the landing queue (repos with `agents`) or a PR to
-`latest` (spec repos). The server never commits it directly to a mainline.
+The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
+then prepares the spec edit at once: one commit adding the card
+(`### <ID>: <Title> [status:approved]`) after the last card of its namespace, on a
+branch `areq/approve-<id>` on top of the repo's integration branch, built without
+touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
+lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
+registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
+it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
+branch the ledger reports `landed`. A failure at any step is `failed` with its reason;
+the approval stands. The server never commits to a mainline.
 
 ###### `GET /api/v1/areqs`
 
@@ -5252,12 +5259,13 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants (implemented). Planned next: the conversation routes and the AREQ
-reads are allowlisted on the daemon's token-only session listener, so a sandboxed
-Manager can use them, and a conversation turn's author and the Manager-only check
-derive from the session capability token (its session's `ah.manager.role` label),
-never from the request body. Until then the `author` field of a posted turn is
-trusted as sent.
+deployment grants. The conversation routes and the AREQ and initiative reads
+are allowlisted on the daemon's token-only session listener for a live session's
+capability token, so a sandboxed Manager can use them. A conversation turn's author,
+and whether a caller may start or post as the Manager, derive from that token (its
+session's `ah.manager.role` label), never from the request body: a request without an
+agent credential is the operator's and may not claim `author: manager` or a non-operator
+`origin` (`403`), and a session that is not the Manager's is refused (`403`).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -6560,6 +6568,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
@@ -7986,11 +7995,334 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
     closed serde enum. That is the intended failure mode — loud, at the
     boundary — and it is what the URL version exists to let a deployment
     schedule.
+    Amended 2026-11-18 (operator, adopting the recommendation of
+    § Hub/client version compatibility): within the supported window, a
+    client reads an unknown value as unknown for that item instead
+    (HCC-AREQ3 rule 2).
 - **No row migration accompanies an added status.** Every session recorded
   before `finished` and `reclaimed` existed used the outcome statuses, and those
   keep exactly their previous meaning; the new values describe states those rows
   were never in. Nothing in the ledger needs rewriting, and the `sessions.status`
   column carries no `CHECK` constraint to widen.
+
+#### Hub/client version compatibility
+
+The rules below cover every protocol that crosses between a server (the
+fleet hub, `ah server`, the hosted control plane) and the processes that talk
+to it: the CLI, the per-user daemon and its upstream links
+([Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream)),
+session recorders and followers, the remote LLM proxy, the WebUI and the
+executors ([Executor-Enrollment.md](../Executor-Enrollment.md)). They cover the
+REST routes in this file, their SSE streams, the SSZ session-event uploads
+([Session-Events.md § Wire compatibility of the SSZ union](../Session-Events.md#wire-compatibility-of-the-ssz-union))
+and the executors' fleet protocol. "Client" below means any of those
+processes; "server" means the side that answers it.
+
+**Operator decision, 2026-11-18**, after the fleet hub moved to pin 22 while
+its clients still ran pin 21:
+
+> we need to be smart about hub/client compatibility anyway because we cannot
+> guarantees that agent harbor users in the wild will use the latest agent
+> harbor version
+
+_Observed 2026-11-18:_ with the hub on pin 22 and the clients on pin 21, the
+remote LLM proxy's usage posts timed out (about 10 s for each session lookup
+on the hub), and session recorder wrappers on m4 kept reconnecting to the
+hub's event stream with no pause, using 6 to 7 cores. Nothing told either side
+that the other was a different build, and no test had run one build against
+the other.
+
+The decision is that a server and a client of different builds work together,
+for the fleet and for users who do not run the latest release. HCC-AREQ1 to
+HCC-AREQ6 turn it into requirements.
+
+**Operator's answers, 2026-11-18** (relayed by agent-upgrades), on the
+parameters this section first proposed:
+
+> I think we need to go for at least 3 months of supporting users in the
+> wild. We can drop the support for internal pins as soon as the entire fleet
+> is upgraded and demonstrated to run stable for 3 days. […] Happy to take
+> your recommendation on everything else.
+
+So the window's length is the operator's own rule (HCC-AREQ1), and every other
+parameter below was the recommendation of agent-upgrades (pin-canary-spec),
+adopted by the operator in the same answer; each is marked "Decided
+(operator, 2026-11-18, adopting the recommendation)". The same answer makes
+breaking-change tracking part of the release notes
+([Versioning-Strategy.md § Release Manager](../Versioning-Strategy.md#release-manager))
+and has the release channels publish what this section needs
+([Packaging.md § Release Metadata](../Packaging.md#release-metadata)).
+
+##### HCC-AREQ1: A supported version window, in both directions
+
+☐ Not met. Decided: servers and clients of different builds interoperate.
+
+A server serves every client whose build is inside the supported window, and
+a client works against every server inside the same window, whichever of the
+two is newer. Outside the window each side refuses the other with a clear
+message (HCC-AREQ4); it never misbehaves silently.
+
+**The window**, decided by the operator on 2026-11-18 (quoted above):
+
+- **Users in the wild:** every release published in the previous 3 months,
+  and never fewer than every patch release of the previous minor line. That
+  is the minimum: a floor may stay further back, and advances only as
+  HCC-AREQ6 says.
+- **Internal pins:** every fleet pin until the entire fleet runs a newer pin
+  and has run stable on it for 3 days. "The entire fleet" is every host in a
+  ring of [Live-Upgrades.md § Canary Rollout](../Live-Upgrades.md#canary-rollout),
+  the hub among them, so a host that lags (eli-pc, a Mac awaiting automatic
+  deployment) holds the older pin's support. "Stable for 3 days" is the
+  promotion gate of that section holding on every fleet host and the hub
+  for 72 consecutive hours (LU-AREQ16). Once it has, support for the older
+  pins may be dropped; it is not dropped by itself.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the window is
+counted in **API revisions**, not in product versions, so that fleet pins
+(a patch bump each, [Versioning-Strategy.md § Fleet Builds](../Versioning-Strategy.md#fleet-builds))
+and releases share one measure:
+
+- Every build declares `apiRevision`, an integer that grows by one whenever a
+  build adds anything another build could observe on these protocols (a
+  route, a field, an enum value, an SSE event type, an SSZ variant, a
+  capability). A build that changes nothing visible keeps its predecessor's
+  revision.
+- Every build declares its window as two floors and a list:
+  `minPinRevision`, the fleet floor; `minReleaseRevision`, the release floor;
+  and `releasedRevisions`, the revisions of the releases at or above the
+  release floor, generated at build time from the release tags. A peer is
+  inside the window when its revision is at or above the fleet floor, or is
+  one of `releasedRevisions`. The same window applies to a peer whether it is
+  the build's client or its server.
+- Because internal pins are newer than the latest release, the fleet floor is
+  normally above the release floor: dropping internal pins refuses a build
+  whose revision only internal pins carried, while every release in its
+  3 months stays served.
+- A build raises `minPinRevision` to the revision of pin N only when, at the
+  build's cut, the rollout record shows the entire fleet on N or newer and
+  the 3 days of LU-AREQ16 passed; the actions repository's CI checks it from
+  the record (Live-Upgrades.md § Pin files).
+
+_Rationale:_ the operator's decision; pins are cut faster than every host can
+follow, a release cannot be withdrawn from users who installed it, and an
+internal pin needs support only while the fleet still runs it.
+
+_Observed by:_ the compatibility matrix (HCC-AREQ5) passes for the window's
+edges on every pin and every release.
+
+##### HCC-AREQ2: Each side learns the other's version and capabilities
+
+☐ Not met. Decided: be smart about compatibility, which needs each side to
+know what the other is.
+
+A client learns the server's build, revision and capabilities before it uses a
+feature that not every server in the window has, and again after it
+reconnects. A server learns each client's component, build and revision from
+every request and every long-lived connection, and keeps them, so the operator
+can see which builds are connected.
+
+Decided (operator, 2026-11-18, adopting the recommendation), building on
+what exists:
+
+- **Server to client.** `GET /api/v1/version` (unauthenticated, § Health and
+  Version) gains an additive `api` object:
+  `{"revision": 23, "window": {"minPinRevision": 22, "minReleaseRevision": 17, "releasedRevisions": [17, 19, 21]}, "capabilities": ["sessions.direct.upgrade-marks", "proxy.usage.batch", ...]}`.
+  Every response of a server also carries the header
+  `AH-Api-Revision: <revision>`, so a client notices a server upgraded under
+  it (the header changes) and reads `GET /api/v1/version` again without
+  polling it. The executors' fleet handshake answers its `Hello` with the
+  same object.
+- **Client to server.** Every request carries
+  `User-Agent: agent-harbor/<version> (<component>)`, where `<component>` is
+  one of `cli`, `daemon`, `recorder`, `follower`, `llm-proxy`, `executor`,
+  `webui`, and the header `AH-Api-Revision: <revision>`. The session
+  registration's daemon identity
+  ([Fleet-Observability.md FOBS-AREQ5](../Fleet-Observability.md#fobs-areq5-the-hub-knows-which-daemon-records-each-session))
+  and the executor's `Hello{ executor_id, version, … }` gain the revision.
+- **Capabilities** are names `<area>.<feature>`, as the executors' capability
+  names are. A client uses a feature that not every server in the window has
+  only when the server lists its capability. A capability is never removed
+  while a client inside the window could rely on it.
+- **What the server keeps.** The hub keeps, per connected client, its
+  component, version, revision, address of origin (device id or credential
+  prefix, never a secret, FOBS-AREQ4) and last-seen time. It shows them in
+  `GET /api/v1/direct-origins` and `ah hubs origins <NAME>`
+  (Fleet-Observability.md § 4.3), extended from the machines that registered
+  a session to every client component, and in a metric by component and
+  revision. The canary gate (Live-Upgrades.md § Canary Rollout) and the
+  floor decision (HCC-AREQ6) read them.
+
+_Rationale:_ today `GET /api/v1/version` and the registration's daemon
+version are informational: no client reads the server's version to decide
+anything, and the server's view of client versions covers the daemons of
+registered sessions only.
+
+_Observed by:_ a client against a server without a capability does not call
+the routes behind it; `ah hubs origins <NAME>` lists every connected client
+with its build.
+
+##### HCC-AREQ3: Additive changes within the window, breaking changes only across it
+
+☐ Not met. Decided: be smart about compatibility.
+
+Within the window a change to these protocols is **additive**: an older peer
+keeps working, unchanged, against the newer one. A change that is not
+additive ships only as a new, additive alternative beside the old form, and
+the old form is removed only once every floor inside the window is past it
+(HCC-AREQ6).
+
+Decided (operator, 2026-11-18, adopting the recommendation): the
+classification, per protocol.
+
+| Change                                                                           | Additive?                                                                                                           |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| New route, new SSE event type, new SSZ variant appended last                     | yes                                                                                                                 |
+| New optional response field                                                      | yes; clients ignore fields they do not know                                                                         |
+| New optional request field                                                       | yes, but a client sends it only to a server that lists the capability, because several routes refuse unknown fields |
+| New enum value in a response                                                     | yes, given the client rule below                                                                                    |
+| New required request field, or a field made required                             | no                                                                                                                  |
+| Removing or renaming a route, field, enum value, SSE event type or capability    | no                                                                                                                  |
+| Changing a field's type, unit or meaning; reusing a status code for another case | no                                                                                                                  |
+| Changing a shipped SSZ variant's layout or index                                 | no (Session-Events.md rules 1 to 3 already forbid it)                                                               |
+| A route answering an older client slower than that client's timeout              | no: the latency an older client relies on is part of the contract                                                   |
+| A server answering a request with a refusal the older client does not handle     | no                                                                                                                  |
+
+Clients follow three rules so that additive changes stay additive:
+
+1. A client ignores response fields, SSE event types and capabilities it does
+   not know.
+2. A client reads an enum value it does not know as "unknown" for that one
+   item, and keeps the rest of the response or stream. For a session status
+   that is the existing rule (an unknown status is non-terminal). This
+   replaces, for the window, the "fail to deserialize" consequence above:
+   a closed enum that fails a whole list or stream on one new value breaks
+   every older client in the wild at once. This amends the paragraph
+   "Enum variants may be added within a version" above (operator,
+   2026-11-18, adopting the recommendation).
+3. A client treats a timeout or a `5xx` from a server as a failure to back off
+   from (HCC-AREQ4), never as a reason to retry at once.
+
+_Rationale:_ the usage-post timeouts of 2026-11-18 broke an older client
+without any change to a schema; a rule that covers only schemas would not have
+caught them.
+
+_Observed by:_ the matrix (HCC-AREQ5), and a contract check that compares the
+generated OpenAPI document of a candidate with the one of the window's oldest
+build and fails on any non-additive difference.
+
+##### HCC-AREQ4: Against a peer it cannot fully serve, a side degrades or refuses clearly, and never spins
+
+☐ Not met. Decided: be smart about compatibility; and, from the same message,
+"ah in general should note have high CPU usage" (the alerts that watch it are
+Fleet-Observability's, owned by observability-mgr).
+
+- **Inside the window,** a client against an older server hides or disables
+  each feature the server lacks and says why where the user would have used
+  it (`the hub at <url> runs <version>; this needs <capability>`). Nothing
+  else changes.
+- **Outside the window,** the newer side refuses with one clear message
+  naming both versions and what to upgrade. A server refuses a client below
+  its floor with `426 Upgrade Required`, Problem+JSON type
+  `…/errors/client-too-old`, carrying the server's `window` and its
+  version. A client refuses a server below its own floor the same way on its
+  side, before it sends anything else. Either refusal is logged once at WARN
+  per connection and shown by `ah hubs status` as `incompatible`.
+- **Never spin.** Every loop that reconnects to a server or repeats a request
+  (SSE followers and recorder streams, the daemon's reverse stream and event
+  uploads, the proxy's usage posts, account-limit sync, the executors'
+  fleet link) waits between attempts with capped exponential back-off and
+  jitter. A refusal, a decode failure, a timeout and a `5xx` all count as
+  failures for the back-off; an `incompatible` peer is retried no more than
+  every 10 minutes and at once only when either side's revision changes.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the back-off
+starts at 1 s and caps at 60 s, the existing executor reconnect range
+(dotfiles `docs/agent-harbor-deployment.md` § 7); a client process that is
+only reconnecting uses on average under 2 % of one core over any minute.
+
+_Rationale:_ the 6 to 7 cores of 2026-11-18 were reconnects with no pause; a
+clear refusal is the only outcome a user in the wild can act on.
+
+_Observed by:_ a client against a server that refuses it, one that answers
+`5xx`, one that times out and one that closes every stream at once: each
+logs the cause, backs off as above, and stays under the CPU bound (a test
+that measures the client's CPU time over one minute).
+
+##### HCC-AREQ5: Every pin and every release is tested against the window's edges
+
+☐ Not met. Decided: be smart about compatibility.
+
+Before a pin is cut, and before a release, CI runs the previous build's
+clients against the candidate's server and the candidate's clients against
+the previous build's server, on the fleet end-to-end harness
+(`tests/fleet-e2e/`), with real binaries of both builds.
+
+Decided (operator, 2026-11-18, adopting the recommendation):
+
+- **Builds.** The candidate C; P, the current stable pin (or, for a release,
+  the previous release); F, the oldest release inside the window
+  (HCC-AREQ1); and, when the fleet floor is below P, the oldest pin the
+  fleet window still covers.
+  The old builds come from the binary cache at their pin's revision, so the
+  matrix builds nothing old.
+- **Pairs.** Server C with clients P and F; server P and server F with
+  clients C. Four pairs per run, six with the oldest supported pin.
+- **Scenario,** on each pair, against the scenario mock agent: a direct
+  session launched, registered and followed over SSE; its events uploaded
+  across a server restart; a session attached from another host; the remote
+  LLM proxy posting usage for it; an executor enrolled and a session placed on
+  it; account-limit sync. Each step's outcome is the newer side's expected
+  degradation, never an error the user cannot act on.
+- **Bounds checked on every pair:** no request slower than the older client's
+  own timeout; reconnects per minute and client CPU under HCC-AREQ4's bound;
+  no `5xx` from the server.
+- **Where it runs.** A `just test-hub-client-skew` recipe, run by
+  `just test-pin-compatibility` (so it is part of cutting every pin, LU-AREQ7)
+  and by the release workflow. A failure blocks the pin or the release.
+
+_Rationale:_ pin 22's breakage of pin 21's clients was visible only on the
+live fleet; the existing per-pin check covers the daemon and its runners, not
+the hub and its clients.
+
+_Observed by:_ the recipe's report attached to each pin's lock message and
+each release.
+
+##### HCC-AREQ6: Users in the wild are told before support for their version ends
+
+☐ Not met. Decided: "we cannot guarantee that agent harbor users in the wild
+will use the latest agent harbor version", and "at least 3 months of
+supporting users in the wild".
+
+A release floor moves only by a release that says so, after a notice period,
+and a user whose client or server will fall outside the window learns it from
+Agent Harbor itself before it happens. (The fleet floor follows the fleet's
+own rule in HCC-AREQ1 and needs no notice: only the fleet runs internal pins.)
+
+Decided (operator, 2026-11-18, adopting the recommendation):
+
+- The release floor advances only at a minor release, never at a patch
+  release or a fleet pin, and only to a revision that every release
+  published in the previous 3 months has reached (HCC-AREQ1).
+- The release that will advance it, and the one before it, say so in their
+  release notes under "Breaking changes", with the revision and the release
+  that the new floor equals. The release manager (Versioning-Strategy.md
+  § Release Manager) writes those entries from the tracked breaking changes.
+- The release channels publish the window of every release in its metadata
+  (Packaging.md § Release Metadata), so a user's update tooling, and a user
+  fleet's own canary rollout, see before installing that a release will
+  refuse their other builds.
+- A server lists, per client build, the clients it saw in the previous 30
+  days (HCC-AREQ2), so the operator of a server sees who a planned floor
+  would refuse before releasing it.
+- A client whose server announces (in `GET /api/v1/version`) a floor that
+  will exclude it at the next minor release prints, at most once a day, one
+  line naming the version to upgrade to.
+
+_Rationale:_ a refusal the user learns of only when it happens leaves them
+with a broken installation and no notice.
+
+_Observed by:_ a release check that refuses a floor change without the notes
+and the age condition.
 
 ### Deployment Topologies
 
