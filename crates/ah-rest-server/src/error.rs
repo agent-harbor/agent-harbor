@@ -445,6 +445,15 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // FSA12: a member transaction re-checks membership; a revoked or
+            // suspended one is the caller's lack of access, not a failure.
+            ServerError::Database(err @ ah_local_db::Error::MembershipInactive) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/forbidden".to_string(),
+                title: "Forbidden".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: err.to_string(),
+                errors: Default::default(),
+            },
             ServerError::Database(err) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/database".to_string(),
                 title: "Database Error".to_string(),

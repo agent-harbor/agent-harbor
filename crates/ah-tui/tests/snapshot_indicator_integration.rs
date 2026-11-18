@@ -2077,14 +2077,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let process = TestDaemonEnvironment::new(
@@ -2144,14 +2137,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: stale_runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let stale_guard = TestDaemonEnvironment::new(
@@ -2185,14 +2171,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: caller_runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let caller_guard = TestDaemonEnvironment::new(

@@ -46,7 +46,7 @@ readonly STAGE_DIR="$REPO_ROOT/target/$TRIPLE/release"
 # afterPack.cjs moves it into Contents/Library/LoginItems. Dropping it is the
 # same silent loss as dropping `ah`: an app with no tray and no hotkeys.
 # oq is the bundled Org query/schema CLI `ah` names in AH_OQ_BIN, built by
-# scripts/build-oq-from-cargo-lock.py at Cargo.lock's oq-core pin.
+# scripts/build-oq-from-cargo-lock.py at Cargo.lock's org-query pin.
 # ah-mcp-connector is the built-in SaaS connector server, which the Connector
 # Tool Gateway starts only from beside `ah` (decision S,
 # specs/Department-SaaS-Connectors.md § The connector server).
