@@ -20,6 +20,9 @@ import {
   describeSiteModeRefusal,
   isUnrestrictedSitePolicy,
   loadProfileSitePolicy,
+  MAX_PERSON_SIGN_IN_TIMEOUT_MS,
+  MAX_SCRIPT_TIMEOUT_MS,
+  maxScriptTimeoutMs,
   normalizedUrlHost,
   parsePersonSignInOption,
   parseSiteModesConfig,
@@ -28,6 +31,7 @@ import {
   requestSitePolicy,
   siteModeForUrl,
   siteModePermitsMethod,
+  SCRIPT_TIMEOUT_LIMIT_ENV,
   siteModeRefusal,
   SitePolicyError,
 } from '../browser-automation/site-modes';
@@ -299,6 +303,24 @@ test.describe('site modes: the sign-in widening', () => {
     expect(() => parsePersonSignInOption({ site: 'console.example' }, [])).toThrow(
       /requestHumanAttention/,
     );
+  });
+
+  test('only a sign-in run gets the longer limit, and the environment only lowers the general one', () => {
+    expect(MAX_SCRIPT_TIMEOUT_MS).toBe(300_000);
+    expect(MAX_PERSON_SIGN_IN_TIMEOUT_MS).toBe(3_600_000);
+    expect(maxScriptTimeoutMs(false, {})).toBe(MAX_SCRIPT_TIMEOUT_MS);
+    expect(maxScriptTimeoutMs(true, {})).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // A test lowers the general limit; the sign-in's stays.
+    const lowered = { [SCRIPT_TIMEOUT_LIMIT_ENV]: '20000' };
+    expect(maxScriptTimeoutMs(false, lowered)).toBe(20_000);
+    expect(maxScriptTimeoutMs(true, lowered)).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // It never raises a limit, and a value that is not a positive integer
+    // is ignored.
+    for (const raw of ['300000', '3600000', '999999999', '0', '-5', '1e3', ' 20000', 'abc', '']) {
+      expect(maxScriptTimeoutMs(false, { [SCRIPT_TIMEOUT_LIMIT_ENV]: raw }), raw).toBe(
+        MAX_SCRIPT_TIMEOUT_MS,
+      );
+    }
   });
 
   test("only the instance's own windows get it, and only while it is set", () => {

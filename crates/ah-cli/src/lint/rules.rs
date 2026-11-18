@@ -40,6 +40,12 @@ pub const VERIFICATION_ENTRY_RULE: &str = "verification.entry";
 /// their per-entry approval gate reports the same defects as failures.
 pub const SPEC_CHANGES_RECORD_RULE: &str = "spec-changes.record";
 
+/// The schema rule that checks deliverable rows' `addressed:` lines
+/// (`ah-lib/specs/Milestones-Files.md` § "Deliverable Rows"). An error in
+/// `ah lint`; gate 2 of `ah milestone check|complete` refuses on the same
+/// conditions with the same messages.
+pub const DELIVERABLES_ADDRESSED_RULE: &str = "deliverables.addressed";
+
 /// Result of linting a status file.
 #[derive(Debug, Default)]
 pub struct LintResult {

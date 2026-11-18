@@ -502,13 +502,13 @@ no request after the first adds a tool.
 
 ## Manager Roles
 
-☐ Open, for the operator (2026-11-13): this section gives a manager role to a
-**session**, which the registry lists and which monitors the sessions it launched. Under
-the spawn model (FM-AREQ25) the Manager is no long-lived session, so a role, its alias,
-its registry entry and its monitor need a holder that outlives each spawned session:
-the workspace's Manager as configured, with its journal, is the proposal of
-[Visible, attachable sessions](#visible-attachable-sessions) for the alias. Until the
-operator rules, the text below describes the earlier model.
+Decided (operator, 2026-11-17): a manager role belongs to the workspace's
+**configured Manager**, its configuration entry and its journal, not to a session. The
+role's alias resolves to the spawned session handling that role's event, or to the
+latest one when none is. The manager registry records the role on the configuration.
+The role's monitor is its journal and its event subscription. `ah manager assign` and
+`ah manager retire` edit the configuration; `ah manager list` shows the roles with their
+live sessions.
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
 on fourteen hosts could not understand any campaign well enough to drive it, while
@@ -517,32 +517,35 @@ drove their campaigns to completion. The two roles below split the work along th
 line: depth belongs to campaign managers; breadth, and the operator's attention,
 belong to the fleet manager.
 
-| Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
-| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
-| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
+| Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                                      |
+| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | The operator assigns the role on the configured Manager (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                         |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
 campaign, and that Manager reaches the whole fleet through sub-sessions placed on
 other executors ([Task-Orchestration-SDK.md → Requirements, not resources](Task-Orchestration-SDK.md#requirements-not-resources)),
 so a separate per-initiative manager would only relay between the two.
 
-### A role is something a session is given
+### A role belongs to the configured Manager
 
-A manager is an ordinary session with the `manager` role and a job. Nothing about the
-agent it runs is special; what makes it the fleet manager or a campaign manager is the
-assignment, recorded on the session
+A manager role is held by the workspace's configured Manager: its configuration entry
+and its journal. Nothing about the agent it runs is special; what makes it the fleet
+manager or a campaign manager is the assignment, recorded on the configuration
 ([CLI/manager.md → ah manager assign](CLI/manager.md#ah-manager-assign)): the role, the
 plans or scope it owns, and, for the fleet manager, the operator-scope grants below.
-So the operator can promote a session they have been talking to, hand a campaign from
-one manager to another, or retire a manager, without restarting anything
-(FM-AREQ19).
+The role's alias resolves to the spawned session handling the role's event, or to the
+latest one when none is; its monitor is its journal and its event subscription. So the
+operator can assign a role, hand a campaign from one manager to another, or retire a
+manager by editing the configuration (`ah manager assign`, `ah manager retire`),
+without restarting anything (FM-AREQ19).
 
 **Managers start managers.** A manager whose context is being spread over several
 goals starts a campaign manager per goal — `ah implement` on a plan, or a new session
 assigned a plan — and keeps only the coordination. **Managers know each other**: the
 manager registry (`ah manager list`, the WebUI [managers strip](WebUI-PRD.md#managers-strip))
-lists every live manager with its alias, its plans and the manager that started it,
+records each role on the configuration and lists every role with its alias, its plans,
+the manager that started it and its live sessions,
 and any manager can message another (`ah agent command message @<alias>`). A campaign
 manager that finds its plan overlapping another's tells that manager and the fleet
 manager rather than resolving it alone.
@@ -1044,8 +1047,8 @@ agent processes under the normal `ah` runner, each one recorded and attachable.
   Manager session with its feeds and evaluations nested under it
   (`FM-AREQ20`). A rolling restart, which makes a new S, makes a new Manager
   session (agent-upgrades, 2026-11-17, confirming inbox7's assumption A1).
-- ☐ The sub-agent registration of the native path's feeds and forks is not
-  built yet (M15).
+- Built: each launch after the start names it as its `parentSessionId`
+  (`crates/ah-rest-server/src/manager_proxy_fed.rs`).
 
 **`ah`, or `manager.agent = "acp"`.** The long-lived ACP agent host below is
 used only when the agent UI style is `ah`, or when `manager.agent` names an ACP
@@ -1055,7 +1058,15 @@ agent (`manager.acp-command`).
   Otherwise it is the Manager model's ACP stdio command, which is how a normal
   session picks it.
 - agy's in-process fork needs a running agy instance, so it runs on that host
-  in this mode.
+  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
+  this mode is refused at install, and the refusal is logged and shown by the
+  Manager status.
+- The selection is `manager_mode` in
+  `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
+  style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
+  `task.agent-ui-style` in the host's layers. The default ACP command is the
+  agent's `acp_stdio_launch_command` from the catalog a normal session reads
+  (`ah_core::agent_catalog`).
 - ☐ In `native` mode agy keeps the fresh spawn until a native-TUI equivalent of
   its in-process fork is specified.
 
@@ -1074,9 +1085,12 @@ operator can change it; the questions it raises for the operator are in
 **What the server owns.** The host
 (`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
 lifecycle is built and tested against doubles of the agent, the session
-recorder, the proxy's registry and the answer ledger; ☐ their production
-implementations and the install wiring for `manager.agent = "acp"` are
-planned) starts the agent process,
+recorder, the proxy's registry and the answer ledger. Their production
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
+`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+(`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
+wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
+of this has run against a live claude-code-acp yet) starts the agent process,
 watches it, restarts it, and shuts it down, and records the Manager session
 and its forks from the ACP stream it is the client of (below, "The Manager
 session and its forks are sessions"). It talks ACP over the process's stdio

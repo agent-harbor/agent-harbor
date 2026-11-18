@@ -162,6 +162,10 @@ use utoipa::OpenApi;
         crate::handlers::approvals::get_approval_request,
         crate::handlers::approvals::decide_approval_request,
         crate::handlers::approvals::withdraw_approval_request,
+        crate::person_passkey::registration_options,
+        crate::person_passkey::registration,
+        crate::person_passkey::assertion_options,
+        crate::person_passkey::assertion,
         crate::handlers::approval_surfaces::get_approval_surface,
         crate::handlers::approval_surfaces::post_approval_surface_heartbeat,
         crate::handlers::approval_surfaces::post_surface_action,
@@ -465,6 +469,7 @@ use utoipa::OpenApi;
         (name = "account-limits", description = "Account limits dashboard: every account's usage-limit windows, credential expiry and availability (an SDS5 data endpoint of the account-limits source)"),
         (name = "login-mailboxes", description = "Owner-scoped login mailboxes: forwarded provider login mail for the caller's credential accounts"),
         (name = "approval-requests", description = "Approval requests for irreversible outward steps: raise, list, read, decide (a person holding every required category, with the person credential) and withdraw, and the prepared page (surface) a person or a covered payment completes the step on (specs/Interactive-Login-Requests.md APR-AREQ1-APR-AREQ6)"),
+        (name = "person-passkeys", description = "The hosted person credential: a person registers a WebAuthn passkey and confirms, with an assertion with user verification, that it is them deciding an approval request, driving its surface or granting the payment capability (specs/Interactive-Login-Requests.md APR-AREQ6)"),
         (name = "capability-grants", description = "Capability policies and grants: what a session may do without a person deciding each step, within the ceilings a person holding the category sets (specs/Interactive-Login-Requests.md APR-AREQ4)"),
         (name = "compute-orders", description = "Prepared compute orders: an acquisition review's recommendation raised as an approval request carrying the order, and the order with its enrollment verification (specs/Fleet-Balance/Compute-Remedies.md section 7, FBAL-AREQ9)")
     )

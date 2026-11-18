@@ -21,6 +21,7 @@ pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
+pub mod agent_manager_cmd;
 pub mod ask;
 pub mod ask_engine;
 pub mod attach_chrome;
@@ -722,6 +723,18 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
+    /// The Manager's AREQ tools: the ledger, proposals and tracking
+    /// (specs/CLI/manager.md § ah agent areq)
+    Areq {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::AreqCommands,
+    },
+    /// The Manager's conversation tools: start, reply, settle, history
+    /// (specs/CLI/manager.md § ah agent conversation)
+    Conversation {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::ConversationCommands,
+    },
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,

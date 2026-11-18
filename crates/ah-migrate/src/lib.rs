@@ -436,6 +436,14 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   only USAGE. The lookups that name no organization (a webhook's routing
 ///   secret, a forge installation id, a Slack team or enterprise) are refused
 ///   by the request-scoped store, so they need no authority here.
+/// * `person_passkeys`: the passkeys people register to confirm themselves on
+///   a hosted deployment (Interactive-Login-Requests.md APR-AREQ6, the hosted
+///   passkey; migration `20261117000300_person_passkeys`). The person-passkey
+///   routes register one (INSERT), read a person's passkeys (SELECT) and record
+///   an accepted assertion's counter or disable a passkey (UPDATE), each in the
+///   organization's signed tenant transaction. Nothing deletes a passkey (a
+///   disabled one stays on record), so the request role gets no DELETE. Its
+///   text key has no sequence.
 ///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
@@ -455,7 +463,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 27] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 28] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -487,6 +495,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 27] = [
     ),
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
+    ("person_passkeys", "SELECT, INSERT, UPDATE"),
     ("policy_decision_log", "SELECT, INSERT"),
     ("session_prompt_snapshots", "SELECT, INSERT"),
 ];

@@ -783,6 +783,18 @@ pub struct ServerConfig {
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
 
+    /// The AREQ ledger (`specs/Manager-Agent.md` § The AREQ Ledger,
+    /// `GET /api/v1/areqs`): a shared handle. The default reads no workspace
+    /// and serves an empty ledger that says which setting is missing; the
+    /// embedding daemon configures it from `[areq-ledger]`.
+    pub areq_ledger: std::sync::Arc<crate::areq_ledger::AreqLedgerService>,
+
+    /// The Manager conversation registry (`specs/Manager-Agent.md` § Manager
+    /// Conversations, `GET /api/v1/manager/conversations`): a shared handle.
+    /// The default keeps conversations in memory; the embedding daemon keeps
+    /// them beside its database.
+    pub manager_conversations: std::sync::Arc<crate::manager_conversations::ConversationStore>,
+
     /// Where the Manager's sessions are made from: the workspace whose
     /// journal seeds them and the directory they run in
     /// (`specs/Manager-Agent.md` § The seed). With a resolved
@@ -802,6 +814,13 @@ pub struct ServerConfig {
     /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
     /// Mechanism selection follows the session UI style). `None` by default.
     pub manager_acp_command: Option<String>,
+
+    /// The agent UI style the Manager's sessions follow (`task.agent-ui-style`
+    /// from the host's layers; `specs/Manager-Agent.md` § Mechanism selection
+    /// follows the session UI style): `native`, the default, makes them
+    /// native TUI processes under the normal runner; `ah` runs them on the
+    /// long-lived ACP host when the agent has an ACP command.
+    pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1515,9 +1534,14 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
+            manager_conversations: std::sync::Arc::new(
+                crate::manager_conversations::ConversationStore::open(Default::default()),
+            ),
             manager_spawn: None,
             manager_account: None,
             manager_acp_command: None,
+            manager_agent_ui_style: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

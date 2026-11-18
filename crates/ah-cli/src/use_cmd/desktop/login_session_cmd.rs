@@ -306,8 +306,13 @@ impl LoginSessionArgs {
 
         // The approval surface's debugging pipe, taken off fds 3 and 4 before
         // anything is started, so the compositor and the VNC server never
-        // inherit it (APR-AREQ6).
+        // inherit it (APR-AREQ6). This process holds the browser's ends until
+        // it starts the browser, so it first makes itself non-dumpable: no
+        // other process of the user can attach to it or read its `/proc`
+        // entries (`ah_approval_surface::nodump`).
         let approval_pipe = if self.cdp_pipe {
+            ah_approval_surface::nodump::make_process_non_dumpable()
+                .context("an approval surface's host must be non-dumpable (APR-AREQ6)")?;
             Some(
                 ah_approval_surface::browser::ChildPipeEnds::from_inherited()
                     .context("the approval surface needs the daemon's debugging pipe")?,
@@ -751,6 +756,7 @@ async fn run_real_chromium_login_with_display(
         &display_session,
         approval.as_ref().map(|approval| approval.request_id.as_str()),
     )?;
+    let approval_surface = approval.is_some();
     if let Some(approval) = approval {
         // A port file left by an older, port-driven run would name a port the
         // browser started now never listens on.
@@ -758,7 +764,12 @@ async fn run_real_chromium_login_with_display(
             .context("cannot remove a stale DevToolsActivePort file")?;
         // The browser inherits the daemon's debugging pipe on fds 3 and 4; the
         // ends close in this process when `command` is dropped.
-        approval.pipe.install(command.as_std_mut());
+        // `install` also preloads the object that makes the browser
+        // non-dumpable before its `main` (APR-AREQ6).
+        approval
+            .pipe
+            .install(command.as_std_mut())
+            .context("cannot prepare the approval surface browser's non-dumpable preload")?;
     }
     let mut child = command.spawn().with_context(|| {
         format!(
@@ -775,7 +786,9 @@ async fn run_real_chromium_login_with_display(
     // flow), or Ctrl-C aborts. This is a definite exit — it never blocks forever.
     let service = match target {
         LoginTarget::Service(service) => service,
-        LoginTarget::Url(url) => return run_manual_url_login_wait(&mut child, &url).await,
+        LoginTarget::Url(url) => {
+            return run_manual_url_login_wait(&mut child, &url, approval_surface).await;
+        }
     };
 
     let provider = service_to_chat_service(service);
@@ -848,8 +861,19 @@ async fn run_real_chromium_login_with_display(
 /// login window (the persisted user-data-dir keeps the session) — reported as
 /// success — or by Ctrl-C, which kills the window and aborts. Either way this is
 /// a definite exit; it never blocks forever.
+///
+/// For an approval surface (`approval_surface`), the browser must stay
+/// non-dumpable while it runs (APR-AREQ6, `ah_approval_surface::nodump`): each
+/// poll checks it, and a browser seen dumpable on two polls in a row (its
+/// preload did not apply, or something made it dumpable again) is killed. One
+/// poll alone is not enough, as a wrapper script's `exec` of the real browser
+/// leaves it dumpable for the instant before its preload constructor runs.
 #[cfg(target_os = "linux")]
-async fn run_manual_url_login_wait(child: &mut tokio::process::Child, url: &Url) -> Result<()> {
+async fn run_manual_url_login_wait(
+    child: &mut tokio::process::Child,
+    url: &Url,
+    approval_surface: bool,
+) -> Result<()> {
     println!(
         "\nComplete the login for {url} in the real Chromium window shown over the remote viewer."
     );
@@ -861,12 +885,31 @@ async fn run_manual_url_login_wait(child: &mut tokio::process::Child, url: &Url)
     // "done" affordance for a custom URL — it exits with success, its session
     // persisted in the profile's Chromium user-data-dir. Ctrl-C kills the window
     // and aborts. Either way this returns; it never blocks forever.
+    let mut dumpable_polls = 0u32;
     loop {
         if let Some(exit_status) = child.try_wait()? {
             println!(
                 "\nLogin window closed; the session has been saved to the profile. (status={exit_status})"
             );
             return Ok(());
+        }
+        if approval_surface {
+            let dumpable = match child.id() {
+                Some(pid) => matches!(
+                    ah_approval_surface::nodump::process_is_non_dumpable(pid),
+                    Ok(Some(false)) | Err(_)
+                ),
+                None => false,
+            };
+            dumpable_polls = if dumpable { dumpable_polls + 1 } else { 0 };
+            if dumpable_polls >= 2 {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                bail!(
+                    "the approval surface browser is not non-dumpable, so another process of the \
+                     user could read it (APR-AREQ6); it was stopped"
+                );
+            }
         }
 
         tokio::select! {

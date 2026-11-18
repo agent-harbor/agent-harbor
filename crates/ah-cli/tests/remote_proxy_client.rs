@@ -194,6 +194,7 @@ impl Server {
             access: ServerAccessContext {
                 user_config_path: catalog,
                 credentials_dir: None,
+                catalog_read: ah_cli::server_catalog::CatalogRead::MigrateInlineKeys,
             },
             _dir: dir,
         };
@@ -1881,6 +1882,7 @@ fn catalog_for(dir: &Path, url: &str, api_key: &str) -> ServerAccessContext {
     ServerAccessContext {
         user_config_path: catalog,
         credentials_dir: None,
+        catalog_read: ah_cli::server_catalog::CatalogRead::MigrateInlineKeys,
     }
 }
 

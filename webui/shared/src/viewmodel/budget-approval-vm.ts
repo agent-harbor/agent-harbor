@@ -1,0 +1,450 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * The budget approval card's view model (specs/Spend-Circuit-Breakers.md
+ * § "Smart Inbox Escalation & Notification Routing", item 1, and § "Resuming
+ * via CLI, REST, and WebUI"): what a `paused_by_budget` session's banner and
+ * card say, the top-ups they offer, the custom top-up grammar, and what a
+ * refused approval tells the operator.
+ *
+ * No dollar figure derived from API prices is formatted here
+ * (specs/WebUI-PRD.md § WUI-AREQ1): a USD ceiling is shown as how much of it
+ * is used, the breakdown in tokens and in shares of the window, and the
+ * cache as time left. Dollars appear only as the top-up the operator
+ * authorizes ("Approve +$10"), which is a budget amount, not a cost.
+ *
+ * Pure TypeScript with no framework imports, like the other view models.
+ */
+
+import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  BudgetPauseState,
+  BudgetSpendShare,
+  InboxBudgetSpend,
+  InboxItem,
+  SpendApprovalRefusal,
+} from '@agent-harbor/rest-client';
+
+const MICRODOLLARS_PER_DOLLAR = 1_000_000;
+
+/** How a scope reads on the card: `Campaign`, `Role implementer`, ... */
+export function budgetScopeLabel(scope: string): string {
+  if (scope === 'branch') return 'This session';
+  if (scope === 'campaign') return 'Campaign';
+  if (scope === 'org') return 'Organization';
+  const [kind, id] = scope.split(':', 2);
+  if (kind === 'role' && id) return `Role ${id}`;
+  if (kind === 'department' && id) return `Department ${id}`;
+  return scope;
+}
+
+/** How a window reads: `per-campaign`, `daily`, ... */
+export function budgetWindowLabel(window: string): string {
+  switch (window) {
+    case 'per_branch':
+      return 'per-session';
+    case 'per_campaign':
+      return 'per-campaign';
+    default:
+      return window;
+  }
+}
+
+/** How a ceiling's unit reads: `USD`, `token`, `subscription window`. */
+function unitLabel(unit: string): string {
+  switch (unit) {
+    case 'usd':
+      return 'USD';
+    case 'tokens':
+      return 'token';
+    case 'subscription_window_percent':
+      return 'subscription window';
+    default:
+      return unit;
+  }
+}
+
+/** A token count for a person: `950`, `12.5k`, `2.1M`. */
+export function formatTokens(tokens: number): string {
+  const trim = (value: number) => value.toFixed(1).replace(/\.0$/, '');
+  if (tokens >= 1_000_000) return `${trim(tokens / 1_000_000)}M`;
+  if (tokens >= 1_000) return `${trim(tokens / 1_000)}k`;
+  return String(tokens);
+}
+
+/** A whole-dollar or cents budget amount the operator authorizes: `$10`, `$12.50`. */
+export function formatTopUpDollars(microdollars: number): string {
+  const dollars = microdollars / MICRODOLLARS_PER_DOLLAR;
+  return Number.isInteger(dollars) ? `$${dollars}` : `$${dollars.toFixed(2)}`;
+}
+
+/** How much of the ceiling the window spent, whole percent, rounded down. */
+export function usedPercent(pause: BudgetPauseState): number {
+  if (pause.limitValue <= 0) return 100;
+  return Math.floor((pause.spentValue * 100) / pause.limitValue);
+}
+
+/**
+ * The banner's line: which scope and window tripped, and how far
+ * (`Campaign per-campaign USD budget reached: 100% used`). A token ceiling
+ * also states its figures, which are not money.
+ */
+export function budgetHeadline(pause: BudgetPauseState): string {
+  const what = `${budgetScopeLabel(pause.scope)} ${budgetWindowLabel(pause.window)} ${unitLabel(pause.unit)} budget reached`;
+  if (pause.unit === 'tokens') {
+    return `${what}: ${formatTokens(pause.spentValue)} of ${formatTokens(pause.limitValue)} tokens used`;
+  }
+  return `${what}: ${usedPercent(pause)}% used`;
+}
+
+/** One row of the card's token breakdown. */
+export interface BreakdownRow {
+  key: 'uncachedInput' | 'cacheRead' | 'cacheWrite' | 'output';
+  label: string;
+  tokens: string;
+  /** Its share of the window's tokens, whole percent. */
+  percent: number;
+}
+
+const CATEGORY_LABELS: ReadonlyArray<[BreakdownRow['key'], string]> = [
+  ['uncachedInput', 'Uncached input'],
+  ['cacheRead', 'Cache read'],
+  ['cacheWrite', 'Cache write'],
+  ['output', 'Output'],
+];
+
+function percentOf(part: number, whole: number): number {
+  return whole > 0 ? Math.round((part * 100) / whole) : 0;
+}
+
+/** The window's tokens by category, in the card's order. */
+export function breakdownRows(spend: InboxBudgetSpend): BreakdownRow[] {
+  const total =
+    spend.tokens.uncachedInput +
+    spend.tokens.cacheRead +
+    spend.tokens.cacheWrite +
+    spend.tokens.output;
+  return CATEGORY_LABELS.map(([key, label]) => ({
+    key,
+    label,
+    tokens: formatTokens(spend.tokens[key]),
+    percent: percentOf(spend.tokens[key], total),
+  }));
+}
+
+/** One of the top sessions or models: its share of what tripped the ceiling. */
+export interface SpenderRow {
+  id: string;
+  /** `62%` of the window, by the ceiling's unit (cost for USD, tokens otherwise). */
+  share: string;
+  tokens: string;
+}
+
+/** The top sessions or models, each as its share of the window in the ceiling's unit. */
+export function spenderRows(
+  list: readonly BudgetSpendShare[],
+  spend: InboxBudgetSpend,
+  unit: string,
+): SpenderRow[] {
+  const byCost = unit === 'usd';
+  const whole = byCost
+    ? spend.costMicrodollars
+    : spend.tokens.uncachedInput +
+      spend.tokens.cacheRead +
+      spend.tokens.cacheWrite +
+      spend.tokens.output;
+  return list.map(share => ({
+    id: share.id,
+    share: `${percentOf(byCost ? share.costMicrodollars : share.tokens, whole)}%`,
+    tokens: formatTokens(share.tokens),
+  }));
+}
+
+/**
+ * The cache line of a budget item: how long the paused session's prompt
+ * cache stays warm, counted down to the server's now from the deadline the
+ * item's warmth carries. The server sends `budget.cacheExpiresInSecs` only
+ * while the cache is warm or expiring; `null` without it, without a
+ * deadline, or once the deadline has passed.
+ */
+export function cacheLine(item: InboxItem, serverNowMs: number): string | null {
+  if (item.budget?.cacheExpiresInSecs === undefined) return null;
+  const deadline = item.cacheWarmth?.deadline;
+  const leftMs = deadline ? Date.parse(deadline) - serverNowMs : Number.NaN;
+  if (!Number.isFinite(leftMs) || leftMs <= 0) return null;
+  const secs = Math.floor(leftMs / 1000);
+  const minutes = Math.floor(secs / 60);
+  const seconds = secs % 60;
+  const left = minutes > 0 ? `${minutes}m ${String(seconds).padStart(2, '0')}s` : `${seconds}s`;
+  return `Cache warm for ${left}: resuming before it expires reuses the cached prompt instead of writing it again`;
+}
+
+/** A one-click top-up the card offers. */
+export interface QuickTopUp {
+  /** `Approve +$10 & Resume`. */
+  label: string;
+  request: ApproveBudgetRequest;
+}
+
+/**
+ * The one-click top-ups of a ceiling: **Approve +$10** and **Approve +$50**
+ * for a USD ceiling; for a token ceiling, which a dollar amount cannot
+ * raise, its suggested top-up. A subscription-window ceiling takes none.
+ */
+export function quickTopUps(pause: BudgetPauseState): QuickTopUp[] {
+  if (pause.unit === 'usd') {
+    return [10, 50].map(dollars => ({
+      label: `Approve +$${dollars} & Resume`,
+      request: { unit: 'usd', mode: 'add', amount: dollars * MICRODOLLARS_PER_DOLLAR },
+    }));
+  }
+  if (pause.unit === 'tokens' && pause.suggestedTopUp > 0) {
+    return [
+      {
+        label: `Approve +${formatTokens(pause.suggestedTopUp)} tokens & Resume`,
+        request: { unit: 'tokens', mode: 'add', amount: pause.suggestedTopUp },
+      },
+    ];
+  }
+  return [];
+}
+
+/** The text the custom top-up field starts with: the suggested top-up in the grammar. */
+export function suggestedTopUpText(pause: BudgetPauseState): string {
+  if (pause.unit === 'usd') {
+    // Whole cents, rounded up, so the suggestion still clears the ceiling.
+    const cents = Math.ceil(pause.suggestedTopUp / 10_000);
+    const dollars = cents / 100;
+    return `+$${Number.isInteger(dollars) ? dollars : dollars.toFixed(2)}`;
+  }
+  return `+${pause.suggestedTopUp}t`;
+}
+
+/**
+ * `digits` (a decimal with at most `places` fractional digits) times
+ * `10^places`, exactly, as BigInt arithmetic; `null` for anything else.
+ */
+function scaled(digits: string, places: number): bigint | null {
+  const [whole = '', fraction = '', extra] = digits.split('.');
+  if (extra !== undefined || (whole === '' && fraction === '')) return null;
+  if (!/^\d*$/.test(whole) || !/^\d*$/.test(fraction) || fraction.length > places) return null;
+  const padded = fraction.padEnd(places, '0');
+  return BigInt(whole || '0') * 10n ** BigInt(places) + BigInt(padded || '0');
+}
+
+/** `digits` times `multiplier` (a power of ten) as whole units, or `null`. */
+function scaledBy(digits: string, multiplier: number): bigint | null {
+  const places = Math.round(Math.log10(multiplier));
+  const fraction = digits.split('.')[1] ?? '';
+  if (fraction.length > places) return null;
+  return scaled(digits, places);
+}
+
+/** A custom top-up the operator typed: the request, or why it is not one. */
+export type ParsedTopUp =
+  | { ok: true; request: ApproveBudgetRequest }
+  | { ok: false; error: string };
+
+/**
+ * Read a custom top-up in the CLI's `--approve-budget` grammar
+ * (specs/Spend-Circuit-Breakers.md § "CLI: `ah session resume <id>
+ * --approve-budget <delta>`"; `ApproveBudgetRequest::from_delta` on the
+ * server side): `+$50`, `+$12.50` or `+50usd` add dollars, `$150` or
+ * `150usd` set the ceiling, `+2M-tokens`, `+500k-tokens` or `+20000t` add
+ * tokens. Dollars are exact to the microdollar. The unit must be the
+ * ceiling's (`unit`), which the server checks too.
+ */
+export function parseTopUp(text: string, unit: string, reason?: string): ParsedTopUp {
+  const fail = (error: string): ParsedTopUp => ({ ok: false, error });
+  const grammar =
+    'write +$50, +$12.50 or +50usd to raise a USD ceiling, $150 to set it, or +2M-tokens, +500k-tokens or +20000t to raise a token ceiling';
+  const trimmed = text.trim();
+  const add = trimmed.startsWith('+');
+  const rest = add ? trimmed.slice(1) : trimmed;
+  const lower = rest.toLowerCase();
+  let parsedUnit: 'usd' | 'tokens';
+  let amount: bigint | null;
+  if (rest.startsWith('$')) {
+    parsedUnit = 'usd';
+    amount = scaled(rest.slice(1), 6);
+  } else if (lower.endsWith('usd')) {
+    parsedUnit = 'usd';
+    amount = scaled(rest.slice(0, -3), 6);
+  } else if (rest.endsWith('M-tokens')) {
+    parsedUnit = 'tokens';
+    amount = scaledBy(rest.slice(0, -'M-tokens'.length), 1_000_000);
+  } else if (rest.endsWith('k-tokens') || rest.endsWith('K-tokens')) {
+    parsedUnit = 'tokens';
+    amount = scaledBy(rest.slice(0, -'k-tokens'.length), 1_000);
+  } else if (rest.endsWith('t')) {
+    parsedUnit = 'tokens';
+    amount = scaledBy(rest.slice(0, -1), 1);
+  } else {
+    return fail(`"${trimmed}" is not a top-up: ${grammar}`);
+  }
+  if (amount === null || amount === 0n || (parsedUnit === 'tokens' && !add)) {
+    return fail(`"${trimmed}" is not a top-up: ${grammar}`);
+  }
+  if (amount > BigInt(Number.MAX_SAFE_INTEGER)) return fail(`"${trimmed}" is too large`);
+  if (parsedUnit !== unit) {
+    const ceilingUnit = unit === 'usd' ? 'USD' : unit === 'tokens' ? 'tokens' : unitLabel(unit);
+    return fail(`The tripped ceiling is in ${ceilingUnit}: enter a ${unitLabel(unit)} top-up`);
+  }
+  const trimmedReason = reason?.trim();
+  return {
+    ok: true,
+    request: {
+      unit: parsedUnit,
+      mode: add ? 'add' : 'set',
+      amount: Number(amount),
+      ...(trimmedReason ? { reason: trimmedReason } : {}),
+    },
+  };
+}
+
+/** The CLI command that approves `request` for `sessionId` (`ah session resume … --approve-budget …`). */
+export function approveCommand(sessionId: string, request: ApproveBudgetRequest): string {
+  const amount = request.unit === 'usd' ? formatTopUpDollars(request.amount) : `${request.amount}t`;
+  const delta = request.mode === 'add' ? `+${amount}` : amount;
+  return `ah session resume ${sessionId} --approve-budget '${delta}'`;
+}
+
+/** What the card says after a refused approval. */
+export interface RefusalMessage {
+  /** One line: what happened. */
+  title: string;
+  /** The server's own explanation, when it gave one. */
+  detail?: string;
+  /** Who to ask instead (`product-owner (maria)`). */
+  askNext?: string;
+  /** The CLI command that approves from a machine that can (the solo operator's terminal). */
+  command?: string;
+  /** Whether the inbox should be read again (the pause changed under the card). */
+  refresh: boolean;
+}
+
+/** The card's message for a refused approval of `request` for `sessionId`. */
+export function refusalMessage(
+  refusal: SpendApprovalRefusal,
+  sessionId: string,
+  request: ApproveBudgetRequest,
+): RefusalMessage {
+  const next = refusal.nextApprover;
+  const askNext = next
+    ? next.people.length > 0
+      ? `${next.role} (${next.people.join(', ')})`
+      : next.role
+    : undefined;
+  const base = { ...(refusal.detail ? { detail: refusal.detail } : {}) };
+  switch (refusal.code) {
+    case 'spend_approval_forbidden':
+      // With no next approver the workspace is solo (or the chain is
+      // empty): the operator approves from their own terminal, where the
+      // CLI presents the local approver credential this browser session
+      // does not hold.
+      return askNext
+        ? {
+            ...base,
+            title: 'You cannot approve this budget from here.',
+            askNext,
+            refresh: false,
+          }
+        : {
+            ...base,
+            title:
+              "You can't approve this budget from here. Approve it from a terminal on the machine running Agent Harbor:",
+            command: approveCommand(sessionId, request),
+            refresh: false,
+          };
+    case 'spend_envelope_exceeded':
+      return {
+        ...base,
+        title: 'This top-up exceeds your monthly approval envelope.',
+        ...(askNext ? { askNext } : {}),
+        refresh: false,
+      };
+    case 'spend_pause_already_approved':
+      return {
+        ...base,
+        title: 'Someone already approved this budget; its sessions are resuming.',
+        refresh: true,
+      };
+    case 'not_paused_by_budget':
+      return { ...base, title: 'The session is no longer paused by budget.', refresh: true };
+    case 'spend_approval_ambiguous':
+      return {
+        ...base,
+        title:
+          "The campaign's sessions are paused on more than one budget: approve each from its session's page.",
+        refresh: true,
+      };
+    case 'spend_top_up_invalid':
+      // The server's detail quotes the window's spend in the ceiling's unit
+      // ("$10.04 spent leaves a ceiling of …"). For a USD ceiling that is a
+      // dollar figure derived from API prices, which the card never shows
+      // (specs/WebUI-PRD.md § WUI-AREQ1), so a USD refusal is explained
+      // without it. A token ceiling's detail is in tokens and is shown.
+      return request.unit === 'usd'
+        ? {
+            title:
+              'This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up.',
+            refresh: false,
+          }
+        : { ...base, title: 'This top-up does not resume the session.', refresh: false };
+    default:
+      return {
+        ...base,
+        title:
+          refusal.status === 0
+            ? 'The approval could not reach the server.'
+            : `The approval failed (HTTP ${refusal.status}).`,
+        refresh: false,
+      };
+  }
+}
+
+/** The card's line after an approval. */
+export function approvedMessage(response: ApproveBudgetResponse): string {
+  const raised =
+    response.unit === 'usd'
+      ? `+${formatTopUpDollars(response.delta)}`
+      : `+${formatTokens(response.delta)} tokens`;
+  const resumed = response.resumed.filter(session => session.status !== 'paused_by_budget').length;
+  const sessions = resumed === 1 ? '1 session' : `${resumed} sessions`;
+  return `Approved ${raised} by ${response.approvedBy}; ${sessions} resumed.`;
+}
+
+/**
+ * The inbox item that holds `sessionId`'s budget pause: its own item, or the
+ * campaign's (or higher scope's) item it is a sibling in.
+ */
+export function budgetItemFor(
+  items: readonly InboxItem[],
+  sessionId: string,
+): InboxItem | undefined {
+  return items.find(
+    item =>
+      item.kind === 'budget_approval_required' &&
+      (item.session.id === sessionId || item.budget?.pausedSessions.includes(sessionId) === true),
+  );
+}
+
+/**
+ * Where an approval of `item` for `sessionId` goes: the campaign's route
+ * when the item is one campaign's pause of several sessions (one approval
+ * resumes them all), the session's otherwise.
+ */
+export function approvalTarget(
+  item: InboxItem | undefined,
+  sessionId: string,
+): { kind: 'task'; taskId: string } | { kind: 'session'; sessionId: string } {
+  const budget = item?.budget;
+  if (budget?.campaignId && budget.pausedSessions.length > 1) {
+    return { kind: 'task', taskId: budget.campaignId };
+  }
+  return { kind: 'session', sessionId };
+}
