@@ -52,16 +52,25 @@ function sharedServices(): Shared {
   return built;
 }
 
+/** The deployment's note for the page (a demo's ledger, for one), from the build's environment. */
+const DEPLOYMENT_NOTE = (import.meta.env['VITE_HOME_DEMO_NOTE'] as string | undefined)?.trim();
+
 export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
+  const changes = createChangesSidebarSlot(
+    path => navigate(path),
+    input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
+  );
   return {
     api,
-    mocked: api.mocked,
+    // The banner names every read that is a fixture or a mock, the sidebar's too.
+    mocked: () => [...api.mocked(), ...changes.mocked()],
     navigate,
     pollMs: HOME_POLL_MS,
     models,
-    changesSidebar: createChangesSidebarSlot(path => navigate(path)),
+    changesSidebar: changes.component,
+    ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }
