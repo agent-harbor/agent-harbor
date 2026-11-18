@@ -5341,8 +5341,10 @@ makes it `active` again (FM-AREQ46). Where an operator turn goes
 `conversation-stickiness-secs`, to the conversation's own session (stickiness,
 independent of the event-fork knobs); once it has gone quiet, to a fresh fork
 from the latest journal whose kick-off prompt names the conversation and its
-history. ☐ TODO (ux-ledger): delivery is not wired yet; the sticky path follows
-the fresh-fork path. In either case the reply arrives as a later `manager` turn,
+history. Implemented: the fresh-fork path, for every operator turn (the
+kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
+(ux-ledger): the sticky path. When the server runs no Manager, or the fork
+fails, a `system` turn says so. In every case the answer arrives as a later turn,
 so poll `turns?afterSeq=`.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`

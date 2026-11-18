@@ -91,6 +91,14 @@ pub async fn create_conversation(
         _ => TurnAuthor::Manager,
     };
     let conversation = state.config.manager_conversations.create(request, author, Utc::now())?;
+    // The operator's first message is answered by a Manager fork (FM-AREQ47);
+    // a conversation the Manager started waits for the operator.
+    if author == TurnAuthor::Operator {
+        crate::manager_conversation_reply::spawn_reply(
+            state.clone(),
+            conversation.summary.id.clone(),
+        );
+    }
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
@@ -149,6 +157,11 @@ pub async fn post_turn(
         request.fork_session_id,
         Utc::now(),
     )?;
+    // An operator's turn is answered by a Manager fork, in the background:
+    // the reply arrives as a later `manager` turn (FM-AREQ47).
+    if author == TurnAuthor::Operator {
+        crate::manager_conversation_reply::spawn_reply(state.clone(), id.clone());
+    }
     Ok((StatusCode::CREATED, Json(turn)))
 }
 

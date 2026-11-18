@@ -243,6 +243,23 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(created["unread"], false);
     assert_eq!(created["turns"][0]["author"], "operator");
 
+    // This server runs no Manager, so the operator's message is answered by
+    // a system turn that says so, never by silence (FM-AREQ47).
+    let mut notice = Value::Null;
+    for _ in 0..100 {
+        let turns = get(&client, format!("{base}/{id}/turns?afterSeq=1")).await;
+        if let Some(turn) = turns["items"].as_array().and_then(|t| t.first()) {
+            notice = turn.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(notice["author"], "system", "{notice}");
+    assert!(
+        notice["text"].as_str().unwrap().contains("No Manager"),
+        "{notice}"
+    );
+
     // The Manager answers (as `ah agent conversation` posts it).
     let reply = client
         .post(format!("{base}/{id}/turns"))
@@ -255,7 +272,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(listed["hideSettledAfterSecs"], 259_200);
     assert_eq!(listed["items"][0]["unread"], true);
     assert_eq!(listed["items"][0]["lastTurn"]["author"], "manager");
-    let turns = get(&client, format!("{base}/{id}/turns?afterSeq=1")).await;
+    let turns = get(&client, format!("{base}/{id}/turns?afterSeq=2")).await;
     assert_eq!(turns["items"][0]["forkSessionId"], "ses-1");
 
     let read = client.post(format!("{base}/{id}/read")).send().await.unwrap();
