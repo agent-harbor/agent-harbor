@@ -30,6 +30,7 @@ import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
+import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 
 const buttonClass =
   'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
@@ -180,42 +181,57 @@ export function InboxNavigation() {
                 >
                   <For each={inbox().items()}>
                     {item => (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class="flex w-full flex-col items-start gap-0.5 rounded px-3 py-2 text-left hover:bg-surface-hover/50"
-                        data-testid="inbox-list-item"
-                        data-session-id={item.session.id}
-                        onClick={() => {
-                          setOpen(false);
-                          inbox().open(item);
-                        }}
-                      >
-                        <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
-                          <span class="font-mono text-muted">{item.position}.</span>
-                          <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                            {inboxSessionLabel(item.session)}
+                      <div data-testid="inbox-list-entry" data-kind={item.kind}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="flex w-full flex-col items-start gap-0.5 rounded px-3 py-2 text-left hover:bg-surface-hover/50"
+                          data-testid="inbox-list-item"
+                          data-session-id={item.session.id}
+                          onClick={() => {
+                            setOpen(false);
+                            inbox().open(item);
+                          }}
+                        >
+                          <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
+                            <span class="font-mono text-muted">{item.position}.</span>
+                            <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
+                              {inboxSessionLabel(item.session)}
+                            </span>
+                            <Show when={item.server}>
+                              {server => (
+                                <span
+                                  class="shrink-0 font-mono text-[11px] text-muted"
+                                  data-testid="inbox-list-item-server"
+                                >
+                                  on {server()}
+                                </span>
+                              )}
+                            </Show>
                           </span>
-                          <Show when={item.server}>
-                            {server => (
-                              <span
-                                class="shrink-0 font-mono text-[11px] text-muted"
-                                data-testid="inbox-list-item-server"
-                              >
-                                on {server()}
-                              </span>
+                          <span class="text-[11px] text-secondary">
+                            {liveExplanation(item, inbox().serverNow())}
+                          </span>
+                          <Show when={item.question}>
+                            {question => (
+                              <span class="line-clamp-2 text-[11px] text-muted">{question()}</span>
                             )}
                           </Show>
-                        </span>
-                        <span class="text-[11px] text-secondary">
-                          {liveExplanation(item, inbox().serverNow())}
-                        </span>
-                        <Show when={item.question}>
-                          {question => (
-                            <span class="line-clamp-2 text-[11px] text-muted">{question()}</span>
-                          )}
+                        </button>
+                        {/* A budget pause is approved from the list too: the
+                          one-click top-ups beside its item (the actions are
+                          not inside the item's button). */}
+                        <Show when={item.kind === 'budget_approval_required' && item.budget}>
+                          <BudgetPauseCard
+                            compact
+                            sessionId={item.session.id}
+                            item={item}
+                            serverNowMs={inbox().serverNow()}
+                            approve={request => inbox().approveBudget(item.session.id, request)}
+                            onStale={() => inbox().refresh()}
+                          />
                         </Show>
-                      </button>
+                      </div>
                     )}
                   </For>
                 </Show>
