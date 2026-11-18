@@ -373,7 +373,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     openedReadonlyFile,
     pendingBranchPoint,
     pendingFeedbackCount,
-    pendingFeedbackItems,
     promptSubmissionState,
     recordedChanges,
     refetchSessionFsSnapshots,
@@ -392,7 +391,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setHistoryStepUp,
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
-    setShowFeedbackPanel,
+    setOpenFeedbackId,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
@@ -400,7 +399,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
-    showFeedbackPanel,
+    openFeedbackId,
+    focusedFeedbackRequests,
     showSemanticSearch,
     showSnapshotBrowser,
     statusChips,
@@ -834,40 +834,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               fallback={<ChatConversationHistoryView detail={activeChatSession()!} />}
             >
               <>
-                <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
-                  <div class="max-h-[40vh] space-y-3 overflow-y-auto border-b border-bdr px-3 py-3">
-                    <div class="flex items-center justify-between">
-                      <h3 class="text-xs font-semibold uppercase tracking-wider text-status-warning">
-                        Pending Feedback
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setShowFeedbackPanel(false)}
-                        class="cursor-pointer text-xs text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    <For each={pendingFeedbackItems()}>
-                      {item => (
-                        <FeedbackResponse
-                          feedbackId={item.id}
-                          taskId={item.taskId}
-                          feedbackType={item.type}
-                          question={item.question}
-                          {...(item.options != null ? { options: item.options } : {})}
-                          {...(item.attachments != null ? { attachments: item.attachments } : {})}
-                          {...(item.context != null ? { context: item.context } : {})}
-                          {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
-                          {...(item.links?.content != null
-                            ? { contentUrl: item.links.content }
-                            : {})}
-                          onRespond={handleFeedbackRespond}
-                        />
-                      )}
-                    </For>
-                  </div>
-                </Show>
                 <Present when={timelineSeek()}>
                   {seek => (
                     <div
@@ -1161,6 +1127,67 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     />
                   </div>
                 </Show>
+                {/* The focused session's open feedback requests, one clickable row
+                    each just above the instructions card; a click opens its form
+                    (the inbox's FeedbackResponse) under the row (the operator,
+                    2026-11-19, in place of the changes sidebar's "Needs you"). */}
+                <Show when={focusedFeedbackRequests().length > 0}>
+                  <div
+                    class="max-h-[50vh] space-y-1 overflow-y-auto border-t border-bdr px-3 py-2"
+                    data-testid="feedback-requests"
+                    aria-label="Feedback requests"
+                  >
+                    <For each={focusedFeedbackRequests()}>
+                      {item => {
+                        const open = () => openFeedbackId() === item.id;
+                        return (
+                          <div>
+                            <button
+                              type="button"
+                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
+                              aria-expanded={open()}
+                              data-testid={`feedback-request-${item.id}`}
+                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
+                            >
+                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
+                                {item.type === 'question' ? 'question' : 'feedback'}
+                              </span>
+                              <span class="min-w-0 flex-1 truncate text-heading">
+                                {item.question}
+                              </span>
+                              <span class="flex-none text-muted" aria-hidden="true">
+                                {open() ? '▴' : '▾'}
+                              </span>
+                            </button>
+                            <Show when={open()}>
+                              <div class="mt-1" data-testid={`feedback-request-form-${item.id}`}>
+                                <FeedbackResponse
+                                  feedbackId={item.id}
+                                  taskId={item.taskId}
+                                  feedbackType={item.type}
+                                  question={item.question}
+                                  {...(item.options != null ? { options: item.options } : {})}
+                                  {...(item.attachments != null
+                                    ? { attachments: item.attachments }
+                                    : {})}
+                                  {...(item.context != null ? { context: item.context } : {})}
+                                  {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
+                                  {...(item.links?.content != null
+                                    ? { contentUrl: item.links.content }
+                                    : {})}
+                                  onRespond={async (feedbackId, response) => {
+                                    await handleFeedbackRespond(feedbackId, response);
+                                    setOpenFeedbackId(null);
+                                  }}
+                                />
+                              </div>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
                 {/*
                   TDP-AREQ4: in the Terminal view the agent's native TUI has its own
                   input box, so this card is hidden and inert (it stays mounted, so
@@ -1325,7 +1352,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <Show when={pendingFeedbackCount() > 0}>
                   <FeedbackBadge
                     pendingCount={pendingFeedbackCount()}
-                    onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
+                    onClick={() =>
+                      setOpenFeedbackId(
+                        openFeedbackId() ? null : (focusedFeedbackRequests()[0]?.id ?? null),
+                      )
+                    }
                   />
                 </Show>
                 <ContextReconstructionHint

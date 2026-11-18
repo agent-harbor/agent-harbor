@@ -376,7 +376,12 @@ export function createTaskDetailsPageVM(
   const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
-  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
+  /**
+   * The open feedback request whose form is open above the instructions card
+   * (the operator, 2026-11-19: the changes sidebar's "Needs you" strip gives
+   * way to rows in the centre column); null: none.
+   */
+  const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(null);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
@@ -1507,6 +1512,14 @@ export function createTaskDetailsPageVM(
 
   const pendingFeedbackCount = createMemo(() => settledList(pendingFeedbackItems).length);
 
+  /** The focused session's open feedback requests (a request naming no session is the task's). */
+  const focusedFeedbackRequests = createMemo((): FeedbackResponseItem[] => {
+    const focused = focusedSessionId();
+    return pendingFeedbackItems().filter(
+      item => !item.sessionId || !focused || item.sessionId === focused,
+    );
+  });
+
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
     if (!currentTask || currentTask.id !== focusedSessionId()) return [];
@@ -2262,7 +2275,7 @@ export function createTaskDetailsPageVM(
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
     setSearchQuery,
-    setShowFeedbackPanel,
+    setOpenFeedbackId,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStatusFilter,
@@ -2271,7 +2284,8 @@ export function createTaskDetailsPageVM(
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
-    showFeedbackPanel,
+    openFeedbackId,
+    focusedFeedbackRequests,
     showSemanticSearch,
     showSnapshotBrowser,
     statusChips,

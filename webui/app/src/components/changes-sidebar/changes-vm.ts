@@ -26,13 +26,16 @@ export interface SidebarTab {
   label: string;
 }
 
-/** RS-AREQ9: AREQs, Spec Changes, Tests, Implementation Details, Code. */
+/**
+ * RS-AREQ9's categories, with the operator's short labels and order
+ * (2026-11-19: "AReqs, Specs, Implementation Details, Tests, Code").
+ */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'AREQs' },
-    { id: 'spec', label: 'Spec Changes' },
-    { id: 'tests', label: 'Tests' },
+    { id: 'areqs', label: 'AReqs' },
+    { id: 'spec', label: 'Specs' },
     { id: 'implementation', label: 'Implementation Details' },
+    { id: 'tests', label: 'Tests' },
     { id: 'code', label: 'Code' },
   ];
   return options.keepImplementationDetails ? tabs : tabs.filter(t => t.id !== 'implementation');
@@ -438,4 +441,86 @@ export function toModifiedFile(file: FileChange): {
 export function uniqueFiles(files: readonly FileChange[]): FileChange[] {
   const seen = new Set<string>();
   return files.filter(f => (seen.has(f.path) ? false : (seen.add(f.path), true)));
+}
+
+// ---------------------------------------------------------------------------
+// The filter box (the operator, 2026-11-19: "a filter control at the top of the sidebars")
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether `fields` match the filter text: every word of it, case-insensitive,
+ * appears in one of them. An empty filter matches everything.
+ */
+export function matchesFilter(query: string, ...fields: (string | null | undefined)[]): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const haystack = fields
+    .filter((f): f is string => !!f)
+    .join('\n')
+    .toLowerCase();
+  return words.every(w => haystack.includes(w));
+}
+
+/** The AREQs the filter matches: by key, id, title, text, repository or spec file. */
+export function filterAreqs(areqs: readonly Areq[], query: string): Areq[] {
+  return areqs.filter(a => matchesFilter(query, a.key, a.id, a.title, a.text, a.repo, a.specPath));
+}
+
+/**
+ * The scope's groups narrowed to what the filter matches: a group whose label
+ * matches keeps everything; otherwise only its files (by path) and AREQ
+ * changes (by id or path) that match.
+ */
+export function filterScopeGroups(groups: readonly ScopeGroup[], query: string): ScopeGroup[] {
+  if (!query.trim()) return [...groups];
+  return groups.map(g => {
+    if (matchesFilter(query, g.label, g.subtitle)) return g;
+    const files = (list: FileChange[]) => list.filter(f => matchesFilter(query, f.path));
+    const r = g.record;
+    return {
+      ...g,
+      record: {
+        areq_changes: r.areq_changes.filter(c => matchesFilter(query, c.id, c.path)),
+        wide_blast_radius: files(r.wide_blast_radius),
+        spec_files: files(r.spec_files),
+        test_files: files(r.test_files),
+        implementation_files: files(r.implementation_files),
+        other_files: files(r.other_files),
+      },
+    };
+  });
+}
+
+/** The milestones the filter matches: by id, title, details, key files or test names. */
+export function filterMilestones(
+  milestones: readonly MilestoneReview[],
+  query: string,
+): MilestoneReview[] {
+  return milestones.filter(m =>
+    matchesFilter(
+      query,
+      m.id,
+      m.title,
+      m.implementationDetails,
+      ...m.keySourceFiles,
+      ...m.verifications.flatMap(v => [v.name, v.file]),
+    ),
+  );
+}
+
+/**
+ * The text an AREQ card's Comment button sends to the Manager (the operator,
+ * 2026-11-18): the selected text quoted, `Regarding "<quote>": <comment>`, or
+ * with no selection a comment about the whole AREQ.
+ */
+export function areqCommentText(input: {
+  areq: Pick<Areq, 'key' | 'title'>;
+  quote: string | null;
+  comment: string;
+}): string {
+  const quote = input.quote?.replace(/\s+/g, ' ').trim();
+  const comment = input.comment.trim();
+  return quote
+    ? `Regarding "${quote}": ${comment}`
+    : `Regarding AREQ ${input.areq.key} ("${input.areq.title}"): ${comment}`;
 }

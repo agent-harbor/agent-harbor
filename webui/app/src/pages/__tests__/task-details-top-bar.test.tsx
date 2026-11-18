@@ -246,6 +246,36 @@ describe('the task details top bar', () => {
   });
 });
 
+describe("the task page's feedback requests (operator, 2026-11-19)", () => {
+  it('lists the open requests as rows above the instructions card; a click opens the form, an answer removes the row', async () => {
+    renderPage();
+    const rows = await screen.findByTestId('feedback-requests');
+    const host = screen.getByTestId('instructions-card-host');
+    expect(rows.compareDocumentPosition(host) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const question = within(rows).getByTestId('feedback-request-fb-rotation-window');
+    expect(within(rows).getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+    expect(question.textContent).toContain('How long may a rotated refresh token');
+    expect(question.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(question);
+    expect(question.getAttribute('aria-expanded')).toBe('true');
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
+    );
+    expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+  });
+
+  it('shows no rows without open requests', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), feedback: [] });
+    await screen.findByTestId('instructions-card-host');
+    expect(screen.queryByTestId('feedback-requests')).toBeNull();
+  });
+});
+
 describe("the task page's sidebars at the full width", () => {
   it("maximizes the left sidebar in place from its toggle's double click and restores it: no navigation, the URL stays", async () => {
     const { navigated, history } = renderPage();

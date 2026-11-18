@@ -32,6 +32,7 @@ import {
   applyHistoryCompletion,
   computeHistoryCompletions,
   type HistoryCompletionItem,
+  type HistoryCompletionResult,
   type HistoryFacets,
 } from '../../lib/history-completion.js';
 import {
@@ -51,6 +52,22 @@ export interface HistorySearchProps {
   /** Time zone and clock for dates; defaults to the runtime's. */
   parseOptions?: HistoryQueryParseOptions;
   placeholder?: string;
+  /**
+   * Whether the text is the history filter language (chips, completion; the
+   * default). `false`: plain text, for another sidebar's filter box that
+   * shares this box's look (the changes sidebar's, operator 2026-11-19).
+   */
+  language?: boolean;
+  /** The advanced panel's contents in place of the history's (with `language: false`). */
+  advancedPanel?: (panelId: string) => JSX.Element;
+  /** The input's accessible name; default "Search coding and chat history". */
+  inputLabel?: string;
+  /** The test ids of the box, its input and its advanced toggle. */
+  testId?: string;
+  inputTestId?: string;
+  toggleTestId?: string;
+  /** The advanced toggle's name and tooltip; default "Advanced search". */
+  advancedLabel?: string;
 }
 
 /** A run of query text, either between terms or one term. */
@@ -80,14 +97,19 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   const [panelOpen, setPanelOpen] = createSignal(false);
 
   const options = () => props.parseOptions ?? {};
-  const parsed = createMemo(() => parseHistoryQuery(props.value, options()));
+  const language = () => props.language !== false;
+  const parsed = createMemo(() =>
+    language() ? parseHistoryQuery(props.value, options()) : { terms: [] as HistoryQueryTerm[] },
+  );
   const completion = createMemo(() =>
-    computeHistoryCompletions(
-      props.value,
-      Math.min(cursor(), props.value.length),
-      props.facets,
-      options(),
-    ),
+    language()
+      ? computeHistoryCompletions(
+          props.value,
+          Math.min(cursor(), props.value.length),
+          props.facets,
+          options(),
+        )
+      : ({ context: null, items: [], error: null } satisfies HistoryCompletionResult),
   );
   // A term still being typed (`provider:` with nothing after it yet) is not
   // an error worth shouting about while values are on offer.
@@ -173,7 +195,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   };
 
   return (
-    <div class="space-y-2" data-testid="history-search">
+    <div class="space-y-2" data-testid={props.testId ?? 'history-search'}>
       <div class="relative">
         <div class="relative rounded-lg border border-bdr-subtle bg-surface-page focus-within:border-brand/50">
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
@@ -226,12 +248,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             aria-activedescendant={
               popupOpen() && activeItem() ? `${listboxId}-${activeIndex()}` : undefined
             }
-            aria-label="Search coding and chat history"
+            aria-label={props.inputLabel ?? 'Search coding and chat history'}
             autocomplete="off"
             spellcheck={false}
             value={props.value}
             placeholder={props.placeholder ?? 'Search, or filter: provider: account: kind: …'}
-            data-testid="sidebar-session-search-input"
+            data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
             class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:text-muted focus:outline-none"
             onInput={event => {
               props.onChange(event.currentTarget.value);
@@ -258,11 +280,11 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
               panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
             }`}
-            aria-label="Advanced search"
-            title="Advanced search"
+            aria-label={props.advancedLabel ?? 'Advanced search'}
+            title={props.advancedLabel ?? 'Advanced search'}
             aria-expanded={panelOpen()}
             aria-controls={panelId}
-            data-testid="history-advanced-toggle"
+            data-testid={props.toggleTestId ?? 'history-advanced-toggle'}
             onClick={() => setPanelOpen(open => !open)}
           >
             <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -332,13 +354,20 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </Show>
       </div>
       <Show when={panelOpen()}>
-        <HistoryAdvancedSearchPanel
-          id={panelId}
-          value={props.value}
-          onChange={props.onChange}
-          facets={props.facets}
-          parseOptions={options()}
-        />
+        <Show
+          when={props.advancedPanel}
+          fallback={
+            <HistoryAdvancedSearchPanel
+              id={panelId}
+              value={props.value}
+              onChange={props.onChange}
+              facets={props.facets}
+              parseOptions={options()}
+            />
+          }
+        >
+          {panel => panel()(panelId)}
+        </Show>
       </Show>
     </div>
   );
