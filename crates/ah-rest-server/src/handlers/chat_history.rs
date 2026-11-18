@@ -29,6 +29,7 @@ use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
+use ah_local_db::history::ChatSessionStore;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
@@ -248,6 +249,22 @@ pub(crate) async fn open_store_for_tenant(
     store.for_scope(scope).await.map_err(map_chat_history_err)
 }
 
+/// [`open_store_for_tenant`] behind the chat-session seam
+/// (`ah_local_db::history::ChatSessionStore`, SDS3 cutover step 2): the
+/// readers that need only a session's record read through it, so they move
+/// to `history.sqlite` with the seam (`specs/Encrypted-Chat-History-Database.md`
+/// § "Page-level encryption of the history database (SDS2, SDS3)", "The
+/// chat-session records"). Until the cutover it is `daemon.sqlite`'s store.
+pub(crate) async fn open_session_store_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+) -> ServerResult<Box<dyn ChatSessionStore>> {
+    Ok(Box::new(
+        open_store_for_tenant(state, tenant, principal).await?,
+    ))
+}
+
 /// Bring the coding sessions of the history up to date: index the recorded
 /// sessions that have no entry before answering, and start the background
 /// task that indexes the rest of the backlog, stale entries included
@@ -382,10 +399,15 @@ pub async fn get_status(
     .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
 
-    let all_sessions = store
-        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1000)
-        .await
-        .map_err(map_chat_history_err)?;
+    let all_sessions = ChatSessionStore::list_sessions(
+        &store,
+        SessionKindFilter::All,
+        ChatOriginFilter::All,
+        None,
+        1000,
+    )
+    .await
+    .map_err(map_chat_history_err)?;
 
     let mut chat_sessions = 0usize;
     let mut coding_sessions = 0usize;
@@ -641,7 +663,7 @@ async fn find_session_detail(
     principal: Option<&DataPrincipal>,
     id: &str,
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
-    let store = open_store_for_tenant(state, tenant, principal).await?;
+    let store = open_session_store_for_tenant(state, tenant, principal).await?;
     let _ = index_recorded_sessions(state, store.scope().org_id()).await;
     if crate::session_deletion::deleted_on(state, id) {
         return Err(ServerError::SessionNotFound(id.to_string()));
