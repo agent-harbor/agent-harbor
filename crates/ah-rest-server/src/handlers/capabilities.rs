@@ -451,12 +451,21 @@ pub(crate) async fn list_executors_legacy(
             let arch =
                 ah_domain_types::executor_features::capability_vocabulary::architecture(&features);
 
+            let binding = ExecutorBinding {
+                org_id: Some(org_id),
+                owner_user_id: owner_user_id.as_deref(),
+            };
             // A registry/presence entry for the same id already exists (on a
             // single-user hub, the live executor is both): fill in what only
             // the gateway row knows instead of dropping it — the authoritative
             // provenance, and (Self-Hosted-Fleet M4) the capabilities its
             // advertised features project, which the registry entry, holding
-            // only an OS label, cannot. Its entitlement verdict is kept.
+            // only an OS label, cannot. The entitlement verdict is the gateway
+            // row's too, because only it knows the owner: keeping the
+            // registry's owner-less verdict made a machine's verdict depend on
+            // whether it happened to be in the registry, which changes with
+            // every reconnect
+            // (`issues/2026-11-17-a-single-user-hub-lists-the-owners-own-self-enrolled-executor-as-owned-by-another-principal.org`).
             // A new id falls through to the full projection.
             if !known_ids.insert(gateway.executor_id.clone()) {
                 if let Some(existing) =
@@ -465,25 +474,17 @@ pub(crate) async fn list_executors_legacy(
                     if existing.source.is_none() {
                         existing.source = source.clone();
                     }
-                    let projected = project_executor_capabilities(
+                    existing.capabilities = project_executor_capabilities(
                         existing.capabilities.os.as_deref().or(os.as_deref()),
                         existing.capabilities.arch.as_deref().or(arch.as_deref()),
                         &features,
-                        Ok(()),
+                        executor_use_entitlement(&entitlement, caller, binding),
                     );
-                    existing.capabilities.os = projected.os;
-                    existing.capabilities.arch = projected.arch;
-                    existing.capabilities.snapshot_providers = projected.snapshot_providers;
-                    existing.capabilities.sandbox_profiles = projected.sandbox_profiles;
                     existing.session_root = SessionRootReport::from_features(&features);
                 }
                 continue;
             }
 
-            let binding = ExecutorBinding {
-                org_id: Some(org_id),
-                owner_user_id: owner_user_id.as_deref(),
-            };
             all_executors.push(Executor {
                 id: gateway.executor_id,
                 // Agentic-UX M9: `capabilities` is what a machine acts on. The

@@ -17,9 +17,6 @@ ah-domain-types = { workspace = true }
 # Trait objects for SecretResolver / KbResolver / GitRunner / HttpFetcher.
 async-trait = { workspace = true }
 
-# tokio for async runtime + process spawning (RealGitRunner).
-tokio = { workspace = true }
-
 # Real HTTP fetcher uses reqwest. The trait is generic, so a project
 # wiring up a different client can swap it; we ship a reqwest-backed
 # default for production use.
@@ -27,6 +24,9 @@ reqwest = { workspace = true }
 
 # Error helpers.
 thiserror = { workspace = true }
+
+# tokio for async runtime + process spawning (RealGitRunner).
+tokio = { workspace = true }
 
 [dev-dependencies]
 # Sample WorkspaceTemplates carry chrono timestamps.

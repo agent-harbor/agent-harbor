@@ -3652,3 +3652,299 @@ fn files_with_a_leading_utf8_bom_convert_and_audit_without_failures() {
         }
     }
 }
+
+/// FSA2m, the m1-mini audit of 2026-11-16, through the real audit
+/// (synthetic records in the structural shapes that audit found; no real
+/// content):
+///
+/// - Grok 1.0.77 writes `chat_history.jsonl` with its `system` record when a
+///   session starts, and a synthetic `system_reminder` user record right
+///   after it, before any prompt: such a transcript is an `empty` session,
+///   not the conversion failure `other` (125 sessions). The user's
+///   environment block (`<user_info>`) and the synthetic records are
+///   `ignored`, not prompts.
+/// - A Muse 1.4.8/1.4.14 session that only ran the `/usage` slash command
+///   (`command.invoked`) beside a resource-pressure sample is `empty`, not
+///   the conversion failure `other` (103 sessions); an encrypted-only
+///   `reasoning_committed` is `ignored`.
+/// - Claude Code `custom-title`, `tools-used`, `session_cron_carry` and
+///   `bash_output_audience_note` records are `ignored` under their reasons.
+/// - An AntiGravity `BROWSER_SUBAGENT` step answers its `browser_subagent`
+///   call: converted, no `unknown` record and no orphan.
+/// - A conversion refused for want of a conversation event is classed by
+///   structure (`convert:no-conversation-events:…`), never `other`.
+///
+/// Before the fixes the report had 2 conversion failures of signature
+/// `other`, 6 `unknown` classes, and no empty session.
+#[test]
+fn fsa2m_m1_mini_sessions_without_a_turn_are_empty_and_records_are_decided() {
+    let mut log = FailureLog::new("session_file_audit", "fsa2m_m1_mini");
+    let mut fixture = Fixture::new();
+    let grok = |id: &str| {
+        format!(".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-{id}/chat_history.jsonl")
+    };
+    let grok_user = |text: String, synthetic: Option<&str>| {
+        let mut record = json!({"type": "user", "content": [{"type": "text", "text": text}]});
+        if let Some(reason) = synthetic {
+            record["synthetic_reason"] = json!(reason);
+        }
+        record
+    };
+    let system = json!({"type": "system", "content": format!("system prompt {SECRET}")});
+    let reminder = grok_user(
+        format!("<system-reminder>\nskills {SECRET}\n</system-reminder>"),
+        Some("system_reminder"),
+    );
+    fixture.write(
+        "grok",
+        &grok("0000000000f1"),
+        &jsonl(std::slice::from_ref(&system)),
+    );
+    fixture.write(
+        "grok",
+        &grok("0000000000f2"),
+        &jsonl(&[system.clone(), reminder.clone()]),
+    );
+    fixture.write(
+        "grok",
+        &grok("0000000000f3"),
+        &jsonl(&[
+            system.clone(),
+            reminder,
+            grok_user(format!("<user_info>\nOS: {SECRET}\n</user_info>"), None),
+            grok_user(format!("<user_query>\nlist {SECRET}\n</user_query>"), None),
+            json!({"type": "assistant", "content": format!("listed {SECRET}"), "model_id": "grok-build"}),
+            grok_user(
+                format!("<system-reminder>task done {SECRET}</system-reminder>"),
+                Some("task_completed"),
+            ),
+        ]),
+    );
+    // Only a record type the Grok reader does not know: refused, and
+    // classed by structure.
+    fixture.write(
+        "grok",
+        &grok("0000000000f4"),
+        &jsonl(&[json!({"type": "a_future_record", "note": SECRET})]),
+    );
+
+    let muse_record = |session: &str, sequence: u64, payload_type: &str, payload: Value| {
+        json!({"schema_version": 1, "id": format!("01a00000-0000-7000-8000-{sequence:012}"),
+               "stream": {"kind": "session", "id": session}, "sequence": sequence,
+               "recorded_at": 1_793_117_048_208_043_u64 + sequence, "record_type": "event",
+               "durability": "durable", "causation_id": null, "payload_type": payload_type,
+               "payload_schema_version": 1, "payload": payload})
+    };
+    let muse_header = |session: &str, version: &str| {
+        muse_record(
+            session,
+            1,
+            "runtime.session.metadata",
+            json!({"kind": "metadata", "record": {"workspace_root": "/work/proj",
+                   "build": {"semver": version}}}),
+        )
+    };
+    let usage = "01a00000-0000-7000-8000-0000000000f5";
+    fixture.write(
+        "muse",
+        &format!(".local/share/muse/sessions/2026/11/16/{usage}/session.jsonl"),
+        &jsonl(&[
+            muse_header(usage, "1.4.14"),
+            muse_record(
+                usage,
+                2,
+                "command.invoked",
+                json!({"kind": "command_invoked",
+                "record": {"schema_version": 1, "session_id": usage, "command": "/usage"}}),
+            ),
+            muse_record(
+                usage,
+                3,
+                "session.resource_pressure.observed",
+                json!({
+                "kind": "resource_pressure", "record": {"schema_version": 1, "session_id": usage,
+                "level": "warn", "load_avg_1m_hundredths": 900, "rss_tree_bytes": 1000}}),
+            ),
+        ]),
+    );
+    let turn = "01a00000-0000-7000-8000-0000000000f6";
+    let run = |sequence: u64, event: Value| {
+        muse_record(
+            turn,
+            sequence,
+            "runtime.session",
+            json!({"kind": "run", "run_id": "r", "event": event}),
+        )
+    };
+    fixture.write(
+        "muse",
+        &format!(".local/share/muse/sessions/2026/11/16/{turn}/session.jsonl"),
+        &jsonl(&[
+            muse_header(turn, "1.4.14"),
+            run(
+                2,
+                json!({"kind": "started", "prompt": format!("hello {SECRET}")}),
+            ),
+            run(
+                3,
+                json!({"kind": "reasoning_committed", "text": "", "encrypted_content": SECRET}),
+            ),
+            run(
+                4,
+                json!({"kind": "assistant_message_committed", "text": format!("hi {SECRET}")}),
+            ),
+        ]),
+    );
+
+    let attachment = |kind: &str, body: Value| {
+        let mut attachment = json!({"type": kind});
+        if let (Some(target), Some(extra)) = (attachment.as_object_mut(), body.as_object()) {
+            target.extend(extra.clone());
+        }
+        json!({"type": "attachment", "attachment": attachment, "uuid": format!("a-{kind}"),
+               "parentUuid": "c4", "timestamp": "2026-10-01T00:00:05.000Z"})
+        .to_string()
+    };
+    fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000f7.jsonl",
+        "/work/proj",
+        &[
+            json!({"type": "custom-title", "customTitle": SECRET, "sessionId": "s"}).to_string(),
+            json!({"type": "tools-used", "tools": ["Bash"], "sessionId": "s"}).to_string(),
+            attachment("bash_output_audience_note", json!({"toolUseID": "toolu_1"})),
+            attachment(
+                "session_cron_carry",
+                json!({"tasks": [{"id": "t", "cron": "0 9 * * *", "prompt": SECRET,
+                                  "createdAt": 1, "recurring": true}]}),
+            ),
+        ],
+    );
+
+    fixture.write(
+        "anti-gravity",
+        ".gemini/antigravity/brain/0b0e2f8e-7777-4777-8777-0000000000f8/.system_generated/logs/transcript_full.jsonl",
+        &jsonl(&[
+            json!({"type": "USER_INPUT", "step_index": 0, "source": "USER_EXPLICIT", "status": "DONE",
+                   "created_at": "2026-11-01T00:00:00Z", "content": format!("<USER_REQUEST>{SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "source": "MODEL", "status": "DONE",
+                   "created_at": "2026-11-01T00:00:01Z",
+                   "tool_calls": [{"name": "browser_subagent", "args": {"Task": SECRET}}]}),
+            json!({"type": "BROWSER_SUBAGENT", "step_index": 2, "source": "MODEL", "status": "DONE",
+                   "created_at": "2026-11-01T00:00:05Z", "content": format!("report {SECRET}")}),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of the m1-mini classes",
+        &fixture.root,
+    );
+
+    let grok = agent_counts(&report, "grok");
+    assert_eq!(grok["sessions"], 4, "{report:#}");
+    assert_eq!(grok["empty_sessions"], 2, "{report:#}");
+    assert_eq!(grok["conversion_failures"], 1, "{report:#}");
+    assert_eq!(grok["unknown_records"], 1, "{report:#}");
+    // The prompt and the reply.
+    assert_eq!(grok["converted_records"], 2, "{report:#}");
+    // Three `system`, two reminders, the environment block, the task notice.
+    assert_eq!(grok["ignored_records"], 7, "{report:#}");
+    let muse = agent_counts(&report, "muse");
+    assert_eq!(muse["sessions"], 2, "{report:#}");
+    assert_eq!(muse["empty_sessions"], 1, "{report:#}");
+    assert_eq!(muse["conversion_failures"], 0, "{report:#}");
+    assert_eq!(muse["unknown_records"], 0, "{report:#}");
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(claude["unknown_records"], 0, "{report:#}");
+    assert_eq!(claude["ignored_records"], 4, "{report:#}");
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["unknown_records"], 0, "{report:#}");
+    assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(agy["converted_records"], 3, "{report:#}");
+    // The one failure: the unknown-only Grok file, classed by structure.
+    assert_eq!(report["failures"], 1, "{report:#}");
+
+    let classes: std::collections::BTreeSet<(String, String, String)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|class| {
+            (
+                class["agent"].as_str().unwrap_or_default().to_string(),
+                class["kind"].as_str().unwrap_or_default().to_string(),
+                // Where a record sits (`position=after-last-read` for a
+                // file's last records) is not what this test is about.
+                class["signature"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace(" position=after-last-read", ""),
+            )
+        })
+        .collect();
+    let class = |agent: &str, kind: &str, signature: &str| {
+        (agent.to_string(), kind.to_string(), signature.to_string())
+    };
+    for expected in [
+        class(
+            "grok",
+            "conversion-failure",
+            "convert:no-conversation-events:unrecognized-records",
+        ),
+        class("grok", "unknown", "type=a_future_record"),
+        class("grok", "ignored", "type=system reason=instructions"),
+        // The two reminders, the task notice and the environment block.
+        class(
+            "grok",
+            "ignored",
+            "content[].type=text type=user reason=injected-context",
+        ),
+        class(
+            "muse",
+            "ignored",
+            "payload.kind=command_invoked stream.kind=session reason=ui-notice",
+        ),
+        class(
+            "muse",
+            "ignored",
+            "payload.kind=resource_pressure stream.kind=session reason=telemetry",
+        ),
+        class(
+            "muse",
+            "ignored",
+            "payload.event.kind=reasoning_committed payload.kind=run stream.kind=session reason=unreadable-reasoning",
+        ),
+        class(
+            "claude-code",
+            "ignored",
+            "type=custom-title reason=session-metadata",
+        ),
+        class(
+            "claude-code",
+            "ignored",
+            "type=tools-used reason=session-metadata",
+        ),
+        class(
+            "claude-code",
+            "ignored",
+            "attachment.type=bash_output_audience_note type=attachment reason=injected-context",
+        ),
+        class(
+            "claude-code",
+            "ignored",
+            "attachment.type=session_cron_carry type=attachment reason=runtime-state",
+        ),
+    ] {
+        assert!(
+            classes.contains(&expected),
+            "{expected:?} missing: {report:#}"
+        );
+    }
+    assert!(
+        !classes
+            .iter()
+            .any(|(_, kind, signature)| kind == "conversion-failure" && signature == "other"),
+        "{report:#}"
+    );
+}

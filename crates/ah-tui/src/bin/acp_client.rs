@@ -55,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         output_format: args.output_format,
         session_home: args.session_home,
         task_manager_socket: args.task_manager_socket,
+        stdio_bridge: false,
     })
     .await
     .context("acp client failed")

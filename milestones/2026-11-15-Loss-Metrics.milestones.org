@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
-  :last_updated: 2026-11-16
+  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
+  :last_updated: 2026-11-17
   :current_milestone: LSM6
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
@@ -38,8 +38,8 @@
     since the previous request exceeded the cache lifetime), =account_switch= (the
     account changed, =cross_account_cache_cold_reset= in the account cache ledger) or
     =unknown=. Under a subscription the loss is spent quota and is counted in
-    input-token equivalents; money prices are applied in the dashboard, not in the
-    proxy.
+    input-token equivalents; money is not applied in the proxy, and the dashboard shows it only
+    where the model's price is known (LD-8: tokens only until a per-model cost model exists).
 
   *What exists today.*
 
@@ -125,8 +125,10 @@
       and wired in =main.rs= next to the limit reporter).
     - [X] Series: =ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}=
       and =ah_llm_proxy_account_windows_ended_total{agent,account,window,outcome}=, counters
-      with HELP and TYPE lines, written by =render_loss= from =render_metrics=. Only the
-      outcomes counted at least once have a series, and =claimed= only when it occurred.
+      with HELP and TYPE lines, written by =render_loss= from =render_metrics=. A series
+      exists from the first scrape that read the account's history, at 0 (zero-born,
+      2026-11-17, see Notes); only =claimed= and the outcomes beyond the cardinality bound
+      wait for their first occurrence.
     - [X] *Account standing (coordinator, 2026-11-15).* The detector takes the standing as an
       input trait (=StandingSource=); with no source (=NoStandingSource=, the only one that
       exists) a window is unreachable when an account fault held the account back at the
@@ -340,6 +342,110 @@
         were checked against the code; one was off by a few lines and is corrected.
       - Environment: the scratch worktree and the =platform/= worktree of the implementer
         are not part of the commit (=platform= is a gitlink that did not change).
+    - *2026-11-17 (lsm-a, worktree =agent-harbor-wt-lsm2fix=, branch =lsm2-zero-born-monotone=):
+      the two exporter defects of the infra review are fixed; LSM2 stays =partially_completed=
+      (its three production inputs are unchanged). Only =remote/loss_metrics.rs= and
+      =tests/loss_metrics_export.rs= changed; no spec text and no family changed
+      (=SERVE_REMOTE_FAMILIES= is as it was).*
+      - Done (a), zero-born: the exporter seeds each account-window whose history it read
+        and accepted (=LossFeed::seed=, =ZERO_BORN_PRIORITY=) with its series at 0 before any
+        window ended, so =increase()= has a base for the first loss of an (agent, account,
+        window, cause). An account whose history cannot be read gets no series (a 0 would say
+        "nothing lost" where nothing is known, LOSS-INV1); the families stay empty with no
+        history source, as before. Test
+        =test_the_first_loss_of_a_series_is_visible_to_increase=: two scrapes of the real
+        exporter, before and after the reset, give an increase of 0.38 on the expired series
+        and 1 on =outcome="loss"=; the control (a feed that first sees the account after the
+        reset) has no base and gives nothing. Checked against the real =promtool= 3.5.0
+        (=nix build nixpkgs#prometheus.cli=, =promtool test rules=): a series =0, 0.38= gives
+        =increase(x[2m])= 0.38 at the second sample, a series born at 0.38 (=_, 0.38=) gives
+        no sample.
+      - Cardinality of zero-born, stated honestly. One account-window has 7 possible series
+        (=expired=, =claimed=, five outcomes). The fleet has 33 accounts with a weekly and a
+        5-hour window, 66 account-windows: 66 x 7 = 462, over the 400 of LOSS-INV3, so the
+        exporter does NOT seed all seven. It seeds in priority order, a whole level at a
+        time, while the two families stay within =MAX_SERIES=: =expired=, then the outcomes
+        =loss=, =spent=, =limited=, =unknown=, =unreachable=, then =claimed= last (nothing
+        in production can claim yet, see the claims-source item). At 66 account-windows
+        that is 6 levels = 396 series (=claimed= is born on its first occurrence); if every
+        account also had an =other= window (99 account-windows) it is 4 levels
+        (=expired=, =loss=, =spent=, =limited=) = 396, and the =unknown= and =unreachable=
+        outcomes are born on occurrence. The seeded floor never exceeds the bound; real
+        series are not capped, so the ceiling is still 462 at 66 account-windows (693 at 99)
+        if every outcome occurred, unchanged from the figure above. The levels are granted
+        per account-window, once: the account-windows first read in one scrape get the same
+        number of levels, and an account-window that appears later (a new account) gets what
+        the bound still allows, which can be fewer, or none; an account-window never loses a
+        level it was granted (a series would vanish), so a fleet that grows from 66 to 88
+        account-windows keeps its 396 series and the newcomers are seeded only as far as the
+        400 allow (review 2026-11-17: the implementer's first version kept one global level,
+        which would have seeded newcomers past the bound; fixed). The exporter logs a warning
+        if real series push the total past the bound. Tests:
+        =test_zero_born_series_stay_within_the_series_bound= (396 at 66, 396 at 99),
+        =test_a_growing_fleet_keeps_its_series_and_the_bound= (no series of the first scrape
+        vanishes, total at most 400 after 22 account-windows join, the first 33 accounts keep
+        12 series each) and the existing LOSS-T-6 test (at most 400 on the fixture).
+      - Done (b), monotone within a process. The guard already existed (=LossLedger=, the
+        per-series maximum). Verified: it covers both families and both causes
+        (=LossTotals::raise_to= takes the maximum of the =ratio= and =ended= maps by key),
+        the five-minute cache path (the cache holds the post-ledger status, so a scrape
+        inside the interval cannot differ), and a series whose rows were all pruned (the
+        ledger and the set of seeded account-windows only grow, so the series keeps its
+        last value instead of vanishing and is never reborn at 0). New tests:
+        =test_a_pruned_history_never_lowers_an_exported_counter= (a hub that prunes one
+        window of one account and all rows of another: no value falls, no series vanishes,
+        the =increase()= of the pruned series is 0, not the recomputed value) and
+        =test_the_ledger_keeps_the_claimed_and_expired_split_monotone= (the =claimed=
+        series cannot be produced through the exporter yet, so it is checked on the ledger).
+      - What a restart can still do (recorded, not fixable in the exporter). A fresh process
+        starts from what the hub still holds. If the hub pruned a window after the last
+        export, the recomputed value is lower than the one Prometheus last saw; Prometheus
+        reads the fall as a counter reset and adds the new value once (a double count of the
+        windows that remain). The pruned-history test shows it with a control feed
+        (0.76 exported, 0.38 after a restart). A series recomputed at 0 after a restart is a
+        reset to 0, which adds nothing, so zero-born does not worsen it. Guarding it needs
+        the last exported value to survive the restart, i.e. state outside the hub's database,
+        which MAS-INV29 forbids (no file, no sqlite, no hub table was added). Retention of
+        history (AL18, 180 days) against the weekly cadence bounds the window at risk: it is
+        the windows that fell out of retention between the last scrape and the restart.
+      - Mutations (reviewer, 2026-11-17: applied one at a time on the final code, confirmed
+        red, reverted, tree checked clean after each). Zero-born removed (levels forced to 0):
+        4 red (=test_the_first_loss_of_a_series_is_visible_to_increase=,
+        =test_a_pruned_history_never_lowers_an_exported_counter=,
+        =test_zero_born_series_stay_within_the_series_bound=,
+        =test_a_growing_fleet_keeps_its_series_and_the_bound=). Ledger bypassed
+        (=totals = recomputed=): 2 red (=test_a_pruned_history_never_lowers_an_exported_counter=
+        and the LOSS-T-6 test). Cardinality cap removed (all seven levels always): 3 red (the
+        two bound tests and LOSS-T-6). Granted levels recomputed for every account-window on
+        each refresh (a level flipping off when the fleet grows): 1 red
+        (=test_a_growing_fleet_keeps_its_series_and_the_bound=).
+      - Verification evidence (reviewer, 2026-11-17, dev shell, =CARGO_BUILD_JOBS=4
+        NEXTEST_TEST_THREADS=4=, final code). =binary(loss_metrics_export)=: 8 run, 8 passed.
+        =binary(loss_metrics_export) | binary(admin_surface) | test(remote::)=: 236 run, 235
+        passed, 1 failed. Package run =just test-rust-package llm-api-proxy=: 1522 run, 1519
+        passed, 3 failed, 1 skipped. The failures are not caused by this change; each was
+        checked on a clean =origin/agents= worktree (=ad46d9264b6=), not assumed:
+        =remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401=
+        (a 401 for Claude 2.1.317, identical message there) and
+        =server_introspection_verifier::serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca=
+        (SIGABRT, stack overflow, identical there) fail alone on the clean tree; both are
+        recorded in =issues/= (2026-11-17). The third,
+        =device_relay::device_relay_opens_one_new_session_for_tunnels_refused_together=
+        (a request count under load), failed once in the package run and passed alone on this
+        branch: a timing flake on a loaded host, not recorded. =prek run --files= over the
+        changed files, one at a time (rustfmt, clippy on the touched packages and their dependents, plan lint, SPDX): exit 0 each.
+      - Decision (manager, 2026-11-17, the 400 bound): LOSS-INV3 stays at 400. The
+        outcomes beyond what the bound allows stay unseeded. Reasons: LOSS-INV3 is an approved
+        invariant, not to be moved for an outcome nothing produces yet; raising it to 462 would
+        grow to 693 with more account-windows, so it is no stable fix; and =claimed= has no
+        producer today, so no first loss is lost in production now. The arithmetic: one
+        account-window has 7 possible series, so 462 at 66 account-windows and 693 at 99.
+        =claimed= is therefore unseeded and born at its first occurrence (it is the last level
+        in the seeding priority). Revisit the bound when the claims source lands (one of
+        LSM2's three open production inputs). The seeding never exceeds 400 for ULL:
+        =test_zero_born_series_stay_within_the_series_bound= (396 at 66 and at 99
+        account-windows) and =test_a_growing_fleet_keeps_its_series_and_the_bound= assert it.
+        The spec text was not changed.
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:
@@ -482,6 +588,14 @@
       allowed_mocks: simulated provider (tests/support/remote_proxy.rs), answering with a usage block; a real provider cannot be made to forget its cache on demand
       falsifying_mutation: LOSS-MUT-8 turns it red (no cold turn is seen, no TYPE line).
       vacuity_guard: the exposition holds none of the series before the first turn.
+
+    - test_name: serve_remote_with_an_unreadable_cold_cache_ledger_counts_in_memory_and_leaves_the_file
+      file: crates/llm-api-proxy/tests/admin_surface.rs
+      description: The unreadable-ledger fallback, accepted by the manager 2026-11-17. The real serve-remote binary starts on a state directory whose cold-cache-ledger.jsonl has a damaged middle line (mode 0640): it serves two turns, /metrics counts them in memory, exactly one error-level log line reports the ledger, nothing panics, and after the process stops the ledger's bytes, inode, modification time and mode are unchanged.
+      status: passed (2026-11-17; see Evidence, Follow-up 2026-11-17)
+      allowed_mocks: simulated provider (tests/support/remote_proxy.rs), as for LOSS-T-16
+      falsifying_mutation: the fallback truncating the file (an empty write in the error arm of open_cold_cache_feed) turns it red on "the ledger's bytes are unchanged".
+      vacuity_guard: the in-memory counters are asserted on the same run, so a proxy that failed to start or served nothing fails earlier.
 
 *** Key Source Files
     - crates/llm-api-proxy/src/account_cache.rs
@@ -650,6 +764,35 @@
       except the documented fallback for an unreadable ledger (in memory, file untouched).
     - Status 2026-11-16: =completed=: all three authorised items are implemented and verified
       as above.
+    - Follow-up 2026-11-17 (lsm-b, branch lsm4-cold-cache-loss; the manager's decisions of
+      2026-11-17 recorded here):
+      (1) The unreadable-ledger fallback (in memory, file untouched, one error log; Spec: Design,
+      "Production wiring") is accepted by the manager. It is now tested end to end by
+      =serve_remote_with_an_unreadable_cold_cache_ledger_counts_in_memory_and_leaves_the_file=
+      (=tests/admin_surface.rs=, real serve-remote, a real damaged ledger; no permission trick,
+      so it means the same for root). Falsified: with an empty write added to the error arm of
+      =open_cold_cache_feed= the test fails on "the ledger's bytes are unchanged"; reverted
+      (marker count 0).
+      (2) The manager confirmed LOSS-T-16 (=serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart=)
+      as the production check of LSM4 on 2026-11-17.
+      (3) Open items, not closed by LSM4: (a) the =record_usage= hot-path cost. The hook flattens
+      the request JSON, hashes the prefix chain and appends one line to the ledger file under a
+      std mutex, on the async task that serves the exchange; the hook's documentation says it
+      must not block, and it can on a slow disk or a contended lock. It is unmeasured. A
+      measurement (per-turn time of =ColdCacheFeed::record= with a 1 MiB body, and under a
+      loaded disk) decides between leaving it, =spawn_blocking=, and a writer task behind a
+      channel. (b) The share of real turns that classify as continuations is unmeasured; there
+      is no recorded fleet traffic. LSM7's fleet check measures it: the cold-cache turns total
+      against the proxy's served-turns total, per account, after the deploy.
+      (4) Two test-isolation defects found while verifying, recorded, not fixed here:
+      =issues/2026-11-17-the-device-relay-single-flight-test-reads-requests-jsonl-before-the-proxy-has-appended-its-line.org=
+      and
+      =issues/2026-11-17-the-no-plaintext-directory-test-snapshots-the-shared-test-temp-directory-while-other-tests-write-to-it.org=.
+      Both predate LSM4 (the first fails the same with the cold-cache hook removed).
+      Reproduced 2026-11-17 on this tree: =binary(device_relay)= alone failed that test in 1 of
+      6 runs; the second issue's test failed in the second run of four binaries together and
+      passes alone. The "Not verified" item on =t_m20_data_handling= above (not re-run alone)
+      is answered: it passes alone.
 
 ** LSM5: Backtest against the recorded series
    :PROPERTIES:
@@ -801,7 +944,7 @@
 
 ** LSM6: Infra rules and dashboard
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: LSM3, LSM4
    :complexity: small
    :END:
@@ -813,7 +956,7 @@
       =services/monitoring/dashboards/agent-harbor-losses.json= (loss per account and week,
       at-risk share by hours to reset, cold-cache loss by cause). Alerting is not
       added: the operator decides which of these should page, if any.
-    - [-] The infra change goes through an infra PR; the manager reviews and the infra
+    - [X] The infra change goes through an infra PR; the manager reviews and the infra
       deploy agent applies it. The series names are taken from LSM2..LSM4 as merged.
 
 *** Verification
@@ -840,8 +983,13 @@
       =ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}= (no
       =window= label). The plan text above said =rolling_5h= and the cold-cache file path
       loosely; the code is authoritative.
-    - The cold-cache rules and panels stay empty until LSM4's live wiring has a production caller
-      of =RemoteStatus::with_cold_cache_loss= (LSM4's open item); nothing in the PR changes then.
+    - LSM4's live wiring landed on =agents= (=a853e278d4=). The cold-cache rules and panels
+      stay empty until a proxy build containing it is deployed and counts a cold turn. The
+      wording follow-up is infra PR #2375.
+    - *Completed 2026-11-17, evidence from the manager.* Prometheus on high-mem-server shows
+      the rule group =mcl-agent-harbor-losses= with all five rules health ok, last evaluated
+      10:17 that day. The rules record nothing yet: no proxy build exporting the series is
+      deployed (the build with =a853e278d4= and =153a462e9a=). That is LSM7's fleet check.
     - *Open product follow-up (found in the infra review).* After a proxy restart the loss
       counter is recomputed from hub history, so a series is born at its lifetime value and
       =increase()= ignores its first sample: the first loss of each (agent, account, window,
@@ -850,8 +998,10 @@
       makes a recomputed value lower than the last exported one, Prometheus also sees a counter
       reset and adds the new value once (a possible double count). Neither can be fixed in a
       rule; both belong to LSM2's open items and to LSM7's fleet check.
-    - Not verified: Grafana rendering, results against a live Prometheus, the full
-      =nix flake check=.
+      Fixed in the exporter 2026-11-17 (zero-born series, monotone guard verified and
+      tested; what a restart can still do is recorded): see LSM2 Notes.
+    - Not verified: Grafana rendering, the full =nix flake check=. Live Prometheus: only that
+      the rule group loads and evaluates (see Completed above), not any recorded value.
     - The infra checkout is =/home/zahary/m/lsm6/infra= (workspace cut from =~/m/dev= with
       =--projects=accounting=, because =~/m/dev= has no project named =infra=).
 
@@ -880,6 +1030,12 @@
       allowed_mocks: none
 
 *** Notes
+    - *What the fleet check must show (manager, 2026-11-17).* The LSM6 rule group already
+      evaluates on high-mem-server (five rules, health ok) but records nothing until a proxy
+      build with =a853e278d4= and =153a462e9a= runs. After the deploy the check must show:
+      the series appear (loss counters, at-risk gauge, cold-cache counters, with the
+      documented labels); the first loss is visible (a series born at 0, so =increase()=
+      counts the first loss, not only the second); and the continuation rate is measured.
     - *Operator choices not answered, manager's recommendations (2026-11-15).* The 5% unspent
       threshold; a separate =specs/Loss-Metrics.md=; recording rules only, no alert; the
       Codex part of ULL gated on the fix of the Codex limit series; the pinned account above.
@@ -890,10 +1046,10 @@
       --account claude:<name> ...=. The pin is =ai --ah-account= through Agent Harbor
       and is recorded on the window as =@account=. The knob already exists in
       =bin/fleet-campaign=. Pinned account (manager's recommendation, the operator did not
-      pick): =claude:nedym-metacraft-labs-com=, weekly reset Monday 2026-11-16 16:00 EET with
+      pick): =claude:account-C=, weekly reset Monday 2026-11-16 16:00 EET with
       about 49% unspent, a near-empty 5-hour window and the fewest live sessions of the
       Monday candidates (Prometheus 2026-11-15 08:34 EET).
     - Do not pin drivers to an account whose standing is not good (suspended, disabled, payment-expired:
-      =simeon-paunov=, =zahary-karadjov-agent-harbor-dev=); =nedym-metacraft-labs-com= is active.
+      =account-A=, =account-B=); =account-C= is active.
     - The pin does not make an account immune to its 5-hour limit; the drivers stop and
       wait on it like any session.

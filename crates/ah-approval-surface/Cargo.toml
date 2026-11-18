@@ -17,6 +17,11 @@ default = []
 # binary enables it.
 test-support = ["dep:tempfile"]
 
+[build-dependencies]
+# Compiles `preload/nodump_preload.c`, the surface browser's non-dumpable
+# preload, with the target's C compiler on Linux (APR-AREQ6, `build.rs`).
+cc = "1"
+
 [dependencies]
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

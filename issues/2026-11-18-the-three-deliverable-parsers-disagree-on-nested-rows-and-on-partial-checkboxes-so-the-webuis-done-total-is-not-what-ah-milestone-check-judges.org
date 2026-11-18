@@ -1,0 +1,95 @@
+#+TITLE: The three deliverable parsers disagree on nested rows and on =[-]=, so the WebUI's done/total is not what =ah milestone check= judges
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ c64bd71fc0 (origin/agents), code read only; nothing was run
+  :area: =crates/ah-cli/src/milestone.rs= (=parse_deliverables=, =headline_list_entries=, =parse_deliverable_entry=), =js-libs/milestones-file/src/parser.ts= (=parseDeliverables=, =topLevelItems=, =getCheckboxState=), =crates/ah-rest-server/src/milestone_parser.rs= (=parse_milestone_file='s deliverables scan, =is_checked_checkbox=, =is_unchecked_checkbox=)
+  :END:
+
+* Observed
+
+  Three parsers read the checkbox rows under =*** Deliverables=, and they
+  count different rows:
+
+  - =milestone.rs= (gate 2 of =ah milestone check= and =ah milestone
+    complete=, and the done/total of =ah milestone list= / =status=):
+    =parse_deliverables= takes the =Deliverables= child headline from the
+    Org layer, then =headline_list_entries= starts a new entry at every
+    list bullet (=-=, =+=, =*=, =N.= or =N)=) at any depth, so each nested
+    checkbox row is its own deliverable. =parse_deliverable_entry= reads
+    =[ ]= and =[-]= as unchecked, =[x]= / =[X]= as checked.
+  - =js-libs/milestones-file= (the ah-lib loops: =milestone-execution.ts=,
+    =smart/implement-decision.ts=): =parseDeliverables= reads
+    =topLevelItems= only, so nested rows are not deliverables at all;
+    =getCheckboxState= treats only =X= as checked, so =[-]= is unchecked.
+  - REST =milestone_parser.rs= (=DeliverableCounts=, the WebUI's "N/M
+    deliverables"): a line scan that enters the section at a =***
+    Deliverables= line and counts every line whose trimmed text starts
+    =- [x]=, =- [X]= or =- [ ]=, at any depth. A =- [-]= row is neither done
+    nor in the total, and a =+= or numbered checkbox row is not counted at
+    all.
+
+  For =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org= VMP-M7
+  (3 top-level =[ ]= rows with 8, 7 and 4 nested rows, all =-= bullets,
+  recounted on c64bd71fc0) the gate judges 22 rows, the TypeScript readers
+  3, and the REST counts 22. They agree on the total here only because the
+  file has no =[-]= and no =+= bullets. A parent row that Org sets to =[-]=
+  (children partly ticked, as Org's =C-c C-c= does) would drop out of the
+  REST total entirely while the gate still counts it as open.
+
+* Expected
+
+  =ah-lib/specs/Milestones-Files.md= defines deliverables only as the
+  checkbox items of =*** Deliverables= (the structure template under
+  "Inline Document Structure", and "Section Lifecycle") and does not say
+  whether nested items are rows, so the row set itself is not specified.
+  It does say, under "Supported Layouts", that milestone tools MUST use an
+  Org-mode parser or AST layer for document structure, with line scans
+  acceptable only inside already-scoped content; the REST parser finds the
+  =*** Deliverables= section itself by a line scan.
+
+  Not specified. Proposed: every consumer agrees on one row set and treats
+  =[-]= as not done. The proposed "Deliverable Rows" amendment to
+  Milestones-Files.md (VMP, 2026-11-18, awaiting the operator's approval,
+  not on =agents=) makes each list item under =*** Deliverables= whose
+  first line starts with a checkbox its own row, with =[-]= not addressed,
+  which matches =milestone.rs=.
+
+* Evidence
+
+  Code read on origin/agents c64bd71fc0:
+  - =crates/ah-cli/src/milestone.rs=: =parse_deliverables=,
+    =headline_list_entries= (=strip_list_marker_prefix= on every trimmed
+    line, no depth check), =parse_deliverable_entry=; gate 2 in the check
+    and complete paths filters =deliverables= by =!checked=.
+  - =js-libs/milestones-file/src/parser.ts=: =parseDeliverables= maps
+    =topLevelItems(section)=; =getCheckboxState= returns
+    =item.checkbox === 'X'=.
+  - =crates/ah-rest-server/src/milestone_parser.rs=: =parse_milestone_file=
+    sets =in_deliverables_section= from a =***= line and increments
+    =deliverables_done= / =deliverables_total= from =is_checked_checkbox=
+    (=- [x]=, =- [X]=) and =is_unchecked_checkbox= (=- [ ]= only).
+
+  The VMP-M7 counts come from the =*** Deliverables= body of that
+  milestone: 22 checkbox lines, 3 at the top indentation.
+
+* Suggested direction
+
+  Fix with FES-M12 (=milestones/2026-11-03-Front-End-Surfaces.milestones.org=,
+  which takes over FM5's =milestone_parser.rs= extension from
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=): read
+  deliverables through the same Org layer as the gate, count nested rows,
+  and count =[-]= as not done. Align =parseDeliverables= with the spec's row
+  definition once it is settled. The alternative, counting top-level rows
+  only everywhere, would change what gate 2 refuses and needs the same spec
+  decision.
+
+* Related
+
+  - =ah-lib/specs/Milestones-Files.md= "Supported Layouts", "Section
+    Lifecycle"; the pending "Deliverable Rows" amendment.
+  - FES-M12 in =milestones/2026-11-03-Front-End-Surfaces.milestones.org=
+    (=milestone_parser.rs= reads the Review Record subsections, including
+    =*** Deliverables=).

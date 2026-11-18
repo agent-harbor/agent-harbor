@@ -347,6 +347,134 @@ export function sitePoliciesEqual(a: SitePolicy, b: SitePolicy): boolean {
   );
 }
 
+/**
+ * The policy a page follows while the person signs it in during
+ * `ah browser real-sites sign-in` (specs/Browser-Automation/Browser-Command.md
+ * § The real-site suite, Consoles): `policy` with the one explicit rule for
+ * `site` turned from `read-only` to `agent`, so the sign-in form the person
+ * submits through the remote view may post. Nothing else changes: other
+ * sites, subdomains with rules of their own and the default keep their
+ * modes.
+ *
+ * Only a `read-only` rule is widened. A site without an explicit rule (the
+ * default would govern it), an `operator-only` site (the agent may not even
+ * load it) and an `agent` site (nothing to widen) are refused, as is a
+ * missing policy, so a caller cannot use the override to widen anything the
+ * operator did not name read-only. Throws {@link SitePolicyError}.
+ */
+export function personSignInSitePolicy(policy: SitePolicy | undefined, site: unknown): SitePolicy {
+  if (policy === undefined) {
+    throw new SitePolicyError('personSignIn: the profile restricts no site');
+  }
+  if (typeof site !== 'string' || !isNormalizedSite(site)) {
+    throw new SitePolicyError(
+      `personSignIn.site must be a normalized host (got ${JSON.stringify(site)})`,
+    );
+  }
+  const rule = policy.sites.find(candidate => candidate.site === site);
+  if (rule === undefined || rule.mode !== 'read-only') {
+    throw new SitePolicyError(
+      `personSignIn.site '${site}' is not a read-only site of this profile's site modes`,
+    );
+  }
+  return {
+    default: policy.default,
+    sites: policy.sites.map(candidate =>
+      candidate === rule ? { site: candidate.site, mode: 'agent' } : { ...candidate },
+    ),
+  };
+}
+
+/**
+ * Parse `options.personSignIn` of a `sessionEvalScript` call: `undefined`,
+ * or an object with only a string `site`, on a run whose caller answers
+ * `requestHumanAttention` (`hostRequests`): the widening exists only while
+ * a handoff of the run waits on the person. The site itself is checked
+ * against the instance's policy when the run starts
+ * ({@link personSignInSitePolicy}). Throws {@link SitePolicyError}.
+ */
+export function parsePersonSignInOption(
+  raw: unknown,
+  hostRequests: readonly string[],
+): { site: string } | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    Array.isArray(raw) ||
+    typeof (raw as Record<string, unknown>).site !== 'string' ||
+    Object.keys(raw).some(key => key !== 'site')
+  ) {
+    throw new SitePolicyError('personSignIn must be an object with only a string site');
+  }
+  if (!hostRequests.includes('requestHumanAttention')) {
+    throw new SitePolicyError('personSignIn needs a caller that answers requestHumanAttention');
+  }
+  return { site: (raw as { site: string }).site };
+}
+
+/**
+ * The longest any `sessionEvalScript` run may last (`options.timeoutMs`):
+ * five minutes. Every agent script is held to it.
+ */
+export const MAX_SCRIPT_TIMEOUT_MS = 300_000;
+
+/**
+ * The longest a sign-in run (`options.personSignIn`) may last: an hour, so a
+ * person who works asynchronously can arrive well after the request is
+ * raised (specs/Browser-Automation/Browser-Command.md § The real-site suite,
+ * Consoles). Only a run that carries `personSignIn` gets it, and that option
+ * reaches only the Electron host `ah browser real-sites sign-in` starts for
+ * itself, with its own fixed script ({@link parsePersonSignInOption}); a
+ * durable instance's host refuses the option, so no agent script can ask for
+ * this limit.
+ */
+export const MAX_PERSON_SIGN_IN_TIMEOUT_MS = 3_600_000;
+
+/**
+ * Environment variable that LOWERS {@link MAX_SCRIPT_TIMEOUT_MS} (a positive
+ * integer of milliseconds), so a test can show that a sign-in run outlasts
+ * the general limit without waiting five minutes. A value at or above the
+ * built-in limit, or one that is not a positive integer, is ignored: it can
+ * never raise any limit, and it does not touch the sign-in limit.
+ */
+export const SCRIPT_TIMEOUT_LIMIT_ENV = 'AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS';
+
+/**
+ * The largest `options.timeoutMs` a `sessionEvalScript` call may ask for:
+ * {@link MAX_PERSON_SIGN_IN_TIMEOUT_MS} for a sign-in run (`personSignIn`
+ * parsed from the same call), else {@link MAX_SCRIPT_TIMEOUT_MS}, lowered by
+ * {@link SCRIPT_TIMEOUT_LIMIT_ENV} when that names a smaller limit.
+ */
+export function maxScriptTimeoutMs(
+  personSignIn: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  if (personSignIn) return MAX_PERSON_SIGN_IN_TIMEOUT_MS;
+  const raw = env[SCRIPT_TIMEOUT_LIMIT_ENV];
+  const lowered = raw !== undefined && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : undefined;
+  return lowered !== undefined && lowered < MAX_SCRIPT_TIMEOUT_MS ? lowered : MAX_SCRIPT_TIMEOUT_MS;
+}
+
+/**
+ * The policy that decides one request of an Electron session, given the
+ * instance deciding it (`decider`, the one whose window sent it or, for a
+ * request no window owns, the session's latest agent-driven instance) and
+ * whether that instance's own window sent it (`ownsRequest`): the
+ * instance's sign-in widening (`personSignInPolicy`, set only while a
+ * sign-in run's handoff waits on the person) for a request of its own
+ * window, else the profile's configured modes. A request no window owns
+ * (a service worker's) never gets the widening.
+ */
+export function requestSitePolicy(
+  decider: { sitePolicy?: SitePolicy; personSignInPolicy?: SitePolicy },
+  ownsRequest: boolean,
+): SitePolicy | undefined {
+  return ownsRequest && decider.personSignInPolicy !== undefined
+    ? decider.personSignInPolicy
+    : decider.sitePolicy;
+}
+
 // ============================================================================
 // The operator's configuration (`siteModes` in metadata.json)
 // ============================================================================

@@ -65,16 +65,56 @@ monthly cap has room; otherwise it hands the page to the person as
 #### ah browser real-sites
 
 ```text
-ah browser real-sites [--site ID]... [--output-dir DIR] [--json]
+ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites schedule install --every <DUR> [--ah-bin PATH] [--working-dir DIR]
+ah browser real-sites schedule remove
+ah browser real-sites schedule status [--json]
+ah browser real-sites sign-in --site ID [--timeout SECS] [--json]
 just browser-real-sites [ARGS...]
 
 DESCRIPTION
   The live real-site suite (BRW-AREQ1): a read-only flow (start page, a GET
   search, N result pages) against each site of the operator's suite file,
   each site classified pass, challenge or block, with a per-site report that
-  holds statuses, timings and counts but no page content. Opt-in; never run
-  in CI: refused when CI or GITHUB_ACTIONS is set, and inside an agent
-  session.
+  holds statuses, timings, booleans and counts but no page content. Each
+  result page that is a listing (the site's selectors, schema.org
+  Product/Offer markup, or its listing-link pattern) is captured (a
+  screenshot and a snapshot of its title, URL, price and availability text)
+  into a private, owner-only capture directory; the report records only
+  whether its price and availability were readable. A pass needs one
+  listing with both. Opt-in; never run in CI: refused when CI or
+  GITHUB_ACTIONS is set, and inside an agent session.
+
+  `schedule install` installs a per-user recurring run (a launchd
+  LaunchAgent on macOS, a systemd user timer on Linux) every DUR (1h to 30d,
+  e.g. 6h or 1d); nothing is scheduled unless it is installed, and install
+  is refused under CI and in an agent session. `remove` unloads and deletes
+  it; `status` shows whether it is installed and loaded.
+
+  `sign-in` hands a site's `sign_in_url` to the person (an inbox request
+  with a remote view, as `ah.requestHumanAttention`) on the site's suite
+  profile, once, for a hosting console; the suite never signs in and reports
+  a site that sends it to a sign-in page as error `sign_in_required`. Only
+  the person's form on that page may post to the site, and only while the
+  page waits on them: the run's own browser widens the site in memory, and
+  the profile's modes on disk stay as configured, so every other
+  `ah browser` command on the profile is held to them throughout. The
+  person has the run's --timeout less 30 s (default 1800 s, at most 3600 s,
+  so they may come to it later); as soon as the request is raised, stderr
+  says where it is: the inbox request's id and until when it is open, `ah
+  inbox list --kind browser_handoff`, the daemon's route to the view (the
+  inbox's Open: with a running daemon the sign-in registers with it, under
+  the person's connection-bound UI credential, so the daemon serves the
+  view), and the remote view's loopback address (on this machine; from
+  another, forward its port). After the person's
+  turn the sign-in loads the site's `start_url` (a GET) and judges it by
+  the suite's own rules: exit 0 only when it opens on its own host, without
+  a redirect to a sign-in page or a challenge page. Otherwise it prints
+  "not signed in" with a reason (`still_on_sign_in`, `interstitial`,
+  `left_the_start_page`, `start_page_failed`, `declined`, `timeout`) and
+  exits 1; where the person pressed Done does not count. For
+  `left_the_start_page` the error names the host the start page opened on
+  and says to set start_url to a page of the console's own host.
 
   The site list is read from browser-real-sites.toml in the user's
   configuration only: $AH_HOME/ when AH_HOME is set, else the directory of
@@ -87,12 +127,19 @@ OPTIONS
   --output-dir <DIR>   Report directory (default: $AH_HOME/browser-real-sites/
                        reports/<time>/, or <local data dir>/agent-harbor/
                        browser-real-sites/reports/<time>/)
+  --capture-dir <DIR>  Private capture directory (default: beside the reports,
+                       .../browser-real-sites/captures/<time>/); refused inside
+                       a git work tree or inside the report directory
   --json               Print the report as JSON instead of the summary
+                       (sign-in: `{"site", "signed_in", "reason", "hint"}`)
+  --timeout <SECS>     sign-in only: how long its run may take, 60-3600
+                       (default 1800); the person has this less 30 s
 
 EXIT STATUS
   0  every site was classified (a challenge or a block is a valid outcome)
   3  a site's outcome is error (the report is still written)
-  1  refused (CI, agent session, no suite file, an invalid file)
+  1  refused (CI, agent session, no suite file, an invalid file); sign-in:
+     the site is not signed in
 ```
 
 The file format, the flow, the classification rules and the report are

@@ -1872,7 +1872,11 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   ([Encrypted-Chat-History-Database.md § 2.1](Encrypted-Chat-History-Database.md#21-threat-model)).
   SDS3's page-encrypted `history.sqlite` replaces the blind index and the
   per-query index with the on-disk FTS5 indexes it already plans; the query
-  language, the model and every caller stay as they are;
+  language, the model and every caller stay as they are. `Fts5HistoryStore`
+  implements the whole seam with these semantics (built and tested on Linux,
+  2026-11-17); the daemon does not use it yet (see
+  [Encrypted-Chat-History-Database.md § Page-level encryption](Encrypted-Chat-History-Database.md#-page-level-encryption-of-the-history-database-sds2-sds3),
+  "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the
   daemon's masking as the filter whenever the read is masked (always for an
   agent), so a masked secret can be neither matched nor quoted in a snippet,

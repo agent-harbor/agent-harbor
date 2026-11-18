@@ -44,6 +44,7 @@
 | `ah onboard`                                                                    | [onboard.md](CLI/onboard.md)                     | First-run interactive onboarding wizard                                                                        |
 | `ah open`                                                                       | [open.md](CLI/open.md)                           | `agentharbor://` URL scheme dispatcher and editor file opening                                                 |
 | `ah team` / `ah grants`                                                         | [team.md](CLI/team.md)                           | Organization team management and BYOS authorization grant control                                              |
+| `ah profile badge`                                                              | [profile.md](CLI/profile.md)                     | Public telemetry badge settings, README embed snippet and static export                                        |
 | `ah desktop`                                                                    | [desktop.md](CLI/desktop.md)                     | Accessibility tree inspection, window matching, and GUI automation actions                                     |
 | `ah system`                                                                     | [system.md](CLI/system.md)                       | System-level configuration and hardware inspection                                                             |
 

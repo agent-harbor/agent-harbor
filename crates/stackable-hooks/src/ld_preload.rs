@@ -166,11 +166,7 @@ pub unsafe fn resolve_original(
     _mach_symbol: &'static str,
     _dispatch: *const c_void,
 ) -> *const c_void {
-    let next = dlsym_next(symbol) as *const c_void;
-    if !other_copies_loaded() {
-        return next;
-    }
-    let real = skip_stackable_copies(symbol, next);
+    let real = find_original(symbol);
     if real.is_null() {
         panic!(
             "stackable-hooks: unable to find underlying function for {}",
@@ -178,6 +174,60 @@ pub unsafe fn resolve_original(
         );
     }
     real
+}
+
+/// [`resolve_original`]'s answer, or null when nothing after this library
+/// (and after every other stackable-hooks copy) defines `symbol`.
+///
+/// # Safety
+///
+/// `symbol` must be NUL-terminated.
+unsafe fn find_original(symbol: &'static str) -> *const c_void {
+    let next = dlsym(RTLD_NEXT, symbol.as_ptr() as *const c_char);
+    if next.is_null() || !other_copies_loaded() {
+        return next;
+    }
+    skip_stackable_copies(symbol, next)
+}
+
+/// Whether the real function a hook on `symbol` would call exists.
+///
+/// A hook is exported whether or not the C library it runs over has the
+/// function. For an entry point newer than the oldest C library the shim is
+/// loaded over (`execveat`, glibc 2.34; `pidfd_spawn` and `pidfd_spawnp`,
+/// glibc 2.39) that is visible: a program that asks
+/// `dlsym(RTLD_DEFAULT, …)` whether the entry point exists, as Rust's `weak!`
+/// and C programs probing for optional features do, finds the hook, calls it,
+/// and the hook's call to the real function would abort the process in
+/// [`resolve_original`]. Such a hook asks this first and fails the call as
+/// the C library reports an entry point it does not implement, with `ENOSYS`.
+///
+/// `symbol` is NUL-terminated, as for [`resolve_original`]. `cache` is the
+/// hook's own static (0 undecided, 1 absent, 2 present): the lookup runs on
+/// the first call, every later call is one atomic load. Use the
+/// [`real_exists!`](crate::real_exists) macro, which supplies it.
+pub fn real_exists(symbol: &'static str, cache: &core::sync::atomic::AtomicU8) -> bool {
+    debug_assert!(symbol.ends_with('\0'));
+    match cache.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            // SAFETY: `symbol` is NUL-terminated (asserted above, and the
+            // macro appends the NUL).
+            let present = unsafe { !find_original(symbol).is_null() };
+            cache.store(if present { 2 } else { 1 }, Ordering::Release);
+            present
+        }
+    }
+}
+
+/// `real_exists!("pidfd_spawn")`: [`real_exists`] with a per-call-site cache.
+#[macro_export]
+macro_rules! real_exists {
+    ($symbol:literal) => {{
+        static CACHE: ::core::sync::atomic::AtomicU8 = ::core::sync::atomic::AtomicU8::new(0);
+        $crate::ld_preload::real_exists(concat!($symbol, "\0"), &CACHE)
+    }};
 }
 
 /// [`later_copy_original`]'s cached answer for a symbol that this copy hooks
@@ -1101,5 +1151,61 @@ mod stub_dispatchers {
         unsafe fn _exit(status: libc::c_int) -> ! => __stackable_stub__exit {
             call_next!(status)
         }
+    }
+}
+
+/// A hook on an entry point the C library does not have, reached the one way
+/// a program reaches it then, through `dlsym(RTLD_DEFAULT, …)`: guarded by
+/// [`real_exists!`](crate::real_exists) it fails the call with `ENOSYS`, as
+/// `pidfd_spawn`'s and `execveat`'s hooks do on a C library older than the
+/// entry point. Without the guard its call to the real function aborts the
+/// process (`resolve_original`), and the test binary with it.
+#[cfg(all(test, target_os = "linux"))]
+// The `hook!` expansion names its types after the C function and takes
+// references to its own statics, as in `propagation_hooks.rs`.
+#[allow(non_camel_case_types, private_interfaces, static_mut_refs)]
+mod absent_entry_point_tests {
+    use core::sync::atomic::AtomicU8;
+
+    crate::hook! {
+        unsafe fn ah_stackable_hooks_absent_entry_point(code: libc::c_int) -> libc::c_int => guarded_absent_entry_point {
+            if !crate::real_exists!("ah_stackable_hooks_absent_entry_point") {
+                return libc::ENOSYS;
+            }
+            crate::call_next!(code)
+        }
+    }
+
+    #[test]
+    fn a_hook_over_an_absent_entry_point_reports_enosys() {
+        // The exported hook itself, which is what `dlsym(RTLD_DEFAULT, …)`
+        // hands a probing program when the shim is preloaded. (A test
+        // executable does not export its symbols dynamically, so it is
+        // called by name rather than looked up.)
+        assert_eq!(
+            unsafe { ah_stackable_hooks_absent_entry_point(0) },
+            libc::ENOSYS
+        );
+        assert_eq!(
+            unsafe { ah_stackable_hooks_absent_entry_point(1) },
+            libc::ENOSYS,
+            "the cached answer"
+        );
+    }
+
+    #[test]
+    fn real_exists_finds_what_the_c_library_defines_and_nothing_else() {
+        let cache = AtomicU8::new(0);
+        assert!(super::real_exists("execve\0", &cache));
+        assert!(super::real_exists("execve\0", &cache), "cached");
+        let cache = AtomicU8::new(0);
+        assert!(!super::real_exists(
+            "ah_stackable_hooks_no_such_function\0",
+            &cache
+        ));
+        assert!(!super::real_exists(
+            "ah_stackable_hooks_no_such_function\0",
+            &cache
+        ));
     }
 }

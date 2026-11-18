@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 mod version;
 /// Where to find artifacts this workspace built (honors CARGO_TARGET_DIR).
 mod workspace_artifacts;
-pub use version::{BuildInfo, build_info, version_string};
+pub use version::{BuildInfo, build_info, long_version_string, version_string};
 
 pub mod account_limits;
 pub mod accounts;
@@ -21,6 +21,7 @@ pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
+pub mod agent_manager_cmd;
 pub mod ask;
 pub mod ask_engine;
 pub mod attach_chrome;
@@ -40,8 +41,10 @@ pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod browser_real_sites;
+pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub mod bundle;
+pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
@@ -73,6 +76,7 @@ pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
+pub mod foreign_helper_cmd;
 pub mod gc;
 pub mod grants;
 #[cfg(target_os = "linux")]
@@ -108,6 +112,7 @@ pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod profile_cmd;
 pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
 pub mod queue_forwarder;
@@ -608,6 +613,10 @@ pub enum Commands {
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
     SessionFile(session_file_cmd::SessionFileArgs),
+    /// (Hidden) Run one operation on a foreign database for a process that
+    /// must not parse it itself (`ah_foreign_helper`).
+    #[command(name = "foreign-helper", hide = true)]
+    ForeignHelper(foreign_helper_cmd::ForeignHelperArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -625,6 +634,10 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// Your public profile: `ah profile badge` configures your public
+    /// telemetry badge, prints its README embed snippet and exports a static
+    /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
+    Profile(profile_cmd::ProfileArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -715,6 +728,18 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
+    /// The Manager's AREQ tools: the ledger, proposals and tracking
+    /// (specs/CLI/manager.md § ah agent areq)
+    Areq {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::AreqCommands,
+    },
+    /// The Manager's conversation tools: start, reply, settle, history
+    /// (specs/CLI/manager.md § ah agent conversation)
+    Conversation {
+        #[command(subcommand)]
+        subcommand: agent_manager_cmd::ConversationCommands,
+    },
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,
@@ -722,7 +747,7 @@ pub enum AgentCommands {
     Workspace(agent::workspace::WorkspaceArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
-    AccessPoint(Box<agent::access_point::AccessPointArgs>),
+    AccessPoint(Box<agent::access_point::AgentAccessPointArgs>),
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
@@ -1064,9 +1089,11 @@ impl Cli {
             Some(Commands::Inbox { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
+            Some(Commands::ForeignHelper(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

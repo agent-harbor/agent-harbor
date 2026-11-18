@@ -1328,8 +1328,14 @@ versions of =libc= (0.2.186), =serde=, =sysinfo= (0.32.1) and =dunce=.
 =cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D
 warnings= on it is clean, so the =/proc/locks= =probe_lock= (with
 =libc::major=/=minor= and =MetadataExt=) and the unit tests compile for
-Linux; the Linux tests themselves were not run. No other campaign code is
-Linux-only (the other =cfg= gates are =unix=, compiled on macOS).
+Linux; the Linux tests themselves were not run then. They were run on
+2026-11-18 on =nixos-ci-bare-001= (=a997a163b39=, the repository's dev
+shell, =cargo nextest run -p ah-agents --lib -E 'test(/agy_session/)'=
+through =scripts/run-test-suite.sh=): 74 of 74 pass, among them
+=presence_lock_is_live_only_while_another_holder_has_it= (the =/proc/locks=
+probe, live) and =proc_locks_text_is_matched_by_device_and_inode=. No other
+campaign code is Linux-only (the other =cfg= gates are =unix=, compiled on
+macOS).
 
 Verification is library code,
 =crates/ah-agents/src/claude_code/session_verify.rs=

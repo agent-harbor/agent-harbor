@@ -43,7 +43,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ah_approval_surface::testkit::{Browser, FixtureShop, OTHER_HOST, SHOP_HOST};
+use ah_approval_surface::testkit::{
+    Browser, FixtureShop, OTHER_HOST, SHOP_HOST, START_PAGE_WAIT, wait_for_start_page,
+};
 use ah_approval_surface::{CdpPageDriver, PageDriver, PaymentDetails, PaymentMethod};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{LoginRequestFilter, LoginRequestStore, TenantContext};
@@ -635,12 +637,9 @@ impl World {
         // The person's view of the page and the test's: a session of its own
         // over the browser's pipe.
         let mut peek = browser.driver().await.expect("attach to Chromium");
-        for _ in 0..100 {
-            if peek.url().await.is_ok_and(|u| u.contains(SHOP_HOST)) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        wait_for_start_page(&mut peek, SHOP_HOST, &shop, START_PAGE_WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
         Self {
             harness,
             shop,
@@ -1347,7 +1346,11 @@ fn process_tree(pid: u32) -> Vec<u32> {
 }
 
 /// The TCP sockets the processes `pids` hold that are listening (state `0A`
-/// in `/proc/net/tcp{,6}`), as `local address` strings.
+/// in `/proc/net/tcp{,6}`), as `local address` strings. A non-dumpable
+/// process's descriptors cannot be listed (the surface browser itself since
+/// AQ10, `approval_surface_pipe_not_openable_through_proc`), so only its
+/// readable helpers are covered; the browser's own command line and profile
+/// are checked for a debugging port instead.
 #[cfg(target_os = "linux")]
 fn listening_sockets(pids: &[u32]) -> Vec<String> {
     let mut inodes = BTreeSet::new();
@@ -1475,6 +1478,97 @@ async fn approval_surface_browser_has_no_debugging_port() {
             "the browser listens on {listening}"
         );
     }
+}
+
+/// What another process of the user reaches of `pids` through `/proc`: each
+/// `pid fd` whose `/proc/<pid>/fd/<fd>` (0..64) it could open (read-write, as
+/// a process writing CDP commands would), and each `pid exe` whose
+/// `/proc/<pid>/exe` it could read (only a dumpable process allows either).
+/// The probe is a separate `bash`, a child of this test and so a sibling of
+/// the browser, not an ancestor of it.
+#[cfg(target_os = "linux")]
+fn proc_reach(pids: &[u32]) -> Vec<String> {
+    let script = r#"
+        for pid in "$@"; do
+          for n in $(seq 0 63); do
+            (exec 9<>"/proc/$pid/fd/$n") 2>/dev/null && echo "$pid fd $n"
+          done
+          readlink "/proc/$pid/exe" >/dev/null 2>&1 && echo "$pid exe"
+        done
+        exit 0
+    "#;
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("proc-probe")
+        .args(pids.iter().map(u32::to_string))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the /proc probe");
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+}
+
+/// APR-AREQ6 / AQ10: another process of the same user cannot open the surface
+/// browser's debugging channel through `/proc/<pid>/fd`, neither the browser's
+/// ends nor the server's, while the server's driver still drives the page.
+/// Both processes are non-dumpable (the browser by its preload, the server by
+/// `debugging_pipe`), so nothing under their `/proc/<pid>` is open to it; the
+/// ends are sockets besides, whose `/proc` entries cannot be opened at all.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn approval_surface_pipe_not_openable_through_proc() {
+    let mut log = FailureLog::new("approval-surfaces", "pipe-not-openable-through-proc");
+    let world = World::new().await;
+    let session = world.harness.parked_session().await;
+    let request = world
+        .agent_raises_with(
+            payment(SHOP_HOST, PAYEE, 4_200),
+            &session,
+            Some(world.surface("/checkout", ApprovalCompletion::PersonConfirms, None)),
+        )
+        .await
+        .expect("raise");
+    let fields = world
+        .agent_acts(&request.id, SurfaceAction::Fields)
+        .await
+        .expect("the server drives the surface");
+    log.record(format_args!("fields before: {}", fields.fields.len()));
+
+    let browser = world.browser.surface().pid().expect("the browser runs");
+    let server = std::process::id();
+    for (what, pid) in [("browser", browser), ("server", server)] {
+        let state = ah_approval_surface::nodump::process_is_non_dumpable(pid);
+        log.record(format_args!("{what} {pid}: non-dumpable {state:?}"));
+        assert_eq!(
+            state.ok().flatten(),
+            Some(true),
+            "the {what} is non-dumpable"
+        );
+    }
+    let reached = proc_reach(&[browser, server]);
+    log.record(format_args!(
+        "browser {browser}, server {server}: reached {reached:?}"
+    ));
+    assert!(
+        !reached.iter().any(|r| r.starts_with(&format!("{browser} "))),
+        "another process of the user reached the browser through /proc: {reached:?}"
+    );
+    assert!(
+        !reached.iter().any(|r| r.starts_with(&format!("{server} "))),
+        "another process of the user reached the server through /proc: {reached:?}"
+    );
+
+    // The server's driver still drives the page over the same channel.
+    let fields = world
+        .agent_acts(&request.id, SurfaceAction::Fields)
+        .await
+        .expect("the server still drives the surface");
+    log.record(format_args!("fields after: {}", fields.fields.len()));
+    assert!(
+        fields.fields.iter().any(|f| f.selector == "#coupon"),
+        "{fields:?}"
+    );
 }
 
 /// APR-AREQ6 on the grants recorded before a deployment stopped meeting it

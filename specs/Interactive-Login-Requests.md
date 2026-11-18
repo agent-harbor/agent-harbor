@@ -583,8 +583,11 @@ surface's remote view require a person credential that the agent's sandbox
 cannot read, confirmed by the operating system (Touch ID, Windows Hello or the
 user's password) and bound to the request. The surface browser is owned by the
 server that guards it and is driven over a pipe, never over a debugging port
-another local process could open. Until a deployment meets this requirement, the
-payment capability (APR-AREQ5) cannot be granted there.
+another local process could open. On a hosted deployment, where no OS of
+the person's is at hand, the confirmation is a WebAuthn passkey assertion with
+user verification (Touch ID, Face ID, Windows Hello or the authenticator's PIN),
+bound to the request (operator, 2026-11-17). Until a deployment meets this
+requirement, the payment capability (APR-AREQ5) cannot be granted there.
 
 ## Cross-References
 

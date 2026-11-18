@@ -114,6 +114,9 @@ impl Device {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("AGENT_BROWSER_PROFILES_DIR", self.profiles_dir())
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")
             .env_remove("AH_DAEMON_DB_PATH")
@@ -969,7 +972,9 @@ fn e2e_status_lists_archive_accounts_and_no_email_key_kinds() {
     device.exec(
         "UPDATE chat_sync_conversations SET body_state = 'unreadable', attempts = 5 \
          WHERE account_key = 'archived:1'; \
-         INSERT INTO chat_sync_listings VALUES ('claude', 'archived:1', 'conv-old2', 'old', \
+         INSERT INTO chat_sync_listings (provider, account_key, provider_conversation_id, \
+         profile_name, account_context, context_rank, last_listed_at) \
+         VALUES ('claude', 'archived:1', 'conv-old2', 'old', \
          'default', 0, '2026-10-01T09:00:00.000Z');",
     );
     // Two accounts (two ids) with one label.

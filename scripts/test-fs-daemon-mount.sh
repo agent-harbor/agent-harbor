@@ -4,6 +4,11 @@
 
 set -euo pipefail
 
+# Select this checkout's test snapshots daemon (and the worktree-isolated state
+# paths): a test selects it itself, the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+export AH_DEV_MODE=1
+
 SOCKET_PATH="/tmp/agent-harbor/ah-fs-snapshots-daemon"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"

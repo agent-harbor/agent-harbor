@@ -406,13 +406,14 @@ or `/finalize`:
      idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
      the same events would write. A failed ledger write answers the `append` or `/finalize`
      with `500` after the frames are stored, so the client's resend redoes it. A session of an
-     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
-     organization: by the organization rule above its rows do not count while it stays hidden,
-     and they count once the owner shows it again, which the uploaded frames could not give back
-     later (they are not among the stored session events a materialization replays). Such an
-     observation takes no row over from another organization: a row moves only to a feeding
-     session's organization. A session of an organization that opted out of badges records
-     nothing. Events that reach the server other than
+     organization that does not feed its owner's badge, because the owner hid it or because it
+     opted out of badges (§ "Badge Scope Across Organizations"), is recorded under that
+     organization: by the organization rule above its rows do not count while the organization
+     stays hidden or opted out, and they count once the owner shows it again or the organization
+     opts back in, which the uploaded frames could not give back later (they are not among the
+     stored session events a materialization replays). Such an observation takes no row over
+     from another organization: a row moves only to a feeding session's organization. Events
+     that reach the server other than
      as recording frames (events the server records for a session it runs itself, such as
      its own Git capture of the session's workspace) are written when
      the owner's rollup is next materialized, which replays the owner's stored session events
@@ -503,7 +504,11 @@ controls narrow it:
    (`org_telemetry_badge_settings.badges_opt_out`, set by an administrator of that
    organization). None of its sessions then feeds any user's badge: their tokens, runs,
    recoveries, briefs and inventory are not replayed, and ledger rows counted under it do not
-   count. An organization without a setting takes part.
+   count. The recording ingest still records its sessions' commits and requests in each
+   owner's ledger under that organization, as it does for a hidden one (§2 "Ledger timing"),
+   and those rows take no row over from another organization; so when the organization opts
+   back in, the commits and requests its sessions made while it was opted out count. An
+   organization without a setting takes part.
 2. **Hidden organizations.** A user can hide chosen organizations from their own badge
    (`TelemetryBadgeConfig.hidden_org_ids`); a hidden organization is excluded from that user's
    badge exactly as an opted-out one is from every badge.
@@ -712,8 +717,12 @@ Organizations"); `PUT` accepts `hidden_org_ids`. An organization administrator s
 organization's opt-out through an authenticated organization-scoped endpoint of the same
 milestone.
 
-- Both answer `{...TelemetryBadgeConfig, revision, organizations}`, where each organization
-  is `{org_id, included, hidden, opted_out}`. The badge is the signed-in principal's (on a
+- Both answer `{...TelemetryBadgeConfig, revision, organizations, public_origin}`, where each
+  organization is `{org_id, included, hidden, opted_out}` and `public_origin` is the server's
+  public origin (`public_base_url`, else the hosted canonical origin) with its scheme and
+  without a trailing `/`, or `null` when neither is configured: the origin the embed snippet
+  names (§ "Embed Snippet"), so a client that reached the server at another address still
+  prints the one the badge is published at. The badge is the signed-in principal's (on a
   single-user installation, the deployment owner's when the principal names no user); a
   multi-tenant request that names no user is refused with `403`.
 - `PUT` replaces the whole configuration (an absent field takes its default). It refuses
@@ -787,7 +796,8 @@ titles and values, and darker steps of the dark accents (`#0284C7`, `#0369A1`, `
 ah profile badge --enable \
   --handle zah \
   --window 7d \
-  --theme dark
+  --theme dark \
+  --show-token-counts --show-git-throughput
 
 # Disable a specific metric category while keeping the badge live
 ah profile badge --hide-deep-research
@@ -797,4 +807,61 @@ ah profile badge --snippet
 
 # Export a static SVG snapshot to disk (for offline fallback in repository assets)
 ah profile badge --export docs/assets/zah-telemetry.svg
+
+# List the included organizations; hide one, show it again
+ah profile badge --orgs
+ah profile badge --hide-org <org-id>
+ah profile badge --show-org <org-id>
 ```
+
+Every category of `visibility` has a `--show-<name>` and a `--hide-<name>` flag, `<name>`
+being its `expose_<name>` key in kebab case (`--show-token-counts`, `--hide-deep-research`,
+`--show-project-and-repo-counts`, …). Because `PUT` replaces the whole configuration (§3), the
+command reads the settings, applies its flags and sends all of them back, and sends nothing
+when its flags change nothing. It refuses, before saving anything, `--show-org` of an
+organization that opted out (§ "Badge Scope Across Organizations"), an enabled badge without a
+handle and a malformed handle. `--export` fetches the badge from its public route with the
+owner's defaults and writes it atomically (a temporary file in the same directory renamed over
+the path); a disabled badge exports nothing. The invocation reference, output format and every
+flag are in [CLI/profile.md](CLI/profile.md).
+
+### Embed Snippet
+
+`ah profile badge --snippet` and the WebUI settings panel print one snippet. With `<U>` the
+badge address `<origin>/badges/users/<handle>/telemetry.svg` — `<origin>` being the settings
+response's `public_origin`, else the origin the client reached the server at (the CLI's server,
+the WebUI's own page) — and every attribute value XML-escaped, it is exactly:
+
+```html
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="<U>?theme=dark" />
+  <source media="(prefers-color-scheme: light)" srcset="<U>?theme=light" />
+  <img alt="Agent Harbor telemetry for @<handle>" src="<U>" />
+</picture>
+```
+
+GitHub renders this `<picture>` element in a README and picks the source that matches the
+reader's theme ([GitHub Docs: specifying the theme an image is shown to](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#specifying-the-theme-an-image-is-shown-to));
+the `<img>` fallback names no theme, so the owner's default theme applies. Every element is
+self-closed, so the snippet is also well-formed XML. `--snippet markdown` prints the plain
+Markdown image `![Agent Harbor telemetry for @<handle>](<U>)` for renderers that do not accept
+HTML. The snippet names the saved handle and needs one.
+
+## WebUI Badge Settings
+
+The WebUI user settings screen has a **Public Badge** tab with the badge configuration
+(enabled, handle, default window and theme, forge-verified pull requests only, and one switch
+per category, all off by default), saved with one `PUT` of the whole configuration; a `400` or
+`409` shows the server's reason. Below it:
+
+- **Live preview**: when the saved badge is enabled, the dark and light renderings side by
+  side, fetched from the public SVG route on the WebUI's own origin with the saved default
+  window and a cache-busting query value that changes with every save (the route ignores
+  unknown query parameters); before that, a note that the preview appears once the badge is
+  enabled and saved, because the public route serves only the unavailable card for a disabled
+  badge.
+- **Embed snippet**: the snippet of § "Embed Snippet" for the saved handle, with a button that
+  copies it to the clipboard in one click.
+- **Included organizations**: the included-organizations list, each marked included, hidden
+  or opted out by the organization, with a button that hides or shows it (saved with the
+  configuration); an opted-out organization's button is disabled and says it cannot be shown.

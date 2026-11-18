@@ -85,12 +85,18 @@ negotiated with kernel`.
    picked up by the default `just test-rust`):
 
    ```bash
-   env -u AH_DEV_MODE \
-       AH_DAEMON_PASSTHROUGH_INTEGRATION=1 \
+   AH_DAEMON_PASSTHROUGH_INTEGRATION=1 \
        AH_TEST_RESOURCE_GUARD=1 \
        cargo test --release -p agentharborfs-fuse-host --features fuse \
                   --test daemon_passthrough_tests -- --nocapture
    ```
+
+   `dev-bin/cargo` admits this `cargo test` and selects the checkout's test
+   snapshots daemon (`AH_DEV_MODE=1`), the one step 1 started. The start
+   script computes that socket before it escalates, so run it as yourself
+   (`just restart-ah-fs-snapshots-daemon`) rather than under `sudo`: as root,
+   git may refuse the worktree and the daemon would bind the un-suffixed socket
+   (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
 
 4. Restore the daemon to the default state when done:
 

@@ -9,9 +9,11 @@
 //!
 //! One implementation serves both command groups. It is glue over the
 //! library API of the standing record (`ah_credentials::standing`): the
-//! record is written with `set_standing` (which also appends the audit event
-//! for a real change), sealed into the account's vault entry through the one
-//! vault write path of the record
+//! record is written with `set_standing` (`disable`) or `enable_standing`
+//! (`enable`, which decides its refusal over a live automatic read under the
+//! registry lock it writes under), each of which also appends the audit
+//! event for a real change; it is sealed into the account's vault entry
+//! through the one vault write path of the record
 //! ([`crate::credentials::vault_accounts::publish_standing`]) and shared with
 //! the hub through the one exchange
 //! ([`crate::credentials::standing_hub::share`]). Nothing here touches a
@@ -19,21 +21,32 @@
 //! `disable` only records, and the selection exclusion (milestone MRP16)
 //! acts on the record.
 //!
+//! `enable --from-vault` (milestone OB11, [`restore`]) re-registers an
+//! account whose sealed objects are in this device's vault and in no
+//! registry, through the registration `ah credentials pull` runs
+//! ([`crate::credentials::vault_bridge::register_account_object`]), then
+//! writes its standing through the same library write as the verbs.
+//!
 //! **Exit codes** (spec § Exit codes): `0` done or already so; `1` a usage
-//! error (a state that is not a reason, a detail that is refused) or an
-//! unknown account; `2` refused (a retired account, an `enable` over a live
-//! automatic read without `--force`); `3` applied on this device but not yet
-//! shared with the hub. A command that fails returns a [`StandingExit`],
-//! which `main` turns into the status after the message is printed here.
+//! error (a state that is not a reason, a detail that is refused, a flag
+//! that does not combine with another) or an unknown account; `2` refused
+//! (a retired account, an `enable` over a live automatic read without
+//! `--force`, and for `--from-vault` a missing, retired or
+//! identity-mismatched object or a locked vault); `3` applied on this
+//! device but not yet shared with the hub. A command that fails returns a
+//! [`StandingExit`], which `main` turns into the status after the message
+//! is printed here.
 
 #![allow(clippy::disallowed_methods)] // CLI prints to stdout/stderr.
+
+mod restore;
 
 use ah_credentials::CredentialsConfig;
 use ah_credentials::registry::AccountRegistry;
 use ah_credentials::standing::{
     Sharing, StandingChange, StandingSource, StandingState, StandingWrite, describe_standing,
-    forced_over_detail, live_automatic_read, normalize_standing_detail, set_standing,
-    standing_json, standing_of,
+    enable_standing, forced_over_detail, normalize_standing_detail, set_standing, standing_json,
+    standing_of,
 };
 use ah_credentials::types::AccountStatus;
 use anyhow::Result;
@@ -86,9 +99,20 @@ pub struct EnableArgs {
     pub label: String,
     /// Enable over a live automatic read of the provider (the usage body, a
     /// `403`, the second channel) that still says the account may not be
-    /// used; recorded as `forced over <state>`.
+    /// used; recorded as `forced over <state>`. Not with --from-vault.
     #[arg(long)]
     pub force: bool,
+    /// Re-register an account whose sealed objects are in this device's
+    /// vault but in no registry, from those objects (nothing is acquired
+    /// again), as `active` by `restore`. Needs the vault unlocked: the
+    /// passphrase comes from `AH_VAULT_PASSPHRASE` or the prompt on a
+    /// terminal, never from a flag.
+    #[arg(long)]
+    pub from_vault: bool,
+    /// With --from-vault: print what would be registered and change
+    /// nothing.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Print one JSON object and nothing else on stdout.
     #[arg(long)]
     pub json: bool,
@@ -138,6 +162,12 @@ pub async fn run_enable(
     json: bool,
 ) -> Result<()> {
     let json = json || args.json;
+    if let Err(message) = enable_combination(&args) {
+        return Err(fail(json, &args.label, EXIT_USAGE, message));
+    }
+    if args.from_vault {
+        return restore::run_restore(cli, config, &args.label, args.dry_run, json).await;
+    }
     run(
         cli,
         config,
@@ -146,6 +176,27 @@ pub async fn run_enable(
         json,
     )
     .await
+}
+
+/// Refuse the flags of `enable` that do not combine (a usage error, `1`):
+/// `--force` overrides a live automatic read, which a restore never meets
+/// (it writes `active` by `restore` unconditionally, and an account it
+/// registers has no record of this device's yet), and `--dry-run` previews
+/// only a restore.
+fn enable_combination(args: &EnableArgs) -> std::result::Result<(), String> {
+    if args.from_vault && args.force {
+        return Err(
+            "--force does not combine with --from-vault: a restore overrides no automatic read; \
+             nothing was changed"
+                .to_string(),
+        );
+    }
+    if args.dry_run && !args.from_vault {
+        return Err(
+            "--dry-run previews a restore and needs --from-vault; nothing was changed".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// The `disable` request of `args`, or the usage error. The reason is
@@ -261,7 +312,7 @@ impl VaultOutcome {
 /// terminal (`AH_VAULT_PASSPHRASE`, the OS keystore, or the prompt on a
 /// terminal, as `ah credentials retire` asks).
 async fn seal_into_vault(config: &CredentialsConfig, account_id: &str) -> VaultOutcome {
-    use crate::credentials::{vault_accounts, vault_unlock};
+    use crate::credentials::vault_unlock;
     let Ok(dir) = config.storage_dir() else {
         return VaultOutcome::NoVault;
     };
@@ -274,11 +325,24 @@ async fn seal_into_vault(config: &CredentialsConfig, account_id: &str) -> VaultO
         Ok(None) => return VaultOutcome::Locked,
         Err(error) => return VaultOutcome::Failed(format!("{error:#}")),
     }
+    let outcome = seal_into_unlocked_vault(&mut vault, config, account_id).await;
+    vault.lock();
+    outcome
+}
+
+/// [`seal_into_vault`] into a vault the caller has unlocked (a restore,
+/// which unlocked it to read the sealed objects, so the operator is not
+/// asked twice).
+async fn seal_into_unlocked_vault(
+    vault: &mut ah_vault::Vault,
+    config: &CredentialsConfig,
+    account_id: &str,
+) -> VaultOutcome {
     let select = |account: &ah_credentials::Account| {
         format!("{}:{}", account.agent.cli_arg(), account.name) == account_id
     };
-    let outcome = vault_accounts::publish_standing(&mut vault, config, &select).await;
-    vault.lock();
+    let outcome =
+        crate::credentials::vault_accounts::publish_standing(vault, config, &select).await;
     match outcome {
         Ok(None) => VaultOutcome::NoVault,
         Ok(Some(seal)) if !seal.sealed.is_empty() => VaultOutcome::Sealed,
@@ -377,69 +441,67 @@ async fn run(
         ));
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let previous = standing_of(&account);
-    let change = match &request {
-        Request::Disable { reason, detail } => Some(StandingChange {
-            state: *reason,
-            detail: detail.clone(),
-            source: StandingSource::Operator,
-            actor: operator_actor(),
-        }),
-        // Enabling an active account is a no-op whatever its detail says (a
-        // `forced over …` is kept until the state changes again).
-        Request::Enable { .. } if previous.is_active() => None,
+    // The library decides under the registry lock it writes under: the
+    // no-op of an enable of an active account and the refusal over a live
+    // automatic read (`enable_standing`) are decided on the record as it is
+    // when it is written, never on the copy loaded above, which an
+    // automatic source may have replaced since.
+    let written = match &request {
+        Request::Disable { reason, detail } => {
+            set_standing(
+                config,
+                &account.name,
+                account.agent,
+                StandingChange {
+                    state: *reason,
+                    detail: detail.clone(),
+                    source: StandingSource::Operator,
+                    actor: operator_actor(),
+                },
+                now_ms,
+            )
+            .await
+        }
         Request::Enable { force } => {
-            let detail = match live_automatic_read(&previous, now_ms) {
-                Some(live) if !force => {
-                    return Err(fail(
-                        json,
-                        &account_id,
-                        EXIT_REFUSED,
-                        format!(
-                            "{account_id}: the provider's latest automatic read ({} at {}) still \
-                             says {}; `enable` would be undone by the next read. Pass --force \
-                             to enable it anyway (recorded as `{}`); nothing was changed",
-                            live.source,
-                            utc_time(live.since_ms),
-                            live.state,
-                            forced_over_detail(live.state)
-                        ),
-                    ));
-                }
-                Some(live) => forced_over_detail(live.state),
-                None => String::new(),
-            };
-            Some(StandingChange {
-                state: StandingState::Active,
-                detail,
-                source: StandingSource::Operator,
-                actor: operator_actor(),
-            })
+            enable_standing(
+                config,
+                &account.name,
+                account.agent,
+                operator_actor(),
+                *force,
+                now_ms,
+            )
+            .await
         }
     };
-    let write = match change {
-        None => StandingWrite {
-            account_id: account_id.clone(),
-            current: previous.clone(),
-            previous,
-            changed: false,
-            audit_error: None,
-        },
-        Some(change) => {
-            match set_standing(config, &account.name, account.agent, change, now_ms).await {
-                Ok(write) => write,
-                Err(error @ ah_credentials::Error::AccountNotFound(_)) => {
-                    return Err(fail(json, &account_id, EXIT_USAGE, error.to_string()));
-                }
-                Err(error) => {
-                    return Err(fail(
-                        json,
-                        &account_id,
-                        EXIT_REFUSED,
-                        format!("{error}; nothing was changed"),
-                    ));
-                }
-            }
+    let write = match written {
+        Ok(write) => write,
+        Err(ah_credentials::Error::LiveAutomaticRead(live)) => {
+            return Err(fail(
+                json,
+                &account_id,
+                EXIT_REFUSED,
+                format!(
+                    "{account_id}: the provider's latest automatic read ({} at {}) still says \
+                     {}; `enable` would be undone by the next read. Pass --force to enable it \
+                     anyway (recorded as `{}`); nothing was changed",
+                    live.source,
+                    utc_time(live.since_ms),
+                    live.state,
+                    forced_over_detail(live.state)
+                ),
+            ));
+        }
+        Err(error @ ah_credentials::Error::AccountNotFound(_)) => {
+            return Err(fail(json, &account_id, EXIT_USAGE, error.to_string()));
+        }
+        Err(error) => {
+            return Err(fail(
+                json,
+                &account_id,
+                EXIT_REFUSED,
+                format!("{error}; nothing was changed"),
+            ));
         }
     };
     if let Some(error) = &write.audit_error {
@@ -454,7 +516,21 @@ async fn run(
     } else {
         (VaultOutcome::Unchanged, HubOutcome::NotContacted)
     };
-    report(&request, &write, &vault, &hub, now_ms, json);
+    let action = Action {
+        verb: request.verb(),
+        done: match request {
+            Request::Disable { .. } => "Disabled",
+            Request::Enable { .. } => "Enabled",
+        },
+        restore: None,
+    };
+    report(&action, &write, &vault, &hub, now_ms, json);
+    exit_of(&account_id, hub)
+}
+
+/// The command's result after its report is printed: `3` when the change
+/// was applied here and not yet shared with the hub, else done.
+fn exit_of(account_id: &str, hub: HubOutcome) -> Result<()> {
     match hub {
         HubOutcome::NotYetShared(reason) => Err(StandingExit {
             code: EXIT_NOT_SHARED,
@@ -465,6 +541,16 @@ async fn run(
         .into()),
         _ => Ok(()),
     }
+}
+
+/// What a report says the command did.
+struct Action {
+    /// The `action` of the `--json` object (`disable`, `enable`, `restore`).
+    verb: &'static str,
+    /// The text report's first word for a change (`Disabled`, ...).
+    done: &'static str,
+    /// A restore's `restore` object (`--json`) and its text line.
+    restore: Option<(serde_json::Value, String)>,
 }
 
 /// `at_ms` as `2026-11-14 09:12 UTC`.
@@ -479,7 +565,7 @@ fn utc_time(at_ms: i64) -> String {
 /// Print what the command did: one JSON object on stdout with `--json`
 /// (notes on stderr), else lines on stdout.
 fn report(
-    request: &Request,
+    action: &Action,
     write: &StandingWrite,
     vault: &VaultOutcome,
     hub: &HubOutcome,
@@ -494,18 +580,19 @@ fn report(
         _ => None,
     };
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "account": write.account_id,
-                "action": request.verb(),
-                "changed": write.changed,
-                "standing": standing_json(&write.current),
-                "previous": standing_json(&write.previous),
-                "vault": vault.as_str(),
-                "hub": hub.as_str(),
-            })
-        );
+        let mut object = serde_json::json!({
+            "account": write.account_id,
+            "action": action.verb,
+            "changed": write.changed,
+            "standing": standing_json(&write.current),
+            "previous": standing_json(&write.previous),
+            "vault": vault.as_str(),
+            "hub": hub.as_str(),
+        });
+        if let Some((restore, _)) = &action.restore {
+            object["restore"] = restore.clone();
+        }
+        println!("{object}");
         for note in vault.note().into_iter().chain(not_shared) {
             eprintln!("{note}");
         }
@@ -513,16 +600,15 @@ fn report(
     }
     let line = describe_standing(&write.current, now_ms);
     if write.changed {
-        let done = match request {
-            Request::Disable { .. } => "Disabled",
-            Request::Enable { .. } => "Enabled",
-        };
-        println!("{done} {}: {line}", write.account_id);
+        println!("{} {}: {line}", action.done, write.account_id);
     } else {
         println!(
             "{} is already {line}; nothing was changed",
             write.account_id
         );
+    }
+    if let Some((_, text)) = &action.restore {
+        println!("  {text}");
     }
     for note in vault.note().into_iter().chain(not_shared) {
         println!("  {note}");

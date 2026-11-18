@@ -936,13 +936,15 @@ impl UserHost {
             .env("AH_INSECURE_TLS", "1")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
-            // The developer's own managed file (`/etc/agent-harbor/users/…`)
-            // must not reach the test; a test that wants one names it.
-            .env(
-                "AH_MANAGED_CONFIG",
-                self.ah_home.join("no-managed-config.toml"),
-            )
             .stdin(Stdio::null());
+        // The developer's own managed file (`/etc/agent-harbor/users/…`)
+        // must not reach the test (`ah_test_private_daemon::no_managed_config`
+        // says why the named file must not exist); a test that wants one
+        // names it through `with_env`, applied below.
+        ah_test_private_daemon::apply_env(
+            &mut cmd,
+            &[ah_test_private_daemon::no_managed_config(&self.ah_home)],
+        );
         for (key, value) in &self.extra_env {
             cmd.env(key, value);
         }

@@ -10,7 +10,8 @@ authors.workspace = true
 repository.workspace = true
 description = "Gives an integration test's `ah` launches a local daemon of their own (HOME, AH_HOME, database, pid file and sockets under the test's directory) and stops that daemon by the pid it published, after checking it is the test's (AH_HOME in its environment)."
 # Test support only: a dependency of test crates (`launcher-commands-e2e`,
-# `ah-command-trace-e2e-tests`), never linked into a shipped binary.
+# `ah-command-trace-e2e-tests`, `ah-cli` as a dev-dependency), never linked
+# into a shipped binary.
 publish = false
 
 [dependencies]

@@ -1,0 +1,1247 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Budget approval: raising a tripped spend ceiling and resuming the sessions
+//! it paused (`specs/Spend-Circuit-Breakers.md` § "Resuming via CLI, REST, and
+//! WebUI" and § "Authority Check and Audit Trail"; milestone M5).
+//!
+//! Routes:
+//! - `POST /api/v1/sessions/{id}/approve-budget` ([`approve_session_budget`])
+//! - `POST /api/v1/tasks/{taskId}/approve-budget` ([`approve_task_budget`])
+//!
+//! # One approval, end to end
+//!
+//! 1. **The pause.** The session must be `paused_by_budget`; its pause is the
+//!    `BudgetCircuitBreakerTripped` its timeline holds
+//!    ([`crate::inbox::WaitFold`]), which names the tripped ceiling's scope,
+//!    window and unit, the ceiling in force and what was spent. A task's
+//!    approval takes the one ceiling its paused sessions stand on.
+//! 2. **The top-up.** It must be in the ceiling's unit and raise it: `add`
+//!    by a positive amount, or `set` above both the ceiling and the spend.
+//! 3. **Who approves.** The organization context is resolved as for every
+//!    session decision (`crate::config::resolve_session_org_context`). With
+//!    no `[org]` the workspace is solo and its operator holds unlimited
+//!    `spend.approve` ([`solo_operator`]): on the single-user daemon a caller
+//!    that authenticated with an API key or a signed token, or the
+//!    unauthenticated local owner presenting the local approver credential,
+//!    which no sandboxed agent can read
+//!    (`crate::handlers::proposals::request_presents_local_approver`); on a
+//!    hosted server an organization owner or operator.
+//!    With `[org]`, the authenticated account must be a person of the
+//!    organization who holds `spend.approve` and has a `[org.spend]`
+//!    envelope. Refusals are `403 spend_approval_forbidden` or
+//!    `spend_envelope_exceeded`, naming the next role of the `spend.approve`
+//!    escalation chain.
+//! 4. **The transaction** ([`ah_local_db::SpendLedgerStore::approve_budget`]):
+//!    the `spend_budget_overrides` audit row is written, then checked
+//!    against a concurrent approval of the same pause, the approver's
+//!    cumulative month approvals plus the top-up against their envelope, and
+//!    the window's spend against the raised ceiling's hard threshold. A
+//!    failed check writes nothing.
+//! 5. **The gates honour it.** The ceiling is never stored as a number:
+//!    every [`ah_spend_gate::SpendGate`] (the proxies' turn gate, the
+//!    dispatch gate, the Manager's turn gate) reads the window's approved
+//!    top-ups and weighs `base_policy_ceiling + sum(active_overrides)`
+//!    ([`ah_spend_gate::SpendGate::effective_limits`]), so the resumed
+//!    session's next turn is admitted.
+//! 6. **Resume.** Every session of the organization paused on the same
+//!    ceiling ([`crate::budget_pause::pause_key`]) leaves `paused_by_budget`
+//!    in one conditional write each
+//!    ([`crate::models::SessionStore::transition_session_status`]), gets
+//!    `BudgetOverrideApproved` (which releases its Smart Inbox item) and
+//!    `SessionResumed`, and its waiting agent is handed a continuation
+//!    ([`wake`]). The pause's page is retracted.
+//!
+//! A message or a plain resume does not release a budget pause
+//! ([`paused_by_budget_refusal`]): only an approval raises the ceiling the
+//! next turn needs.
+
+use std::collections::BTreeMap;
+
+use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
+use ah_local_db::{
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerStore,
+    SpendRollupKey, SpendTurnScopes, TenantContext,
+};
+use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
+use ah_rest_api_contract::budget_approval::{
+    NOT_PAUSED_BY_BUDGET, SESSION_PAUSED_BY_BUDGET, SPEND_APPROVAL_AMBIGUOUS,
+    SPEND_APPROVAL_FORBIDDEN, SPEND_ENVELOPE_EXCEEDED, SPEND_PAUSE_ALREADY_APPROVED,
+    SPEND_TOP_UP_INVALID,
+};
+use ah_rest_api_contract::{
+    ApproveBudgetRequest, ApproveBudgetResponse, BudgetPauseState, BudgetResumedSession,
+    BudgetTopUpMode, FilterQuery, Session, SessionBudgetOverrideApprovedEvent, SessionDeliverer,
+    SessionEvent, SessionStatus, SpendApprovalErrorBody, SpendNextApprover,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+};
+
+use crate::dependencies::AgentProcessOwnership;
+use crate::error::{ServerError, ServerResult};
+use crate::inbox::WaitFold;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::spend_dispatch::DispatchTarget;
+use crate::state::AppState;
+
+/// The longest approval note kept in the audit row.
+const MAX_REASON_CHARS: usize = 2_000;
+
+/// The refusal of a message or a plain resume that reached a session paused
+/// by budget: `409 session_paused_by_budget`, saying what does resume it.
+pub(crate) fn paused_by_budget_refusal(session_id: &str) -> ServerError {
+    refusal(
+        StatusCode::CONFLICT,
+        SESSION_PAUSED_BY_BUDGET,
+        format!(
+            "session {session_id} is paused by budget: a hard spend ceiling tripped, and its next \
+             turn would be refused again, so neither a message nor a plain resume continues it. \
+             A person with spend.approve authority raises the ceiling and resumes it with \
+             `ah session resume {session_id} --approve-budget <delta>` (for example +$50), \
+             POST /api/v1/sessions/{session_id}/approve-budget, or the Smart Inbox"
+        ),
+        None,
+    )
+}
+
+fn refusal(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    next_approver: Option<SpendNextApprover>,
+) -> ServerError {
+    ServerError::SpendApproval {
+        status,
+        body: Box::new(SpendApprovalErrorBody {
+            error: code.to_string(),
+            detail,
+            next_approver,
+        }),
+    }
+}
+
+fn invalid(detail: String) -> ServerError {
+    refusal(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        SPEND_TOP_UP_INVALID,
+        detail,
+        None,
+    )
+}
+
+/// The ledger window of `pause` for session `session_id` of `target`: the
+/// rollup row whose spend tripped it, which is also the key its top-ups are
+/// recorded under. `None` for a scope or window this server cannot name.
+pub(crate) fn window_key(
+    pause: &BudgetPauseState,
+    target: &DispatchTarget,
+    session_id: &str,
+) -> Option<SpendRollupKey> {
+    let window = SpendWindowKind::parse(&pause.window)?;
+    let (kind, id) = match pause.scope.as_str() {
+        "branch" => (SpendScopeKind::Branch, session_id.to_string()),
+        "campaign" => (SpendScopeKind::Campaign, target.campaign.clone()?),
+        "org" => (SpendScopeKind::Org, target.org_id.clone()),
+        scope => match scope.split_once(':') {
+            Some(("role", id)) => (SpendScopeKind::Role, id.to_string()),
+            Some(("department", id)) => (SpendScopeKind::Department, id.to_string()),
+            _ => return None,
+        },
+    };
+    let scopes = SpendTurnScopes {
+        org_id: target.org_id.clone(),
+        team_id: target.department.clone(),
+        campaign_id: target.campaign.clone(),
+        session_id: session_id.to_string(),
+        // Not part of any window key.
+        role: String::new(),
+    };
+    scopes.rollup_key(
+        kind,
+        &id,
+        window,
+        i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+    )
+}
+
+/// Whether `pause` of `session` was decided before an approval of its window
+/// raised the ceiling (a refused turn racing the approval). The budget-pause
+/// coordinator then leaves the session as it is.
+pub(crate) async fn trip_predates_approval(
+    state: &AppState,
+    session: &Session,
+    pause: &BudgetPauseState,
+) -> anyhow::Result<bool> {
+    let target = crate::spend_dispatch::session_target(state, session)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let Some(key) = window_key(pause, &target, &session.id) else {
+        return Ok(false);
+    };
+    let latest = SpendLedgerStore::new(state.db.pool())
+        .latest_override_at(&target.org_id, &key)
+        .await?;
+    let tripped_at = i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX);
+    Ok(latest.is_some_and(|approved_at| approved_at >= tripped_at))
+}
+
+/// A session paused by budget, with what an approval of its pause needs.
+#[derive(Debug, Clone)]
+struct PausedSession {
+    session: Session,
+    pause: BudgetPauseState,
+    /// The tripped ceiling's hard threshold, from its trip event.
+    hard_limit_percent: u8,
+    target: DispatchTarget,
+    /// [`crate::budget_pause::pause_key`]: the sessions sharing it stand on
+    /// the same ceiling.
+    key: String,
+}
+
+/// `session`'s pause, when it is `paused_by_budget` and its timeline holds
+/// the trip.
+async fn paused_session(
+    state: &AppState,
+    session: &Session,
+) -> ServerResult<Option<PausedSession>> {
+    if session.status != SessionStatus::PausedByBudget {
+        return Ok(None);
+    }
+    let history = crate::handlers::sessions::load_session_history(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        &session.id,
+    )
+    .await;
+    let fold = WaitFold::of(&history);
+    let Some(pause) = fold
+        .waiting_in(Some(&session.status))
+        .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::BudgetApprovalRequired)
+        .and_then(|waiting| waiting.budget.clone())
+    else {
+        return Ok(None);
+    };
+    let hard_limit_percent = history
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::BudgetCircuitBreakerTripped(trip) => {
+                let tripped = trip.budget_pause();
+                (tripped.scope == pause.scope
+                    && tripped.window == pause.window
+                    && tripped.unit == pause.unit
+                    && tripped.limit_value == pause.limit_value)
+                    .then_some(trip.hard_limit_percent)
+            }
+            _ => None,
+        })
+        .unwrap_or(100);
+    let target = crate::spend_dispatch::session_target(state, session).await?;
+    let key = crate::budget_pause::pause_key(&pause, &session.id, target.campaign.as_deref());
+    Ok(Some(PausedSession {
+        session: session.clone(),
+        pause,
+        hard_limit_percent,
+        target,
+        key,
+    }))
+}
+
+/// Who is asking, as far as an approval can trust it.
+struct Caller {
+    /// The authenticated account: a signed token's subject, the hosted
+    /// principal, or the user a per-user API key maps to.
+    account: Option<String>,
+    /// Whether the caller authenticated with a credential an agent does not
+    /// hold: a signed token or an API key (`AhSdkToken` and the cooperative
+    /// `X-User-Id` header do not count).
+    authenticated: bool,
+    /// Whether the caller presented the local approver credential.
+    local_owner: bool,
+    /// On a hosted server, whether the caller's live membership role is an
+    /// organization owner or operator
+    /// ([`AuthenticatedTenantPrincipal::can_access_org_level_resources`]).
+    /// Always `false` elsewhere.
+    hosted_org_admin: bool,
+}
+
+async fn caller(
+    state: &AppState,
+    principal: &AuthenticatedTenantPrincipal,
+    claims: &RequestPrincipal,
+    headers: &HeaderMap,
+) -> Caller {
+    if state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant {
+        // The hosted middleware resolved the account from a credential it
+        // verified (a signed token or a browser session), never from a header
+        // hint, and the role from live membership. A hosted server has no
+        // local owner.
+        let account = claims
+            .0
+            .as_ref()
+            .map(|claims| claims.sub.clone())
+            .or_else(|| principal.user_id.clone());
+        return Caller {
+            authenticated: account.is_some(),
+            account,
+            local_owner: false,
+            hosted_org_admin: principal.can_access_org_level_resources(),
+        };
+    }
+    let local_owner =
+        crate::handlers::proposals::request_presents_local_approver(state, headers).await;
+    if let Some(claims) = claims.0.as_ref() {
+        return Caller {
+            account: Some(claims.sub.clone()),
+            authenticated: true,
+            local_owner,
+            hosted_org_admin: false,
+        };
+    }
+    let api_key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("ApiKey "))
+        .map(str::trim);
+    match api_key
+        .map(|key| crate::auth::AuthConfig::from_server_config(&state.config).validate_api_key(key))
+    {
+        Some(Ok(account)) => Caller {
+            account,
+            authenticated: true,
+            local_owner,
+            hosted_org_admin: false,
+        },
+        _ => Caller {
+            account: None,
+            authenticated: false,
+            local_owner,
+            hosted_org_admin: false,
+        },
+    }
+}
+
+/// The approver an approval is recorded under.
+struct Approver {
+    user_id: Option<String>,
+    person: Option<String>,
+    /// `approved_by` of the event and the response.
+    label: String,
+    /// The monthly envelope in microdollars; `None` when unlimited.
+    envelope_microdollars: Option<u64>,
+    /// Who to name when the envelope check fails.
+    next: Option<SpendNextApprover>,
+}
+
+/// The next role of the `spend.approve` chain after `person`'s, or its first
+/// role when `person` is not in it.
+fn next_approver(org: &OrgContext, person: Option<&str>) -> Option<SpendNextApprover> {
+    let levels = org.escalation_levels(RequestCategory::SpendApprove);
+    let position =
+        person.and_then(|person| levels.iter().position(|level| level.people.contains(&person)));
+    let next = match position {
+        Some(index) => levels.get(index + 1),
+        None => levels.first(),
+    }?;
+    Some(SpendNextApprover {
+        role: next.role.to_string(),
+        people: next.people.iter().map(|person| (*person).to_string()).collect(),
+    })
+}
+
+fn naming(next: Option<&SpendNextApprover>) -> String {
+    match next {
+        Some(next) if next.people.is_empty() => {
+            format!(
+                " The next role of the spend.approve chain is {}.",
+                next.role
+            )
+        }
+        Some(next) => format!(
+            " The next role of the spend.approve chain is {} ({}).",
+            next.role,
+            next.people.join(", ")
+        ),
+        None => " Nobody follows in the spend.approve chain.".to_string(),
+    }
+}
+
+/// A USD envelope in whole microdollars, rounded down.
+fn usd_to_microdollars(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    (usd * 1_000_000.0).floor() as u64
+}
+
+/// Whether `caller` is the operator of a workspace with no `[org]`, who
+/// holds unlimited `spend.approve`.
+///
+/// - On a hosted server, an authenticated member whose live role is an
+///   organization owner or operator. Any other member of the tenant is not:
+///   with no `[org]`, nothing grants them `spend.approve`, as the grantee
+///   resolver gives a role-less principal no grant either.
+/// - Otherwise (the single-user daemon), a caller authenticated by an API
+///   key or a signed token, or the unauthenticated local owner of the
+///   default tenant presenting the local approver credential, as connector
+///   proposals recognise the owner (`crate::handlers::proposals`).
+fn solo_operator(mode: crate::config::DeploymentMode, caller: &Caller, org_id: &str) -> bool {
+    if mode == crate::config::DeploymentMode::MultiTenant {
+        return caller.authenticated && caller.hosted_org_admin;
+    }
+    caller.authenticated || (caller.local_owner && org_id == ah_local_db::DEFAULT_TENANT_ID)
+}
+
+/// Step 3 of the module docs: who approves, and against which envelope.
+async fn authorize(
+    state: &AppState,
+    caller: &Caller,
+    session: &Session,
+    unit: SpendApprovalUnit,
+) -> ServerResult<Approver> {
+    let org_id = crate::spend_dispatch::session_tenant(session)?.org_id().as_str().to_string();
+    let workspace = (!session.workspace.mount_path.is_empty())
+        .then(|| std::path::Path::new(&session.workspace.mount_path));
+    let org = crate::config::resolve_session_org_context(&state.db, &org_id, workspace)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                session_id = %session.id,
+                error = %format!("{error:#}"),
+                "the organization context of a budget approval could not be resolved"
+            );
+            refusal(
+                StatusCode::FORBIDDEN,
+                SPEND_APPROVAL_FORBIDDEN,
+                "the organization context of the session's workspace could not be resolved (the \
+                 server log says why), so nobody's spend.approve authority can be checked"
+                    .to_string(),
+                None,
+            )
+        })?;
+
+    let Some(org) = org else {
+        // Solo: the operator holds unlimited spend.approve.
+        if solo_operator(state.config.deployment_mode, caller, &org_id) {
+            return Ok(Approver {
+                user_id: caller.account.clone(),
+                person: None,
+                label: caller.account.clone().unwrap_or_else(|| "owner".to_string()),
+                envelope_microdollars: None,
+                next: None,
+            });
+        }
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            SPEND_APPROVAL_FORBIDDEN,
+            if state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant {
+                "with no [org] configuration, only an owner or operator of the organization \
+                 approves a budget; an [org] with spend.approve grants and [org.spend] envelopes \
+                 lets other people approve"
+            } else {
+                "approving a budget without signing in needs the local approver credential, which \
+                 `ah session resume <id> --approve-budget <delta>` presents when it runs on this \
+                 machine outside a sandbox; an agent cannot approve its own budget"
+            }
+            .to_string(),
+            None,
+        ));
+    };
+
+    let person = caller
+        .account
+        .as_deref()
+        .filter(|_| caller.authenticated)
+        .and_then(|account| org.person_for_account(account))
+        .map(str::to_string);
+    let Some(person) = person else {
+        let next = next_approver(&org, None);
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            SPEND_APPROVAL_FORBIDDEN,
+            format!(
+                "the caller is not signed in as a person of the organization ([[org.people]] \
+                 ah-user-ids), so it holds no spend.approve authority.{}",
+                naming(next.as_ref())
+            ),
+            next,
+        ));
+    };
+    let next = next_approver(&org, Some(&person));
+    if !org.resolve(&person, None).holds(RequestCategory::SpendApprove) {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            SPEND_APPROVAL_FORBIDDEN,
+            format!(
+                "{person} does not hold the spend.approve grant.{}",
+                naming(next.as_ref())
+            ),
+            next,
+        ));
+    }
+    let envelope_microdollars = match org.spend_envelope(&person) {
+        None => {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                SPEND_APPROVAL_FORBIDDEN,
+                format!(
+                    "{person} has no [org.spend] envelope, which is no spend.approve authority.{}",
+                    naming(next.as_ref())
+                ),
+                next,
+            ));
+        }
+        Some(MonthlyUsd::Unlimited) => None,
+        // A token top-up has no USD amount, and a fixed envelope authorizes
+        // only a specified amount up to its cap (`MonthlyUsd::covers(None)`).
+        Some(MonthlyUsd::Amount(cap)) if unit == SpendApprovalUnit::Tokens => {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                SPEND_ENVELOPE_EXCEEDED,
+                format!(
+                    "{person}'s envelope is ${cap:.2} a month, and a token top-up has no USD \
+                     amount to check against it: only an unlimited envelope covers one.{}",
+                    naming(next.as_ref())
+                ),
+                next,
+            ));
+        }
+        Some(MonthlyUsd::Amount(cap)) => Some(usd_to_microdollars(cap)),
+    };
+    Ok(Approver {
+        user_id: caller.account.clone(),
+        person: Some(person.clone()),
+        label: person,
+        envelope_microdollars,
+        next,
+    })
+}
+
+/// An amount of `unit` for a person to read.
+fn display(unit: &str, value: u64) -> String {
+    match unit {
+        "usd" => format!("${:.2}", value as f64 / 1_000_000.0),
+        _ => format!("{value} {unit}"),
+    }
+}
+
+/// Step 2 of the module docs, first half: the unit of the top-up `request`
+/// makes of `pause`'s ceiling, which must be the ceiling's.
+fn top_up_unit(
+    request: &ApproveBudgetRequest,
+    pause: &BudgetPauseState,
+) -> ServerResult<SpendApprovalUnit> {
+    let unit = match pause.unit.as_str() {
+        "usd" => SpendApprovalUnit::Usd,
+        "tokens" => SpendApprovalUnit::Tokens,
+        other => {
+            return Err(invalid(format!(
+                "the tripped ceiling is in {other}, which no top-up raises"
+            )));
+        }
+    };
+    if request.unit.as_str() != pause.unit {
+        return Err(invalid(format!(
+            "the tripped ceiling ({} {}) is in {}, not {}: approve a top-up in {}",
+            pause.scope,
+            pause.window,
+            pause.unit,
+            request.unit.as_str(),
+            pause.unit
+        )));
+    }
+    Ok(unit)
+}
+
+/// Step 2 of the module docs, second half: the top-up `request` makes of a
+/// ceiling of `in_force` (the effective ceiling now) for `pause`.
+fn top_up_delta(
+    request: &ApproveBudgetRequest,
+    pause: &BudgetPauseState,
+    in_force: u64,
+) -> ServerResult<u64> {
+    let delta = match request.mode {
+        BudgetTopUpMode::Add => request.amount,
+        BudgetTopUpMode::Set => {
+            if request.amount <= pause.spent_value {
+                return Err(invalid(format!(
+                    "a new ceiling of {} is not above the {} already spent",
+                    display(&pause.unit, request.amount),
+                    display(&pause.unit, pause.spent_value)
+                )));
+            }
+            request.amount.saturating_sub(in_force)
+        }
+    };
+    if delta == 0 {
+        return Err(invalid(format!(
+            "the top-up must raise the ceiling of {}",
+            display(&pause.unit, in_force)
+        )));
+    }
+    Ok(delta)
+}
+
+/// The base of the raised ceiling (step 3 of the specification's "Clear
+/// `PausedByBudget` and resume"): the policy's cap of the tripped window as
+/// the layers resolve it now, with its hard threshold, and the ceiling in
+/// force now (that cap plus the window's approved top-ups). A window the
+/// policy no longer caps in the unit falls back to the ceiling the trip
+/// recorded.
+async fn ceiling_now(
+    state: &AppState,
+    paused: &PausedSession,
+    key: &SpendRollupKey,
+    unit: SpendApprovalUnit,
+) -> ServerResult<(BudgetCeilingBase, u8, u64)> {
+    let branch_role = if key.scope_kind == SpendScopeKind::Role {
+        key.scope_id.clone()
+    } else {
+        crate::spend_dispatch::session_role(&paused.session)
+    };
+    let usd = unit == SpendApprovalUnit::Usd;
+    let policy =
+        crate::spend_dispatch::policy_ceiling(state, &paused.target, &branch_role, key, usd)
+            .await?;
+    let Some((cap, hard_limit_percent)) = policy else {
+        return Ok((
+            BudgetCeilingBase::Recorded(paused.pause.limit_value),
+            paused.hard_limit_percent,
+            paused.pause.limit_value,
+        ));
+    };
+    let (approved_usd, approved_tokens) = SpendLedgerStore::new(state.db.pool())
+        .override_totals(&paused.target.org_id, key)
+        .await
+        .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?;
+    let approved = if usd { approved_usd } else { approved_tokens };
+    Ok((
+        BudgetCeilingBase::Policy(cap),
+        hard_limit_percent,
+        cap.saturating_add(approved),
+    ))
+}
+
+/// `POST /api/v1/sessions/{id}/approve-budget`.
+pub async fn approve_session_budget(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    Extension(claims): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(request): Json<ApproveBudgetRequest>,
+) -> ServerResult<Json<ApproveBudgetResponse>> {
+    let internal =
+        crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let Some(paused) = paused_session(&state, &internal.session).await? else {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            NOT_PAUSED_BY_BUDGET,
+            format!(
+                "session {session_id} is {}, not paused by budget: there is no tripped ceiling to \
+                 raise",
+                internal.session.status
+            ),
+            None,
+        ));
+    };
+    let caller = caller(&state, &principal, &claims, &headers).await;
+    approve(&state, &tenant_ctx, &caller, paused, request).await.map(Json)
+}
+
+/// `POST /api/v1/tasks/{taskId}/approve-budget`: the ceiling the task's
+/// paused sessions stand on, and every session paused on it.
+pub async fn approve_task_budget(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    Extension(claims): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(request): Json<ApproveBudgetRequest>,
+) -> ServerResult<Json<ApproveBudgetResponse>> {
+    // Refuses a task the tenant does not hold.
+    crate::spend_dispatch::task_target(&state, &tenant_ctx, &task_id).await?;
+    let sessions = state
+        .session_store
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                task_id: Some(task_id.clone()),
+                ..FilterQuery::default()
+            },
+            tenant_ctx.org_id().as_str(),
+            crate::handlers::sessions::allow_unscoped_sessions(&state),
+        )
+        .await?;
+    let mut by_ceiling: BTreeMap<String, Vec<PausedSession>> = BTreeMap::new();
+    for session in sessions
+        .iter()
+        .filter(|session| session.status == SessionStatus::PausedByBudget)
+    {
+        if let Some(paused) = paused_session(&state, session).await? {
+            by_ceiling.entry(paused.key.clone()).or_default().push(paused);
+        }
+    }
+    let mut ceilings = by_ceiling.into_values();
+    let (Some(mut paused), None) = (ceilings.next(), ceilings.next()) else {
+        let (code, detail) = if sessions.iter().any(|s| s.status == SessionStatus::PausedByBudget) {
+            (
+                SPEND_APPROVAL_AMBIGUOUS,
+                format!(
+                    "the paused sessions of task {task_id} stand on more than one tripped \
+                     ceiling; approve each with POST /api/v1/sessions/{{id}}/approve-budget"
+                ),
+            )
+        } else {
+            (
+                NOT_PAUSED_BY_BUDGET,
+                format!("no session of task {task_id} is paused by budget"),
+            )
+        };
+        return Err(refusal(StatusCode::CONFLICT, code, detail, None));
+    };
+    // The earliest trip stands for the pause, as in the Smart Inbox item.
+    paused.sort_by_key(|paused| paused.pause.tripped_at_ms);
+    let first = paused.remove(0);
+    let caller = caller(&state, &principal, &claims, &headers).await;
+    approve(&state, &tenant_ctx, &caller, first, request).await.map(Json)
+}
+
+/// Steps 2 to 6 of the module docs for `paused`'s ceiling.
+async fn approve(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    caller: &Caller,
+    paused: PausedSession,
+    request: ApproveBudgetRequest,
+) -> ServerResult<ApproveBudgetResponse> {
+    let pause = &paused.pause;
+    let unit = top_up_unit(&request, pause)?;
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string);
+    if reason.as_ref().is_some_and(|reason| reason.chars().count() > MAX_REASON_CHARS) {
+        return Err(ServerError::BadRequest(format!(
+            "an approval's reason is at most {MAX_REASON_CHARS} characters"
+        )));
+    }
+    let approver = authorize(state, caller, &paused.session, unit).await?;
+    let key = window_key(pause, &paused.target, &paused.session.id).ok_or_else(|| {
+        ServerError::Internal(format!(
+            "the tripped ceiling {} {} of session {} names no ledger window",
+            pause.scope, pause.window, paused.session.id
+        ))
+    })?;
+    let (ceiling, hard_limit_percent, in_force) = ceiling_now(state, &paused, &key, unit).await?;
+    let delta = top_up_delta(&request, pause, in_force)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = SpendLedgerStore::new(state.db.pool())
+        .approve_budget(&BudgetApproval {
+            org_id: paused.target.org_id.clone(),
+            team_id: paused.target.department.clone(),
+            key,
+            unit,
+            delta,
+            ceiling,
+            hard_limit_percent,
+            tripped_at_ms: i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+            approved_by_user_id: approver.user_id.clone(),
+            approved_by_person_id: approver.person.clone(),
+            envelope_microdollars: approver.envelope_microdollars,
+            month_start_ms: SpendWindowKind::Monthly.window_start_ms(now_ms),
+            reason: reason.clone(),
+            created_at_ms: now_ms,
+        })
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("recording the budget approval: {error}"))
+        })?;
+    let (override_id, new_limit, spent) = match outcome {
+        BudgetApprovalOutcome::Approved {
+            override_id,
+            new_limit,
+            spent,
+        } => (override_id, new_limit, spent),
+        BudgetApprovalOutcome::EnvelopeExceeded {
+            used_before,
+            envelope,
+        } => {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                SPEND_ENVELOPE_EXCEEDED,
+                format!(
+                    "{} approved {} of a {} monthly envelope this month, so a top-up of {} \
+                     exceeds it.{}",
+                    approver.label,
+                    display("usd", used_before),
+                    display("usd", envelope),
+                    display("usd", delta),
+                    naming(approver.next.as_ref())
+                ),
+                approver.next,
+            ));
+        }
+        BudgetApprovalOutcome::AlreadyApproved => {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                SPEND_PAUSE_ALREADY_APPROVED,
+                format!(
+                    "the {} {} ceiling was already raised since it tripped; its sessions are \
+                     resuming",
+                    pause.scope, pause.window
+                ),
+                None,
+            ));
+        }
+        BudgetApprovalOutcome::StillTripped { spent, new_limit } => {
+            return Err(invalid(format!(
+                "{} spent leaves a ceiling of {} at or above its {}% hard threshold: approve a \
+                 larger top-up (the suggested one is +{})",
+                display(&pause.unit, spent),
+                display(&pause.unit, new_limit),
+                hard_limit_percent,
+                display(&pause.unit, pause.suggested_top_up)
+            )));
+        }
+    };
+
+    let approved = SessionBudgetOverrideApprovedEvent {
+        override_id: override_id.clone().into_bytes(),
+        scope: pause.scope.clone().into_bytes(),
+        window: pause.window.clone().into_bytes(),
+        unit: pause.unit.clone().into_bytes(),
+        delta,
+        new_limit,
+        approved_by: approver.label.clone().into_bytes(),
+        reason: reason.clone().unwrap_or_default().into_bytes(),
+        timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
+    };
+    let message = format!(
+        "The spend budget was raised: the {} {} ceiling is now {} ({} approved +{}). Continue the \
+         task from where you stopped.",
+        pause.scope,
+        pause.window,
+        display(&pause.unit, new_limit),
+        approver.label,
+        display(&pause.unit, delta),
+    );
+    let mut resumed = Vec::new();
+    for session_id in sessions_paused_on(state, tenant_ctx, &paused).await? {
+        resumed.push(resume(state, &session_id, &approved, &message).await);
+    }
+    retract_pages(state, &paused.target.org_id, &paused.key).await;
+    tracing::info!(
+        target: "ah_audit",
+        event = "budget_override_approved",
+        override_id = %override_id,
+        scope = %pause.scope,
+        window = %pause.window,
+        unit = %pause.unit,
+        delta,
+        new_limit,
+        approved_by = %approver.label,
+        resumed = resumed.len(),
+        "a spend ceiling was raised and its sessions resumed"
+    );
+    Ok(ApproveBudgetResponse {
+        override_id,
+        scope: pause.scope.clone(),
+        window: pause.window.clone(),
+        unit: pause.unit.clone(),
+        delta,
+        new_limit,
+        spent,
+        approved_by: approver.label,
+        resumed,
+    })
+}
+
+/// The sessions of the organization paused on `paused`'s ceiling, `paused`'s
+/// own first.
+async fn sessions_paused_on(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    paused: &PausedSession,
+) -> ServerResult<Vec<String>> {
+    let candidates = state
+        .session_store
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: Some(SessionStatus::PausedByBudget.to_string()),
+                ..FilterQuery::default()
+            },
+            tenant_ctx.org_id().as_str(),
+            crate::handlers::sessions::allow_unscoped_sessions(state),
+        )
+        .await?;
+    let mut ids = vec![paused.session.id.clone()];
+    for session in &candidates {
+        if session.id == paused.session.id || session.status != SessionStatus::PausedByBudget {
+            continue;
+        }
+        if let Some(sibling) = paused_session(state, session).await? {
+            if sibling.key == paused.key {
+                ids.push(session.id.clone());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Resume one session paused on the approved ceiling (step 6 of the module
+/// docs). Never fails the approval, which is already recorded: what happened
+/// is reported per session.
+async fn resume(
+    state: &AppState,
+    session_id: &str,
+    approved: &SessionBudgetOverrideApprovedEvent,
+    message: &str,
+) -> BudgetResumedSession {
+    let ownership = match &state.task_controller {
+        Some(controller) => Some(controller.agent_process_ownership(session_id).await),
+        None => None,
+    };
+    // A session whose agent process is gone (a daemon restart while it was
+    // paused) is resumed through the dormant continuation, as a parked
+    // rate-limit wait is: it goes `paused` and the delivery launches it.
+    let status = if ownership == Some(AgentProcessOwnership::NotRunning) {
+        SessionStatus::Paused
+    } else {
+        SessionStatus::Running
+    };
+    let report =
+        |status: SessionStatus, woken: bool, detail: Option<String>| BudgetResumedSession {
+            session_id: session_id.to_string(),
+            status,
+            woken,
+            detail,
+        };
+    match state
+        .session_store
+        .transition_session_status(session_id, &[SessionStatus::PausedByBudget], status.clone())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            let now = state
+                .session_store
+                .get_session(session_id)
+                .await
+                .ok()
+                .flatten()
+                .map_or(SessionStatus::PausedByBudget, |now| now.session.status);
+            return report(
+                now,
+                false,
+                Some("it was no longer paused by budget".to_string()),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(session_id, error = %format!("{error:#}"), "a budget-paused session could not be resumed");
+            return report(
+                SessionStatus::PausedByBudget,
+                false,
+                Some(format!("its status could not be changed: {error}")),
+            );
+        }
+    }
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+    let mut events = vec![SessionEvent::BudgetOverrideApproved(approved.clone())];
+    if status == SessionStatus::Running {
+        events.push(SessionEvent::session_resumed(
+            SessionDeliverer::Human,
+            now_ms,
+        ));
+    }
+    for event in events {
+        if let Err(error) = state.session_store.add_session_event(session_id, event).await {
+            tracing::warn!(session_id, error = %format!("{error:#}"), "a budget approval event could not be recorded");
+        }
+    }
+    let (woken, detail) = wake(state, session_id, status.clone(), ownership, message).await;
+    report(status, woken, detail)
+}
+
+/// Hand the waiting agent of `session_id` its continuation: into its live
+/// process (the same route a follow-up prompt takes), or, when it has none,
+/// through the dormant continuation that launches one. A server that runs no
+/// agent processes (no task controller) has nothing to wake: the session is
+/// `running` and its executor's next turn is admitted.
+async fn wake(
+    state: &AppState,
+    session_id: &str,
+    status: SessionStatus,
+    ownership: Option<AgentProcessOwnership>,
+    message: &str,
+) -> (bool, Option<String>) {
+    if ownership.is_none() {
+        return (
+            false,
+            Some("this server runs no agent processes; the session's next turn is admitted".into()),
+        );
+    }
+    match crate::session_delivery::deliver_to_session(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        None,
+        session_id,
+        status,
+        message,
+        SessionDeliverer::System,
+    )
+    .await
+    {
+        Ok(_) => (true, None),
+        Err(error) => {
+            tracing::warn!(session_id, %error, "the continuation of a budget-resumed session could not be delivered");
+            (
+                false,
+                Some(format!(
+                    "its continuation could not be delivered ({error}); `ah session prompt` or \
+                     `ah session resume` continues it"
+                )),
+            )
+        }
+    }
+}
+
+/// Retract the open page of the pause `key`: the approval answered it.
+async fn retract_pages(state: &AppState, org_id: &str, key: &str) {
+    let Some(store) = state.notification_routes.as_ref() else {
+        return;
+    };
+    match store.find_live_by_correlation(org_id, key).await {
+        Ok(Some(page)) => {
+            if let Err(error) = store.retract_if_open(org_id, page.id).await {
+                tracing::warn!(%error, "the page of an approved budget pause could not be retracted");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "the page of an approved budget pause could not be read")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The pure halves: the ledger window of a pause, the top-up arithmetic
+    //! and the next approver. No mocks; the organization context is parsed
+    //! from the configuration shape the server resolves.
+    use super::*;
+    use ah_rest_api_contract::BudgetTopUpUnit;
+
+    fn pause(scope: &str, window: &str, unit: &str, limit: u64, spent: u64) -> BudgetPauseState {
+        BudgetPauseState {
+            tripped_at_ms: 1_800_014_400_000,
+            scope: scope.to_string(),
+            window: window.to_string(),
+            unit: unit.to_string(),
+            limit_value: limit,
+            spent_value: spent,
+            suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
+        }
+    }
+
+    fn target() -> DispatchTarget {
+        DispatchTarget {
+            org_id: "org-1".to_string(),
+            team_id: Some("team-uuid".to_string()),
+            department: Some("platform".to_string()),
+            campaign: Some("task-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_pause_names_the_ledger_window_that_tripped() {
+        let campaign = window_key(
+            &pause("campaign", "per_campaign", "usd", 1, 2),
+            &target(),
+            "s",
+        )
+        .expect("a campaign window");
+        assert_eq!(campaign.scope_kind, SpendScopeKind::Campaign);
+        assert_eq!(campaign.scope_id, "task-1");
+        assert_eq!(campaign.window_id, "task-1");
+        assert_eq!(campaign.window_start_ms, 0);
+
+        let role = window_key(
+            &pause("role:reviewer", "daily", "usd", 1, 2),
+            &target(),
+            "s",
+        )
+        .expect("a role window");
+        assert_eq!(
+            (role.scope_kind, role.scope_id.as_str()),
+            (SpendScopeKind::Role, "reviewer")
+        );
+        assert_eq!(role.window_id, "");
+        assert_eq!(
+            role.window_start_ms,
+            SpendWindowKind::Daily.window_start_ms(1_800_014_400_000)
+        );
+
+        let branch = window_key(
+            &pause("branch", "per_branch", "tokens", 1, 2),
+            &target(),
+            "s",
+        )
+        .expect("a branch window");
+        assert_eq!(
+            (branch.scope_id.as_str(), branch.window_id.as_str()),
+            ("s", "s")
+        );
+        let department = window_key(
+            &pause("department:platform", "monthly", "usd", 1, 2),
+            &target(),
+            "s",
+        )
+        .expect("a department window");
+        assert_eq!(department.scope_kind, SpendScopeKind::Department);
+        let org = window_key(&pause("org", "weekly", "usd", 1, 2), &target(), "s").expect("org");
+        assert_eq!(org.scope_id, "org-1");
+        assert!(window_key(&pause("planet", "daily", "usd", 1, 2), &target(), "s").is_none());
+    }
+
+    fn request(unit: BudgetTopUpUnit, mode: BudgetTopUpMode, amount: u64) -> ApproveBudgetRequest {
+        ApproveBudgetRequest {
+            unit,
+            mode,
+            amount,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn a_top_up_must_raise_the_ceiling_in_its_unit() {
+        let usd = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
+        let add = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Add, 50_000_000);
+        assert_eq!(top_up_unit(&add, &usd).ok(), Some(SpendApprovalUnit::Usd));
+        assert_eq!(top_up_delta(&add, &usd, 10_000_000).ok(), Some(50_000_000));
+        // $150 absolute over a $10 ceiling is +$140; over the $12 in force
+        // now (a policy edit or an earlier top-up) it is +$138.
+        let set = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 150_000_000);
+        assert_eq!(top_up_delta(&set, &usd, 10_000_000).ok(), Some(140_000_000));
+        assert_eq!(top_up_delta(&set, &usd, 12_000_000).ok(), Some(138_000_000));
+        // Not above what was spent, or not above the ceiling in force.
+        let below_spent = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 10_040_000);
+        assert!(top_up_delta(&below_spent, &usd, 10_000_000).is_err());
+        let below_ceiling = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 11_000_000);
+        assert!(top_up_delta(&below_ceiling, &usd, 12_000_000).is_err());
+        let tokens = request(BudgetTopUpUnit::Tokens, BudgetTopUpMode::Add, 1_000);
+        assert!(top_up_unit(&tokens, &usd).is_err(), "another unit");
+        let window = pause(
+            "campaign",
+            "per_campaign",
+            "subscription_window_percent",
+            1,
+            2,
+        );
+        assert!(
+            top_up_unit(&add, &window).is_err(),
+            "a window cap takes no top-up"
+        );
+    }
+
+    fn org() -> OrgContext {
+        let config: ah_config_types::org::OrgConfig = serde_json::from_value(serde_json::json!({
+            "roles": [
+                { "id": "founder", "grants": ["*"] },
+                { "id": "product-owner", "grants": ["spend.approve"] },
+                { "id": "team-lead", "grants": ["spend.approve"] }
+            ],
+            "people": [
+                { "id": "lee", "roles": ["team-lead"] },
+                { "id": "maria", "roles": ["product-owner"] },
+                { "id": "zahary", "roles": ["founder"] }
+            ],
+            "escalation": { "spend.approve": ["team-lead", "product-owner", "founder"] },
+            "spend": { "team-lead": { "monthly-usd": 30 } }
+        }))
+        .expect("org config");
+        OrgContext::from_config(Some(&config)).expect("org context")
+    }
+
+    #[test]
+    fn only_the_operator_approves_without_an_org() {
+        use crate::config::DeploymentMode::{MultiTenant, SingleUser};
+        let caller = |authenticated: bool, local_owner: bool, hosted_org_admin: bool| Caller {
+            account: authenticated.then(|| "acct".to_string()),
+            authenticated,
+            local_owner,
+            hosted_org_admin,
+        };
+        let default = ah_local_db::DEFAULT_TENANT_ID;
+        // The single-user daemon: an API key or a signed token, or the local
+        // owner's credential on the default tenant.
+        assert!(solo_operator(
+            SingleUser,
+            &caller(true, false, false),
+            default
+        ));
+        assert!(solo_operator(
+            SingleUser,
+            &caller(false, true, false),
+            default
+        ));
+        assert!(!solo_operator(
+            SingleUser,
+            &caller(false, true, false),
+            "org-2"
+        ));
+        // An agent: unauthenticated (an SDK token or `X-User-Id` count for
+        // nothing) and without the credential.
+        assert!(!solo_operator(
+            SingleUser,
+            &caller(false, false, false),
+            default
+        ));
+        // A hosted server: an owner or operator only, never a plain member,
+        // and never a local owner.
+        assert!(solo_operator(
+            MultiTenant,
+            &caller(true, false, true),
+            "org-2"
+        ));
+        assert!(!solo_operator(
+            MultiTenant,
+            &caller(true, false, false),
+            "org-2"
+        ));
+        assert!(!solo_operator(
+            MultiTenant,
+            &caller(false, true, false),
+            default
+        ));
+        assert!(!solo_operator(
+            MultiTenant,
+            &caller(false, false, true),
+            "org-2"
+        ));
+    }
+
+    #[test]
+    fn the_next_approver_is_the_next_role_of_the_chain() {
+        let org = org();
+        let after_lee = next_approver(&org, Some("lee")).expect("a next role");
+        assert_eq!(after_lee.role, "product-owner");
+        assert_eq!(after_lee.people, vec!["maria".to_string()]);
+        assert_eq!(
+            next_approver(&org, Some("maria")).map(|next| next.role),
+            Some("founder".to_string())
+        );
+        assert_eq!(next_approver(&org, Some("zahary")), None);
+        // Someone outside the chain is pointed at its first role.
+        assert_eq!(
+            next_approver(&org, Some("nobody")).map(|next| next.role),
+            Some("team-lead".to_string())
+        );
+    }
+}

@@ -172,7 +172,7 @@ ah accounts list [--json]
 ah accounts show <label> [--json]
 ah accounts remove <label> [--json]
 ah accounts disable <label> [--reason <state>] [--detail <text>] [--json]
-ah accounts enable <label> [--force] [--from-vault] [--json]
+ah accounts enable <label> [--force] [--from-vault] [--dry-run] [--json]
 ```
 
 - **`add`** fetches the descriptor (from the local daemon when it runs; from the same pure function
@@ -332,7 +332,9 @@ the account's vault object, so every device and the hub read the same record
   but an `active` answer from the provider after `since`, or by this command. _Decided while
   implementing ASC3 (2026-11-16):_ the record holds only the latest read, so "the latest automatic
   read within one health window" is a record whose `source` is `usage_body`, `fault_403` or
-  `second_channel`, whose state is not `active`, and whose `since` is at most one hour old (a
+  `second_channel`, whose state is one of the four that refuse (`suspended`, `payment_expired`,
+  `disabled`, `credential_revoked`; an automatic `unknown` does not refuse, since the source could
+  not say why; amended 2026-11-17, ASC4), and whose `since` is at most one hour old (a
   `since` ahead of the device clock counts as live). One hour is the proxy's default re-check
   interval of an account its provider refuses, so an older read has not been confirmed by the
   latest check (`ah_credentials::standing::LIVE_AUTOMATIC_READ_WINDOW`). An `enable` of an account
@@ -400,7 +402,8 @@ the account's vault object, so every device and the hub read the same record
   fails is reported as a warning and does not undo the change.
 - **Exit codes.** `0` done or already so; `1` usage error or unknown account; `2` refused (a
   retired account, an `enable` over a live provider answer without `--force`, a missing vault
-  object for `--from-vault`); `3` applied on this device but not yet shared with the hub.
+  object for `--from-vault`, and the other `--from-vault` refusals listed under "Restore from the
+  vault", a locked vault among them); `3` applied on this device but not yet shared with the hub.
   _Decided while implementing ASC3 (2026-11-16):_ a `--reason` that is not one of the four reasons
   (`active`, `unknown` or any other word) and a refused `--detail` are usage errors (`1`); an
   argument the command-line parser itself rejects (a missing label, an unknown flag) exits `2`, as
@@ -430,6 +433,43 @@ device registry lists, so `ah accounts list` does not show it and nothing can en
   the unlock and does not guess.
 - It does not change the provider's view: if the provider still suspends the account, the next
   automatic read sets the standing again (that is the point of a recorded source).
+- _Decided while implementing ASC4 (2026-11-17):_
+  - **Order and exit codes.** The vault is unlocked first: from `AH_VAULT_PASSPHRASE` (or the
+    other sources that unlock without asking: the passphrase file, the systemd credential, the
+    enrolled OS keystore) or the prompt on a terminal. A vault that stays locked (no passphrase and
+    no terminal), a wrong passphrase and a store with no vault are refused with `2` and change
+    nothing, `--dry-run` included. Then, each a `2` that changes nothing: no account object of the
+    name in this device's vault (the message names `ah credentials pull`); an object whose entry
+    is retired, or whose account status is `retired`; an object whose entry is removed (an
+    operator's removal, or a merge into another account, which the message names); an existing
+    registry entry of the same name and agent whose identity differs. A name the vault holds under
+    several agents is a usage error (`1`) asking for `<agent>:<name>`. The `<label>` names the
+    vault's object as it names a registry entry for the other verbs: `<agent>:<name>`, a name or
+    an alias the object records; an object of that name is matched before one with that alias.
+  - **Identity.** The object's identity is the one its sealed credential's claims give, else the
+    one its account entry records from claims; the entry's is its key file's claims, else the one
+    its vault view records. Only two identities read from claims that differ refuse; a setup token
+    or an API key carries none and never conflicts.
+  - **Already listed.** An existing entry of the same name and agent whose identity does not
+    conflict is not restored again: the command exits `0` with `changed: false` and writes
+    nothing, so a repeated restore is a no-op (its standing is changed by `enable` without
+    `--from-vault`).
+  - **The registration is pull's.** The entry is written by the registration `ah credentials
+pull` runs for one object (`vault_bridge::register_account_object`: a live envelope becomes a
+    new entry with the object's name, agent, credential kind, aliases not taken here, at-rest
+    encryption and credential, key file first) and then the registry's view of the vault
+    (`refresh_view`), so an account whose secret is on other devices is listed as a metadata entry,
+    as a pull lists it. The standing is then written by the library's one write
+    (`set_standing`, so the audit event fires), with an empty `actor` (the actor is the operator's
+    only), sealed into the account's vault entry with the vault the restore unlocked, and shared
+    with the hub; an unreachable hub exits `3` as for the other verbs.
+  - **Flags.** `--force` with `--from-vault` and `--dry-run` without it are usage errors (`1`).
+  - **Output.** `--json` prints the verbs' object with `action: "restore"` and a `restore` object
+    `{"object", "provider", "credentialKind", "entry" ("credential" or "metadata"),
+"credentialObjects", "registered", "dryRun"}`. A `--dry-run` prints the standing it would write
+    under `standing`, `previous: null`, `changed: false`, `vault: "unchanged"`,
+    `hub: "not_contacted"`; in text, one line beginning `Would restore <agent>:<name>` and ending
+    `nothing was changed (--dry-run)`.
 
 **Verification** (hermetic, in `ah-cli` and `ah-credentials`, temp credentials root, a fake hub):
 `ASC-T-1` disable records every field and `enable` clears them; `ASC-T-2` idempotence
@@ -439,7 +479,7 @@ overrides with its own source; `ASC-T-5` the record round-trips through sync to 
 and the hub, later `since` wins, equal `since` keeps the non-active state; `ASC-T-6` `list|show`
 and `--json` show state and reason and never "available" for a non-active account; `ASC-T-7` the
 audit event for a change and none for a no-op; `ASC-T-8` `--from-vault` re-registers an account
-whose objects are sealed and unlisted (the `simeon-paunov` fixture shape), prints no secret, and
+whose objects are sealed and unlisted (the `account-A` fixture shape), prints no secret, and
 refuses a missing, a retired and an identity-mismatched object; `ASC-T-9` a locked vault is not
 guessed. Falsifying mutations: `ASC-MUT-1` (disable deletes or rotates the credential), `ASC-MUT-2`
 (the record is local only and not synced), `ASC-MUT-3` (`enable` ignores a live automatic state),
@@ -567,7 +607,7 @@ yet" 400 that `cli_login` and `browser_session` still answer.
 | OB8  | `ah accounts add claude --method setup-token` mints through the `mint.rs` seam; `POST /api/v1/accounts` stores a pasted setup token and never spawns the ceremony; `ah credentials reauth` preserves the kind | `ah-cli` tests with a fake `claude` binary: the mint stores a shared `LongLivedIssuedToken` (registry kind equals the payload's classification), an occupied label is refused before a mint, a failed/cancelled/token-less mint stores nothing, reauth re-mints a setup token and needs `--allow-kind-change` (with a warning) for a regular login, no token in any output; REST: the status table, a pasted token round-trip, and a fake `claude` on `PATH` that records no invocation |
 | OB9  | The standing record (`state`, `detail`, `since`, `source`, `actor`) beside the registry entry and in the vault account object, versioned and carried by sync, push, pull and the hub (`MAS-INV29`)            | `ASC-T-5`, `ASC-MUT-2`, `ASC-MUT-4`: the record round-trips to a second device and the hub; a local-only record turns the test red                                                                                                                                                                                                                                                                                                                                                      |
 | OB10 | `ah accounts disable` and `enable` (and the same verbs on `ah credentials`), `list                                                                                                                            | show`and`--json` standing, the audit event, exit codes                                                                                                                                                                                                                                                                                                                                                                                                                                  | `ASC-T-1`..`ASC-T-4`, `ASC-T-6`, `ASC-T-7`, `ASC-MUT-1`, `ASC-MUT-3`, `ASC-MUT-6` |
-| OB11 | `enable --from-vault`: re-register an account whose sealed objects are in the vault and in no registry; shares its implementation with `ah credentials pull`                                                  | `ASC-T-8`, `ASC-T-9`, `ASC-MUT-5`: the `simeon-paunov` fixture shape is re-registered and no secret is printed                                                                                                                                                                                                                                                                                                                                                                          |
+| OB11 | `enable --from-vault`: re-register an account whose sealed objects are in the vault and in no registry; shares its implementation with `ah credentials pull`                                                  | `ASC-T-8`, `ASC-T-9`, `ASC-MUT-5`: the `account-A` fixture shape is re-registered and no secret is printed                                                                                                                                                                                                                                                                                                                                                                              |
 
 ### Status
 

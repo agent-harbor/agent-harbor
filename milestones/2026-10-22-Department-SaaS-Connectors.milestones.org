@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by K (package the accounting-operations and marketing-operations practices, add them to Enabled-Practices.md, add xero-accounting to finance-suite; M4, M5), S (resolve the built-in ah-mcp-connector only beside ah's executable and ship it in every distribution; M4), Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Still blocked: M7c and M7d wait on decision H (the service a broker placeholder names; F and G are decided), and M7e, decided as a fresh-sandbox executor (I), waits on them for its credential path; M4's approved-call execution waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Every Spec Changes entry other than M7a's stays approval: pending. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Still blocked: M7c and M7d wait on decision H (the service a broker placeholder names; F and G are decided), and M7e, decided as a fresh-sandbox executor (I), waits on them for its credential path; M4's approved-call execution waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text pending approval; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Every Spec Changes entry other than M7a's stays approval: pending. A live check of the seven OAuth providers needs registered OAuth applications (human step).
   :last_updated: 2026-11-16
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1301,7 +1301,7 @@
     - [x] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
     - [x] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
     - [x] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
-    - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. Done for the local `ah <agent>` launch path (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); open for the REST server's task materialization and remote executors (Outstanding Tasks).
+    - [x] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. The local `ah <agent>` launch path refuses an unshielded route (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); a task the REST server launches (locally, on a remote REST executor or in a delegated VM) and a launch on a remote executor (`--sandbox-type devcontainer` or `vm`, local and cloud orchestrators) carry no patterns to a proxy and refuse every pattern-declaring connector before any side effect, in one shared wording (`refuse_shield_patterns_without_a_shielding_proxy`).
     - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
 
 *** Verification
@@ -1326,6 +1326,33 @@
     - test_name: a_tokenized_argument_is_refused_in_a_third_party_no_store_session
       file: crates/ah-cli/src/extras/gateway.rs
       description: In a third_party_no_store session a read-only or write-gated call whose arguments contain an [AH_TKN_<hex>] token is refused with a tool error and reaches neither the connector nor the proposal store; in a trusted-local session the same call is forwarded
+      status: passing
+    - test_name: shield_patterns_without_a_shielding_proxy_are_refused_naming_them
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: The shared refusal names the declaring connectors in launch order and the deduplicated, first-seen union of their patterns with the caller's reason; connectors that declare no pattern neither appear in it nor cause it
+      status: passing
+    - test_name: a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: A REST task naming a connector that declares shield_patterns is refused by the production TaskExecutor::start_task before its workspace is touched, naming the connector, its patterns and the REST launch as the reason; the session is failed and its own event record carries the refusal
+      status: passing
+      falsifying_mutation: Removing the executor's pre-provisioning refusal lets the launch past it (the consumption-time refusal then reports it without the "refusing to launch session" context)
+    - test_name: a_rest_task_without_shield_patterns_is_not_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: Through the server's real resolution (task set and role set) and the real consumption seam, a pattern-declaring connector is refused with nothing materialized, and the same connector without patterns is allowed by both and its skill materialized
+      status: passing
+      falsifying_mutation: Removing the consumption-time refusal materializes the pattern-declaring connector
+    - test_name: an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
+      status: passing
+    - test_name: a_remote_executor_launch_with_a_shield_pattern_connector_is_refused
+      file: crates/ah-cli/tests/connector_shield_remote_executor.rs
+      description: The real ah binary launching on --sandbox-type vm and devcontainer refuses a connector declaring shield_patterns before argument validation and before any executor boots, naming the connector, its patterns and the remote executor; the same launch of a connector declaring none passes the check
+      status: passing
+      falsifying_mutation: Removing the remote-executor refusal from AgentStartArgs::run lets the launch reach argument validation
+    - test_name: department_patterns_block_a_body_over_8_mib
+      file: crates/llm-api-proxy/tests/department_shield_live.rs
+      description: With department patterns active, a valid JSON body one byte over MAX_SHIELD_INPUT_BYTES (8 MiB) carrying an IBAN is blocked with shield_input_too_large, and a body exactly at the bound is scanned and forwarded tokenized
       status: passing
 
 *** Modules to Study & Entry Points
@@ -1353,6 +1380,21 @@
       sections: ah extensions connector-gateway
       summary: New --session-trust-class option (the grant marker is a floor; trusted-local under a grant refuses to start); in a third-party-no-store session a read-only or write-gated call whose arguments carry an [AH_TKN_…] placeholder is refused with a tool error and neither forwarded nor held.
       commits: b6faa83abd
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Paths that cannot shield refuse"); Key Integration Tests
+      summary: Only the local `ah <agent>` launch hands the patterns to the proxy. A task the REST server launches (local, remote REST executor or delegated VM) and a launch on a remote executor (devcontainer or vm, local or cloud orchestrator) refuse a connector declaring patterns, before the workspace is provisioned or the executor booted, naming the connectors, the patterns' union and the reason in one shared wording; item 3 no longer says those paths are open. Key Integration Tests lists the REST and remote-executor refusal tests.
+      commits: d58525f73c
+      approval: pending
+    - spec: specs/Outbound-Secret-Shielding.md
+      sections: Department pattern registry; Key Integration Tests
+      summary: The REST server's task launch and remote executors refuse pattern-declaring connectors before any side effect, since only the local launch hands the patterns to the proxy. Key Integration Tests lists the unscannable-body and over-8-MiB blocking tests.
+      commits: d58525f73c
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: Outbound Secret Shielding
+      summary: The refused unshielded launches include every task the REST server launches and every launch on a remote executor.
+      commits: d58525f73c
       approval: pending
 
 *** Implementation Details
@@ -1398,6 +1440,34 @@
     marker before anything else and refuses tokenized arguments for read-only and
     write-gated calls under `third_party_no_store`.
 
+    Unshielded paths (deliverable 4). `ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`
+    is the one refusal (`GatewayLaunchError::UnshieldedShieldPatterns`), and
+    `department_shield_for_launch` now calls it for an `Unshielded` route.
+    REST server: no route carries patterns to a proxy (the server materializes
+    the set itself and passes the launcher only `--mcp-config`;
+    `dispatch_remote_rest_task` and `record_delegated_vm_session` run at
+    provisioning and forward none), so `TaskExecutor::start_task_inner`
+    calls `refuse_unshielded_connector_shield_patterns` right after
+    `task_launch_context`, before provisioning and routing; it resolves the
+    task set and every role set as `consume_task_extras_with_builtins` does
+    and fails the session with the refusal as an event. A set that does not
+    resolve is left to consumption, which reports it as before; an Extension
+    that resolves but does not load is skipped and the rest are still checked
+    (a remote REST or delegated-VM route never consumes, so loading the set
+    in one call would let one unloadable name hide a connector);
+    `translate_and_materialize` refuses the same set again
+    (`refuse_shield_patterns_on_server_launch`), covering a relaunch.
+    `extras_config_scope` and `extras_store_with_builtins` were factored out
+    of `consume_task_extras` for the two callers. Remote executors: the
+    bundle (`remote_extras_bundle_env`) is unpacked by
+    `install_remote_extras_bundle` in the guest as plain files, and nothing
+    there exports patterns, so `AgentStartArgs::run` calls
+    `refuse_remote_executor_shield_patterns` right after the enablement gate
+    (before `validate_args`, the executor's boot and the bundle) for
+    `--sandbox-type devcontainer|vm` (the cloud orchestrators are `vm`
+    backends); `remote_extras_bundle_env` refuses again over the set it
+    bundles. A Direct API launch reaches the REST server and is refused there.
+
     Deviation from the Verification text: the e2e test's patterns are the
     shipped `stripe-finance` plus `mercury-brex-treasury` lists (a finance
     launch), because `stripe-finance` alone declares no `tax_id_ein_ssn` and the
@@ -1417,10 +1487,34 @@
     `raw-tls-mitm-launch` made it fail (the IBAN reached the provider raw and
     URL-encoded).
 
+    Evidence for deliverable 4 and the 8 MiB test (2026-11-17,
+    `just test-rust-package-focused`): ah-rest-server
+    `binary(task_create_extras_consume) | test(/extras_consume/) | test(/shield_pattern/)`
+    4/4; ah-cli `binary(connector_shield_remote_executor) | test(/extras_launch/) | test(/extras::gateway/)`
+    44/44; llm-api-proxy `binary(department_shield_live) | test(/shield/)`
+    34/34; ah-extensions (whole package) 253/253; the pre-commit clippy hook
+    (touched packages and their dependents) passed. Falsifying mutations,
+    each restored byte-identical afterwards: dropping the executor's
+    pre-provisioning refusal failed
+    `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch` (the
+    refusal came from consumption, after provisioning); dropping the
+    consumption-time refusal failed
+    `a_rest_task_without_shield_patterns_is_not_refused_at_launch` (the
+    connector was materialized); dropping the refusal in
+    `AgentStartArgs::run` failed
+    `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`
+    (the launch reached argument validation).
+    Review (2026-11-17): the pre-provisioning check loaded the resolved set
+    in one call and returned `Ok` when any Extension of it failed to load,
+    so an org-enabled Extension that is not installed hid a pattern-declaring
+    connector on the remote REST and delegated-VM routes; it now loads each
+    Extension on its own. After the fix and the reformat, ah-rest-server
+    (same filter) 5/5 and ah-cli (same filter) 44/44.
+
 *** Outstanding Tasks
-    - The REST server's task materialization (`ah-rest-server/src/extras_consume.rs`) and remote executors' in-VM materialization resolve connectors but do not carry their shield patterns to a proxy or refuse without one; only the local `ah <agent>` launch path does.
+    - Carrying connector shield patterns to an LLM proxy for a REST-server-launched task or a remote executor is not built; those paths refuse pattern-declaring connectors (deliverable 4). Building it needs a scoped decision (which proxy runs where, and how the server's resolved set reaches it).
     - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
-    - Operator approval of the four Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
+    - Operator approval of the seven Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
 
 *** Key Source Files
     - `crates/ah-active-proxy/src/shield/session.rs`: `TokenMinter`, `tokenize_json_with`, `tokenize_text_with`, `is_token`, `contains_token`.
@@ -1432,7 +1526,11 @@
     - `crates/ah-cli/src/agent/start.rs`: `llm_traffic_route`, the refusals in `prepare_agent_command_with_optional_request_capture`.
     - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
     - `crates/ah-cli/src/extras/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
-    - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant.
+    - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant; `refuse_shield_patterns_without_a_shielding_proxy`, the shared unshielded-launch refusal.
+    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unshielded_connector_shield_patterns`, `SERVER_LAUNCH_UNSHIELDED_WHY`, the consumption-time refusal.
+    - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning refusal in `start_task_inner`.
+    - `crates/ah-cli/src/agent/start.rs`: `refuse_remote_executor_shield_patterns` (also run by `remote_extras_bundle_env`).
+    - `crates/ah-cli/tests/connector_shield_remote_executor.rs` (new).
     - `crates/llm-api-proxy/tests/department_shield_live.rs` (new).
 
 ** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)
@@ -1525,10 +1623,10 @@
 
 *** Deliverables
     - [x] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting` and `mercury-brex-treasury` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions.
-    - [ ] (Decision K: package the practice and add Xero.) Package the `accounting-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Accounting-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `finance-suite` preset under `ah-lib/extensions/`, depending on that practice and on `xero-accounting` as well as the other three finance connectors. Amend Department-SaaS-Connectors.md § Department Preset Bundles and § `--with` Selection item 1 (Xero in `finance-suite`) and Enabled-Practices.md; pending Spec Changes entries.
+    - [x] (Decision K: package the practice and add Xero.) Package the `accounting-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Accounting-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `finance-suite` preset under `ah-lib/extensions/`, depending on that practice and on `xero-accounting` as well as the other three finance connectors. Amend Department-SaaS-Connectors.md § Department Preset Bundles and § `--with` Selection item 1 (Xero in `finance-suite`) and Enabled-Practices.md; pending Spec Changes entries.
     - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. The spec text is pending approval (Spec Changes below).
-    - [ ] (Decision S: shipped in every distribution, found only beside `ah`.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
-    - [ ] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
+    - [x] (Decision S: shipped in every distribution, found only beside `ah`.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
+    - [x] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
     - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on decision H through M7d.) Execute an approved write-gated call through the write functions.
@@ -1544,6 +1642,26 @@
       sections: Finance connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying what the four finance handlers do, which the connector-server section left to each connector. `read-only` mode lists only the read tier and a write tool is then an unknown tool; `write-gated` mode also lists the write tools but the server never executes one received over stdio (a tool error). The credential comes from the manifest's `inject_as` environment variable and a missing one is a tool error with nothing sent. QuickBooks tools take `realm_id` and Xero tools `tenant_id`. Read tools return normalized records (`source`, `source_id`, decimal-string amounts with an ISO 4217 currency, ISO dates, flattened reports, Stripe MRR over `active` and `past_due`, treasury records without account or routing numbers) as MCP content and the server writes no file. Write functions take the proposal id as idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`), move only USD (Stripe checks the charge or invoice currency first), refuse an unbalanced journal entry or a Xero draft whose lines do not sum to `total_usd` before sending, create Xero documents as `DRAFT`, and categorize a QuickBooks bill by a full update with the `SyncToken` read.
       commits: 1cfaecc5b8
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Department Preset Bundles; `--with` Selection (item 1 and the packaging paragraph); Finance connector handlers (status); Implementation; Key Integration Tests
+      summary: Decision K (approved 2026-11-15; this text is not approved). `finance-suite` also enables `xero-accounting`, in § Department Preset Bundles and in item 1's expansion example. A preset's `depends_on` is exactly its listed members, connectors in catalog order then the practice; the practices are the built-in practice Extensions of Enabled-Practices.md, which also resolves the workspace templates' practice hints; a preset never names an unpackaged Extension. All three presets are packaged; until M7d a launch enabling `finance-suite` or `marketing-suite` is refused under decision C, and `--without` cannot avoid it (item 3). The packaging paragraph no longer says the presets wait on K and notes that an installed Extension shadows the built-in. The finance status line marks the preset and practice done.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Enabled-Practices.md
+      sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
+      summary: Decision K (approved 2026-11-15; this text is not approved). Adds `accounting-operations` and `marketing-operations` to the standard practice set as opt-in practices with no slot. The new section says each packages its department's operating loop (`ah-lib/skills/Accounting-Operations.md`, `Marketing-Operations.md`) as one `[[skills]]` entry with no options, `depends_on` or prompt fragments; that because a payload path may not leave its package, each ships a copy at `skills/<name>.md` that differs from the `ah-lib/skills/` source only in re-rooted relative links, kept so by a test; and that the department presets depend on them and four workspace templates bundle them, so a workspace created from one enables them. Shared with M5.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: The connector server (`ah-mcp-connector`) (status; new item "Where it is found"); The interceptor; Implementation; Key Integration Tests
+      summary: Decision S (approved 2026-11-15; this text is not approved). `ah-mcp-connector` ships in the directory of the `ah` executable in every distribution (Nix, native Linux packages in the versioned payload directory with no `/usr/bin` launcher, portable tarballs, Homebrew `libexec/`, the `cli/` directory of the app bundles and installers). For a built-in connector (one the shipped `ah-lib` provides and no installed Extension shadows) the Connector Tool Gateway resolves the bare `ah-mcp-connector` only in the directory of its own `ah` executable's canonical path (beside the real binary; the directory of a link to it is a `PATH` directory such as Homebrew's shared `bin/` and is not consulted, a review amendment of 2026-11-17), never on `PATH`, with no environment override; a missing file refuses the connector with an error naming it and the paths looked at, before the daemon is reached. An installed (third-party) Extension's command, even the bare name, keeps the ordinary `PATH` resolution. The launch still passes the declared command unchanged; the gateway decides the program from its own store lookup. Packaged builds have no `test-hooks`, and `scripts/verify-package-completeness.sh` fails a binary that serves the `fixture` connector.
+      commits: d019841cbf
+      approval: pending
+    - spec: specs/Packaging.md
+      sections: Package Components (row and paragraph); Packaged Component Upgrade Stance (row); Portable Tarballs; the macOS app layout; the Nix-built macOS app (`Contents/Resources/cli/`); the Windows installer layout and activation store
+      summary: Decision S (approved 2026-11-15; this text is not approved). Adds `ah-mcp-connector` to the package components: every package installs it beside `ah` as it installs `oq` (the Nix `ah` derivations build it with `ah` and their postInstall fails without it; `ah-mcp-connector-portable`, static musl with no build channel, serves the native Linux packages, portable tarballs and Electron Linux payload of both channels; the cargo-built payloads build it in the `build-cli-*` recipes), with no `/usr/bin` launcher or Homebrew `bin/` link; packaged builds have no `test-hooks`, checked by `verify-package-completeness.sh` and, in the release, `just verify-portable-ah-mcp-connector`. A stance row: session-scoped, started per connector by the gateway from beside the `ah` running it, a running server keeps its version until its session restarts it. The layout trees list the file.
+      commits: d019841cbf
       approval: pending
 
 *** Verification
@@ -1653,12 +1771,38 @@
       status: passing 2026-11-15
     - test_name: test_with_expands_each_finance_connector
       file: crates/ah-extensions/src/builtin.rs
-      description: --with through the layered store resolves each finance connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged finance-suite listing the four as known
-      status: passing 2026-11-15
+      description: --with through the layered store resolves each finance connector to itself, all four in request order with a duplicate folded and a version pin kept (until decision K it also asserted that finance-suite was refused as unpackaged; that assertion moved to the suite test below, inverted)
+      status: passing 2026-11-17
+    - test_name: test_accounting_operations_practice_wraps_the_skill
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. accounting-operations is an embedded built-in of exactly the practice category, opt-in, with no slot, options, dependencies, MCP server, credential, policy, prompt fragment or schedule, and exactly one skill, skills/accounting-operations.md; the payload loader accepts it and it ships its README; the skill is ah-lib/skills/Accounting-Operations.md (front matter `name: accounting-operations`) with only its ../../specs/ links re-rooted, and every relative link of the copy resolves in the source tree
+      status: passing 2026-11-17
+    - test_name: test_with_finance_suite_expands_to_the_practice_and_four_connectors
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. finance-suite is an embedded, opt-in, pure department-preset whose depends_on is exactly stripe-finance, quickbooks-accounting, xero-accounting, mercury-brex-treasury, accounting-operations; --with finance-suite through the layered store selects exactly the preset and those five in that order; a pinned xero-accounting and the practice named beside it keep their place and are not repeated; and decision C refuses a launch of the expanded stack at stripe-finance
+      status: passing 2026-11-17
     - test_name: test_decision_c_refuses_each_credentialed_write_gated_finance_connector
       file: crates/ah-extensions/src/builtin.rs
       description: The launch refusal of decision C refuses stripe-finance, quickbooks-accounting and xero-accounting naming each credential, lets mercury-brex-treasury launch, and refuses a launch combining the treasury connector with stripe-finance
       status: passing 2026-11-15
+    - test_name: a_builtin_connectors_server_runs_only_from_beside_ah
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Decision S through the ah binary, hard-linked into a directory of its own with an ah-mcp-connector stand-in first on PATH. For the built-in mercury-brex-treasury, with nothing beside ah, the gateway exits non-zero naming the connector, "is not installed beside the `ah` executable" and the expected path, and no server ran; with a stand-in shipped beside ah, exactly that file ran with the declared arguments and the PATH one never did
+      falsifying_mutation: Falling back to PATH when the file is missing (resolve_connector_server returning the bare program instead of the error) fails the first half (the gateway succeeds and the PATH stand-in runs); skipping the resolution in the gateway (spawning the declared program) fails it too (the gateway succeeds, running the PATH stand-in). Both run 2026-11-17
+      status: passing 2026-11-17
+    - test_name: an_installed_connectors_command_keeps_the_ordinary_resolution
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Decision S. The test home installs its own stripe-finance, which shadows the built-in; its bare ah-mcp-connector command is started from PATH although a server ships beside ah
+      falsifying_mutation: Treating every connector as built-in (load_connector reporting ConnectorOrigin::BuiltIn for an installed Extension) fails it (the server beside ah runs; run 2026-11-17)
+      status: passing 2026-11-17
+    - test_name: a_builtin_connectors_server_resolves_beside_ah
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: Decision S, the rule itself on real files. A built-in's bare ah-mcp-connector resolves to the absolute file beside ah; with the tests beside it, a_builtin_connectors_server_missing_beside_ah_is_refused (refused naming the connector and the expected path; a relative ah names no directory), a_builtin_connectors_server_resolves_beside_the_target_of_a_linked_ah (the canonical directory of a symlinked ah), a_server_beside_a_link_to_ah_but_not_beside_the_real_binary_is_refused (a server beside the link only is refused, looking only beside the real binary) and other_commands_keep_the_ordinary_resolution (an installed Extension's command and a built-in's non-bare command are returned unchanged)
+      status: passing 2026-11-17
+    - test_name: verify-portable-ah-mcp-connector
+      file: Justfile
+      description: Decision S. The packaged-binary check of scripts/verify-package-completeness.sh (also run for every directory, .deb, .rpm, tarball and Docker target, beside the real ah): the binary must refuse the test-only fixture connector with exit 2 and list served connectors none of which is a test connector. Run 2026-11-17 with --connector-server on a `cargo build --release -p ah-mcp-connector --bin ah-mcp-connector` in a separate target directory (no test-hooks), which passes, and on the test-hooks binary the crate's own tests build, which fails ("accepted the test-only 'fixture' connector"); the release's portable binary (`nix build .#ah-mcp-connector-portable`) was not built on this host
+      status: passing 2026-11-17 (the --connector-server check of a release build; see the description)
     - test_name: test_finance_connectors_ingest_ledgers_and_gate_refunds_and_journal_entries
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies against a local mock SaaS server that stripe-finance, quickbooks-accounting, xero-accounting, and mercury-brex-treasury ingest statements into departments/finance/inbox/, enforce read-only floor on mercury-brex, and gate Stripe refunds and QBO journal entries on spend.approve
@@ -1720,18 +1864,78 @@
     `-p ah-mcp-connector -p ah-extensions -p ah-cli --all-targets -D warnings`
     clean.
 
-    Still blocked: the `finance-suite` preset (K), webhook adapters (L), polling
+    Built (2026-11-17, decision K, with M5's half):
+    - `ah-lib/extensions/accounting-operations/` is a `categories =
+      ["practice"]` Extension with one `[[skills]]`,
+      `skills/accounting-operations.md`. A payload path may not leave its
+      package (`validate_relative_payload_path`), so the skill cannot point at
+      `ah-lib/skills/Accounting-Operations.md`; the package carries a copy
+      whose only change is that its `../../specs/` links become
+      `../../../../specs/`, and `test_accounting_operations_practice_wraps_the_skill`
+      fails if the two differ otherwise (the `figma-wireframing` package keeps
+      a hand-edited copy instead; this one is mechanical). Built-ins are
+      discovered by directory, so no registry changes.
+    - `ah-lib/extensions/finance-suite/` depends on the four connectors in
+      catalog order, then the practice. `--with finance-suite` resolves, but
+      decision C refuses the launch (three of the four connectors are
+      credentialed and write-gated) until M7d.
+    - The packaged practices now also resolve the `solo-full-company`,
+      `finance-and-legal`, `marketing-and-docs` and `zero-human-company`
+      templates' practice hints, so `ah workspace init` with one of them
+      enables the practice instead of reporting it unavailable.
+
+    Still blocked: webhook adapters (L), polling
     triggers (N), executing approved writes (I, M7e), launching any
     credentialed write-gated finance connector (decision C until M7d; asserted
-    by `test_decision_c_refuses_each_credentialed_write_gated_finance_connector`),
-    and the shipping of the binary (S).
+    by `test_decision_c_refuses_each_credentialed_write_gated_finance_connector`).
+
+    Built (2026-11-17, decision S):
+    - Resolution: `resolve_connector_server` in
+      `crates/ah-extensions/src/gateway_launch.rs` returns, for a built-in
+      connector's bare `ah-mcp-connector`, the file beside the given `ah`
+      (the directory of its canonical path only, never that of a link to
+      it, and an absolute `ah` only; tightened at review 2026-11-17, see
+      the Spec Changes entry) or `BuiltinServerNotBesideAh`; anything else is returned as
+      declared. The gateway (`GatewayArgs::run`) learns the origin from
+      `load_connector`, which uses the new `LayeredExtensionStore::resolve`
+      (manifest plus `ExtensionSource`), and resolves against
+      `current_exe()` before it reaches the daemon; `run_proxy` now takes any
+      `AsRef<OsStr>` program. There is deliberately no environment override:
+      `AH_COMMAND_RELAY_PATH` exists for the relay, but here a variable would
+      choose the program a credential is handed to, which § The connector
+      server rules out. Tests that drive `run_proxy` directly keep passing the
+      built binary's absolute path, and the end-to-end tests hard-link `ah`
+      into a directory of their own (under `CARGO_TARGET_TMPDIR`) to control
+      what lies beside it, since `target/debug/` may already hold an
+      `ah-mcp-connector`.
+    - Packaging, following `oq` and `ah-command-relay`: `--package
+      ah-mcp-connector --bin ah-mcp-connector` in `ah-binary-unwrapped` and
+      `ah-binary` (hence `ah-release` and the macOS app's `cliBinaries`),
+      `test -x` in `ahPostInstall`; `ah-mcp-connector-musl` and
+      `ah-mcp-connector-portable` (no build channel, like `oq-portable`) for
+      `build-lightweight-packages.sh`, `package-portable-linux-tarballs.sh`
+      (both tarballs) and `stage-electron-linux-portable-cli.sh`; the
+      `build-cli-{darwin,linux,windows}-*` recipes build it with `ah` and the
+      Darwin, Linux and Windows stagers require it; electron-builder.yml ships
+      it in `cli/` for macOS, Windows (the NSIS installer) and Linux; the
+      macOS CLI tarball and Homebrew (`libexec/`, no `bin/` link); both nfpm
+      manifests beside `ah` in the versioned payload with no launcher; the
+      release builds the portable binary and runs
+      `just verify-portable-ah-mcp-connector`. `verify-package-completeness.sh`
+      requires it beside the real `ah` (following symlinks and makeWrapper
+      scripts, or in `usr/lib/agent-harbor/pkg/*/bin`) and runs the
+      production-build check on it.
+    - Not built or run here: no Nix package was built (`nix-instantiate
+      --parse` only), no Windows or macOS build, and no package was assembled.
 
 *** Key Source Files
     - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
     - ah-lib/extensions/xero-accounting/extension.toml - Xero Accounting connector manifest and skill
     - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
-    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (not yet built; decision K taken 2026-11-15)
+    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (decision K): the four connectors and `accounting-operations`
+    - ah-lib/extensions/accounting-operations/extension.toml - The `accounting-operations` practice (decision K)
+    - ah-lib/extensions/accounting-operations/skills/accounting-operations.md - The packaged copy of `Accounting-Operations.md` (links re-rooted)
     - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
     - crates/ah-mcp-connector/src/server.rs - The stdio MCP server (`McpServer`: framing, lifecycle, dispatch, JSON-RPC error mapping, bounded line reader)
     - crates/ah-mcp-connector/src/handler.rs - `ConnectorHandler`, `ToolDefinition`, `ToolCall`, `ToolOutput`, `ToolError`, `AccessMode`
@@ -1739,6 +1943,11 @@
     - crates/ah-mcp-connector/src/registry.rs - The compiled-in connector table the handlers will be added to
     - crates/ah-mcp-connector/src/cli.rs - The `<connector> --mode <mode>` command line and `run`, as a library
     - crates/ah-mcp-connector/src/main.rs - The `ah-mcp-connector` binary
+    - crates/ah-extensions/src/gateway_launch.rs - `resolve_connector_server`: a built-in connector's server only beside `ah` (decision S)
+    - crates/ah-cli/src/extras/gateway.rs - `load_connector`, `connector_server_program`: the gateway resolves the server before it starts
+    - crates/ah-cli/tests/connector_gateway_cli.rs - Decision S through the `ah` binary
+    - scripts/verify-package-completeness.sh - The connector server beside `ah` in a package, and the production-build check
+    - nix/packages.nix - `ah-binary`/`ah-binary-unwrapped` build `ah-mcp-connector`; `ah-mcp-connector-portable`
     - crates/ah-mcp-connector/src/test_support.rs - (`test-hooks` only) fixture-replay server, intercepting proxy fixture, test CA, `fixture` connector
     - crates/ah-mcp-connector/tests/stdio_server.rs - Stdio round trips and malformed input through the binary
     - crates/ah-mcp-connector/tests/proxy_and_ca.rs - Proxy, CA, base-override and redirect tests
@@ -1753,7 +1962,7 @@
     - crates/ah-mcp-connector/tests/finance_write_functions.rs - The write functions in process
     - crates/ah-mcp-connector/tests/finance_gateway_policy.rs - The packaged policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/finance/ - Hand-authored provider fixtures
-    - crates/ah-extensions/src/builtin.rs - `finance_connector_tests`
+    - crates/ah-extensions/src/builtin.rs - `finance_connector_tests`; `department_practice_support` (the practice and preset checks shared with M5)
     - ah-lib/extensions/stripe-finance/skills/stripe-reconciliation.md - Stripe skill
     - ah-lib/extensions/quickbooks-accounting/skills/quickbooks-bookkeeping.md - QuickBooks skill
     - ah-lib/extensions/xero-accounting/skills/xero-bookkeeping.md - Xero skill
@@ -1795,7 +2004,7 @@
 *** Deliverables
     - [x] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console` and `cms-social-publisher` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions, without the staging-draft tools (next item).
     - [ ] (Blocked on decision P, pending the capability-model proposal: separate capabilities for creating drafts and for publishing public content.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
-    - [ ] (Decision K: package the practice.) Package the `marketing-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Marketing-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `marketing-suite` preset under `ah-lib/extensions/`, depending on that practice. Pending Spec Changes entries.
+    - [x] (Decision K: package the practice.) Package the `marketing-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Marketing-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `marketing-suite` preset under `ah-lib/extensions/`, depending on that practice. Pending Spec Changes entries.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
     - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
@@ -1807,6 +2016,16 @@
       sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
       commits: 8ad7ebfd2a
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Department Preset Bundles; `--with` Selection (packaging paragraph); Marketing and CRM connector handlers (status)
+      summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-suite` half of M4's entry: the preset is packaged with the members § Department Preset Bundles already listed (`hubspot-crm`, `google-analytics-search-console`, `cms-social-publisher`) and the `marketing-operations` practice; its launch is refused under decision C until M7d; the marketing status line marks the preset and practice done.
+      commits: 01cf5f586d
+      approval: pending
+    - spec: specs/Enabled-Practices.md
+      sections: The Standard Practice Set (status paragraph and table); The department operating practices (new)
+      summary: Decision K (approved 2026-11-15; this text is not approved). The `marketing-operations` half of M4's Enabled-Practices.md entry (one text for both practices): an opt-in practice with no slot packaging `ah-lib/skills/Marketing-Operations.md` as its one skill, a copy differing only in re-rooted links.
+      commits: 01cf5f586d
       approval: pending
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed); Manifest Validation Rules (`approval_category` pointer); Approval Proposals ("Who may decide" pointer); Catalog of Built-In Department SaaS Connectors (pointer)
@@ -1909,8 +2128,16 @@
       status: passing 2026-11-15
     - test_name: test_with_expands_each_marketing_connector
       file: crates/ah-extensions/src/builtin.rs
-      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged marketing-suite listing the four as known
-      status: passing 2026-11-15
+      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept (until decision K it also asserted that marketing-suite was refused as unpackaged; that assertion moved to the suite test below, inverted)
+      status: passing 2026-11-17
+    - test_name: test_marketing_operations_practice_wraps_the_skill
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. marketing-operations is an embedded built-in of exactly the practice category, opt-in, contributing only one skill, skills/marketing-operations.md, which is ah-lib/skills/Marketing-Operations.md (front matter `name: marketing-operations`) with only its ../../specs/ links re-rooted; the payload loader accepts it, it ships its README, and every relative link of the copy resolves in the source tree
+      status: passing 2026-11-17
+    - test_name: test_with_marketing_suite_expands_to_the_practice_and_its_connectors
+      file: crates/ah-extensions/src/builtin.rs
+      description: Decision K. marketing-suite is an embedded, opt-in, pure department-preset whose depends_on is exactly hubspot-crm, google-analytics-search-console, cms-social-publisher, marketing-operations (the members § Department Preset Bundles lists; not salesforce-crm); --with marketing-suite selects exactly the preset and those four in that order, salesforce-crm named beside it is added after the requested names; and decision C refuses a launch of the expanded stack at hubspot-crm
+      status: passing 2026-11-17
     - test_name: test_decision_c_refuses_each_credentialed_write_gated_marketing_connector
       file: crates/ah-extensions/src/builtin.rs
       description: The launch refusal of decision C refuses hubspot-crm, salesforce-crm and cms-social-publisher naming each first credential, lets google-analytics-search-console launch, and refuses a launch combining it with hubspot-crm
@@ -1962,8 +2189,7 @@
       is `forbidden_tools = ["*"]` with no write tier and a fixed `--mode
       read-only`; the other three have the `access_mode` option. Deliberately
       not declared, as in M4: `broker_only` (G), `[[trigger_adapters]]` (L,
-      N), a `service` key on `[[credentials]]` (H), the `marketing-suite`
-      preset (K). The manifests request read scopes; the write scopes M7e
+      N), a `service` key on `[[credentials]]` (H). The manifests request read scopes; the write scopes M7e
       needs are named in each manifest's header comment.
     - Handlers: `crates/ah-mcp-connector/src/connectors/{hubspot,salesforce,
       google_analytics,cms_social}.rs`, registered in `registry.rs`, over a
@@ -2009,12 +2235,26 @@
       `solo-full-company`. The `stdio_server` usage test names `notion` as
       the unserved connector.
 
+    Built (2026-11-17, decision K; details under M4's Implementation Details):
+    - `ah-lib/extensions/marketing-operations/` is a practice Extension whose
+      one skill, `skills/marketing-operations.md`, is
+      `ah-lib/skills/Marketing-Operations.md` with its links re-rooted.
+    - `ah-lib/extensions/marketing-suite/` depends on `hubspot-crm`,
+      `google-analytics-search-console`, `cms-social-publisher` and the
+      practice, the members § Department Preset Bundles lists.
+      `salesforce-crm` is not one: neither the spec nor decision K puts it
+      in the preset (Outstanding Tasks). Decision C refuses a launch of the
+      preset (`hubspot-crm` and `cms-social-publisher` are credentialed and
+      write-gated) until M7d.
+
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
     - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
     - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
     - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
-    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet built; decision K taken 2026-11-15)
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (decision K): three connectors and `marketing-operations`
+    - ah-lib/extensions/marketing-operations/extension.toml - The `marketing-operations` practice (decision K)
+    - ah-lib/extensions/marketing-operations/skills/marketing-operations.md - The packaged copy of `Marketing-Operations.md` (links re-rooted)
     - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
     - crates/ah-mcp-connector/src/connectors/hubspot.rs - `hubspot` handler, `summarize_pipeline`, write functions
     - crates/ah-mcp-connector/src/connectors/salesforce.rs - `salesforce` handler, `build_soql`, `hygiene_findings`, write functions
@@ -2027,7 +2267,7 @@
     - crates/ah-mcp-connector/tests/marketing_write_functions.rs - The write functions and Salesforce reads in process
     - crates/ah-mcp-connector/tests/marketing_gateway_policy.rs - The packaged cms-social-publisher policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/marketing/ - Hand-authored provider fixtures
-    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`
+    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`; `department_practice_support`
 
 *** Outstanding Tasks
     Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -2044,6 +2284,7 @@
     - [ ] Unspecified: "renewal risk summaries" (catalog, `salesforce-crm`) has no definition of risk or of the fields it reads (renewal date fields are org-specific custom fields). The structured SOQL query and the hygiene audit cover the reads; a risk rule needs a spec.
     - [ ] A launch needs every declared credential, so `cms-social-publisher` (four providers) cannot launch for an operator who uses only some of them; the same item as `mercury-brex-treasury` in M4. Options there (optional `[[credentials]]`, or one connector per provider).
     - [ ] None of the marketing providers deduplicates by idempotency key, so the proposal id cannot make a retried publication or note safe. M7e's mapping (a lost answer is `ambiguous` unless the connector is declared idempotent) applies per tool here: each module's `IDEMPOTENT_WRITE_TOOLS` names the naturally idempotent ones. Whether the registration that declares idempotency is per tool is part of decision I.
+    - [ ] Found while packaging `marketing-suite` (decision K, 2026-11-17): the preset leaves out `salesforce-crm`, as § Department Preset Bundles has always listed it, while `finance-suite` now includes every finance connector. Options: (a) keep it out (its handler sends nothing until the per-tenant host template is approved); (b) add it to the preset and to § Department Preset Bundles. Not changed, since neither the spec nor the decision puts it in.
     - [ ] The HubSpot association type ids, the LinkedIn API version (`LINKEDIN_VERSION = "202610"`, which LinkedIn serves for about a year) and the Salesforce API version (`v61.0`) are constants in the handlers taken from the providers' documentation; a live check needs registered applications (the human step M7 already records for OAuth providers).
 
 ** M6: Built-In Legal & Knowledge Connectors (Google Workspace, Notion, DocuSign/PandaDoc) and WebUI Connector Hub
@@ -2069,7 +2310,7 @@
     - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
     - [x] The Department Connector catalog API: `GET /api/v1/extensions?category=saas-connector` and `?category=department-preset` (contract types in `ah-rest-api-contract`, `list_saas_connectors` / `list_department_presets` in `ah-rest-client`, `listSaasConnectors` / `listDepartmentPresets` in the TypeScript client, `public-repo/api/openapi.json` regenerated), the read-only projection of each manifest's department, tool tiers, egress hosts and access mode.
     - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
-    - [ ] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
+    - [x] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
     - [ ] (Blocked on decision H, still open; F was decided 2026-11-15.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
     - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server; the next M6 work, now unblocked. The read-only proposal cards of 95d8c0ac96 are only a first step and do not satisfy this item.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
 
@@ -2093,6 +2334,16 @@
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed: argument-conditioned selection, the legal and knowledge capabilities)
       summary: Proposal for decision O, part of the capability model whose full entry is in M5 (P needs it first). `escalate = [{ field, in_option, capability }]` selects a refinement when a target field is in a `json` string-list option read only from user or organization scope; a missing field or untrusted list selects the stricter capability. The Google Docs suggestion and reply tools take `folder_id` and the connector refuses unless it is the document's Drive parent (`docs.suggest`, escalated to `docs.suggest.legal` on `legal_folder_ids`); PandaDoc/DocuSign drafts get `contracts.draft`, sends `contracts.send`, the Notion writes `knowledge.write`.
       commits: 57323a2887
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Extensions (`GET /api/v1/extensions/{name}/credential-status`, new; the catalog's credentials sentence)
+      summary: Decision R (a), approved 2026-11-15; this wording is agent-proposed. A read-only `GET` per Extension answers `ExtensionCredentialStatusResponse`: `vault` (`readable`, `absent`, `locked`, `unreadable`, with `vaultProblem`) and, per declared `[[credentials]]` entry in manifest order, `state` (`sealed`, `missing`, `ambiguous`, `unknown`), the matched entry's vault `service`, `oauth` (`expiresAt`, `expired` against the server clock, `refreshTokenStored`) and, for a connector, `intersectedHosts` (the hosts both the sealed list and the manifest's `allowed_egress_hosts` name, by the broker binding's rule; a static credential sealed with no list takes the manifest's). It never returns a secret, token or client secret. Until decision H a declared credential is matched as a launch matches it, by sealed name alone. Settled here because the decision did not: `400` for a name that is not an Extension name, `404` for an unknown Extension, a multi-tenant server or one with no device vault, `422` for an unreadable installed manifest; the vault is not read for an Extension with no credentials; one read's secret-free facts answer for 15 seconds, because each read unlocks the vault with Argon2id and the tab asks once per connector.
+      commits: 9ad63aa6d1
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: WebUI Surface (item 2 wording; the decision-R paragraph replacing its "Not built" entry); Implementation; Key Integration Tests
+      summary: Decision R (a) and (x), approved 2026-11-15; this wording is agent-proposed. "The remaining role spend envelope" becomes "the role spend envelope". The badge rules, first that applies: no declared credential, no badge; a vault the server cannot read or a failed request, no badge and the reason; a credential missing, ambiguous or sealed with no intersected host, `Needs Setup`; an expired OAuth access token, `Token Expired` (a stored refresh token does not change it, because until M7c/M7d a launch injects the sealed access token and nothing refreshes it); otherwise `Connected`. A `404` is shown as a server that reports no credential status. The envelope shown is what the `Proposal` carries: for a proposal with an amount, whether each route level's role envelope covers it (`role_covers`); none applies without an amount or on an `unrestricted` route; no dollar figure, because the contract carries none.
+      commits: 9ad63aa6d1
       approval: pending
 
 *** Verification
@@ -2172,8 +2423,8 @@
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; held proposals render read-only with their parameters, authority badge, amount, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or credential badge is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. The vault health badges (decision R) and Approve/Reject (decision Q) remain unbuilt.
-      status: passing 2026-11-15 (the read-only part; the badges and decisions, decided 2026-11-15 as R and Q, are not built yet)
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render read-only with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. Approve/Reject (decision Q) remains unbuilt.
+      status: passing 2026-11-18
       allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
     - test_name: department-connectors-vm and connector-proposal-card-vm
       file: webui/app/src/viewmodel/__tests__/department-connectors-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
@@ -2204,6 +2455,45 @@
       file: crates/ah-rest-api-contract/src/connector_catalog.rs
       description: The catalog's camelCase wire shape round-trips, the category response serializes untagged, and the types are in the OpenAPI schema
       status: passing 2026-11-15
+    - test_name: test_credential_status_reports_sealed_credentials_without_any_secret
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: Decision R. Over a real server and the real ah-rest-client, with a real vault (created with a passphrase) holding a Google Workspace OAuth bundle and a Stripe restricted key sealed with known access-token, refresh-token, client-secret and API-key values, the credential status of google-workspace-docs, stripe-finance, notion-knowledge and legal-suite answers 200 and no response body contains any of the four values; the bundle is sealed, expired, with a refresh token stored and the intersected hosts exactly those both the bundle and the manifest name; the key is sealed with api.stripe.com; Notion's credentials are missing; the preset declares none
+      status: passing 2026-11-18
+      falsifying_mutation: Reading the facts' `service` from the payload's `secret` (service_credential_status.rs) puts the sealed key in the stripe-finance body and fails the test (2026-11-18, applied together with the four mutations below)
+    - test_name: test_credential_status_refusals_and_a_locked_vault
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: A vault the daemon cannot unlock answers 200 with vault locked, the reason and every credential unknown; an unknown Extension is 404, a name starting with '.' is 400, and a server with no device vault is 404
+      status: passing 2026-11-18
+      falsifying_mutation: Treating every vault as readable in `credential_status` reports a locked vault's credentials as missing, not unknown, and fails the test (2026-11-18, in the joint mutation run)
+    - test_name: test_credential_status_is_not_served_by_a_multi_tenant_server
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: A multi-tenant server configured with a readable vault answers an authenticated tenant 404 from the endpoint itself (the body names the multi-tenant refusal) with no sealed secret in it, and 401 to a request without a credential
+      status: passing 2026-11-18
+      falsifying_mutation: Removing the multi-tenant refusal from `extension_credential_status` answers the tenant 200 and fails the test (confirmed 2026-11-18)
+    - test_name: declared_credentials_are_matched_by_name_and_reported_without_secrets, vault_states_and_static_hosts_follow_the_spec, extension_names_cannot_leave_the_store
+      file: crates/ah-rest-server/src/handlers/connector_credentials.rs
+      description: The projection over the real built-in manifests - sealed, missing and ambiguous by sealed name, expired at and after expiresAt, a sealed host the manifest does not name dropped from the intersected hosts, a static credential sealed with no list taking the manifest's, locked and unreadable vaults leaving every credential unknown with the reason, an absent vault leaving them missing, a preset with no credentials; names that could leave the store refused
+      status: passing 2026-11-18
+      falsifying_mutation: `expired` as `at < now` instead of `at <= now` fails the expired-at-expiry assertion (2026-11-18, in the joint mutation run)
+    - test_name: the_facts_of_sealed_credentials_hold_no_secret, a_read_is_reused_within_its_ttl
+      file: crates/ah-rest-server/src/service_credential_status.rs
+      description: Against a real vault, an OAuth bundle and a static key read back as exactly their facts (name, service, expiry, refresh-token presence, host lists) with none of the four sealed secret values in them; a missing vault is Absent and a wrong passphrase Locked; one read answers within its TTL and a zero TTL reads again
+      status: passing 2026-11-18
+      falsifying_mutation: Ignoring the TTL in `VaultServiceCredentialFacts::read` re-reads the vault and fails a_read_is_reused_within_its_ttl (2026-11-18, in the joint mutation run)
+    - test_name: credential_release_hosts_intersects_the_sealed_and_manifest_lists
+      file: crates/ah-domain-types/src/egress_host.rs
+      description: The broker binding's release rule, shared with the credential status - the intersection in the sealed order, a static credential with no sealed list taking the manifest's, an OAuth bundle never doing so, no list releasing nowhere, duplicates folded
+      status: passing 2026-11-18
+      falsifying_mutation: Dropping the static-credential fallback to the manifest list fails the no-sealed-list assertion (2026-11-18, in the joint mutation run)
+    - test_name: credential_status_wire_shape_round_trips, connector_catalog_types_are_in_the_generated_openapi_schema
+      file: crates/ah-rest-api-contract/src/connector_catalog.rs
+      description: The credential status's camelCase, kebab-case-state wire shape round-trips with absent optional fields omitted, and its five types are in the OpenAPI schema
+      status: passing 2026-11-18
+    - test_name: connector-credential-health-vm and spendEnvelope
+      file: webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
+      description: The badge rules in order (Connected; Token Expired with or without a refresh token; Needs Setup for missing, ambiguous, hostless and an absent vault, before Token Expired; no badge for no credentials and for locked or unreadable vaults, with the reason), the credential rows, the loader's 404 and failure states; the role spend envelope per route level (covers or not, a level without role_covers not covering), none without an amount or on an unrestricted route, no role envelope for the grant-holders level
+      status: passing 2026-11-18
+      falsifying_mutation: Checking Token Expired before Needs Setup fails the expired-and-missing case; `role_covers !== false` fails the level without role_covers (confirmed 2026-11-18)
     - test_name: e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox
       description: Decision Q's condition, kept as a test: inside a real agent sandbox, neither the GUI token (AhUiToken) nor the ah_ui_session cookie store is readable, so a sandboxed process cannot decide a proposal with the WebUI credentials that a single-user server now accepts
       status: pending
@@ -2300,6 +2590,59 @@
       `amount_usd` argument: the proposal does not carry the policy's
       `amount_field`, so another amount path is shown but not highlighted.
 
+    Built (2026-11-17, decision R: the credential status and the role spend
+    envelope; 9ad63aa6d1):
+    - Spec first: REST-Service/API.md § Extensions gains
+      `GET /api/v1/extensions/{name}/credential-status`, and § WebUI Surface
+      its badge rules and "the role spend envelope" (Spec Changes above,
+      both pending).
+    - Server: `handlers/connector_credentials.rs` resolves the manifest in
+      the layered store and projects it over the vault facts
+      (`credential_status`); `service_credential_status.rs` reads the
+      daemon's vault the way the payment-method and endpoint stores do
+      (passphrase from the environment, else the OS keystore), keeps only
+      names, service, host lists, the expiry and whether a refresh token is
+      stored, and caches one read for 15 s (Argon2id unlock per request
+      would cost seconds for the tab's one request per connector).
+      `ServerConfig::service_credential_facts` is filled from the
+      credential registry at startup; the route is
+      `/api/v1/extensions/:name/credential-status`. Contract types in
+      `ah-rest-api-contract/src/connector_catalog.rs`, in the OpenAPI
+      schema, `public-repo/api/openapi.json` regenerated;
+      `RestClient::extension_credential_status`.
+    - The intersected hosts are the broker binding's own rule, moved into
+      `ah_domain_types::egress_host::credential_release_hosts` and now
+      called by both `broker_bridge::load_connector_relay` (ah-cli) and the
+      status, so the two cannot drift.
+    - WebUI: `connector-credential-health-vm.ts` computes the badge
+      (`credentialHealth`, `loadCredentialHealth`); each connector card
+      loads its own status and lists every declared credential with its
+      state, service, expiry, intersected hosts and problem.
+      `connector-proposal-card-vm.ts` gains `spendEnvelope` and
+      `roleCovers`, shown as the card's "Role spend envelope" section.
+      `getExtensionCredentialStatus` and the credential-status types in the
+      TypeScript client; fixtures and a Storybook story.
+    - Verified 2026-11-18 on 61725be6be plus the tree:
+      `just test-rust-package-focused` ah-rest-server (the new tests and
+      `connector_catalog`) 10/10, ah-rest-api-contract (catalog, credential
+      status, `public_contract_tests` against the regenerated
+      `openapi.json`) 11/11, ah-domain-types 1/1, ah-cli
+      `service_credentials::` (the broker binding now on the shared rule)
+      12/12; the rest-client test 3/3, the four WebUI test files 37/37 and
+      `tsc -b` clean. Mutations: the five Rust mutations named in
+      Verification were applied together in one run, and every test each
+      targets failed (ah-rest-server 6 of the 7 selected, the domain test
+      1 of 1); the two WebUI ones each fail the one test named.
+    - Reviewed 2026-11-18 (independent review): added
+      `test_credential_status_is_not_served_by_a_multi_tenant_server` (a
+      multi-tenant server with a readable vault configured answers an
+      authenticated tenant `404` with no secret, and `401` without a
+      credential); the WebUI's 404 reason now names a multi-tenant server
+      as well as one with no device vault. Re-run: ah-rest-server 11/11,
+      ah-rest-api-contract 11/11, ah-domain-types 1/1, ah-cli
+      `service_credentials::` 12/12, the rest-client test 3/3, the four WebUI files 37/37 and `tsc -b` clean,
+      `openapi.json` matches a fresh dump.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2325,6 +2668,11 @@
     - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
     - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
     - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
+    - crates/ah-rest-server/src/handlers/connector_credentials.rs - `GET /api/v1/extensions/{name}/credential-status`, `credential_status`
+    - crates/ah-rest-server/src/service_credential_status.rs - The secret-free vault facts and their cache
+    - crates/ah-domain-types/src/egress_host.rs - `credential_release_hosts`, shared with the broker binding
+    - crates/ah-rest-server/tests/connector_credentials.rs - The credential status over a real server and vault
+    - webui/app/src/viewmodel/connector-credential-health-vm.ts - The vault credential health badges
     - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decision H)
 
 *** Outstanding Tasks
@@ -2347,7 +2695,7 @@
     - [ ] The clause diff pairs clauses by heading words (score at least 0.5) and diffs bodies line by line, which is a pending spec rule of § Legal and knowledge connector handlers, not a reviewed legal method: synonyms ("Fees" against "Pricing") are not paired, and the shipped template is guidance prose, so a contract clause paired with it shows as all removed and added lines. A playbook of standard clause text (`playbook_markdown`) gives meaningful redlines; whether Agent Harbor should ship such a playbook is open.
     - [ ] The forbidden tiers (Drive delete, trash and sharing; Notion archival and block deletion; PandaDoc and DocuSign deletion) were chosen here; the catalog names no forbidden tool for this group. Any other tool stays refused as unclassified.
     Found while building the WebUI part (2026-11-15):
-    - [ ] Decision H (still open; F was decided 2026-11-15) blocks the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until it is decided, and until decision R's status API is built none of its cards says whether a connector's credentials are set up.
+    - [ ] Decision H (still open; F was decided 2026-11-15) blocks the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until it is decided. Decision R's status (built 2026-11-17) matches a declared credential by sealed name alone, as a launch does; H's `service` would make it match by service too.
     - [ ] Unspecified: § WebUI Surface calls the proposal cards "domain-specific diff cards", but a proposal records only the call to run, not the provider state it would change, so there is nothing to diff against; the cards show the exact arguments, one row per leaf. A real diff (a refund against its charge, a journal entry against the ledger, a redline against the current document) needs a per-tool read of the current state that no spec names. Either the spec says "parameter cards" or it specifies those reads.
     - [ ] Unspecified: the card's "active access policy" is shown as the manifest's mode default. The effective mode at a scope (an `access_mode` option value set in an `extensions` fragment) would come from the enablement listing of `GET /api/v1/extensions`, which is not implemented (REST-Service/API.md, "Implementation status").
 

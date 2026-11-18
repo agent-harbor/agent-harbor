@@ -282,6 +282,13 @@ fn security_value_from_json(key: SecurityCriticalKey, value: &Json) -> Option<Se
     if key == SecurityCriticalKey::SecretShieldingSources {
         return Some(secret_sources_from_json(value));
     }
+    // A raise-only count (the Argon2id cost) compares as a number; as text it
+    // would never be stricter than its default and would always read clamped.
+    if key.lattice() == ah_config_types::policy_floor::Monotonicity::AtLeast {
+        if let Some(count) = value.as_u64() {
+            return Some(SecurityValue::Count(count));
+        }
+    }
     match value {
         Json::Null => None,
         Json::Bool(b) => Some(SecurityValue::Bool(*b)),

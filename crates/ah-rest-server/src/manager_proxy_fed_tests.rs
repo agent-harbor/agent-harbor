@@ -29,6 +29,7 @@ struct Launch {
     prompt: String,
     role: String,
     settings: serde_json::Map<String, serde_json::Value>,
+    parent: Option<String>,
 }
 
 impl Launch {
@@ -103,6 +104,7 @@ impl ManagerLauncher for ScriptedLauncher {
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> anyhow::Result<String> {
         let mut launches = self.launches.lock().unwrap();
         let number = launches.len();
@@ -112,6 +114,7 @@ impl ManagerLauncher for ScriptedLauncher {
             prompt,
             role: role.to_string(),
             settings,
+            parent: parent.map(str::to_string),
         });
         if self.failing.lock().unwrap().contains(&number) {
             anyhow::bail!("launch {number} refused");
@@ -216,6 +219,38 @@ async fn the_first_spawn_starts_feeds_and_forks_one_conversation() {
         ["s0", "s1", "s2"],
         "the fork is the caller's to end"
     );
+}
+
+/// The Manager session is S's start session: the start names no parent,
+/// and every later feed and every fork of S is a sub-agent session of it
+/// (`specs/Manager-Agent.md` § Mechanism selection follows the session UI
+/// style). A new S gets a new Manager session, whose launches name it.
+#[tokio::test]
+async fn feeds_and_forks_are_sub_agent_sessions_of_the_start() {
+    let f = fixture();
+    f.host.spawn(&spawn_of("role", 2, "event A")).await.expect("first");
+    f.host.spawn(&spawn_of("role", 3, "event B")).await.expect("second");
+    let launches = f.launcher.launches();
+    assert_eq!(launches[0].parent, None, "the start is the Manager session");
+    let start = launches[0].session.clone();
+    for launch in &launches[1..] {
+        assert_eq!(launch.parent.as_deref(), Some(start.as_str()), "{launch:?}");
+    }
+    assert!(launches.iter().any(|launch| launch.role == EVALUATION_ROLE));
+
+    // A rolling restart: the new S's start is the new Manager session.
+    let before = launches.len();
+    f.host.spawn(&spawn_of("new role", 1, "event C")).await.expect("restart");
+    let launches = f.launcher.launches();
+    assert_eq!(launches[before].parent, None, "the new start");
+    let restart = launches[before].session.clone();
+    for launch in &launches[before + 1..] {
+        assert_eq!(
+            launch.parent.as_deref(),
+            Some(restart.as_str()),
+            "{launch:?}"
+        );
+    }
 }
 
 /// A later spawn whose seed extends what S holds feeds only the new items,
@@ -359,6 +394,7 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
     assert!(!ledger_answers(&text_before, conversation, 0));
 
     let turn = FeedTurn {
+        conversation: conversation.to_string(),
         blocks: 1,
         cached_blocks: 0,
         warm: false,

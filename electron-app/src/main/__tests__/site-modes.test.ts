@@ -20,11 +20,18 @@ import {
   describeSiteModeRefusal,
   isUnrestrictedSitePolicy,
   loadProfileSitePolicy,
+  MAX_PERSON_SIGN_IN_TIMEOUT_MS,
+  MAX_SCRIPT_TIMEOUT_MS,
+  maxScriptTimeoutMs,
   normalizedUrlHost,
+  parsePersonSignInOption,
   parseSiteModesConfig,
   parseSitePolicy,
+  personSignInSitePolicy,
+  requestSitePolicy,
   siteModeForUrl,
   siteModePermitsMethod,
+  SCRIPT_TIMEOUT_LIMIT_ENV,
   siteModeRefusal,
   SitePolicyError,
 } from '../browser-automation/site-modes';
@@ -231,5 +238,97 @@ test.describe('site modes: host behaviour', () => {
     expect(isUnrestrictedSitePolicy(policy('empty_object'))).toBe(true);
     expect(isUnrestrictedSitePolicy(policy('mixed'))).toBe(false);
     expect(isUnrestrictedSitePolicy(policy('read_only_by_default'))).toBe(false);
+  });
+});
+
+// The in-memory widening of `ah browser real-sites sign-in`
+// (Browser-Command.md § The real-site suite, Consoles): only a read-only
+// site the profile names, only for the requests of the instance's own
+// windows, and only while it is set (a handoff of the sign-in run waits).
+test.describe('site modes: the sign-in widening', () => {
+  const configured = parseSitePolicy({
+    default: 'read-only',
+    sites: [
+      { site: 'console.example', mode: 'read-only' },
+      { site: 'billing.console.example', mode: 'read-only' },
+      { site: 'bank.example', mode: 'operator-only' },
+      { site: 'shop.example', mode: 'agent' },
+    ],
+  });
+  const widened = personSignInSitePolicy(configured, 'console.example');
+  const POST = (url: string) => siteModeRefusal(widened, url, 'POST');
+
+  test('widens exactly the named read-only site', () => {
+    expect(POST('https://console.example/login')).toBeNull();
+    expect(POST('https://www.console.example/login')).toBeNull();
+    // A subdomain with its own rule keeps it, and so does everything else.
+    expect(POST('https://billing.console.example/pay')?.mode).toBe('read-only');
+    expect(POST('https://other.example/')?.mode).toBe('read-only');
+    expect(siteModeRefusal(widened, 'https://bank.example/', 'GET')?.mode).toBe('operator-only');
+    // The configured policy itself is untouched.
+    expect(siteModeRefusal(configured, 'https://console.example/login', 'POST')?.mode).toBe(
+      'read-only',
+    );
+  });
+
+  test('refuses anything but an explicit read-only rule', () => {
+    for (const site of ['bank.example', 'shop.example', 'other.example', 'www.console.example']) {
+      expect(() => personSignInSitePolicy(configured, site), site).toThrow(SitePolicyError);
+    }
+    for (const site of ['Console.Example', 'console.example.', '*.console.example', 7, null]) {
+      expect(() => personSignInSitePolicy(configured, site), String(site)).toThrow(SitePolicyError);
+    }
+    expect(() => personSignInSitePolicy(undefined, 'console.example')).toThrow(SitePolicyError);
+  });
+
+  test('the option is a site only, and only on a run that can hand off', () => {
+    const handoffs = ['requestHumanAttention'];
+    expect(parsePersonSignInOption(undefined, [])).toBeUndefined();
+    expect(parsePersonSignInOption({ site: 'console.example' }, handoffs)).toEqual({
+      site: 'console.example',
+    });
+    for (const raw of [
+      null,
+      'console.example',
+      ['console.example'],
+      {},
+      { site: 1 },
+      { site: 'console.example', mode: 'agent' },
+      { site: 'console.example', siteModes: { default: 'agent', sites: [] } },
+    ]) {
+      expect(() => parsePersonSignInOption(raw, handoffs), JSON.stringify(raw)).toThrow(
+        SitePolicyError,
+      );
+    }
+    expect(() => parsePersonSignInOption({ site: 'console.example' }, [])).toThrow(
+      /requestHumanAttention/,
+    );
+  });
+
+  test('only a sign-in run gets the longer limit, and the environment only lowers the general one', () => {
+    expect(MAX_SCRIPT_TIMEOUT_MS).toBe(300_000);
+    expect(MAX_PERSON_SIGN_IN_TIMEOUT_MS).toBe(3_600_000);
+    expect(maxScriptTimeoutMs(false, {})).toBe(MAX_SCRIPT_TIMEOUT_MS);
+    expect(maxScriptTimeoutMs(true, {})).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // A test lowers the general limit; the sign-in's stays.
+    const lowered = { [SCRIPT_TIMEOUT_LIMIT_ENV]: '20000' };
+    expect(maxScriptTimeoutMs(false, lowered)).toBe(20_000);
+    expect(maxScriptTimeoutMs(true, lowered)).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // It never raises a limit, and a value that is not a positive integer
+    // is ignored.
+    for (const raw of ['300000', '3600000', '999999999', '0', '-5', '1e3', ' 20000', 'abc', '']) {
+      expect(maxScriptTimeoutMs(false, { [SCRIPT_TIMEOUT_LIMIT_ENV]: raw }), raw).toBe(
+        MAX_SCRIPT_TIMEOUT_MS,
+      );
+    }
+  });
+
+  test("only the instance's own windows get it, and only while it is set", () => {
+    const instance = { sitePolicy: configured, personSignInPolicy: widened };
+    expect(requestSitePolicy(instance, true)).toBe(widened);
+    // A request no window of the instance owns (a service worker's).
+    expect(requestSitePolicy(instance, false)).toBe(configured);
+    // Before the handoff and after it settles.
+    expect(requestSitePolicy({ sitePolicy: configured }, true)).toBe(configured);
   });
 });

@@ -154,6 +154,13 @@ pub enum ChatHistoryError {
 
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
+
+    /// The store cannot serve the tenant or member it was asked to
+    /// ([`EncryptedChatHistoryStore::for_scope`]): a SQLite database holds
+    /// tenant zero's one member only (FSA12,
+    /// `specs/Encrypted-Chat-History-Database.md` "Sync state").
+    #[error("History scope refused: {0}")]
+    ScopeRefused(String),
 }
 
 /// Result alias for encrypted chat history operations.
@@ -1483,6 +1490,9 @@ pub struct EncryptedChatHistoryStore {
     /// What the open-time duplicate merge and seeding did (HBR6, §6.2/§6.3
     /// of `specs/Chat-History-Sync-State.md`).
     open_report: std::sync::Arc<OpenMaintenanceReport>,
+    /// The tenant and member every sync-state statement names (FSA12): tenant
+    /// zero's one member until [`Self::for_scope`] says otherwise.
+    scope: HistoryScope,
 }
 
 impl EncryptedChatHistoryStore {
@@ -1501,7 +1511,38 @@ impl EncryptedChatHistoryStore {
             keys,
             _db_keeper: None,
             open_report: std::sync::Arc::new(open_report),
+            scope: HistoryScope::single_user(),
         })
+    }
+
+    /// The store scoped to `scope`: the tenant and member a request resolved
+    /// (FSA12, `specs/Encrypted-Chat-History-Database.md` "Tenant-scoped
+    /// history", "Routes"). Every sync-state statement of the returned store
+    /// names that tenant and member.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatHistoryError::ScopeRefused`] for any scope other than tenant
+    /// zero's one member ([`HistoryScope::single_user`]) over SQLite: a
+    /// SQLite database keeps its keys, so it holds that member's sync state
+    /// only, and has no row security that could keep two members apart. The
+    /// database error when the backend cannot be determined.
+    pub async fn for_scope(mut self, scope: HistoryScope) -> ChatHistoryResult<Self> {
+        if !scope.is_single_user() && !crate::db_time::backend_is_postgres(&self.pool).await? {
+            return Err(ChatHistoryError::ScopeRefused(format!(
+                "a SQLite history holds tenant zero's one member only; refusing tenant {} \
+                 and member {:?}",
+                scope.org_id(),
+                scope.owner_user_id()
+            )));
+        }
+        self.scope = scope;
+        Ok(self)
+    }
+
+    /// The tenant and member this store's sync-state statements name.
+    pub fn scope(&self) -> &HistoryScope {
+        &self.scope
     }
 
     /// Initialize the encrypted chat history store with the master key from
@@ -1747,6 +1788,17 @@ impl EncryptedChatHistoryStore {
         for stmt in sync::SYNC_SCHEMA_STATEMENTS {
             sqlx::query(stmt).execute(pool).await?;
         }
+        // FSA12: the tenant and the owner of every sync-state row, after
+        // every earlier column. A migrated database has them from migration
+        // `20261117000100_chat_history_sync_state_tenancy`, in this order;
+        // a store opened on an unmigrated pool gets them here.
+        // `chat_backfill_cursors` got its own in
+        // `ensure_backfill_cursor_schema` above.
+        for table in scope::SYNC_STATE_TABLES.iter().filter(|t| **t != "chat_backfill_cursors") {
+            for alter in scope::owner_column_alters(table) {
+                let _ = sqlx::query(&alter).execute(pool).await;
+            }
+        }
         // SDS8: the conversation model's per-source sync cursors
         // (`crate::history`), an added table only.
         for stmt in crate::history::HISTORY_SCHEMA_STATEMENTS {
@@ -1987,7 +2039,7 @@ impl EncryptedChatHistoryStore {
             is_chat,
             account_key,
         };
-        let existing_row = sync::resolve_write_target(conn, &write_identity).await?;
+        let existing_row = sync::resolve_write_target(conn, &self.scope, &write_identity).await?;
         let syncs = is_chat && sync::is_sync_provider(&req.provider);
 
         if let (sync::SyncWriteMode::Read(read), Some(existing)) = (mode, &existing_row) {
@@ -1997,6 +2049,7 @@ impl EncryptedChatHistoryStore {
                 if let Some(failure) = &read.page_only {
                     sync::record_failure_in(
                         conn,
+                        &self.scope,
                         &read.provider,
                         &read.account_key,
                         &read.conversation_id,
@@ -2019,6 +2072,7 @@ impl EncryptedChatHistoryStore {
             {
                 sync::update_sync_after_write(
                     conn,
+                    &self.scope,
                     mode,
                     &req.provider,
                     req.provider_conversation_id.as_deref().unwrap_or_default(),
@@ -2151,6 +2205,7 @@ impl EncryptedChatHistoryStore {
                 let hint = account.label.as_deref().or(prepared.account_email.as_deref());
                 sync::ensure_account_row_in(
                     conn,
+                    &self.scope,
                     &req.provider,
                     &account.account_key,
                     hint,
@@ -2260,6 +2315,7 @@ impl EncryptedChatHistoryStore {
         {
             sync::update_sync_after_write(
                 conn,
+                &self.scope,
                 mode,
                 &req.provider,
                 conversation,
@@ -2976,11 +3032,12 @@ impl EncryptedChatHistoryStore {
                    backfill_complete, total_synced_conversations, consecutive_failures,
                    last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
             FROM chat_backfill_cursors
-            WHERE provider = ? AND profile_name = ?
+            WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?
             "#,
         )
         .bind(provider)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -3024,8 +3081,9 @@ impl EncryptedChatHistoryStore {
             INSERT INTO chat_backfill_cursors (
                 provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
                 backfill_complete, total_synced_conversations, consecutive_failures,
-                last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+                last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at,
+                org_id, owner_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
                 high_watermark_conv_id     = excluded.high_watermark_conv_id,
                 oldest_backfilled_conv_id  = excluded.oldest_backfilled_conv_id,
@@ -3047,6 +3105,7 @@ impl EncryptedChatHistoryStore {
         .bind(&now_str)
         .bind(&now_str)
         .bind(&next_str)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
 
@@ -3077,8 +3136,9 @@ impl EncryptedChatHistoryStore {
             INSERT INTO chat_backfill_cursors (
                 provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
                 backfill_complete, total_synced_conversations, consecutive_failures,
-                last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            ) VALUES (?, ?, NULL, NULL, 0, 0, ?, ?, ?, NULL, ?)
+                last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at,
+                org_id, owner_user_id
+            ) VALUES (?, ?, NULL, NULL, 0, 0, ?, ?, ?, NULL, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
                 consecutive_failures  = excluded.consecutive_failures,
                 last_error            = excluded.last_error,
@@ -3092,6 +3152,7 @@ impl EncryptedChatHistoryStore {
         .bind(error_message)
         .bind(&now_str)
         .bind(&next_str)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
 
@@ -3109,9 +3170,11 @@ impl EncryptedChatHistoryStore {
                    backfill_complete, total_synced_conversations, consecutive_failures,
                    last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
             FROM chat_backfill_cursors
+            WHERE org_id = ? AND owner_user_id = ?
             ORDER BY provider ASC, profile_name ASC
             "#,
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
 
@@ -3170,10 +3233,11 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<BackfillSweepState> {
         let row = sqlx::query(
             "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ?",
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -3199,8 +3263,9 @@ impl EncryptedChatHistoryStore {
         sqlx::query(
             r#"
             INSERT INTO chat_backfill_cursors (
-                provider, profile_name, throttled_until, last_outcome, deferred_count
-            ) VALUES (?, ?, ?, ?, ?)
+                provider, profile_name, throttled_until, last_outcome, deferred_count,
+                org_id, owner_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
                 throttled_until = excluded.throttled_until,
                 last_outcome    = excluded.last_outcome,
@@ -3212,6 +3277,7 @@ impl EncryptedChatHistoryStore {
         .bind(&state.throttled_until)
         .bind(&state.last_outcome)
         .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3454,6 +3520,14 @@ struct PreparedUpsert {
     blind_tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
 }
 
+// The tenant and member of the sync state (FSA12), kept in its own file.
+mod scope;
+pub(crate) use scope::BindHistoryScope;
+pub use scope::{
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
+    hosted_history_owner_predicate,
+};
+
 // Per-conversation sync state (HBR6), kept in its own file.
 mod sync;
 pub(crate) use sync::ImmediateTx;
@@ -3479,6 +3553,16 @@ pub use status::{
 // browser collector (AL13), kept in its own file.
 mod profile_throttle;
 pub use profile_throttle::{BrowserProfileThrottle, ensure_backfill_cursor_schema};
+
+// SDS11: the background chat-history backfill scheduler the daemon runs, kept
+// in its own file. The decision core is pure (clock, profile state and sweep
+// results injected) so it is driven deterministically in tests; the live
+// daemon seam that binds the real `run_sweep` engine and persists each outcome
+// is deferred with SDS3/SDS4's daemon cutover.
+pub mod backfill_scheduler;
+pub use backfill_scheduler::{
+    BackfillScheduler, ProfileKey, ProfileSnapshot, SchedulerConfig, SessionAuth, SweepResult,
+};
 
 // The server's index of recorded sessions (FSA5), kept in its own file.
 pub mod session_index;

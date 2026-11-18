@@ -85,7 +85,7 @@ impl ContractWorkspacePreparer {
         side_effects: Arc<SideEffectCounters>,
     ) -> Option<Self> {
         let base = crate::handlers::execution_profiles::preparer_base_of(config)?;
-        let descriptor = crate::handlers::execution_profiles::builtin_plain_git()?;
+        let descriptor = crate::workspace_materializers::builtin_plain_git()?;
         Some(Self::new(
             base,
             descriptor,

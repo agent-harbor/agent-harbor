@@ -25,6 +25,7 @@ import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-p
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -44,11 +45,14 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
   return (
     <StorybookProviders>
-      <AppFrame>
-        <TaskDetailsPageView
-          vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-        />
-      </AppFrame>
+      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
+      <FakeInboxProvider>
+        <AppFrame>
+          <TaskDetailsPageView
+            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
+          />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
@@ -104,4 +108,17 @@ export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+/**
+ * The Files view widened to the full width (the full-width icon beside the right
+ * sidebar toggle): the continuous diff with the file list pinned beside it.
+ */
+export const FilesWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', filesListPinned: true }),
+};
+
+/** The Files view at the full width with the list unpinned: the diffs alone, side by side. */
+export const FilesWideDiffOnly: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right' }),
 };

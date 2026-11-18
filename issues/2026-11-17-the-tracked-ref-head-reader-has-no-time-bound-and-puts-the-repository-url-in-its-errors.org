@@ -1,0 +1,42 @@
+#+TITLE: The tracked-ref head reader has no time bound and puts the repository URL in its errors
+
+* Issue
+  :PROPERTIES:
+  :status: open (to be resolved by NSP3, before a server reads tracked refs)
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =nsp1= (NSP1 review, on =agents= =78c08c5f34f=)
+  :area: crates/ah-named-starting-points/src/stale.rs (=GitLsRemote=, =tracked_heads=)
+  :END:
+
+* Observed
+
+  =ah_named_starting_points::stale::GitLsRemote= reads the head of each
+  tracked branch with =git ls-remote -- <url> refs/heads/<branch>=, run to
+  completion with no deadline. =GIT_TERMINAL_PROMPT=0= stops a credential
+  prompt, but a remote that accepts the connection and then stalls (or a
+  slow SSH handshake) holds the caller for as long as Git does. A failure is
+  reported as =git ls-remote <url> refs/heads/<branch>: <stderr>=: the URL as
+  the membership file writes it, which may carry user information
+  (=https://user:token@host/…=), and Git's stderr, which can repeat it.
+
+  In NSP1 the reader is used only by the staleness test
+  (=crates/ah-git-materializer/tests/nsp1_named_starting_points_e2e.rs=);
+  no production path calls it. The spec says a server takes the heads from
+  the workspace feed's records instead (=specs/Named-Starting-Points.md=
+  § "Staleness": "on a server the workspace feed's records will supply them
+  (NSP3)").
+
+* Expected
+
+  Before any production path reads tracked refs with it (NSP3), the reader
+  has a deadline after which the =git= child is killed and the read fails
+  with a reason naming the repository id, and no error, log line or
+  diagnostic carries a URL's user information. A server path does not run
+  =git ls-remote= at all; it uses the workspace feed, as the spec states.
+
+* Evidence
+
+  - =GitLsRemote::head= in =stale.rs= (=Command::new("git")= with
+    =reliable_output()=, no timeout; the error string embeds =url=).
+  - =grep -rn GitLsRemote crates= finds only the crate itself and the
+    NSP1 end-to-end test.

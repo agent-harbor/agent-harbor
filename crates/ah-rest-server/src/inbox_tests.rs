@@ -1386,3 +1386,190 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
             .is_none()
     );
 }
+
+// ---------------------------------------------------------------------------
+// A cold inbox (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org)
+
+/// A store-backed session created on `state`, recorded as running and then
+/// parked by a recorder that publishes no state (`legacy-park`, as a direct
+/// `ai --ah-lite` session's recorder does): its wait is known only from the
+/// park.
+async fn parked_store_session(
+    state: &AppState,
+    writer: &crate::ahr_events::AhrEventWriterRegistry,
+    prompt: &str,
+) -> String {
+    let request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": prompt,
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [{
+                "agent": {"software": "claude", "version": "latest"},
+                "model": "test-model",
+                "count": 1,
+            }],
+        }))
+        .expect("a minimal task request");
+    let id = state
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create a store-backed session")
+        .pop()
+        .expect("one session");
+    for event in [status(1, SessionStatus::Running), parked(10)] {
+        writer.write_event(&id, &event, 0).expect("write recording event");
+    }
+    writer.flush_session(&id);
+    id
+}
+
+/// A single-user state over `recordings_dir`. Its inbox tracker is unwired
+/// (the mock dependencies' store takes no observers), so each read folds the
+/// session's history.
+async fn single_user_state(recordings_dir: &std::path::Path) -> AppState {
+    crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+        recordings_dir: Some(recordings_dir.to_path_buf()),
+        deployment_mode: crate::config::DeploymentMode::SingleUser,
+        ..Default::default()
+    })
+    .await
+    .expect("mock dependencies")
+    .into_state()
+}
+
+/// Two reads that find one session cold load its history once between them:
+/// the second waits for the first's hydration instead of decoding the same
+/// recording again. Two overlapping cold reads of the hub's inbox (the WebUI
+/// and the CLI) each decoded every recording, so each took longer than one
+/// read alone (276 s and 11.5 min, 2026-11-17).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#how-the-server-serves-it
+#[tokio::test]
+async fn test_two_cold_reads_hydrate_a_session_once() {
+    let tracker = InboxTracker::default();
+    tracker.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+
+    let first = {
+        let tracker = tracker.clone();
+        let loads = Arc::clone(&loads);
+        tokio::spawn(async move {
+            tracker
+                .waiting("s1", || async move {
+                    loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    released.await.expect("released");
+                    vec![parked(10)]
+                })
+                .await
+        })
+    };
+    // The first read is loading.
+    while loads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let second = {
+        let tracker = tracker.clone();
+        let loads = Arc::clone(&loads);
+        tokio::spawn(async move {
+            tracker
+                .waiting("s1", || async move {
+                    loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    vec![parked(10)]
+                })
+                .await
+        })
+    };
+    // Give the second read every chance to start a load of its own.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        loads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second read waits for the first's load"
+    );
+    release.send(()).expect("the first read waits");
+    let first = first.await.expect("first read");
+    let second = second.await.expect("second read");
+    assert_eq!(first.as_ref().map(|w| w.since), Some(time(10)));
+    assert_eq!(second, first, "both read the one hydration");
+    assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!tracker.needs_history("s1"));
+
+    // A read cancelled mid-load leaves the session cold: the next read
+    // loads it.
+    let (_never, pending) = tokio::sync::oneshot::channel::<()>();
+    let cancelled = {
+        let tracker = tracker.clone();
+        tokio::spawn(async move {
+            tracker
+                .waiting("s2", || async move {
+                    let _ = pending.await;
+                    vec![parked(20)]
+                })
+                .await
+        })
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    cancelled.abort();
+    let _ = cancelled.await;
+    assert!(
+        tracker.needs_history("s2"),
+        "a cancelled load hydrates nothing"
+    );
+    assert_eq!(
+        tracker.sessions.lock().expect("lock").get("s2").map(|t| t.loading),
+        Some(0),
+        "a cancelled load withdraws its announcement"
+    );
+    let waiting = tokio::time::timeout(
+        Duration::from_secs(10),
+        tracker.waiting("s2", || async { vec![parked(20)] }),
+    )
+    .await
+    .expect("the cancelled read's gate is released");
+    assert_eq!(waiting.map(|w| w.since), Some(time(20)));
+}
+
+/// A store-backed session whose wait is known only from its park
+/// (`legacy-park`, as the hub's direct sessions are: the recorder publishes no
+/// state) is an inbox item: the inbox reads the park from its recording
+/// (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`
+/// ruled out its dropping such sessions).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#how-the-server-serves-it
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_legacy_park_store_session_is_an_inbox_item() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let state = single_user_state(&recordings_dir).await;
+    let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir.clone(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let id = parked_store_session(&state, &writer, "parked direct session").await;
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+    let inbox = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("inbox");
+    let items = inbox.items.iter().map(|item| item.session.id.as_str()).collect::<Vec<_>>();
+    assert_eq!(items, vec![id.as_str()], "the park is an item");
+    assert_eq!(inbox.items[0].id, format!("{id}@{}", at(10)));
+}

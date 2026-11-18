@@ -127,6 +127,10 @@ import {
   isUnrestrictedSitePolicy,
   loadProfileSitePolicy,
   parseSitePolicy,
+  parsePersonSignInOption,
+  personSignInSitePolicy,
+  maxScriptTimeoutMs,
+  requestSitePolicy,
   profileRootOfManagedChromiumDir,
   siteModeRefusal,
   SitePolicyError,
@@ -303,7 +307,6 @@ const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
 const MAX_AUTOMATION_SESSION_TIMEOUT_MS = 300_000;
-const MAX_SCRIPT_TIMEOUT_MS = 300_000;
 // Browser operations use the caller's exact script deadline. Give their typed
 // timeout errors a short window to settle before the temporary window closes
 // or the generic script watchdog fires. The RPC client has a larger transport
@@ -585,6 +588,25 @@ export interface SessionEvalScriptRequest {
      * sandbox"). Absent: `allowed`.
      */
     fileInputs?: 'allowed' | 'refused';
+    /**
+     * `ah browser real-sites sign-in` only
+     * (`specs/Browser-Automation/Browser-Command.md` § The real-site suite,
+     * Consoles): while this run's `ah.requestHumanAttention` waits on the
+     * person, requests the instance's own windows send to `site` (an
+     * explicit `read-only` rule of the profile's site modes) follow `agent`,
+     * so the sign-in form the person submits through the remote view may
+     * post. Before and after the handoff, for every other request of the
+     * run, for requests no window of the instance owns and for every other
+     * instance, the profile's configured modes apply unchanged. Nothing is
+     * written to the profile: the widening lives in this run's memory only
+     * ({@link personSignInSitePolicy}).
+     *
+     * Only the sign-in's own `ah` process sends it, over the stdio link to
+     * the Electron host it launched itself; `ah browser run-script` has no
+     * flag for it, a script cannot set run options, and the durable
+     * instance host refuses an eval that carries it.
+     */
+    personSignIn?: { site: string };
   };
 }
 
@@ -983,6 +1005,13 @@ interface BrowserAutomationInstance {
   runEventSink?: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void;
   /** The profile's per-site modes (BRW-AREQ3); `undefined` restricts nothing. */
   sitePolicy?: SitePolicy;
+  /**
+   * Set only while a sign-in run's handoff waits on the person
+   * (`options.personSignIn` of `sessionEvalScript`): the policy for the
+   * requests this instance's own windows send in that time. Cleared when
+   * the handoff settles and again when the run ends.
+   */
+  personSignInPolicy?: SitePolicy;
   /**
    * Refused top-level navigations (link clicks, form submissions, redirects,
    * script-driven location changes) not yet reported to the script. The next
@@ -2886,6 +2915,24 @@ export class AutomationRpcServer {
       };
     }
 
+    // A sign-in run's widening is checked against this instance's own
+    // policy before anything runs: only a read-only site the profile names
+    // can be widened, and only for this run's handoffs.
+    let signInPolicy: SitePolicy | undefined;
+    if (request.options.personSignIn !== undefined) {
+      try {
+        signInPolicy = personSignInSitePolicy(
+          instance.sitePolicy,
+          request.options.personSignIn.site,
+        );
+      } catch (error) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          `options.${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
     const startedAt = Date.now();
     const events: BrowserRunEvent[] = [];
     const artifacts: BrowserRunArtifact[] = [];
@@ -2936,6 +2983,7 @@ export class AutomationRpcServer {
         request.options.hostRequests ?? [],
         pushEvent,
         runHandoffs,
+        signInPolicy,
       );
       // The script runs in a fresh sandboxed renderer process, never in this
       // one (`browser-automation/script-sandbox.ts`): only JSON data crosses,
@@ -2991,6 +3039,8 @@ export class AutomationRpcServer {
       );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
+      // A sign-in's widening never outlives its run, however the run ended.
+      instance.personSignInPolicy = undefined;
       if (scriptWatchdog !== undefined) {
         clearTimeout(scriptWatchdog);
       }
@@ -3024,7 +3074,6 @@ export class AutomationRpcServer {
     if (options.timeoutMs !== undefined && typeof options.timeoutMs !== 'number') {
       throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeoutMs must be a number');
     }
-    validateFiniteIntegerRange(options.timeoutMs, 'options.timeoutMs', 1, MAX_SCRIPT_TIMEOUT_MS);
     if (options.includeBody !== undefined && typeof options.includeBody !== 'boolean') {
       throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.includeBody must be a boolean');
     }
@@ -3059,6 +3108,28 @@ export class AutomationRpcServer {
       );
     }
 
+    let personSignIn: { site: string } | undefined;
+    try {
+      personSignIn = parsePersonSignInOption(
+        options.personSignIn,
+        (options.hostRequests as string[] | undefined) ?? [],
+      );
+    } catch (error) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    // A sign-in run may last longer than any other script, so a person who
+    // arrives late can still sign in; every other run keeps the general
+    // limit (site-modes.ts, maxScriptTimeoutMs).
+    validateFiniteIntegerRange(
+      options.timeoutMs,
+      'options.timeoutMs',
+      1,
+      maxScriptTimeoutMs(personSignIn !== undefined),
+    );
+
     return {
       instance_id: instanceId,
       instanceId,
@@ -3070,6 +3141,7 @@ export class AutomationRpcServer {
         memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
         hostRequests: (options.hostRequests as string[] | undefined) ?? [],
         fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
+        ...(personSignIn !== undefined ? { personSignIn } : {}),
       },
     };
   }
@@ -3234,7 +3306,11 @@ export class AutomationRpcServer {
         : live.find(candidate => instanceOwnsWebContents(candidate, details.webContentsId!));
     const decider = owner ?? live.filter(candidate => candidate.sitePolicy !== undefined).at(-1);
     if (decider === undefined) return null;
-    const refusal = siteModeRefusal(decider.sitePolicy, details.url, details.method);
+    const refusal = siteModeRefusal(
+      requestSitePolicy(decider, owner !== undefined),
+      details.url,
+      details.method,
+    );
     return refusal === null
       ? null
       : { owner: decider, refusal, ownsWebContents: owner !== undefined };
@@ -3273,6 +3349,7 @@ export class AutomationRpcServer {
     hostRequests: string[],
     pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
     runHandoffs: RunHandoffs,
+    signInPolicy?: SitePolicy,
   ): SandboxAhApi {
     let lastHandoffId: string | undefined;
     const requestHumanAttention = async (opts: unknown): Promise<unknown> => {
@@ -3341,6 +3418,10 @@ export class AutomationRpcServer {
         for (const key of allowed) {
           if (options[key] !== undefined) params[key] = options[key];
         }
+        // A sign-in run (`options.personSignIn`): the person drives the
+        // page from here until the request settles, and only now may the
+        // site's sign-in form post (sessionRequestSiteModeRefusal).
+        if (signInPolicy !== undefined) instance.personSignInPolicy = signInPolicy;
         const result = (await this.sendHostRequest(requestId, 'requestHumanAttention', {
           ...params,
           handoffId,
@@ -3360,6 +3441,7 @@ export class AutomationRpcServer {
           error instanceof Error ? error.message : String(error),
         );
       } finally {
+        if (signInPolicy !== undefined) instance.personSignInPolicy = undefined;
         runHandoffs.requestIds.delete(requestId);
         view.stop();
         runHandoffs.views.delete(view);

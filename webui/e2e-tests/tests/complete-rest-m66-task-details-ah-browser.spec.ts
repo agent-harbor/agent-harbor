@@ -11,7 +11,6 @@ import { spawn } from 'node:child_process';
 import { expect, test } from '@playwright/test';
 import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 import {
-  expectedStartingPointObservability,
   seedM66StartingPointMockResponses,
   taskId,
 } from '../test-helpers/m66-task-details-starting-points';
@@ -119,17 +118,6 @@ function buildBrowserScript(baseUrl: string): string {
   const pageUrl = new URL(`/tasks/${taskId}`, baseUrl).toString();
   return `
 const pageUrl = ${JSON.stringify(pageUrl)};
-const readByTestId = async testId =>
-  browser.evaluate(
-    id => document.querySelector(\`[data-testid="\${id}"]\`)?.textContent?.trim() ?? null,
-    testId,
-  );
-const attrByTestId = async (testId, name) =>
-  browser.evaluate(
-    (id, attrName) => document.querySelector(\`[data-testid="\${id}"]\`)?.getAttribute(attrName) ?? null,
-    testId,
-    name,
-  );
 const waitForHydration = async () => {
   for (let attempt = 0; attempt < 120; attempt += 1) {
     const hydrated = await browser.evaluate(() => document.body.dataset.hydrated === 'true');
@@ -143,29 +131,23 @@ browser.clearNetwork();
 await browser.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
 await browser.waitFor('[data-testid="task-details"]', { timeout: 60000 });
 await waitForHydration();
-await browser.waitFor('[data-testid="task-details-starting-point-summary"]', { timeout: 60000 });
-await browser.waitFor('[data-testid="task-details-starting-point-maintenance-status"]', { timeout: 60000 });
-await browser.waitFor('[data-testid="task-details-starting-point-image-gc-status"]', { timeout: 60000 });
-await browser.waitForText(${JSON.stringify(expectedStartingPointObservability.imageGcState)}, {
-  timeout: 60000,
-});
+await browser.waitFor('[data-testid="task-details-status-bar"]', { timeout: 60000 });
+// Let the page's first requests settle before reading what it asked for.
+await new Promise(resolve => setTimeout(resolve, 2000));
 
 const networkEntries = await browser.network();
 return {
   hydrated: await browser.evaluate(() => document.body.dataset.hydrated ?? null),
-  selectedStartingPointId: await readByTestId('task-details-selected-starting-point-id'),
-  selectedArtifactIdentity: await readByTestId('task-details-selected-artifact-identity'),
-  fallbackReason: await readByTestId('task-details-starting-point-fallback-reason'),
-  branchMaintenanceState: await readByTestId('task-details-starting-point-maintenance-state'),
-  branchMaintenanceCommit: await readByTestId('task-details-starting-point-maintenance-commit'),
-  branchMaintenanceSelectedArtifact: await readByTestId('task-details-starting-point-maintenance-selected-artifact'),
-  branchMaintenanceMessage: await readByTestId('task-details-starting-point-maintenance-message'),
-  imageGcState: await readByTestId('task-details-starting-point-image-gc-state'),
-  imageGcCount: await readByTestId('task-details-starting-point-image-gc-count'),
-  imageGcIntents: await readByTestId('task-details-starting-point-image-gc-intents'),
-  imageGcGroup: await readByTestId('task-details-starting-point-image-gc-group'),
-  imageGcMessage: await readByTestId('task-details-starting-point-image-gc-message'),
-  imageGcTitle: await attrByTestId('task-details-starting-point-image-gc-status', 'title'),
+  // The starting-point chips the page no longer draws (operator, 2026-11-18).
+  startingPointChips: await browser.evaluate(
+    () =>
+      document.querySelectorAll(
+        '[data-testid="task-details-starting-point-summary"], [data-testid="task-details-starting-point-maintenance-status"], [data-testid="task-details-starting-point-image-gc-status"]',
+      ).length,
+  ),
+  statusBar: await browser.evaluate(
+    () => document.querySelector('[data-testid="task-details-status-bar"]') !== null,
+  ),
   startingPointApiRequests: networkEntries
     .filter(entry => entry.url.includes('/api/v1/starting-points/'))
     .map(entry => ({ url: entry.url, method: entry.method, status: entry.status })),
@@ -186,7 +168,7 @@ const M66_TEST_TIMEOUT_MS = 900_000;
 const M66_RUN_AH_COMMAND_TIMEOUT_MS = 720_000;
 
 test.describe('Complete REST M66 Task Details via ah browser', () => {
-  test('e2e_complete_rest_m66_task_details_ah_browser_renders_starting_point_observability', async ({
+  test('e2e_complete_rest_m66_task_details_ah_browser_omits_starting_point_chips_and_status_fetches', async ({
     browserName,
   }, testInfo) => {
     testInfo.setTimeout(M66_TEST_TIMEOUT_MS);
@@ -237,67 +219,15 @@ test.describe('Complete REST M66 Task Details via ah browser', () => {
       expect(payload, `log: ${logPath}`).toBeTruthy();
 
       expect(payload?.hydrated, `log: ${logPath}`).toBe('true');
-      expect(payload?.selectedStartingPointId, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.selectedStartingPointId,
-      );
-      expect(payload?.selectedArtifactIdentity, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.selectedArtifactIdentity,
-      );
-      expect(payload?.fallbackReason, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.fallbackReason,
-      );
-      expect(payload?.branchMaintenanceState, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.branchMaintenanceState,
-      );
-      expect(payload?.branchMaintenanceCommit, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.branchMaintenanceCommit,
-      );
-      expect(payload?.branchMaintenanceSelectedArtifact, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.branchMaintenanceSelectedArtifact,
-      );
-      expect(payload?.branchMaintenanceMessage, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.branchMaintenanceMessage,
-      );
-      expect(payload?.imageGcState, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.imageGcState,
-      );
-      expect(payload?.imageGcCount, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.imageGcCount,
-      );
-      expect(payload?.imageGcIntents, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.imageGcIntents,
-      );
-      expect(payload?.imageGcGroup, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.imageGcGroup,
-      );
-      expect(payload?.imageGcMessage, `log: ${logPath}`).toBe(
-        expectedStartingPointObservability.imageGcMessage,
-      );
-      expect(String(payload?.imageGcTitle), `log: ${logPath}`).toMatch(
-        expectedStartingPointObservability.reconciliationTitle,
-      );
-
+      // The page loads the session launched from a starting-point image, but no
+      // longer draws its starting point, branch maintenance or image GC, nor
+      // fetches the last two (operator, 2026-11-18).
+      expect(payload?.statusBar, `log: ${logPath}`).toBe(true);
+      expect(payload?.startingPointChips, `log: ${logPath}`).toBe(0);
       const startingPointApiRequests = payload?.startingPointApiRequests as
         | Array<{ url: string; method: string; status: number }>
         | undefined;
-      expect(
-        startingPointApiRequests?.some(
-          request =>
-            request.method === 'GET' &&
-            request.status === 200 &&
-            request.url.includes('/api/v1/starting-points/branch-maintenance/status'),
-        ),
-        `log: ${logPath}`,
-      ).toBe(true);
-      expect(
-        startingPointApiRequests?.some(
-          request =>
-            request.method === 'GET' &&
-            request.status === 200 &&
-            request.url.includes('/api/v1/starting-points/gc/status'),
-        ),
-        `log: ${logPath}`,
-      ).toBe(true);
+      expect(startingPointApiRequests, `log: ${logPath}`).toEqual([]);
     } catch (error) {
       testFailure = error;
     } finally {

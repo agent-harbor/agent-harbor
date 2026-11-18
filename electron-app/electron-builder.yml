@@ -175,6 +175,28 @@ mac:
       to: cli/llm-api-proxy
       filter:
         - '**/*'
+    # oq, the Org query/schema CLI the TypeScript plan readers run (Cargo.lock's
+    # oq-core pin, scripts/build-oq-from-cargo-lock.py). `ah` finds it beside
+    # itself and names it in AH_OQ_BIN.
+    - from: ../target/aarch64-apple-darwin/release/oq
+      to: cli/oq
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/oq
+      to: cli/oq
+      filter:
+        - '**/*'
+    # The built-in SaaS connector server. The Connector Tool Gateway starts it
+    # only from beside `ah`, never from PATH (decision S,
+    # specs/Department-SaaS-Connectors.md § The connector server).
+    - from: ../target/aarch64-apple-darwin/release/ah-mcp-connector
+      to: cli/ah-mcp-connector
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-mcp-connector
+      to: cli/ah-mcp-connector
+      filter:
+        - '**/*'
     # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
     # These are portable copies (no /nix/store references) of coreutils, bash, grep, etc.
     # Built by: just build-sandbox-tools-darwin
@@ -336,6 +358,28 @@ win:
       to: cli/llm-api-proxy.exe
       filter:
         - '**/*'
+    # oq, the Org query/schema CLI the TypeScript plan readers run, built at
+    # Cargo.lock's oq-core pin by scripts/build-oq-from-cargo-lock.py. ah.exe
+    # finds it beside itself and names it in AH_OQ_BIN for its children.
+    - from: ../target/x86_64-pc-windows-msvc/release/oq.exe
+      to: cli/oq.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/oq.exe
+      to: cli/oq.exe
+      filter:
+        - '**/*'
+    # The built-in SaaS connector server. The Connector Tool Gateway starts it
+    # only from beside `ah`, never from PATH (decision S,
+    # specs/Department-SaaS-Connectors.md § The connector server).
+    - from: ../target/x86_64-pc-windows-msvc/release/ah-mcp-connector.exe
+      to: cli/ah-mcp-connector.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah-mcp-connector.exe
+      to: cli/ah-mcp-connector.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
       to: cli/agentharborfs-winfsp-host.exe
       filter:
@@ -475,6 +519,27 @@ linux:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/llm-api-proxy
       to: cli/llm-api-proxy
+      filter:
+        - '**/*'
+    # oq, the Org query/schema CLI the TypeScript plan readers run (Cargo.lock's
+    # oq-core pin). `ah` finds it beside itself and names it in AH_OQ_BIN.
+    - from: ../target/x86_64-unknown-linux-gnu/release/oq
+      to: cli/oq
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/oq
+      to: cli/oq
+      filter:
+        - '**/*'
+    # The built-in SaaS connector server. The Connector Tool Gateway starts it
+    # only from beside `ah`, never from PATH (decision S,
+    # specs/Department-SaaS-Connectors.md § The connector server).
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah-mcp-connector
+      to: cli/ah-mcp-connector
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah-mcp-connector
+      to: cli/ah-mcp-connector
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/agentharborfs-fuse

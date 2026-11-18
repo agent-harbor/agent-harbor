@@ -333,6 +333,13 @@ The Cursor GUI stores its login in a SQLite database, which `ah credentials impo
 
 Agent Harbor automatically extracts the access token from the system Cursor database and passes it via `--api-key` flag, avoiding the need to copy the entire SQLite database.
 
+A REST task's LLM provider key reaches `ah cursor-cli` as `CURSOR_API_KEY` in its environment, never
+as `--llm-api-key`. At the provider's `--llm-api` endpoint the launcher keeps an exported
+`CURSOR_API_KEY` (or `CURSOR_AUTH_TOKEN`) instead of a placeholder key. It passes
+`CURSOR_API_KEY` to `cursor-agent` in the environment, so that key is on no command line; an
+exported `CURSOR_AUTH_TOKEN`, and a key given as `--llm-api-key`, still reach `cursor-agent` as
+`--auth-token` (`issues/2026-11-17-launch-argv-still-carries-credentials-for-agents-without-a-supported-recovery-entry.org`).
+
 **How the CLI uses its credentials** (read from the `cursor-agent` 2026.10.14-941492e bundle;
 the full account, with the remote LLM proxy's design, is
 [Remote-LLM-Proxy-Cursor.md § How cursor-agent authenticates](../Remote-LLM-Proxy-Cursor.md#how-cursor-agent-authenticates)):

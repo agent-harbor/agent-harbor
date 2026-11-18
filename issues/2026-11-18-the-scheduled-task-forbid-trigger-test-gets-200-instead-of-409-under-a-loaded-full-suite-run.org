@@ -1,0 +1,39 @@
+#+TITLE: The scheduled-task forbid trigger test gets 200 instead of 409 under a loaded full-suite run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =nsp1= after merging =agents= (=fd470012b47=), nixos-ci-bare-003
+  :area: crates/ah-rest-server/tests/scheduled_tasks_lifecycle_rest.rs (=trigger_fires_immediately_respects_concurrency=)
+  :END:
+
+* Observed
+
+  In a whole-package run of =ah-rest-server= (=just
+  test-rust-package-focused ah-rest-server -j 4=, 3914 tests, about an
+  hour, the host also building other checkouts), the test failed at line
+  276. The trigger of a =Forbid= task whose seeded run is =Running= answered
+  =200= where the test expects =409= =concurrency_forbid=.
+
+  The same test, run alone, passed 5 of 5 times on that tree and 5 of 5
+  times on =agents= =78c08c5f34f=. It passed in the previous
+  whole-package run of the same branch before the merge. The branch does
+  not touch scheduled tasks.
+
+* Expected
+
+  The test is deterministic: the seeded in-flight run stays in flight until
+  the trigger is decided, or the test waits for whatever retires it before
+  asserting. If a background reconciler can retire a seeded =Running= run
+  with no live process behind it, the test seeds a run that the reconciler
+  leaves alone, or it disables the reconciler, instead of racing it.
+
+* Evidence
+
+  - Whole-package log: =assertion `left == right` failed, left: 200,
+    right: 409= at =scheduled_tasks_lifecycle_rest.rs:276:5=.
+  - Isolated reruns:
+    =just test-rust-package-focused ah-rest-server -j 4 --test
+    scheduled_tasks_lifecycle_rest -E 'test(=trigger_fires_immediately_respects_concurrency)'=,
+    5/5 passed on each tree.

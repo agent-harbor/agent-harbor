@@ -1,0 +1,199 @@
+#+TITLE: 140 ah-cli tests fail on a clean agents tree on nixos-ci-bare-002
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= =78c08c5f34= (clean detached worktree) and the EWS8 step-3 change on =b33f9530f9= (uncommitted), both on nixos-ci-bare-002, load average 60 to 90, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=
+  :area: =ah-cli= package gate (=just test-rust-package ah-cli=)
+  :END:
+
+* Expected
+
+  Not specified as one rule; each failing test cites the spec or milestone it
+  verifies. Proposed: the =ah-cli= package gate passes on a clean =agents=
+  tree, apart from the failures already recorded in =issues/2026-11-16-*=, so
+  that a failure in it points at the change being checked.
+
+* Observed
+
+  The full package run on the changed tree failed 143 of 6,722 tests (exit
+  100, 5,951 s). The same 143 test names, run on the clean worktree (two
+  focused runs, 21 and 122 names), failed 140; the set on the clean tree is a
+  subset of the changed tree's set. The three that passed on the clean tree are
+  not caused by the change, which adds one =#[cfg(test)]= test to
+  =crates/ah-cli/src/agent/credential_selection.rs= and so leaves the =ah-cli=
+  library and every integration-test binary unchanged:
+
+  - =vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=:
+    "tracked submodule agent-harbor-public is not initialized" in the changed
+    worktree, whose submodule is not checked out; the clean worktree has it.
+  - =recorder_relay_e2e a_terminal_that_stops_draining_blocks_neither_output_nor_keys=
+    (the footer never said "terminal not draining") and
+    =runner_upgrade_resume_lu_m6 the_resumed_headless_runner_knows_its_ledgers_classes=
+    ("early eof"): timing-sensitive end-to-end tests in binaries identical on
+    both trees.
+
+  Among the 140 are seven lib unit tests that abort with "has overflowed its
+  stack" (the =login::enrollment= parse tests, =enroll::tests::bootstrap_token_file_...=,
+  =session_cmd::tests::session_list_prints_and_filters_runner_behind=), the
+  same symptom as
+  =issues/2026-11-17-the-server-introspection-verifier-test-overflows-its-stack-on-a-clean-tree.org=,
+  and the failures recorded in =issues/2026-11-16-*= and
+  =issues/2026-11-17-the-m1-prime-credential-shim-test-expects-claude-2-1-317-to-be-unmeasured.org=.
+  The full list of the 140 follows.
+
+* Cause
+
+  Not investigated: found during other work. Most are browser, sandbox,
+  daemon, VM, recorder and hosted-executor end-to-end tests on a loaded shared
+  host; the stack overflows look like one cause across crates.
+
+* Fix
+
+  To be found by the owners of the binaries named below; no test is to be
+  weakened.
+
+* The 140 failing on the clean tree
+  #+begin_example
+  ah-cli::access_point_account_selection each_account_gets_its_own_adapter_and_a_session_joins_its_accounts
+  ah-cli::access_point_adapter_session_ids an_adapter_cannot_reach_a_session_of_another_adapter
+  ah-cli::agent_monitor test_monitor_writes_no_diagnostics_to_stdout
+  ah-cli agent::remote_llm_proxy::tests::credential_shim::m1_prime_is_substituted_off_linux_and_outside_the_measured_versions
+  ah-cli::background_proc_cli test_ah_agent_background_cli_commands_interact_with_backgrounded_process
+  ah-cli::branch_exec branch_exec_runs_in_zfs_cow_overlay_branch
+  ah-cli::branch_exec launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_the_clone
+  ah-cli::branch_view_live_ah_state a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy
+  ah-cli::browser_handoff an_ended_sessions_instances_and_runs_are_stopped
+  ah-cli::browser_handoff a_session_browser_never_reaches_the_daemons_own_ports
+  ah-cli::browser_handoff a_session_browser_reaches_no_local_service_its_profile_does_not_name
+  ah-cli::browser_handoff a_session_cannot_upload_host_files_or_inspect_the_hosts_instances
+  ah-cli::browser_handoff a_session_run_whose_session_goes_away_is_stopped
+  ah-cli::browser_handoff a_sessions_instances_are_its_own
+  ah-cli::browser_handoff browser_challenge_handoff_records_timings
+  ah-cli::browser_handoff browser_durable_instance_handoff_records_timings
+  ah-cli::browser_handoff browser_handoff_inside_a_session_goes_through_the_daemon
+  ah-cli::browser_handoff browser_handoff_is_answered_only_by_the_person
+  ah-cli::browser_handoff browser_handoff_timeout_and_decline_are_recorded
+  ah-cli::browser_handoff captcha_solver_used_only_with_capability
+  ah-cli::browser_handoff e2e_login_handoff_via_cdp_screencast
+  ah-cli::browser_real_sites real_site_suite_blocked_site_not_retried_past_config
+  ah-cli::browser_real_sites real_site_suite_classifies_pass_challenge_block
+  ah-cli::browser_real_sites real_site_suite_report_has_no_listing_data
+  ah-cli::browser_script_sandbox run_script_api_works_inside_the_sandbox
+  ah-cli::browser_script_sandbox run_script_cannot_leave_the_sandbox_window
+  ah-cli::browser_script_sandbox run_script_cannot_reach_the_host_process
+  ah-cli::browser_script_sandbox run_script_forged_channel_messages_do_not_reach_the_host
+  ah-cli::browser_script_sandbox run_script_has_no_network_of_its_own
+  ah-cli::browser_script_sandbox run_script_that_never_yields_times_out
+  ah-cli::browser_site_modes agent_driven_host_paths_refuse_operator_only_site
+  ah-cli::browser_site_modes browser_fetch_checks_the_init_the_page_sends
+  ah-cli::browser_site_modes operator_only_site_refused
+  ah-cli::browser_site_modes operator_only_site_service_worker_does_not_answer
+  ah-cli::browser_site_modes popup_navigated_before_gate_is_refused
+  ah-cli::browser_site_modes read_only_site_websocket_refused
+  ah-cli::browser_site_modes site_mode_host_spellings_refused
+  ah-cli::cli_doc_flag_parity every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
+  ah-cli::complete_rest_m18_cli verify_cli_rest_parity
+  ah-cli::credential_enrollment_m17 test_enroll_command_failed_ceremony_keeps_the_intent
+  ah-cli::credential_enrollment_m17 test_enroll_command_refused_mint_keeps_the_token_factor
+  ah-cli::credential_enrollment_m17 test_enroll_command_refuses_a_profile_another_process_holds
+  ah-cli::credential_enrollment_m17 test_enroll_command_seals_a_passkey_and_a_totp_seed
+  ah-cli::credential_enrollment_m17 test_enrollment_completion_mints_a_setup_token
+  ah-cli::credential_enrollment_m17 test_scenario_two_enrolled_factors_sign_in_and_reach_the_agent_launch
+  ah-cli credentials::status::tests::the_single_account_view_breaks_the_credentials_down
+  ah-cli::daemon_deployed_version_activation m2_milestone_and_package_docs_track_nix_activation_contract
+  ah-cli::daemon_footprint footprint_command_emits_valid_json
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_follower_socket_survives_daemon_handoff
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_multi_session_runner_survival
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_new_sessions_use_new_runner_version
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_old_runner_compatibility_window
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors
+  ah-cli::daemon_hot_upgrade_m3 e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption
+  ah-cli::daemon_hot_upgrade_m3 e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption
+  ah-cli::daemon_hot_upgrade_m3 e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure
+  ah-cli::daemon_hot_upgrade_m3 upgrade_apply_hands_an_older_daemon_over_to_the_installed_version
+  ah-cli::daemon_rest session_list_reconciles_disconnected_recorder_status
+  ah-cli::daemon_rest session_list_reconciles_running_recordings_after_daemon_restart
+  ah-cli::direct_session_activity acp_model_error_finishes_session_and_publishes_report_and_monitor_event
+  ah-cli::direct_sessions_reach_hub_m20 a_slow_first_capture_says_so_through_the_hub_and_on_the_host
+  ah-cli::direct_sessions_reach_hub_m20 direct_launch_files_file_and_file_diff_are_answered_through_the_hub
+  ah-cli::direct_sessions_reach_hub_m20 direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
+  ah-cli::direct_sessions_reach_hub_m20 participants_and_snapshots_of_a_watched_session_without_snapshots
+  ah-cli::e2e_live_hard_recovery_m15 hermetic::e2e_hermetic_hard_recovery_with_totp_seed_enrolled_via_m17
+  ah-cli::enabled_practices_ep2 e2e_practices_prompt_program_is_pure
+  ah-cli enroll::tests::bootstrap_token_file_is_read_trimmed_and_exclusive
+  ah-cli::guest_session_host_fs guest_session_host_filesystem_is_untouched
+  ah-cli::guest_session_post_run a_completed_guest_sessions_diff_and_files_are_served_until_it_ends
+  ah-cli::guest_transport guest_bundle_copy_leaves_no_host_staging_file
+  ah-cli::hosted_executor_workspace hosted_snapshots_seek_and_branches_run_on_the_parents_executor
+  ah-cli::hosted_executor_workspace hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor
+  ah-cli::hosted_executor_workspace hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart
+  ah-cli::hosted_executor_workspace hosted_task_state_is_served_from_the_tasks_executor
+  ah-cli::hosted_executor_workspace hosted_workspace_inspection_runs_on_the_executor
+  ah-cli::hosted_executor_workspace the_executor_confines_every_workspace_path_below_the_workspace
+  ah-cli::hosted_executor_workspace the_executor_never_serves_its_own_directories_as_a_workspace
+  ah-cli::hosted_executor_workspace the_generic_snapshot_routes_serve_executor_held_snapshots
+  ah-cli::hosted_executor_workspace the_single_task_routes_read_the_loop_state_from_the_tasks_executor
+  ah-cli::live_anti_halting_record test_a_claude_code_bash_tool_call_is_released_by_the_takeover
+  ah-cli::live_anti_halting_record test_a_codex_unified_exec_call_is_released_by_the_takeover
+  ah-cli::live_anti_halting_record test_a_gemini_cli_child_process_call_is_released_by_the_takeover
+  ah-cli::live_anti_halting_record test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape
+  ah-cli::live_anti_halting_record test_an_acp_agent_s_commands_are_monitored_through_the_acp_client
+  ah-cli::live_anti_halting_record test_an_agent_started_through_npx_is_monitored
+  ah-cli::live_anti_halting_record test_an_env_shebang_agent_is_traced_by_the_foreground_recorder
+  ah-cli::live_anti_halting_record test_an_npm_wrapped_native_agent_s_commands_are_monitored
+  ah-cli::live_anti_halting_record test_an_opencode_shell_call_is_released_by_the_takeover
+  ah-cli::live_anti_halting_record test_a_relayed_sessions_ordinary_commands_are_unchanged
+  ah-cli::live_anti_halting_record test_a_run_that_fails_mid_flight_leaves_no_process_behind
+  ah-cli::live_anti_halting_record test_a_self_relaunching_agent_s_commands_are_monitored
+  ah-cli::live_anti_halting_record test_a_shell_without_the_shim_is_ended_by_its_forking_parent
+  ah-cli::live_anti_halting_record test_a_shell_without_the_shim_is_ended_by_its_spawning_parent
+  ah-cli::live_anti_halting_record test_executor_launch_shape_monitors_the_agents_commands_only
+  ah-cli::live_anti_halting_record test_system_bash_command_is_monitored_with_its_exit_code
+  ah-cli::live_anti_halting_record test_system_zsh_command_is_monitored_with_its_exit_code
+  ah-cli login::enrollment::tests::test_login_m6_api_key_file_is_only_a_sign_in
+  ah-cli login::enrollment::tests::test_login_m6_plain_login_parses_as_before
+  ah-cli login::enrollment::tests::test_login_m6_subcommands_parse
+  ah-cli login::enrollment::tests::test_login_m6_unattended_form_parses
+  ah-cli login::enrollment::tests::test_login_m6_unattended_form_refuses_sign_in_flags
+  ah-cli::milestone_lint_deployed_version_activation_docs verify_user_install_upgrade_docs_describe_installed_version_model
+  ah-cli::milestone_lint_hot_upgrade_packaging_docs verify_hot_upgrade_component_stance_is_complete
+  ah-cli::monitor_bootstrap_harness test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events
+  ah-cli::monitor_bootstrap_harness test_real_claude_code_runs_the_bootstrapped_monitor
+  ah-cli::plugin_host_reaper_hook ah_serves_as_a_plugin_host_reaper_and_keeps_none_of_the_owner_s_memory
+  ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux
+  ah-cli::recorder_daemon_channel tmux_areq3_view_matches_pane_private_tmux
+  ah-cli::recorder_terminal_input_e2e real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes
+  ah-cli::recorder_terminal_input_e2e ssh_from_a_recorded_session_is_intact
+  ah-cli::remote_llm_proxy_e2e e2e_remote_proxy_account_resolved_on_proxy_host
+  ah-cli::remote_llm_proxy_e2e e2e_remote_proxy_launch_rides_out_a_proxy_restart
+  ah-cli::review_is_a_workflow test_no_rust_review_loop_body_remains
+  ah-cli::sandbox_external_git_dir sandbox_keeps_git_dir_with_external_alternates_isolated
+  ah-cli::sandbox_external_git_dir sandbox_keeps_gitfile_git_dir_isolated
+  ah-cli::sandbox_external_git_dir sandbox_keeps_symlink_git_dir_isolated
+  ah-cli::sandbox_path_classes test_parked_directory_is_hidden_on_every_platform
+  ah-cli::sandbox_repository_boundary w6f_inherited_branch_cli_preserves_launch_cwd
+  ah-cli::sandbox_repository_boundary w6f_zfs_whole_workspace_is_writable
+  ah-cli::sandbox_repository_boundary w6g_member_created_branch_static_workspace_commits
+  ah-cli::sandbox_repository_boundary w6g_member_create_exec_static_workspace_commits
+  ah-cli::sandbox_repository_boundary w6h_saved_branch_survives_source_changes
+  ah-cli::sandbox_zfs_busy_teardown a_sandbox_waits_out_a_clone_still_busy_after_its_command
+  ah-cli server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path
+  ah-cli session_cmd::tests::session_list_prints_and_filters_runner_behind
+  ah-cli::session_migration_cli test_r7_resume_command_carries_the_quoted_rearm_prompt
+  ah-cli::session_state_scenarios_e2e test_ni_m3_old_recorder_park_still_lists
+  ah-cli::session_state_scenarios_e2e test_ni_m3_session_state_scenarios_end_to_end
+  ah-cli::session_state_scenarios_e2e test_ni_m3_session_state_scenarios_end_to_end_passthrough
+  ah-cli::session_supervision_registry_single_source test_session_supervision_no_resume_flag_literal_outside_the_registry
+  ah-cli task::tests::integration_test_agent_start_fs_snapshots
+  ah-cli::unsandboxed_stop_reaps_agent_tree unsandboxed_native_stop_reaps_agent_tree
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_catalog_api_create_read_list
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_catalog_api_delete
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_db_workspace_scope_reaches_sessions
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_enrollment_requires_admin_and_unenroll_revokes
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_offline_enrollment_reconciles_on_registration
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_unenroll_reaches_other_machines_through_resolution
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa1_unreachable_server_does_not_stall_every_command
+  ah-cli::wa1_workspace_catalog_e2e e2e_wa4_hosted_publication_and_revisions_are_team_scoped
+  #+end_example
