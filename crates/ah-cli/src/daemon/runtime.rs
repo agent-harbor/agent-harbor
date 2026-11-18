@@ -964,17 +964,35 @@ fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolat
 }
 
 /// Whether this daemon was given a state root of its own: a non-empty
-/// `AH_HOME` or `AH_SOCKET_DIR`. Such a daemon's sockets default into that
-/// root, so a live socket at the path it is about to bind is someone else's,
-/// and it refuses to take it over ([`remove_stale_socket_file`]). A dev-mode
-/// worktree is not one here: on Unix its task-manager socket is still the
-/// per-user path (`specs/Local-State-Channels.md` § State roots names an
-/// `ah-dev/<checkout>` one, not implemented yet), so refusing would keep every
-/// dev-shell daemon from starting beside the user's.
+/// `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree of a `dev` build.
+/// Such a daemon's sockets default into that root (a dev-mode worktree's
+/// task-manager socket into `ah-dev/<checkout>/`,
+/// `specs/Local-State-Channels.md` § State roots), so a live socket at the
+/// path it is about to bind is someone else's, and it refuses to take it over
+/// ([`remove_stale_socket_file`]).
 fn daemon_has_own_state_root() -> bool {
+    has_own_state_root(
+        |name| std::env::var_os(name),
+        ah_domain_types::workspace::get_worktree_suffix,
+    )
+}
+
+/// The decision behind [`daemon_has_own_state_root`], with the environment
+/// and the worktree suffix passed in so it can be tested.
+///
+/// Dev mode counts as it applies to paths (the worktree suffix), not as the
+/// raw `AH_DEV_MODE`: a `release` build ignores `AH_DEV_MODE` and uses the
+/// user's own paths, so a release daemon started from a dev shell is the
+/// user's daemon and still reclaims them. `worktree_suffix` is asked only when
+/// the environment does not already decide.
+fn has_own_state_root(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    worktree_suffix: impl FnOnce() -> Option<String>,
+) -> bool {
     ["AH_HOME", "AH_SOCKET_DIR"]
         .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+        || worktree_suffix().is_some()
 }
 
 /// Whether this daemon's environment gives it state of its own, apart from the
@@ -4498,6 +4516,39 @@ mod tests {
             .await
             .expect("a non-socket is not refused");
         assert!(!path.exists(), "the stray file is removed");
+    }
+
+    /// A dev-mode worktree's daemon has its own task-manager socket, so it
+    /// refuses a live one at its path rather than unlink it, as an `AH_HOME`
+    /// daemon does. The user's own daemon (no root, no suffix: a `release`
+    /// build in a dev shell has none) still reclaims its default paths.
+    #[test]
+    fn a_dev_mode_worktree_daemon_has_its_own_state_root() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let suffix = || Some("agent-harbor-0123abcd".to_string());
+        let no_suffix = || None;
+
+        assert!(has_own_state_root(env(&[]), suffix), "a dev-mode worktree");
+        assert!(
+            !has_own_state_root(env(&[]), no_suffix),
+            "the user's own daemon"
+        );
+        assert!(has_own_state_root(env(&[("AH_HOME", "/tmp/h")]), no_suffix));
+        assert!(has_own_state_root(
+            env(&[("AH_SOCKET_DIR", "/tmp/s")]),
+            no_suffix
+        ));
+        assert!(
+            !has_own_state_root(env(&[("AH_HOME", ""), ("AH_SOCKET_DIR", "")]), no_suffix),
+            "an empty variable is no root"
+        );
     }
 
     #[test]

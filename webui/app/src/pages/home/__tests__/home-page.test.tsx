@@ -27,6 +27,7 @@ function setup(
     mocked?: string[];
     api?: Partial<HomeApi>;
     changesSidebar?: HomeServices['changesSidebar'];
+    notice?: string;
   } = {},
 ) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
@@ -39,6 +40,7 @@ function setup(
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -80,6 +82,38 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     await waitFor(() =>
       expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
     );
+  });
+
+  it('shows the first initiatives and the rest on request; a lone plan is not named twice', async () => {
+    const many = Array.from({ length: 20 }, (_, n) => ({
+      id: `agent-harbor:milestones/p${n}.milestones.org`,
+      title: `Plan ${n}`,
+      state: 'running' as const,
+      undeliveredAreqs: 0,
+      campaigns: [
+        {
+          id: `agent-harbor:milestones/p${n}.milestones.org`,
+          title: `Plan ${n}`,
+          repo: 'agent-harbor',
+          planPath: `milestones/p${n}.milestones.org`,
+          branch: 'agents',
+          state: 'running',
+          milestonesCompleted: n,
+          milestonesTotal: 20,
+          currentMilestone: null,
+          manager: null,
+          sessionIds: [],
+        },
+      ],
+    }));
+    setup({ api: { listInitiatives: async () => many } });
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() => expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(12));
+    expect(tree.querySelector('[data-testid="campaign-progress"]')?.textContent).not.toContain(
+      'Plan 0',
+    );
+    fireEvent.click(screen.getByTestId('home-tree-initiatives-all'));
+    expect(tree.querySelectorAll('[data-node="initiative"]').length).toBe(20);
   });
 
   it('expands an initiative down to its campaigns and sessions', async () => {
@@ -130,6 +164,17 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(chip.textContent).toContain('Manager conversation');
     fireEvent.click(screen.getByTestId('home-send-to-clear'));
     expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it("shows the deployment's note (a demo ledger), and none by default", async () => {
+    setup({ notice: 'Demo ledger: approvals write only local records.' });
+    expect((await screen.findByTestId('home-deployment-note')).textContent).toContain(
+      'Demo ledger',
+    );
+    cleanup();
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.queryByTestId('home-deployment-note')).toBeNull();
   });
 
   it('says which data is a fixture', async () => {

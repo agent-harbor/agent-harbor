@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-17: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item and the local launcher not reading the cap of 25 remain; a fresh session takes them after EWS8). EWS6's rerun at cap 25 with the admission gate on has landed and its verification test stays red on the branch ews6-areq7-verification: measure (c) holds; (a), (b) and (d) miss because the accounts with no 5-hour reading are held at the cap of 2. EWS8 (the 5-hour gate) is in_progress on `ews-b@selection-and-accounts` (nixos-ci-bare-002): steps 1 and 2 landed; its step 3 is the quick interim change the operator asked for on 2026-11-17 (an account with no binding window takes the configured cap, 25, instead of 2, so the largest accounts are not cut to 2 when the gate ships). EWS9 (MAS-AREQ9, approved 2026-11-17; OD-37 and OD-40 decided) is the proper solution: planned, a fresh session after EWS8, no time pressure. EWS7 is the manager's and starts after EWS8; agent-upgrades does the pin rollout.
+  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item and the local launcher not reading the cap of 25 remain; a fresh session takes them). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it stays in_progress for its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4), neither of which the telemetry or the estimator can feed today. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout.
   :last_updated: 2026-11-17
   :current_milestone: EWS8
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
@@ -559,13 +559,17 @@
       (a) 0.068, (b) 8 windows over 5% unspent and never limited (at most 2) and FM-23
       4.89 (at most 0.5), and (d) 0.53 miss; (c) holds with 1 of 418 windows. Not passed,
       so it is again kept off =agents=, on the branch =ews6-areq7-verification= rebased
-      onto the new =agents= tip (Notes of 2026-11-16, review).
+      onto the new =agents= tip (Notes of 2026-11-16, review). — 2026-11-18: run on the
+      landed tree =40862eae8b= (EWS8 step 3, =OD-40=, and the shipped τ of 0.5 d) on the
+      branch =ews6-areq7-verification-2= (=d2d9509637=, assertions unchanged): it meets (b)
+      with 2 windows, (c) with 1 of 393 and (d) with 3.604, and misses (a) with 0.195
+      (at least 0.9). Still kept off =agents=.
 
 *** Verification
     - test_name: test_expiry_backtest_meets_the_areq7_measures
       file: crates/ah-credentials/tests/expiry_backtest.rs
       description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) at most half the baseline's 4 windows that ended with more than 5% unspent and were never limited, so at most 2 (the manager's correction of 2026-11-16; since the manager's answer of 2026-11-17 the count is the measure, and FM-23 and the count below 100% are reported, not asserted), (c) the 5-hour limit rate within the MAS-AREQ2 bound, (d) the load ratio at least 2.
-      status: failing 2026-11-17 with (b) the count only (the manager's answer of 2026-11-17; the change prepared, uncommitted, on ews6-areq7-verification-2): the shipped defaults miss (a) 0.068, (b) 8 windows (at most 2) and (d) 0.530, and meet (c) with 1 of 418; FM-23 4.891 is reported. Before: failing 2026-11-16, kept on the branch ews6-areq7-verification (b505a4b0ab cherry-picked, assertions unchanged, rebased onto agents; not on agents) and run in the fleet's configuration (cap 25, the admission gate on, the proxy's reading cadence, interactive openings). The shipped defaults miss (a) 0.068 (1,151 of 16,917), (b) 8 baseline windows ended with more than 5% unspent and never limited, against at most 2 (the manager's correction of 2026-11-16; 8 below 100%), and FM-23 4.891 against at most 0.5 (4.109 account-weeks unspent, 1.172 of the boost-neutral run) and (d) 0.530, and meet (c) with 1 of 418 windows (0.0024). The boost-neutral run misses (a) 0.054 and (d) 1.018, so the measures discriminate. The cause is in the Notes of 2026-11-16. Before: 2026-11-15, at the cap of 2 without admission, (a) 0.064, FM-23 2.80, (d) 1.22, (c) 0 of 694
+      status: failing 2026-11-18 on (a) only, on the branch ews6-areq7-verification-2 (d2d9509637, the landed tree 40862eae8b with EWS8 step 3 and the shipped τ of 0.5 d, assertions unchanged; not on agents): (a) 0.195 against at least 0.9; (b) met with 2 windows (FM-23 1.595 reported), (c) met with 1 of 393 windows, (d) met with 3.604. The boost-neutral run still misses (a) or (d), so the measures discriminate. Before: failing 2026-11-17 (the manager's answer of 2026-11-17; the change prepared, uncommitted, on ews6-areq7-verification-2): the shipped defaults miss (a) 0.068, (b) 8 windows (at most 2) and (d) 0.530, and meet (c) with 1 of 418; FM-23 4.891 is reported. Before: failing 2026-11-16, kept on the branch ews6-areq7-verification (b505a4b0ab cherry-picked, assertions unchanged, rebased onto agents; not on agents) and run in the fleet's configuration (cap 25, the admission gate on, the proxy's reading cadence, interactive openings). The shipped defaults miss (a) 0.068 (1,151 of 16,917), (b) 8 baseline windows ended with more than 5% unspent and never limited, against at most 2 (the manager's correction of 2026-11-16; 8 below 100%), and FM-23 4.891 against at most 0.5 (4.109 account-weeks unspent, 1.172 of the boost-neutral run) and (d) 0.530, and meet (c) with 1 of 418 windows (0.0024). The boost-neutral run misses (a) 0.054 and (d) 1.018, so the measures discriminate. The cause is in the Notes of 2026-11-16. Before: 2026-11-15, at the cap of 2 without admission, (a) 0.064, FM-23 2.80, (d) 1.22, (c) 0 of 694
       allowed_mocks: none (recorded fixture and the in-repo simulator)
       falsifying_mutation: the boost neutral gives measures (a) and (d) at the baseline and the test is red. Applied on 2026-11-15 (=overdue_boost= returning 0): red, but the unmutated test is red too and the two runs differ by 0.001 in (a), so on this recording the test does not tell the boost from its absence (Notes).
       vacuity_guard: every run binds all 16,917 arrivals and ends all 47 completed windows of the baseline; the boost-neutral run must miss (a) or (d), so the measures can fail.
@@ -2193,6 +2197,22 @@
       account, so with no =rolling_5h= row it is =NoReading= at 2 (spec § Availability). SEL-T-135
       gains that case at both entry points; MUT-118 (the weekly row handed to a =present=
       account) turns it red.
+    - 2026-11-18 (coordinator, EWS8 step 3 landed). Step 3 and the shipped τ of 0.5 d are on
+      =agents= in the landing-queue merge =40862eae8bbd7cadee2e4bf11a9e654c3c7702c1= (branch
+      =ews6-rerun= at =858705ed23=; =33710f7746= and =0c6d7c53f5= are its ancestors). Gates on
+      the merged tree: the focused ah-credentials (76), proxy (29), ah-cli (22) and
+      ah-config-types runs pass; =ah-credentials= fails only the 6 =enrollment_m17= tests;
+      =llm-api-proxy= fails 3 of 1,539, each recorded on a tree without this change
+      (=issues/2026-11-17-the-proxy-switch-coordinator-test-still-calls-claude-code-2-1-317-unmeasured.org=,
+      =issues/2026-11-17-the-server-introspection-verifier-test-overflows-its-stack-on-a-clean-tree.org=,
+      =issues/2026-11-17-the-device-relay-single-flight-test-reads-requests-jsonl-before-the-proxy-has-appended-its-line.org=;
+      the proxy source diff of the landing is comments only and =device_relay.rs= sets no
+      limits). The =ah-cli= package failures are accounted for in
+      =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=.
+      MUT-115 to MUT-119 are each red and their files restored. Open for the operator: an
+      =unknown= account (no 5-hour marker, or markers that disagree) with no =rolling_5h= row and
+      a fresh weekly reading takes the configured cap, as =OD-40= reads; EWS9 gates it on the
+      weekly window. The entry stays in_progress for its two partial deliverables above.
     - 2026-11-17, the operator's decision ("Make tau 0.5 days until a better solution lands"):
       the shipped default =τ= of the overdue boost is half a day; =N= stays 2 days and =B= 2500.
       =PolicyWeights::default= is its one source, and both sites, the config layer and the =X14=

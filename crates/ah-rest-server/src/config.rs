@@ -646,6 +646,14 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// Where the secret-free facts of the sealed service credentials are read
+    /// for `GET /api/v1/extensions/{name}/credential-status`
+    /// ([`crate::service_credential_status`], operator decision R). `None`
+    /// uses the vault of the daemon's credential registry
+    /// (`credential_registry`), when it has one; without either the endpoint
+    /// answers `404`.
+    pub service_credential_facts:
+        Option<crate::service_credential_status::SharedServiceCredentialFacts>,
     /// The organization's compute acquisition document
     /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
     /// `Delivery details` and `Hosting details` sections a prepared compute
@@ -1504,6 +1512,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
